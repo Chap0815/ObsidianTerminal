@@ -1,6 +1,6 @@
 {
-  "build_id": "f0d7489433057298",
-  "created_at": "2026-12-03 14:48:02",
+  "build_id": "456f86cb3ba1c67b",
+  "created_at": "2026-12-03 14:58:16",
   "source": "update_deploy_manifest.py",
   "file_count": 498,
   "files": [
@@ -996,8 +996,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "5eeadf604fc5b827ed9e115d9cb8809fb23d0ada94425524988fa6adb48eed4a",
-      "bytes": 12147
+      "sha256": "82c6a6d8d7b80abc0a18cfa1004d6e87b95856bcd2fc43ba0a9ed00f5c12e13a",
+      "bytes": 13222
     },
     {
       "path": "RELEASE.md",

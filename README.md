@@ -25,6 +25,21 @@ from one Windows desktop.<br />
 *Interface preview using public defaults: all five strategies are stopped in SIM.
 No account credentials, live positions or trading results are shown.*
 
+## Start your first SIM run
+
+1. Follow the [Windows setup guide](manual/Getting-Started.md) or the [German guide](manual/Getting-Started-DE.md).
+2. Check the selected bot's SIM badge before starting. For CROSS, [prepare the simulation risk history](manual/Getting-Started.md#prepare-a-new-cross-simulation) on a fresh database.
+3. Check market data, entry settings and strategy logs before judging an idle run. FUTURES has a separate **New Entries** switch. [Troubleshoot an idle strategy](manual/Troubleshooting.md).
+
+Already installed? Use the [update instructions](UPDATE_SETUP.md). Updates preserve local configuration, including SIM/LIVE mode and entry switches.
+
+## Reliability improvements in 5.1
+
+- The launcher checks runtime mode and process identity during startup and shutdown.
+- CROSS reports a simulation risk-history conflict as soon as its runtime status confirms it.
+- FUTURES checks its existing quote and order-book deadlines before dispatch.
+- Phase 2 trial plans record the verified cost calibration cutoff alongside the training window.
+
 ## One terminal, five distinct approaches
 
 Monitor strategy status, positions and PnL; manage parameters; inspect logs; and
