@@ -4,6 +4,10 @@ Public source updates use **HTTPS with certificate verification**. You do not
 need a GitHub account, token, SSH key or paid subscription to download this public
 repository. Git and a working supported Python installation are still required.
 
+The regular updater uses the official `main` branch. A version becomes available
+through that updater once its build is published on `main`. Review branches are
+for development and verification.
+
 HTTPS is intentional: do not disable TLS verification, set
 `GIT_SSL_NO_VERIFY`, or change the repository to plain HTTP. If a proxy or
 certificate error blocks an update, fix the trust configuration or use a trusted

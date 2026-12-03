@@ -1,8 +1,8 @@
 {
-  "build_id": "19527e7a84bb8e96",
-  "created_at": "2026-12-03 10:46:21",
+  "build_id": "8d72b5735c4c6fd3",
+  "created_at": "2026-12-03 10:54:53",
   "source": "update_deploy_manifest.py",
-  "file_count": 497,
+  "file_count": 498,
   "files": [
     {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
@@ -900,6 +900,11 @@
       "bytes": 1763
     },
     {
+      "path": "manual/media/obsidian-research-readiness.png",
+      "sha256": "3247d8ea58c299c58876c66fe38a75108234b436cc6e8a267ad41e4621a64907",
+      "bytes": 46093
+    },
+    {
       "path": "manual/media/obsidian-terminal.png",
       "sha256": "534646e37d9dc3ed63ed677a19a15ccefd44f5ab5252bb8d7368ef7ae8f7117e",
       "bytes": 71384
@@ -911,8 +916,8 @@
     },
     {
       "path": "manual/Research-and-AI.md",
-      "sha256": "2c04934561723662e3c6fc12956014c5f4db83063d04e65a983abff0e17c1d97",
-      "bytes": 8471
+      "sha256": "9696dcc48e8594daef2e54912d6d9aae7d4d04feb21b44f08463b4f4c7923ea5",
+      "bytes": 8984
     },
     {
       "path": "manual/Strategies.md",
@@ -991,13 +996,13 @@
     },
     {
       "path": "README.md",
-      "sha256": "a31bec088dece2bb6712b780e68a879b51a05f509138d535ab1ebdb7ba98e483",
-      "bytes": 11457
+      "sha256": "5eeadf604fc5b827ed9e115d9cb8809fb23d0ada94425524988fa6adb48eed4a",
+      "bytes": 12147
     },
     {
       "path": "RELEASE.md",
-      "sha256": "6abc47647d32561123870b399a0bd419b45116f62bb60c1998ff477095229941",
-      "bytes": 7199
+      "sha256": "e5bebb2bb2ca3412b75c36709ae972172cd11a2be737e02f5190e9bce4a1d15b",
+      "bytes": 8145
     },
     {
       "path": "requirements.lock.txt",
@@ -2486,8 +2491,8 @@
     },
     {
       "path": "UPDATE_SETUP.md",
-      "sha256": "3954e53c33ca8440d9a6a2a9f0e8970b92847b4b33436963aa59c932d4d93fcd",
-      "bytes": 4860
+      "sha256": "755b16f5c490f5323c39d1f8b318fc6352594569f63a37043328866844810c64",
+      "bytes": 5056
     }
   ]
 }
