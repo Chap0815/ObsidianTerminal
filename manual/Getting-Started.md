@@ -65,14 +65,21 @@ A healthy strategy may remain idle. No candidates, insufficient candle history, 
 
 Before the first CROSS start on a new, empty SIM database, create a risk epoch for the configured exchange. Open the launcher once to initialize the database, then close the launcher, dashboard, bots and TradingBot tools. Open PowerShell in the project directory and run the diagnostic.
 
+Use the Python interpreter from your installation. The commands below select the bundled interpreter on a Windows installer installation and the project virtual environment on a source installation.
+
 ```powershell
-.\.venv\Scripts\python.exe -m tools.reset_cross_risk_epoch --mode SIM
+$crossPython = if (Test-Path -LiteralPath '.\python\python.exe' -PathType Leaf) {
+    '.\python\python.exe'
+} else {
+    '.\.venv\Scripts\python.exe'
+}
+& $crossPython -B .\tools\reset_cross_risk_epoch.py --mode SIM
 ```
 
 Proceed when the diagnostic reports `eligible_new_epoch` and its `old_sha256` matches the empty-epoch hash in the command below.
 
 ```powershell
-.\.venv\Scripts\python.exe -m tools.reset_cross_risk_epoch --mode SIM --reset-epoch --expected-old-sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --reason "First CROSS SIM risk epoch"
+& $crossPython -B .\tools\reset_cross_risk_epoch.py --mode SIM --reset-epoch --expected-old-sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --reason "First CROSS SIM risk epoch"
 ```
 
 Reopen the launcher after `new_epoch_committed`. If there is an existing risk epoch, an open position or a `veto`, keep the current data and investigate before continuing.

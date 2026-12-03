@@ -19,6 +19,8 @@ from bot_utils.config import (
     _finite_integral_or_none,
     parse_explicit_bool,
 )
+from bot_utils.sim_flag import _find_bot_section, _find_simulation_value
+from bot_utils.sim_flag import _to_bool as _parse_runtime_simulation
 from core.paths import BOT_CONFIG, DB_PATH, PROJECT_ROOT
 from research_runtime import research_runtime_paths
 _RESEARCH_PATHS = research_runtime_paths(PROJECT_ROOT)
@@ -1352,7 +1354,8 @@ def _check_state_and_claims(bot_name: str | None,
 
 def run_pre_start_checks(bot_name: str | None = None,
                          *,
-                         cleanup: bool = False) -> list[CheckIssue]:
+                         cleanup: bool = False,
+                         expected_simulation: bool | None = None) -> list[CheckIssue]:
     from launcher.config.settings import BOT_META
 
     issues: list[CheckIssue] = []
@@ -1364,6 +1367,17 @@ def run_pre_start_checks(bot_name: str | None = None,
         issues.append(_issue("error", "unknown_bot", f"unknown bot: {bot_name}"))
         return issues
     if not cfg_issues:
+        if expected_simulation is not None:
+            try:
+                section = _find_bot_section(cfg, bot_name) if bot_name is not None else {}
+                mode = _parse_runtime_simulation(_find_simulation_value(section))
+            except ValueError:
+                mode = None
+            if mode is not expected_simulation:
+                issues.append(_issue(
+                    "error", "start_mode_changed",
+                    f"{bot_name}: stored SIM/LIVE mode differs from the launcher start request",
+                ))
         issues.extend(_check_config(bot_name, cfg, BOT_META))
         issues.extend(_check_state_and_claims(bot_name, cfg, BOT_META))
     for name in ([bot_name] if bot_name else list(BOT_META)):

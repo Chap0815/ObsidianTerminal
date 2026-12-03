@@ -233,7 +233,8 @@ CURRENT_CASH_STREAM_FAMILY=dict(name='current_cash_stream_worker',schema=16,
     physical_layout='cash_entry',fixed={'host.advance_current_cash_stream':
         ('trading.futrend_cash_maintenance','_advance_futrend_cash_entry')},
     services=frozenset(('host.advance_current_cash_stream','service.try_consume_api_call',
-        'service.record_api_error','exchange.request_position_activity','clock.availability_time_interval_ms')))
+        'service.record_api_error','exchange.request_position_activity','clock.availability_time_interval_ms',
+        'clock.monotonic_ns')))
 
 
 def current_cash_stream_family():

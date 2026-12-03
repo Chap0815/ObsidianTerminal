@@ -37,6 +37,7 @@ from launcher.core.runtime_status_values import (
 )
 from launcher.state.poller import _runtime_or_config_sim, _runtime_status_is_fresh
 from launcher.ui.logging_panel import begin_log_session, log_to_card
+from launcher.ui.theme import simulation_badge_style
 from core.pre_start_check import (
     format_issues,
     has_errors,
@@ -384,16 +385,38 @@ def _wait_for_bot_ready(
         heartbeat_fresh = (
             _runtime_status_is_fresh(last) if identity_required else True
         )
-        if (last.get("status") == "ready"
-                and isinstance(runtime_run_id, str)
-                and runtime_run_id == run_id
-                and runtime_pid > 0
-                and owner_matches
-                and mode_matches
-                and heartbeat_fresh
-                and all(threads.get(k) is True
-                        for k in ("monitor", "scan", "reconcile"))):
+        current_status = (
+            isinstance(runtime_run_id, str)
+            and runtime_run_id == run_id
+            and runtime_pid > 0
+            and owner_matches
+            and mode_matches
+            and heartbeat_fresh
+        )
+        core_threads_running = all(
+            threads.get(k) is True for k in ("monitor", "scan", "reconcile")
+        )
+        if current_status and core_threads_running and last.get("status") == "ready":
             return True, str(last.get("build_id") or "unknown")
+        if (
+            current_status and core_threads_running and identity_required
+            and name == "CROSS" and last.get("bot") == name
+            and expected_simulation is True and last.get("status") == "degraded"
+        ):
+            health = last.get("strategy_health")
+            if (
+                isinstance(health, dict)
+                and health.get("component") == "cross_scan"
+                and health.get("ok") is False
+                and health.get("risk_history_ready") is False
+                and health.get("risk_history_state") == "migration_required"
+                and health.get("rebalance_state_load_error") == "RecoveryConflict"
+                and health.get("rebalance_deferred_reason") == "pending_operation_RecoveryConflict"
+            ):
+                return False, (
+                    "CROSS SIM risk history requires operator review. "
+                    "See Getting Started > Prepare a new CROSS simulation."
+                )
         _time.sleep(0.25)
     status = last.get("status") or "missing"
     seen_run = last.get("run_id") or ""
@@ -1018,13 +1041,7 @@ def apply_simulation(app, bot_name: str, sim: bool, card: dict) -> None:
         log_to_card(card, "warn",
                     "Stop or restart the bot before switching SIM/LIVE mode")
         app.config[bot_name]["SIMULATION"] = actual_sim
-        btn = card["sim_btn"]
-        if actual_sim:
-            btn.configure(text="  SIM  ", fg_color="#0c2a3a",
-                          hover_color="#0e3850", text_color="#22d3ee")
-        else:
-            btn.configure(text="  LIVE  ", fg_color="#2d0a0a",
-                          hover_color="#3d1010", text_color="#f87171")
+        card["sim_btn"].configure(**simulation_badge_style(actual_sim))
         return
 
     try:
@@ -1043,14 +1060,8 @@ def apply_simulation(app, bot_name: str, sim: bool, card: dict) -> None:
             "SIM/LIVE switch blocked: close or repair open state first "
             f"({', '.join(blockers)})",
         )
-        btn = card["sim_btn"]
         current_sim = bool(app.config[bot_name].get("SIMULATION", True))
-        if current_sim:
-            btn.configure(text="  SIM  ", fg_color="#0c2a3a",
-                          hover_color="#0e3850", text_color="#22d3ee")
-        else:
-            btn.configure(text="  LIVE  ", fg_color="#2d0a0a",
-                          hover_color="#3d1010", text_color="#f87171")
+        card["sim_btn"].configure(**simulation_badge_style(current_sim))
         return
 
     previous_sim = app.config[bot_name].get("SIMULATION", True)
@@ -1061,16 +1072,10 @@ def apply_simulation(app, bot_name: str, sim: bool, card: dict) -> None:
         log_to_card(card, "error", f"Config save failed - mode unchanged: {e}")
         app.config[bot_name]["SIMULATION"] = previous_sim
         return
-    btn = card["sim_btn"]
-    if sim:
-        btn.configure(text="  SIM  ", fg_color="#0c2a3a", hover_color="#0e3850",
-                        text_color="#22d3ee")
-    else:
-        btn.configure(text="  LIVE  ", fg_color="#2d0a0a", hover_color="#3d1010",
-                        text_color="#f87171")
+    card["sim_btn"].configure(**simulation_badge_style(sim))
     mode = "SIMULATION" if sim else "LIVE"
     log_to_card(card, "warn" if not sim else "system",
-                f"Mode switched to {mode}  restart bot to apply")
+                f"Mode set to {mode} for the next start")
 
 
 #  Parameter-change detection 

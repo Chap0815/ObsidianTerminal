@@ -3031,7 +3031,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 "futures_startup_auth_fetch_balance"
             )
             auth_probe_allowed = bool(auth_reservation)
-            if not auth_probe_allowed and not self.C("SIMULATION", True):
+            if not auth_probe_allowed and not self.simulation:
                 log_event(
                     "Futures LIVE startup blocked - authentication could not "
                     "be verified within the API budget.",
@@ -3092,7 +3092,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             # avoid false-alarm ERROR badges when Bitget is temporarily
             # unreachable. In LIVE mode we distinguish transient network
             # errors (INFO) from auth failures (WARN) which are actionable.
-            if not self.C("SIMULATION", True):
+            if not self.simulation:
                 live_balance_reservation = _startup_probe_allowed(
                     "futures_startup_live_fetch_balance"
                 )

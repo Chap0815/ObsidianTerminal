@@ -1075,10 +1075,13 @@ class FuturesScanMixin:
                     _entry_spread_stage = "order_book_call"
                     try:
                         original_book_fetch = self.ex.fetch_order_book
+                        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                            return
                         with observe_original_futures_public_call(
                             self.ex, "fetch_order_book", original_book_fetch,
                         ) as native_trace:
-                            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                            if (getattr(native_trace, "pre_dispatch_aborted", False) is True
+                                    or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic)):
                                 veto = OriginalFuturesSpreadBookDeadlineExpired()
                                 if native_trace is not None:
                                     native_trace.scan_dispatch_veto = veto

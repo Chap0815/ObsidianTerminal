@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 import threading
-from types import CodeType, FunctionType, MethodType
+from types import CodeType, FunctionType, MappingProxyType, MethodType
 
 
 KIND = 'private_cash_maintenance'
@@ -385,7 +385,7 @@ def current_cash_stream_invocation_frame_current(invocation):
         from trading.futures_physical_close_pending import FIELD
         from trading.native_training_qualification import _origin
         scope = invocation.recorder.scope
-        if (type(scope) is not dict or type(scope.get('scope_version')) is not int
+        if (type(scope) is not MappingProxyType or type(scope.get('scope_version')) is not int
                 or scope['scope_version'] != 2 or type(scope.get('bot')) is not str
                 or scope['bot'] != 'FUTREND' or type(scope.get('mode')) is not str
                 or scope['mode'] != 'LIVE' or type(scope.get('venue')) is not str

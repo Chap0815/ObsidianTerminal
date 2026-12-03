@@ -7,6 +7,16 @@ from __future__ import annotations
 import sys
 
 
+def simulation_badge_style(is_sim: bool) -> dict[str, str]:
+    """Use the same SIM/LIVE styling whenever a bot card is painted."""
+    return {
+        "text": "SIM" if is_sim else "LIVE",
+        "fg_color": "#1b1730" if is_sim else "#2d0f0c",
+        "hover_color": "#241f40" if is_sim else "#3d1410",
+        "text_color": "#b07ae0" if is_sim else "#e88a6a",
+    }
+
+
 def force_dark_titlebar(window) -> None:
     """Force the Windows window frame (titlebar) into dark mode.
 

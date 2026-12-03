@@ -838,11 +838,11 @@ class DataPoller:
     def _get_cached_exchange(self, attr: str, factory):
         """Return one owned client, closing a late creation during shutdown."""
         with self._exchange_lock:
+            if not self.running:
+                raise RuntimeError("data poller is stopping")
             current = getattr(self, attr, None)
             if current is not None:
                 return current
-            if not self.running:
-                raise RuntimeError("data poller is stopping")
 
         candidate = factory()
         with self._exchange_lock:
@@ -852,7 +852,7 @@ class DataPoller:
                 return candidate
 
         _close_exchange_quietly(candidate)
-        if current is not None:
+        if current is not None and self.running:
             return current
         raise RuntimeError("data poller stopped while creating exchange client")
 
@@ -888,6 +888,8 @@ class DataPoller:
                     new_data["market"] = self.cache.get("market")
                     new_data["exchange"] = {"active": False, "label": "DB Error"}
                     new_data["metrics_error"] = _safe_error_text(exc, 160)
+                if not self.running:
+                    return
                 cfg_snapshot = None
                 try:
                     if os.path.exists(CONFIG_FILE):
@@ -899,6 +901,8 @@ class DataPoller:
                 futrend_subject = self._futrend_read_subject()
                 runtime_status = {}
                 for bot in BOT_ORDER:
+                    if not self.running:
+                        return
                     try:
                         value = (self._futrend_read_status(futrend_subject) if bot == 'FUTREND'
                                  else read_runtime_status(BOT_META[bot]["log_dir"]))
@@ -955,6 +959,8 @@ class DataPoller:
                             stats, trades_total = self._get_trade_metrics_cached(
                                 mode_is_sim
                             )
+                            if not self.running:
+                                return
                             if futrend_binding is not None and mode_is_sim.get('FUTREND') is False:
                                 try:
                                     day_value = (get_futrend_day_ui_snapshot(futrend_binding[2]) if futrend_subject is None
@@ -1068,6 +1074,8 @@ class DataPoller:
                 )
                 if trade_metrics_error and not new_data.get("metrics_error"):
                     new_data["metrics_error"] = trade_metrics_error
+                if not self.running:
+                    return
 
                 #  Sparkline (PnL trend, last ~30 closed trades)
                 # Refresh every 30s  sparklines only change when a trade
@@ -1111,6 +1119,8 @@ class DataPoller:
                     )
                 if sparkline_error:
                     new_data["metrics_error"] = sparkline_error
+                if not self.running:
+                    return
 
                 #  Unrealized PnL (every 15 s)
                 cadence_now = time.monotonic()
@@ -1134,6 +1144,8 @@ class DataPoller:
                     except MetricsMarketDataError:
                         cached_unrealized = self.cache.get("unrealized", {})
                         for fut_bot, is_sim in futures_requests.items():
+                            if not self.running:
+                                return
                             try:
                                 unr[fut_bot] = get_unrealized_pnl_futures(
                                     fut_bot, mode_is_sim=is_sim
@@ -1250,6 +1262,8 @@ class DataPoller:
                         new_data["metrics_error"] = unrealized_error
 
                 # Incremental read via _ErrorLogCounter  O(1) when no new errors.
+                if not self.running:
+                    return
                 new_data["error_count"] = self._error_counter.count()
 
                 cadence_now = time.monotonic()
@@ -1258,6 +1272,8 @@ class DataPoller:
                     self._llm_next = cadence_now + 5.0
                 else:
                     new_data["llm"] = self.cache.get("llm")
+                if not self.running:
+                    return
 
                 # Balance query: paper always; live only if at least one
                 # bot is in LIVE mode.
@@ -1440,6 +1456,8 @@ class DataPoller:
                                     "_equity_spot_exchange"
                                 )
 
+                            if not self.running:
+                                return
                             if live_futures:
                                 try:
                                     from config.exchange_config import get_futures_exchange_connection  # type: ignore

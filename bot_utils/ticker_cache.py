@@ -1256,6 +1256,8 @@ class TickerCache:
                                 worker_progress[0] = ("fetch_selected", entered_ns, _TICKER_CLOCK_NS(), False)
                             except Exception:
                                 worker_progress[0] = None
+                            if deadline_monotonic is not None:
+                                _ticker_deadline_remaining(deadline_monotonic, symbol_full)
                             with observe_original_futures_public_call(ex,'fetch_ticker',original_fetch) as native_trace:
                                 capture_aborted = (
                                     futures_ticker_task is not None
