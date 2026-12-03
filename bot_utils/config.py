@@ -543,6 +543,7 @@ CONFIG_TTL_SEC = 5.0
 
 # Fields intentionally NOT hot-reloaded  flipping mid-flight is unsafe.
 _HOT_RELOAD_BLACKLIST = frozenset((
+    "DAY_COVERAGE_POLICY_SETUP",  # Explicit bound-domain startup decision only.
     "SIMULATION",
     "LEVERAGE",
     "MARGIN_MODE",

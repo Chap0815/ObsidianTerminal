@@ -14,6 +14,9 @@ Extracted from main_bot_futures.py:
 """
 from __future__ import annotations
 
+from trading.original_close_capture import (
+    invoke_native_close_leaf, observe_native_close_call, replay_protective_create_clock,
+)
 import json
 import math
 import re
@@ -407,6 +410,10 @@ class FuturesOrderNotSubmitted(RuntimeError):
     """The order was not accepted: blocked locally or explicitly rejected."""
 
 
+class FuturesOrderDeadlineExpired(FuturesOrderNotSubmitted):
+    """A single-attempt close expired locally before the SDK was called."""
+
+
 class FuturesOpeningRestricted(FuturesOrderNotSubmitted):
     """MEXC explicitly rejected this opening request with regional code 8950."""
 
@@ -710,6 +717,22 @@ def _order_request_conflicts(
                     and allow_one_way_position_side
                     and raw_leg_text in {"both", "net"}
                 ):
+                    continue
+                # Bitget Classic one-way responses report the physical leg as
+                # net. Admit only this exact raw source form with an explicit
+                # reduce-only request, raw YES/yes and consistent closing side.
+                if (exchange_id == "bitget" and source is info and key == "posSide"
+                        and type(raw_leg) is str and raw_leg == "net"
+                        and type(info.get("posMode")) is str
+                        and info["posMode"] == "one_way_mode"
+                        and expected_reduce_only is True
+                        and type(info.get("reduceOnly")) is str
+                        and info["reduceOnly"] in ("YES", "yes")
+                        and type(info.get("side")) is str
+                        and type(raw_side) is str
+                        and info["side"] == raw_side == expected_side
+                        and ((expected_leg == "long" and expected_side == "sell")
+                             or (expected_leg == "short" and expected_side == "buy"))):
                     continue
                 if not observed_leg or observed_leg != expected_leg:
                     return True
@@ -1129,6 +1152,8 @@ def _find_order_by_client_id(
     may legitimately be absent from open-order results."""
     source_status: dict[str, str] = {}
     source_complete: dict[str, bool] = {}
+    if type(lookup_status) is dict:
+        lookup_status.pop("mexc_exact_entry_envelope", None)
     if isinstance(lookup_status, dict):
         lookup_status["complete_negative"] = False
 
@@ -1297,7 +1322,7 @@ def _find_order_by_client_id(
                         raw = _budgeted(
                             "order_recovery_mexc_external_oid",
                             "mexc_exact",
-                            lambda: native({"symbol": market_id, "externalOid": cid}),
+                            lambda: invoke_native_close_leaf('exchange.contractPrivateGetOrderExternalSymbolExternalOid', native, ({"symbol": market_id, "external_oid": cid}, )),
                         )
                         break
                     except Exception:
@@ -1396,6 +1421,13 @@ def _find_order_by_client_id(
                         )
                         _set_source("mexc_exact", state)
                         _set_result(state)
+                        if (type(lookup_status) is dict and expected_side == "buy"
+                                and expected_reduce_only is False and state == "found"
+                                and type(raw) is dict and raw.get("success") is True):
+                            code = raw.get("code")
+                            lookup_status["mexc_exact_entry_envelope"] = (
+                                (type(code) is int and code == 0) or (type(code) is str and code == "0")
+                            )
                         return selected
                     _set_source("mexc_exact", "found")
                 elif (
@@ -1422,7 +1454,7 @@ def _find_order_by_client_id(
         selected = _select_recovery_batch(_recovery_rows(_budgeted(
             "order_recovery_fetch_open_orders",
             "open_orders",
-            lambda: ex.fetch_open_orders(symbol_full),
+            lambda: invoke_native_close_leaf('exchange.fetch_open_orders', ex.fetch_open_orders, (symbol_full, )),
         ), "open_orders"))
         if selected is not None:
             state = (
@@ -1448,21 +1480,17 @@ def _find_order_by_client_id(
     )
     history_limit = 100 if is_anchored_mexc_lookup else 20
 
-    def _fetch_history(method):
+    def _fetch_history(method, role):
         if is_anchored_mexc_lookup:
-            return method(
-                symbol_full,
-                since=lookup_since_ms,
-                limit=history_limit,
-            )
-        return method(symbol_full, limit=history_limit)
+            return invoke_native_close_leaf(role, method, (symbol_full, ), {'since': lookup_since_ms, 'limit': history_limit})
+        return invoke_native_close_leaf(role, method, (symbol_full, ), {'limit': history_limit})
 
     try:
         if has.get("fetchOrders"):
             selected = _select_recovery_batch(_recovery_rows(_budgeted(
                 "order_recovery_fetch_orders",
                 "orders",
-                lambda: _fetch_history(ex.fetch_orders),
+                lambda: _fetch_history(ex.fetch_orders, 'exchange.fetch_orders'),
             ), "orders", page_limit=history_limit))
             if selected is not None:
                 state = (
@@ -1490,7 +1518,7 @@ def _find_order_by_client_id(
             selected = _select_recovery_batch(_recovery_rows(_budgeted(
                 "order_recovery_fetch_closed_orders",
                 "closed_orders",
-                lambda: _fetch_history(ex.fetch_closed_orders),
+                lambda: _fetch_history(ex.fetch_closed_orders, 'exchange.fetch_closed_orders'),
             ), "closed_orders", page_limit=history_limit))
             if selected is not None:
                 state = (
@@ -1510,13 +1538,37 @@ def _find_order_by_client_id(
             except Exception:
                 pass
     try:
+        if has.get("fetchCanceledOrders"):
+            selected = _select_recovery_batch(_recovery_rows(_budgeted(
+                "order_recovery_fetch_canceled_orders",
+                "canceled_orders",
+                lambda: _fetch_history(ex.fetch_canceled_orders, 'exchange.fetch_canceled_orders'),
+            ), "canceled_orders", page_limit=history_limit))
+            if selected is not None:
+                state = (
+                    "conflict"
+                    if selected.get("_bot_recovery_conflict") is True
+                    else "found"
+                )
+                _set_source("canceled_orders", state)
+                _set_result(state)
+                return selected
+    except Exception as e:
+        _mark_unavailable("canceled_orders")
+        if log_event:
+            try:
+                log_event(f"clientOrderId lookup (canceled orders) failed for "
+                          f"{symbol_full}: {type(e).__name__}", "WARN")
+            except Exception:
+                pass
+    try:
         if has.get("fetchMyTrades"):
             matching_trades = [
                 trade
                 for trade in _recovery_rows(_budgeted(
                     "order_recovery_fetch_my_trades",
                     "my_trades",
-                    lambda: _fetch_history(ex.fetch_my_trades),
+                    lambda: _fetch_history(ex.fetch_my_trades, 'exchange.fetch_my_trades'),
                 ), "my_trades", page_limit=history_limit)
                 if _order_client_id_matches(trade, cid)
             ]
@@ -1588,7 +1640,9 @@ def create_order_with_retry(ex,
                               action_label: str = "order",
                               log_event=None,
                               log_struct=None,
-                              abort_on_shutdown: bool = True) -> dict:
+                              abort_on_shutdown: bool = True, *,
+                              submission_deadline: float | None = None,
+                              entry_deadline_monotonic: float | None = None) -> dict:
     """Place a market order without blindly re-firing ambiguous entries.
 
     Reduce-only orders may retry with bounded exponential backoff because they
@@ -1625,28 +1679,58 @@ def create_order_with_retry(ex,
     # call's internal retries.
     if not order_params.get("clientOrderId"):
         import uuid as _uuid
-        order_params["clientOrderId"] = "obx-" + _uuid.uuid4().hex[:20]
+        order_params["clientOrderId"] = "obx-" + invoke_native_close_leaf('source.uuid4', _uuid.uuid4, ()).hex[:20]
     reduce_only = False
     raw_reduce = order_params.get("reduceOnly")
     reduce_only = (
         raw_reduce is True
         or str(raw_reduce).strip().lower() in ("1", "true", "yes")
     )
+    budget_options = {}
+    if submission_deadline is not None:
+        if (type(submission_deadline) is not float or not math.isfinite(submission_deadline)
+                or not reduce_only or attempts_limit != 1):
+            raise ValueError("submission deadline requires one reduce-only attempt")
+        budget_options["deadline_monotonic"] = submission_deadline
+    entry_veto = None
+    if entry_deadline_monotonic is not None:
+        if (type(entry_deadline_monotonic) not in (float, int)
+                or not math.isfinite(entry_deadline_monotonic)
+                or reduce_only or submission_deadline is not None):
+            raise ValueError("entry deadline requires a non-reduce-only order")
+        budget_options["deadline_monotonic"] = entry_deadline_monotonic
+        entry_veto = FuturesOrderNotSubmitted("entry scan deadline expired before SDK submission")
     endpoint = f"create_order:{action_label or 'order'}"
     submission_attempted = False
     for attempt in range(1, attempts_limit + 1):
+        if entry_veto is not None and time.monotonic() >= entry_deadline_monotonic:
+            raise entry_veto
+        if submission_deadline is not None:
+            before_budget = observe_native_close_call('clock.protective_before_budget', time.monotonic, ())
+            if before_budget >= submission_deadline:
+                raise FuturesOrderDeadlineExpired("protective close expired before API reservation")
         try:
-            reservation = try_consume_api_call(
-                endpoint,
-                critical=reduce_only,
-                return_reservation=True,
-            )
+            options = dict(critical=reduce_only, return_reservation=True, **budget_options)
+            if submission_deadline is None:
+                reservation = try_consume_api_call(endpoint, **options)
+            else:
+                reservation = observe_native_close_call(
+                    'service.try_consume_api_call', try_consume_api_call, (endpoint,), options,
+                )
         except Exception as exc:
+            if submission_deadline is not None and observe_native_close_call(
+                    'clock.protective_budget_failed', time.monotonic, (),
+            ) >= submission_deadline:
+                raise FuturesOrderDeadlineExpired("protective close expired at API reservation") from exc
             error = f"API budget gate unavailable before {action_label}"
             if not submission_attempted:
                 raise FuturesOrderNotSubmitted(error) from exc
             raise RuntimeError(error) from exc
         if not reservation:
+            if submission_deadline is not None and observe_native_close_call(
+                    'clock.protective_budget_denied', time.monotonic, (),
+            ) >= submission_deadline:
+                raise FuturesOrderDeadlineExpired("protective close expired at API reservation")
             error = f"API budget exhausted before {action_label}"
             if not submission_attempted:
                 raise FuturesOrderNotSubmitted(error)
@@ -1655,17 +1739,75 @@ def create_order_with_retry(ex,
         def _record_create_error() -> None:
             if isinstance(reservation, ApiCallReservation):
                 try:
-                    record_api_error(endpoint, reservation)
+                    if submission_deadline is None:
+                        record_api_error(endpoint, reservation)
+                    else:
+                        observe_native_close_call('service.record_api_error', record_api_error, (endpoint, reservation))
                 except Exception:
                     pass
 
-        try:
-            submission_attempted = True
+        # Attribute resolution precedes the final clock check on the bounded path.
+        create = None
+        if submission_deadline is not None:
             try:
-                order = ex.create_order(
-                    order_symbol, "market", order_side, order_amount,
-                    params=order_params)
+                create = ex.create_order
+            except Exception as error:
+                failed_at = observe_native_close_call('clock.protective_resolve_failed', time.monotonic, ())
+                if failed_at >= submission_deadline:
+                    _record_create_error()
+                    raise FuturesOrderDeadlineExpired("protective close expired resolving SDK method") from error
+                raise
+            resolved_at = observe_native_close_call('clock.protective_method_resolved', time.monotonic, ())
+            if resolved_at >= submission_deadline:
+                _record_create_error()
+                raise FuturesOrderDeadlineExpired("protective close expired before SDK submission")
+        if entry_veto is not None:
+            if time.monotonic() >= entry_deadline_monotonic:
+                raise entry_veto
+            try:
+                create = ex.create_order
+            except Exception as error:
+                raise FuturesOrderNotSubmitted("entry SDK method unavailable") from error
+
+        def approve_entry():
+            nonlocal submission_attempted
+            if time.monotonic() >= entry_deadline_monotonic:
+                raise entry_veto
+            submission_attempted = True
+
+        def approve_native():
+            nonlocal submission_attempted
+            replay_sample = replay_protective_create_clock()
+            observed = time.monotonic() if replay_sample is None else replay_sample
+            if observed >= submission_deadline:
+                expiry = FuturesOrderDeadlineExpired("protective close expired at SDK dispatch")
+                expiry._protective_dispatch_sample = (observed, submission_deadline)
+                raise expiry
+            submission_attempted = True
+            return observed, submission_deadline
+
+        try:
+            try:
+                order_args = (order_symbol, "market", order_side, order_amount)
+                if entry_veto is not None:
+                    order = invoke_native_close_leaf('exchange.create_order', create, order_args,
+                                                     {'params': order_params}, before_native=approve_entry)
+                elif submission_deadline is None:
+                    submission_attempted = True
+                    order = invoke_native_close_leaf('exchange.create_order', ex.create_order, order_args,
+                                                     {'params': order_params})
+                else:
+                    order = invoke_native_close_leaf('exchange.create_order', create, order_args,
+                                                     {'params': order_params}, before_native=approve_native)
+            except FuturesOrderDeadlineExpired as expiry:
+                if submission_attempted:
+                    _record_create_error()
+                    raise RuntimeError("deadline exception after SDK dispatch") from expiry
+                _record_create_error()
+                raise
             except Exception as create_error:
+                if create_error is entry_veto:
+                    raise
                 _record_create_error()
                 if (
                     not reduce_only
@@ -1766,7 +1908,7 @@ def create_order_with_retry(ex,
             if isinstance(order, dict):
                 order["_bot_state"] = order_state
                 order["_bot_attempts"] = attempt
-                order["_bot_placed_at"] = _utc_now_str()
+                order["_bot_placed_at"] = invoke_native_close_leaf('service.utc_time_str', _utc_now_str, ())
             if log_struct:
                 try:
                     latency_ms = int((time.monotonic() - t_start) * 1000)
@@ -1795,6 +1937,8 @@ def create_order_with_retry(ex,
                 except Exception:
                     pass
             return order
+        except FuturesOrderDeadlineExpired:
+            raise
         except Exception as e:
             last_err = e
             err_str = str(e).lower()
@@ -2129,7 +2273,7 @@ def _discount_token_fee_to_usdt(currency: str, cost: float,
             try:
                 try:
                     symbol = f"{currency}/USDT"
-                    ticker = ex.fetch_ticker(symbol)
+                    ticker = invoke_native_close_leaf('exchange.fetch_ticker', ex.fetch_ticker, (symbol, ))
                     if not explicit_trade_symbol_matches(ticker, symbol):
                         raise ValueError(
                             "futures fee ticker returned a symbol mismatch"
@@ -2495,7 +2639,7 @@ def extract_or_estimate_futures_fee(ex,
             if not reservation:
                 break
             try:
-                refreshed = ex.fetch_order(str(order_id), symbol_full)
+                refreshed = invoke_native_close_leaf('exchange.fetch_order', ex.fetch_order, (str(order_id), symbol_full, ))
                 if not isinstance(refreshed, dict) or not refreshed:
                     raise TypeError(
                         "futures fee refetch returned no order object"

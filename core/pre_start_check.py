@@ -20,6 +20,9 @@ from bot_utils.config import (
     parse_explicit_bool,
 )
 from core.paths import BOT_CONFIG, DB_PATH, PROJECT_ROOT
+from research_runtime import research_runtime_paths
+_RESEARCH_PATHS = research_runtime_paths(PROJECT_ROOT)
+_RUNTIME_ROOT = _RESEARCH_PATHS.runtime_root if _RESEARCH_PATHS is not None else PROJECT_ROOT
 from core.runtime_status import (
     get_build_info,
     read_runtime_status_with_path,
@@ -172,7 +175,7 @@ def _pid_alive(pid: int) -> bool:
 
 def _state_path(log_dir: str, simulation: bool) -> Path:
     from bot_utils.sim_flag import sim_state_path
-    return PROJECT_ROOT / sim_state_path(f"{log_dir}/trades.json", simulation)
+    return _RUNTIME_ROOT / sim_state_path(f"{log_dir}/trades.json", simulation)
 
 
 def _state_path_for_mode(log_dir: str, simulation: bool) -> Path:
@@ -275,6 +278,14 @@ def _check_database_integrity() -> list[CheckIssue]:
 
 
 def _check_manifest() -> list[CheckIssue]:
+    from research_serving import current_binding, verify_source_admission
+    if current_binding() is not None:
+        try:
+            verify_source_admission()
+        except Exception:
+            return [_issue("error", "research_source_integrity",
+                "Research source closure unavailable or changed; no release authority")]
+        return []
     issues: list[CheckIssue] = []
     manifest = PROJECT_ROOT / "DEPLOY_MANIFEST.json"
     if not manifest.exists():
@@ -429,8 +440,8 @@ def _check_runtime(bot_name: str, meta: dict, *, cleanup: bool = False) -> list[
     status, status_path = read_runtime_status_with_path(log_dir)
     if not status:
         for candidate in (
-            PROJECT_ROOT / log_dir / "runtime_status.json",
-            PROJECT_ROOT / log_dir / "runtime_status.fallback.json",
+            _RUNTIME_ROOT / log_dir / "runtime_status.json",
+            _RUNTIME_ROOT / log_dir / "runtime_status.fallback.json",
         ):
             try:
                 candidate.lstat()
@@ -471,7 +482,7 @@ def _check_runtime(bot_name: str, meta: dict, *, cleanup: bool = False) -> list[
     active_states = {"starting", "started", "ready", "running", "degraded"}
     if pid > 0 and _pid_alive(pid):
         try:
-            path = status_path or PROJECT_ROOT / str(meta.get("log_dir", "")) / "runtime_status.json"
+            path = status_path or _RUNTIME_ROOT / str(meta.get("log_dir", "")) / "runtime_status.json"
             age_sec = time.time() - path.stat().st_mtime
         except Exception:
             age_sec = 0.0
@@ -535,7 +546,7 @@ def _check_runtime(bot_name: str, meta: dict, *, cleanup: bool = False) -> list[
         )]
     if state in active_states:
         try:
-            path = status_path or PROJECT_ROOT / str(meta.get("log_dir", "")) / "runtime_status.json"
+            path = status_path or _RUNTIME_ROOT / str(meta.get("log_dir", "")) / "runtime_status.json"
             age_sec = time.time() - path.stat().st_mtime
         except Exception:
             age_sec = 0.0

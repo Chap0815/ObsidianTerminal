@@ -315,6 +315,13 @@ def evaluate_runtime_expectancy(
     mode: str,
     model_path: str | Path | None = None,
 ) -> ExpectancyDecision:
+    from trading.entry_model_pin import (
+        current_entry_model_context, evaluate_entry_model_decision,
+    )
+    entry_context = current_entry_model_context()
+    if entry_context is not None:
+        return evaluate_entry_model_decision(entry_context, bot_name=bot_name,
+            features=features, mode=mode, model_path=model_path)
     normalized_mode = normalize_gate_mode(mode)
     if model_path is None:
         from core.paths import DATA_DIR

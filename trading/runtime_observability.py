@@ -551,6 +551,33 @@ def claim_recovery_metadata(
         entry_id = _safe_entry_id(extra.get("entry_id"))
         if entry_id is not None:
             metadata["entry_id"] = entry_id
+        if 'futrend_original_order_coverage_v1' in extra:
+            try:
+                if row.get('position_type') not in ('LONG','SHORT'):
+                    raise ValueError('futures order coverage on spot claim')
+                from trading.futrend_original_order_coverage import validate_order_coverage
+                basis=dict(extra,entry_id=entry_id,position_type=row.get('position_type'),buy_time=row.get('buy_time'))
+                coverage=validate_order_coverage(extra['futrend_original_order_coverage_v1'],row=basis,symbol=symbol)
+                if coverage['scope']['bot']!=str(row.get('bot_name') or '').removesuffix(' (SIM)') or coverage['scope']['mode']!='LIVE':
+                    raise ValueError('claim order coverage bot/mode changed')
+                metadata['futrend_original_order_coverage_v1']=coverage
+            except (TypeError,ValueError,OverflowError):
+                recovered[symbol]={'claim_recovery_invalid':True}
+                continue
+        if 'futures_reduce_fill_ledger_v1' in extra:
+            try:
+                if row.get('position_type') not in ('LONG', 'SHORT'):
+                    raise ValueError('futures allocation metadata on spot claim')
+                from trading.futures_reduce_fill_ledger import validate_ledger
+                basis = dict(extra, entry_id=entry_id, position_type=row.get('position_type'), buy_time=row.get('buy_time'))
+                ledger = validate_ledger(extra['futures_reduce_fill_ledger_v1'], row=basis, symbol=symbol)
+                if (ledger['scope']['bot'] != str(row.get('bot_name') or '').removesuffix(' (SIM)')
+                        or ledger['scope']['mode'] != 'LIVE'):
+                    raise ValueError('claim ledger bot/mode changed')
+                metadata['futures_reduce_fill_ledger_v1'] = ledger
+            except (TypeError, ValueError, OverflowError):
+                recovered[symbol] = {'claim_recovery_invalid': True}
+                continue
         funding_wal_valid = True
         for key in ("funding_close_time", "funding_partial_close_time"):
             if key not in extra:
@@ -581,6 +608,36 @@ def claim_recovery_metadata(
         if not funding_wal_valid:
             recovered[symbol] = {"claim_recovery_invalid": True}
             continue
+        # Optional native order identity is not reconstructed from a legacy
+        # claim or its timestamps. Invalid evidence loses only this capability.
+        if "entry_position_submission_v1" in extra or "entry_position_identity_v1" in extra:
+            from trading.original_position_identity import (
+                normalize_entry_position_identity, normalize_entry_position_submission,
+            )
+            submission = None
+            if "entry_position_submission_v1" in extra:
+                try:
+                    if entry_id is None:
+                        raise ValueError("submission has no original entry generation")
+                    submission = normalize_entry_position_submission(extra["entry_position_submission_v1"])
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                metadata["entry_position_submission_v1"] = submission
+            if "entry_position_identity_v1" in extra:
+                identity = None
+                try:
+                    identity = normalize_entry_position_identity(extra["entry_position_identity_v1"],
+                        entry_id=entry_id, symbol=f"{symbol}/USDT:USDT", position_side=row.get("position_type"),
+                        filled_contracts=extra.get("original_amount"), contract_size=extra.get("entry_contract_size"),
+                        order_id=extra.get("futures_entry_order_id"),
+                        client_order_id=extra.get("futures_entry_client_order_id"))
+                    if identity["submission_lower_ms"] is not None and (
+                            submission is None or identity["submission_lower_ms"] != submission["lower_ms"]
+                            or identity["submission_monotonic_ns"] != submission["monotonic_before_ns"]):
+                        identity = None
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                metadata["entry_position_identity_v1"] = identity
         basis_keys = (
             "entry_price_unverified", "entry_basis_pending_closes", "entry_basis_remaining_amount",
             "spot_entry_client_order_id", "spot_entry_order_id", "spot_entry_observed_amount",
@@ -659,6 +716,7 @@ def claim_recovery_metadata(
             fragment_keys = ("pending_close_filled_amount", "pending_close_notional_sum",
                              "pending_close_price", "pending_close_fee", "pending_close_order_id",
                              "pending_close_reason")
+            close_oid = None
             if any(key in extra for key in fragment_keys):
                 from bot_utils.close_fragments import pending_close_values
                 try:
@@ -672,6 +730,20 @@ def claim_recovery_metadata(
                     recovered[symbol] = {"claim_recovery_invalid": True}
                     continue
                 metadata.update({key: copy.deepcopy(extra[key]) for key in fragment_keys if key in extra})
+            cross_close_field = "cross_terminal_close_v1"
+            if cross_close_field in extra:
+                from trading.cross_close_evidence import validate_close_evidence
+
+                try:
+                    if row.get("bot_name") != "CROSS" or close_oid is None:
+                        raise ValueError("CROSS terminal close evidence requires its own claim and fragment")
+                    validate_close_evidence(extra[cross_close_field], symbol=symbol, entry_id=entry_id,
+                        buy_time=row.get("buy_time"), position_side=row.get("position_type"),
+                        contracts=_strict_finite_float(row.get("amount")), exchange_order_id=close_oid)
+                except (TypeError, ValueError, OverflowError):
+                    recovered[symbol] = {"claim_recovery_invalid": True}
+                    continue
+                metadata[cross_close_field] = copy.deepcopy(extra[cross_close_field])
             exit_valid = True
             for leg in ("partial", "full", "emergency", "launcher"):
                 for suffix in ("client_order_id", "requested_amount", "position_side", "mode",

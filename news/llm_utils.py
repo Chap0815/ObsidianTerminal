@@ -11,7 +11,7 @@ import threading
 import portalocker
 from bot_utils.runtime_threads import thread_definitely_never_started
 import requests
-import ollama
+import sys
 from bot_utils.config import _read_config_json
 from core.logger import log_event
 from news.http_limits import read_bounded_json_response
@@ -242,7 +242,15 @@ class _LLMSlotLease:
                     return
 
 
-def _acquire_llm_slot():
+def _scan_deadline_elapsed(deadline_monotonic: float | None) -> bool:
+    return deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+
+
+class _LLMScanDeadlineExpired(TimeoutError):
+    """The scan expired before Ollama dispatch."""
+
+
+def _acquire_llm_slot(*, deadline_monotonic: float | None = None):
     """Claim one cross-process OS lock. Returns a lease or ``None``."""
     if type(LLM_SLOT_WAIT_SEC) not in (int, float):
         return None
@@ -263,6 +271,8 @@ def _acquire_llm_slot():
         return None
     slot_count = LLM_MAX_CONCURRENT
 
+    if _scan_deadline_elapsed(deadline_monotonic):
+        return None
     try:
         os.makedirs(LLM_LOCK_DIR, exist_ok=True)
     except Exception as e:
@@ -273,12 +283,16 @@ def _acquire_llm_slot():
         return None
 
     deadline = time.monotonic() + wait_budget
+    if deadline_monotonic is not None:
+        deadline = min(deadline, deadline_monotonic)
     my_payload = f"{os.getpid()}:{_BOOT_FP}:{time.time():.3f}".encode()
 
     attempt_immediately = True
     while attempt_immediately or time.monotonic() < deadline:
         attempt_immediately = False
         for slot in range(slot_count):
+            if _scan_deadline_elapsed(deadline_monotonic):
+                return None
             lock_path = os.path.join(LLM_LOCK_DIR, f"slot_{slot}.lock")
             lock = None
             handle = None
@@ -290,6 +304,8 @@ def _acquire_llm_slot():
                     check_interval=0.0,
                     flags=portalocker.LOCK_EX | portalocker.LOCK_NB,
                 )
+                if _scan_deadline_elapsed(deadline_monotonic):
+                    return None
                 handle = lock.acquire()
                 try:
                     handle.seek(0)
@@ -352,7 +368,8 @@ def _get_ollama_client(host: str, timeout: float):
             raise RuntimeError("LLM resources are shutting down")
         client = _CLIENT_CACHE.get(key)
         if client is None:
-            client = ollama.Client(host=host, timeout=timeout)
+            from config.native_http_policy import create_ollama_client
+            client = create_ollama_client(host, timeout=timeout)
             _CLIENT_CACHE[key] = client
         return client
 
@@ -362,10 +379,11 @@ def _close_ollama_client(client) -> bool:
     closer = getattr(client, "close", None)
     if callable(closer):
         try:
-            if closer() is not False:
-                return True
+            return closer() is not False
         except Exception:
-            pass
+            # Its underlying HTTPX may already report CLOSED before the native
+            # transport closed. Retain this owner for the next shutdown attempt.
+            return False
     transport = getattr(client, "_client", None)
     closer = getattr(transport, "close", None)
     if not callable(closer):
@@ -380,7 +398,8 @@ def _plain_generate_response(response) -> dict:
     """Accept legacy dicts and the known SDK model, never duck-typed objects."""
     if type(response) is dict:
         return response
-    if type(response) is ollama.GenerateResponse:
+    sdk = sys.modules.get('ollama')
+    if sdk is not None and type(response) is sdk.GenerateResponse:
         plain = response.model_dump()
         if type(plain) is dict:
             return plain
@@ -388,7 +407,8 @@ def _plain_generate_response(response) -> dict:
 
 
 def generate_with_timeout(model: str, prompt: str,
-                           use_json_format: bool = True) -> dict:
+                           use_json_format: bool = True, *,
+                           deadline_monotonic: float | None = None) -> dict:
     """Call Ollama via ollama.Client (connection pooling, no TCP overhead).
 
     Options used:
@@ -399,6 +419,7 @@ def generate_with_timeout(model: str, prompt: str,
 
     ollama.Client keeps an internal HTTP connection pool, avoiding the
     per-call TCP-handshake overhead of bare requests.post (~1s  calls/scan).
+    The optional scan deadline caps slot waiting and gates SDK dispatch.
     """
     valid_model = (
         type(model) is str
@@ -414,8 +435,11 @@ def generate_with_timeout(model: str, prompt: str,
     if not valid_model or not valid_prompt or not isinstance(use_json_format, bool):
         raise ValueError("LLM generation request is invalid")
 
-    slot = _acquire_llm_slot()
+    deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    slot = _acquire_llm_slot(**deadline_options)
     if slot is None:
+        if _scan_deadline_elapsed(deadline_monotonic):
+            raise _LLMScanDeadlineExpired("LLM scan deadline reached")
         raise TimeoutError(
             f"LLM slot queue full after {LLM_SLOT_WAIT_SEC}s  "
             f"keyword fallback will be used for this scan cycle"
@@ -424,6 +448,8 @@ def generate_with_timeout(model: str, prompt: str,
     _LLM_SLOW_CRIT_SEC = 30.0
     t0 = time.perf_counter()
     try:
+        if _scan_deadline_elapsed(deadline_monotonic):
+            raise _LLMScanDeadlineExpired("LLM scan deadline reached")
         # Detect model change  first call after a switch needs a longer
         # timeout because the new model has to cold-load into VRAM.
         # Old model stays until VRAM pressure forces Ollama to evict it.
@@ -473,7 +499,23 @@ def generate_with_timeout(model: str, prompt: str,
         import os as _os
         if use_json_format and _os.getenv("OLLAMA_FORCE_JSON", "0") == "1":
             kwargs["format"] = "json"
-        result = _plain_generate_response(client.generate(**kwargs))
+        if _scan_deadline_elapsed(deadline_monotonic):
+            raise _LLMScanDeadlineExpired("LLM scan deadline reached")
+        if deadline_monotonic is not None:
+            from config import native_http_policy
+        try:
+            if deadline_monotonic is None:
+                generated = client.generate(**kwargs)
+            else:
+                generated = native_http_policy.generate_ollama_before_deadline(
+                    client, deadline_monotonic, **kwargs)
+        except Exception as error:
+            if (deadline_monotonic is not None
+                    and isinstance(error, native_http_policy.OllamaGenerationDeadlineExpired)):
+                raise _LLMScanDeadlineExpired("LLM scan deadline reached") from None
+            # Remote SDK error bodies may contain the original prompt.
+            raise RuntimeError("LLM inference failed") from None
+        result = _plain_generate_response(generated)
         _LAST_USED_MODEL[0] = model
         elapsed = time.perf_counter() - t0
         level   = "INFO"
@@ -486,6 +528,8 @@ def generate_with_timeout(model: str, prompt: str,
             suffix = "  slower than expected"
         log_event(f"LLM inference: {elapsed:.1f}s [{model}]{suffix}", level)
         return result
+    except _LLMScanDeadlineExpired:
+        raise
     except Exception:
         elapsed = time.perf_counter() - t0
         log_event(f"LLM inference FAILED after {elapsed:.1f}s [{model}]", "WARN")
@@ -633,8 +677,10 @@ def _do_one_ping() -> str:
     #  Step 1: daemon + installed models
     for attempt in range(PING_MAX_FAILURES):
         try:
-            r = requests.get(
+            from config.native_http_policy import get
+            r = get(
                 f"{base_url}/api/tags",
+                profile='ollama',
                 timeout=PING_TIMEOUT_SEC,
                 stream=True,
             )
@@ -662,8 +708,10 @@ def _do_one_ping() -> str:
 
     #  Step 3: check if model is loaded in memory (hot vs cold)
     try:
-        r2 = requests.get(
+        from config.native_http_policy import get
+        r2 = get(
             f"{base_url}/api/ps",
+            profile='ollama',
             timeout=PING_TIMEOUT_SEC,
             stream=True,
         )
@@ -1123,10 +1171,16 @@ def bull_bear_challenge(symbol, bull_analysis, context_brief="", confidence=""):
     return _interpret_challenge(resp, symbol)
 
 
-def futures_bull_bear_challenge(symbol, direction, analysis, context_brief=""):
+def futures_bull_bear_challenge(symbol, direction, analysis, context_brief="", *,
+                               deadline_monotonic: float | None = None):
+    if _scan_deadline_elapsed(deadline_monotonic):
+        return "OVERRIDE_WAIT"
     if not _BULL_BEAR_ENABLED:
         return "PROCEED"
-    if not llm_available():
+    available = llm_available()
+    if _scan_deadline_elapsed(deadline_monotonic):
+        return "OVERRIDE_WAIT"
+    if not available:
         return challenge_failure_verdict()
     if type(symbol) is not str or not symbol:
         return "OVERRIDE_WAIT" if _BULL_BEAR_FAIL_CLOSED else "PROCEED"
@@ -1148,16 +1202,21 @@ def futures_bull_bear_challenge(symbol, direction, analysis, context_brief=""):
         ).strip(),
         analysis=clean,
     )
+    deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
         resp = generate_with_timeout(get_model_name(), prompt,
-                                       use_json_format=False)
+                                     use_json_format=False, **deadline_options)
     except Exception as exc:
+        if _scan_deadline_elapsed(deadline_monotonic):
+            return "OVERRIDE_WAIT"
         log_event(
             f"[Bull/Bear] futures challenge failed ({type(exc).__name__})  "
             f"{'forcing WAIT (fail-closed)' if _BULL_BEAR_FAIL_CLOSED else 'keeping ' + direction}",
             "WARN")
         return "OVERRIDE_WAIT" if _BULL_BEAR_FAIL_CLOSED else "PROCEED"
 
+    if _scan_deadline_elapsed(deadline_monotonic):
+        return "OVERRIDE_WAIT"
     return _interpret_challenge(resp, f"{symbol} {direction}")
 
 

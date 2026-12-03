@@ -10,9 +10,10 @@ import os
 from typing import Tuple, Optional
 
 from dotenv import load_dotenv
-from core.paths import ENV_FILE
+from core.paths import ENV_FILE, _RESEARCH as _RESEARCH_RUNTIME
 
-load_dotenv(str(ENV_FILE))
+if _RESEARCH_RUNTIME is None:
+    load_dotenv(str(ENV_FILE))
 
 
 def _clean(v: Optional[str]) -> Optional[str]:
@@ -23,8 +24,13 @@ def _clean(v: Optional[str]) -> Optional[str]:
     return s if s else None
 
 
-TELEGRAM_TOKEN: Optional[str]   = _clean(os.getenv("TELEGRAM_TOKEN"))
-TELEGRAM_CHAT_ID: Optional[str] = _clean(os.getenv("TELEGRAM_CHAT_ID"))
+# A research child must not notify real recipients through the original host.
+# Namespace installation precedes all config/core imports; do not read tokens here.
+TELEGRAM_TOKEN: Optional[str] = None
+TELEGRAM_CHAT_ID: Optional[str] = None
+if _RESEARCH_RUNTIME is None:
+    TELEGRAM_TOKEN = _clean(os.getenv("TELEGRAM_TOKEN"))
+    TELEGRAM_CHAT_ID = _clean(os.getenv("TELEGRAM_CHAT_ID"))
 
 
 def _mask_chat_id(cid: str) -> str:

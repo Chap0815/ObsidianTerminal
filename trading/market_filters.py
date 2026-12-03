@@ -50,17 +50,31 @@ _HTTP_PROXIES = (
 
 
 def _http_get(url, timeout=15, **kwargs):
-    return requests.get(url, timeout=timeout, proxies=_HTTP_PROXIES, **kwargs)
+    from config.native_http_policy import get
+    return get(url, timeout=timeout, proxies=_HTTP_PROXIES, **kwargs)
 
 
 _FG_MAX_RESPONSE_BYTES = 512 * 1024
 
 
-def _fetch_bounded_json(url: str, **kwargs):
+def _fear_greed_remaining(deadline_monotonic):
+    if deadline_monotonic is None:
+        return None
+    remaining = deadline_monotonic - time.monotonic()
+    if remaining <= 0:
+        raise MarketRegimeDeadlineExpired("Fear & Greed scan deadline expired")
+    return remaining
+
+
+def _fetch_bounded_json(url: str, *, deadline_monotonic=None, **kwargs):
     response = None
     reader_closes = False
+    remaining = _fear_greed_remaining(deadline_monotonic)
+    if remaining is not None:
+        kwargs["timeout"] = min(kwargs.get("timeout", 15), remaining)
     try:
         response = _http_get(url, stream=True, **kwargs)
+        _fear_greed_remaining(deadline_monotonic)
         checker = getattr(response, "raise_for_status", None)
         if not callable(checker):
             raise ValueError("response does not expose status validation")
@@ -70,10 +84,22 @@ def _fetch_bounded_json(url: str, **kwargs):
             or isinstance(getattr(response, "content", None), (bytes, bytearray))
             or callable(getattr(response, "json", None))
         )
-        return read_bounded_json_response(
+        read_options = {}
+        if deadline_monotonic is not None:
+            def check_deadline():
+                _fear_greed_remaining(deadline_monotonic)
+
+            read_options["check_deadline"] = check_deadline
+        result = read_bounded_json_response(
             response,
             max_bytes=_FG_MAX_RESPONSE_BYTES,
+            **read_options,
         )
+        _fear_greed_remaining(deadline_monotonic)
+        return result
+    except Exception:
+        _fear_greed_remaining(deadline_monotonic)
+        raise
     finally:
         closer = getattr(response, "close", None)
         if callable(closer) and not reader_closes:
@@ -125,8 +151,10 @@ class _LRUCache:
             self._d.move_to_end(key)
             return self._d[key]
 
-    def set(self, key, value) -> None:
+    def set(self, key, value, *, deadline_monotonic=None) -> None:
         with self._lock:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise MarketRegimeDeadlineExpired("market cache write exceeded scan deadline")
             if key in self._d:
                 self._d.move_to_end(key)
             self._d[key] = value
@@ -185,31 +213,40 @@ def _cache_key_lock(key: str):
     return _CACHE_KEY_LOCKS[hash(key) % len(_CACHE_KEY_LOCKS)]
 
 
-def _next_stale_grace(key: str) -> int:
-    """Progressive backoff: 60  120  240  300 (cap)."""
-    with _STALE_BACKOFF_LOCK:
-        cur = _STALE_BACKOFF.pop(key, 0)
-        nxt = _STALE_GRACE_BASE if cur == 0 else min(_STALE_GRACE_MAX, cur * 2)
-        while len(_STALE_BACKOFF) >= _CACHE_MAXSIZE:
-            _STALE_BACKOFF.pop(next(iter(_STALE_BACKOFF)))
-        _STALE_BACKOFF[key] = nxt
-        return nxt
-
-
 def _reset_stale_grace(key: str) -> None:
     with _STALE_BACKOFF_LOCK:
         _STALE_BACKOFF.pop(key, None)
 
 
-def _cached(key: str, fetch_fn):
+class MarketRegimeDeadlineExpired(TimeoutError):
+    """A market read ran out of its caller's absolute scan budget."""
+
+
+def _cached(key: str, fetch_fn, *, deadline_monotonic=None):
     """Fetch with TTL cache and progressive stale-on-error grace period."""
-    with _cache_key_lock(key):
-        return _cached_locked(key, fetch_fn)
+    lock = _cache_key_lock(key)
+    if deadline_monotonic is None:
+        with lock:
+            return _cached_locked(key, fetch_fn)
+    acquired = False
+    try:
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining > 0:
+            acquired = lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))
+        if not acquired or time.monotonic() >= deadline_monotonic:
+            raise MarketRegimeDeadlineExpired("market regime cache wait exceeded scan deadline")
+        return _cached_locked(key, fetch_fn, deadline_monotonic=deadline_monotonic)
+    finally:
+        if acquired:
+            lock.release()
 
 
-def _cached_locked(key: str, fetch_fn):
+def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None):
     entry = _lru.get(key)
     now = time.monotonic()
+    if deadline_monotonic is not None and now >= deadline_monotonic:
+        raise MarketRegimeDeadlineExpired("market cache read exceeded scan deadline")
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
         expires = float(entry.get("expires", 0)) if entry else 0.0
     except Exception:
@@ -229,11 +266,16 @@ def _cached_locked(key: str, fetch_fn):
                     fetched_at + CACHE_TTL + _STALE_GRACE_MAX
                 ),
             },
+            **options,
         )
         _reset_stale_grace(key)
         return value
+    except MarketRegimeDeadlineExpired:
+        raise
     except Exception:
         now = time.monotonic()
+        if deadline_monotonic is not None and now >= deadline_monotonic:
+            raise MarketRegimeDeadlineExpired("market cache fallback exceeded scan deadline")
         try:
             stale_until = float(entry.get("stale_until", 0)) if entry else 0.0
         except Exception:
@@ -244,23 +286,34 @@ def _cached_locked(key: str, fetch_fn):
             and math.isfinite(stale_until)
             and stale_until > now
         ):
-            grace = _next_stale_grace(key)
-            actual_grace = min(float(grace), stale_until - now)
+            with _STALE_BACKOFF_LOCK:
+                previous_grace = _STALE_BACKOFF.get(key, 0)
+                grace = (
+                    min(_STALE_GRACE_MAX, previous_grace * 2)
+                    if previous_grace else _STALE_GRACE_BASE
+                )
+                actual_grace = min(float(grace), stale_until - now)
+                _lru.set(
+                    key,
+                    {
+                        "value": entry["stale"],
+                        "stale": entry["stale"],
+                        "expires": now + actual_grace,
+                        "stale_until": stale_until,
+                    },
+                    **options,
+                )
+                # Count only stale values actually published to the LRU.
+                _STALE_BACKOFF.pop(key, None)
+                while len(_STALE_BACKOFF) >= _CACHE_MAXSIZE:
+                    _STALE_BACKOFF.pop(next(iter(_STALE_BACKOFF)))
+                _STALE_BACKOFF[key] = grace
             from core.logger import log_event
 
             log_event(
                 f"[cache] {key}: fetch failed, serving stale value for "
                 f"up to {actual_grace:.0f}s (bounded progressive)",
                 "WARN",
-            )
-            _lru.set(
-                key,
-                {
-                    "value": entry["stale"],
-                    "stale": entry["stale"],
-                    "expires": now + actual_grace,
-                    "stale_until": stale_until,
-                },
             )
             return entry["stale"]
         raise
@@ -276,11 +329,13 @@ class _ExchangeCachedValue:
         self.value = value
 
 
-def _cached_for_exchange(key: str, exchange, fetch_fn):
+def _cached_for_exchange(key: str, exchange, fetch_fn, *, deadline_monotonic=None):
     scoped_key = f"{key}@exchange:{id(exchange)}"
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     wrapped = _cached(
         scoped_key,
         lambda: _ExchangeCachedValue(exchange, fetch_fn()),
+        **options,
     )
     if (
         isinstance(wrapped, _ExchangeCachedValue)
@@ -325,7 +380,8 @@ def _btc_symbol_for(exchange) -> str:
 
 
 def get_btc_change(
-    exchange, hours: int = 1, raise_on_failure: bool = False, closed_only: bool = False
+    exchange, hours: int = 1, raise_on_failure: bool = False, closed_only: bool = False,
+    *, deadline_monotonic=None,
 ) -> float:
     """Return BTC price change % over the last X hours.
 
@@ -341,21 +397,37 @@ def get_btc_change(
     if not isinstance(closed_only, bool):
         raise ValueError("closed_only must be boolean")
 
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+
+    def check_deadline():
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise MarketRegimeDeadlineExpired("BTC trend scan deadline expired")
+
     def fetch() -> float:
         limit = max(3, hours + 2) + (1 if closed_only else 0)
 
         def _fetch_bars(symbol: str):
-            reservation = try_consume_api_call(
-                "market_filter_fetch_btc_ohlcv",
-                critical=bool(closed_only),
-                return_reservation=True,
-            )
+            check_deadline()
+            try:
+                reservation = try_consume_api_call(
+                    "market_filter_fetch_btc_ohlcv",
+                    critical=bool(closed_only),
+                    return_reservation=True,
+                    **options,
+                )
+            except TimeoutError:
+                check_deadline()
+                raise
+            check_deadline()
             if not reservation:
                 raise BTCPriceUnavailable(
                     "API budget exhausted before BTC OHLCV request"
                 )
             try:
-                bars = exchange.fetch_ohlcv(symbol, "1h", limit=limit)
+                fetch_ohlcv = exchange.fetch_ohlcv
+                check_deadline()
+                bars = fetch_ohlcv(symbol, "1h", limit=limit)
+                check_deadline()
                 if not isinstance(bars, list):
                     raise TypeError("BTC OHLCV returned no candle list")
                 if any(
@@ -370,9 +442,17 @@ def get_btc_change(
                     close = float(raw_close)
                     if not math.isfinite(close) or close <= 0.0:
                         raise ValueError("BTC OHLCV returned an invalid close price")
+                from core.clock import now_ms
                 from trading.ohlcv_validation import validate_recent_ohlcv
-                last_closed = validate_recent_ohlcv(bars, "1h")
+                # Absolute candle freshness shares the trading clock used by
+                # cooldowns; local OS skew must not invalidate genuine feed time.
+                current_ms = now_ms()
+                if current_ms is None:
+                    raise ValueError("BTC OHLCV observation time unavailable")
+                last_closed = validate_recent_ohlcv(bars, "1h", now_ms=current_ms)
                 return bars, last_closed
+            except MarketRegimeDeadlineExpired:
+                raise
             except Exception:
                 if isinstance(reservation, ApiCallReservation):
                     record_api_error(
@@ -405,9 +485,12 @@ def get_btc_change(
         try:
             bars, last_closed = _fetch_bars(primary_symbol)
             result = _calc(bars, last_closed)
+            check_deadline()
             if result is None:
                 raise BTCPriceUnavailable(f"insufficient BTC history for {hours}h")
             return result
+        except MarketRegimeDeadlineExpired:
+            raise
         except Exception as exc:
             e_primary = exc
 
@@ -417,10 +500,14 @@ def get_btc_change(
         try:
             bars, last_closed = _fetch_bars(fallback_symbol)
             result = _calc(bars, last_closed)
+            check_deadline()
             if result is None:
                 raise BTCPriceUnavailable(f"insufficient BTC history for {hours}h")
             return result
+        except MarketRegimeDeadlineExpired:
+            raise
         except Exception as e_fallback:
+            check_deadline()
             from core.logger import log_event
 
             log_event(
@@ -444,18 +531,21 @@ def get_btc_change(
                 f"btc_trend{suffix}",
                 exchange,
                 fetch,
+                **options,
             )
         elif hours == 24:
             return _cached_for_exchange(
                 f"btc_24h{suffix}",
                 exchange,
                 fetch,
+                **options,
             )
         else:
             return _cached_for_exchange(
                 f"btc_trend_{hours}h{suffix}",
                 exchange,
                 fetch,
+                **options,
             )
     except BTCPriceUnavailable:
         if raise_on_failure:
@@ -488,7 +578,7 @@ def is_btc_dumping(exchange, threshold: float = -2.0) -> bool:
 #
 
 
-def _fetch_fg_from_cmc() -> Optional[int]:
+def _fetch_fg_from_cmc(*, deadline_monotonic=None) -> Optional[int]:
     """Fetch Fear & Greed from CoinMarketCap.
 
     Two paths:
@@ -504,6 +594,7 @@ def _fetch_fg_from_cmc() -> Optional[int]:
     is more stable long-term but requires user signup at
     coinmarketcap.com/api/. The user prioritises CMC as the truth source.
     """
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     #  Path 1: Official API (requires API key)
     api_key = os.getenv("CMC_API_KEY", "").strip()
     if api_key:
@@ -516,6 +607,7 @@ def _fetch_fg_from_cmc() -> Optional[int]:
                     "X-CMC_PRO_API_KEY": api_key,
                     "Accept": "application/json",
                 },
+                **options,
             )
             data = payload.get("data") or []
             if isinstance(data, list) and data:
@@ -526,6 +618,8 @@ def _fetch_fg_from_cmc() -> Optional[int]:
                         value = _normalized_fear_greed(v)
                         if value is not None:
                             return value
+        except MarketRegimeDeadlineExpired:
+            raise
         except Exception as e:
             _filter_log(
                 f"[Filter] CMC official API failed ({type(e).__name__}); "
@@ -545,6 +639,7 @@ def _fetch_fg_from_cmc() -> Optional[int]:
             f"?start={today_ts - 86400}&end={today_ts}",
             timeout=10,
             headers={"User-Agent": "Mozilla/5.0 obsidian-bot"},
+            **options,
         )
         data = payload.get("data", {}) if isinstance(payload, dict) else {}
         dl = data.get("dataList") or data.get("points") or data.get("history") or []
@@ -560,6 +655,8 @@ def _fetch_fg_from_cmc() -> Optional[int]:
                 value = _normalized_fear_greed(entry[key])
                 if value is not None:
                     return value
+    except MarketRegimeDeadlineExpired:
+        raise
     except Exception as e:
         _filter_log(
             f"[Filter] CMC data-api failed ({type(e).__name__})",
@@ -568,32 +665,44 @@ def _fetch_fg_from_cmc() -> Optional[int]:
     return None
 
 
-def _fetch_fg_from_alternative_me() -> Optional[int]:
+def _fetch_fg_from_alternative_me(*, deadline_monotonic=None) -> Optional[int]:
     """Fetch from alternative.me (older established source, free API)."""
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
         payload = _fetch_bounded_json(
-            "https://api.alternative.me/fng/?limit=1", timeout=10
+            "https://api.alternative.me/fng/?limit=1", timeout=10,
+            **options,
         )
         return _normalized_fear_greed(payload["data"][0]["value"])
+    except MarketRegimeDeadlineExpired:
+        raise
     except Exception:
         return None
 
 
-def _fetch_fg_from_coinybubble() -> Optional[int]:
+def _fetch_fg_from_coinybubble(*, deadline_monotonic=None) -> Optional[int]:
     """Fetch from coinybubble (alternative.me mirror, used as fallback)."""
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
         payload = _fetch_bounded_json(
-            "https://api.coinybubble.com/v1/latest", timeout=10
+            "https://api.coinybubble.com/v1/latest", timeout=10,
+            **options,
         )
         raw = payload.get("actual_value")
         if raw is not None:
             return _normalized_fear_greed(raw)
+    except MarketRegimeDeadlineExpired:
+        raise
     except Exception:
         pass
     return None
 
 
-def get_fear_greed() -> Optional[int]:
+def get_fear_greed(*, deadline_monotonic=None) -> Optional[int]:
+    from trading.spot_upstream_capture import begin_original_spot_fear_greed,consume_original_spot_fear_greed
+    original_spot_fg=begin_original_spot_fear_greed()
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+
     def fetch():
         now = time.monotonic()
         with _FG_CIRCUIT_LOCK:
@@ -619,11 +728,14 @@ def get_fear_greed() -> Optional[int]:
             cached = _normalized_fear_greed(
                 get_cached_fear_greed(max_age_sec=290)
             )
+            _fear_greed_remaining(deadline_monotonic)
             if cached is not None:
                 with _FG_CIRCUIT_LOCK:
                     _FG_CIRCUIT["failures"] = 0
                     _FG_CIRCUIT["last_value"] = cached
                 return cached
+        except MarketRegimeDeadlineExpired:
+            raise
         except Exception:
             pass
 
@@ -637,7 +749,9 @@ def get_fear_greed() -> Optional[int]:
             ("coinybubble", _fetch_fg_from_coinybubble),
         ]
         for source_name, fetch_fn in sources:
-            value = fetch_fn()
+            _fear_greed_remaining(deadline_monotonic)
+            value = fetch_fn(**options)
+            _fear_greed_remaining(deadline_monotonic)
             if value is None:
                 continue
             try:
@@ -660,14 +774,18 @@ def get_fear_greed() -> Optional[int]:
             stale = _normalized_fear_greed(
                 get_cached_fear_greed(max_age_sec=24 * 3600)
             )
+            _fear_greed_remaining(deadline_monotonic)
             if stale is not None:
                 _filter_log(f"[Filter] using stale cached F&G value: {stale}", "INFO")
                 with _FG_CIRCUIT_LOCK:
                     _FG_CIRCUIT["last_value"] = stale
                 return stale
+        except MarketRegimeDeadlineExpired:
+            raise
         except Exception:
             pass
 
+        _fear_greed_remaining(deadline_monotonic)
         with _FG_CIRCUIT_LOCK:
             _FG_CIRCUIT["failures"] += 1
             if _FG_CIRCUIT["failures"] >= _FG_FAILURE_THRESHOLD:
@@ -680,7 +798,9 @@ def get_fear_greed() -> Optional[int]:
                 )
         return None
 
-    return _cached("fear_greed", fetch)
+    result=_cached("fear_greed", fetch, **options)
+    consume_original_spot_fear_greed(original_spot_fg,result)
+    return result
 
 
 def fg_label(value: Optional[int]) -> str:
@@ -717,20 +837,50 @@ def _closed_daily_bars(bars: list) -> list:
     return closed_daily_bars_at(out, current_ms)
 
 
-def get_market_regime(exchange) -> dict:
+def get_market_regime(exchange, *, deadline_monotonic=None) -> dict:
+    from trading.spot_upstream_capture import begin_original_spot_regime,record_original_spot_regime_fetch,consume_original_spot_regime,observe_original_spot_regime_call
+
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+
+    def check_deadline(native_trace=None):
+        if deadline_monotonic is not None and (
+            time.monotonic() >= deadline_monotonic
+            or getattr(native_trace, "pre_dispatch_aborted", False) is True
+        ):
+            expired = MarketRegimeDeadlineExpired("market regime scan deadline expired")
+            if native_trace is not None:
+                native_trace.scan_dispatch_veto = expired
+            raise expired
+        if native_trace is not None and deadline_monotonic is not None:
+            native_trace.regime_post_deadline = deadline_monotonic
+
+    def reserve(endpoint):
+        check_deadline()
+        try:
+            reservation = try_consume_api_call(endpoint, return_reservation=True, **options)
+        except TimeoutError:
+            check_deadline()
+            raise
+        check_deadline()
+        return reservation
+
+    check_deadline()
+    original_spot_regime=begin_original_spot_regime(exchange)
     def fetch():
         from core.database import log_market_regime
 
         try:
             symbol = _btc_symbol_for(exchange)
-            ticker_reservation = try_consume_api_call(
-                "market_regime_fetch_ticker",
-                return_reservation=True,
-            )
+            ticker_reservation = reserve("market_regime_fetch_ticker")
             if not ticker_reservation:
                 raise RuntimeError("API budget exhausted before market-regime ticker")
             try:
-                ticker_24h = exchange.fetch_ticker(symbol)
+                from trading.original_futures_market_capture import observe_original_futures_public_call
+                original_ticker_fetch=exchange.fetch_ticker
+                with observe_original_futures_public_call(exchange,'fetch_ticker',original_ticker_fetch) as native_trace:
+                    with observe_original_spot_regime_call(original_spot_regime,exchange,'fetch_ticker') as spot_ticker_trace:
+                        check_deadline(native_trace)
+                        ticker_24h = original_ticker_fetch(symbol)
                 if not isinstance(ticker_24h, dict):
                     raise TypeError(
                         "market-regime ticker returned no ticker object"
@@ -739,6 +889,8 @@ def get_market_regime(exchange) -> dict:
                     raise ValueError(
                         "market-regime ticker returned a symbol mismatch"
                     )
+            except MarketRegimeDeadlineExpired:
+                raise
             except Exception:
                 if isinstance(ticker_reservation, ApiCallReservation):
                     record_api_error(
@@ -746,6 +898,7 @@ def get_market_regime(exchange) -> dict:
                         ticker_reservation,
                     )
                 raise
+            check_deadline()
             raw_percentage = ticker_24h.get("percentage")
             percentage_missing = (
                 raw_percentage is None
@@ -767,14 +920,16 @@ def get_market_regime(exchange) -> dict:
                         "market-regime ticker percentage is invalid"
                     )
 
-            ohlcv_reservation = try_consume_api_call(
-                "market_regime_fetch_ohlcv",
-                return_reservation=True,
-            )
+            ohlcv_reservation = reserve("market_regime_fetch_ohlcv")
             if not ohlcv_reservation:
                 raise RuntimeError("API budget exhausted before market-regime OHLCV")
             try:
-                bars = exchange.fetch_ohlcv(symbol, "1d", limit=9)
+                from trading.original_futures_market_capture import observe_original_futures_public_call
+                original_daily_fetch=exchange.fetch_ohlcv
+                with observe_original_futures_public_call(exchange,'fetch_ohlcv',original_daily_fetch) as native_trace:
+                    with observe_original_spot_regime_call(original_spot_regime,exchange,'fetch_ohlcv') as spot_daily_trace:
+                        check_deadline(native_trace)
+                        bars = original_daily_fetch(symbol, "1d", limit=9)
                 if not isinstance(bars, list):
                     raise TypeError(
                         "market-regime OHLCV returned no candle list"
@@ -797,6 +952,8 @@ def get_market_regime(exchange) -> dict:
                         raise ValueError(
                             "market-regime OHLCV returned an invalid close price"
                         )
+            except MarketRegimeDeadlineExpired:
+                raise
             except Exception:
                 if isinstance(ohlcv_reservation, ApiCallReservation):
                     record_api_error(
@@ -804,6 +961,7 @@ def get_market_regime(exchange) -> dict:
                         ohlcv_reservation,
                     )
                 raise
+            check_deadline()
             closed_bars = _closed_daily_bars(bars)
             if len(closed_bars) < 8:
                 raise RuntimeError(
@@ -839,7 +997,9 @@ def get_market_regime(exchange) -> dict:
             from trading.mechanical_entry_features import btc_seven_day_change
             btc_7d = btc_seven_day_change(closed_bars)
 
-            fg = get_fear_greed()
+            check_deadline()
+            fg = get_fear_greed(**options)
+            check_deadline()
 
             # Regime detection with multi-signal confirmation: requires
             # agreement from at least 2 signals. Each signal votes BULL (+1),
@@ -885,8 +1045,12 @@ def get_market_regime(exchange) -> dict:
                 "btc_7d": round(btc_7d, 2),
                 "fear_greed": fg,
             }
+            check_deadline()
             log_market_regime(regime, btc_24h, btc_7d, fg)
+            record_original_spot_regime_fetch(original_spot_regime,result)
             return result
+        except MarketRegimeDeadlineExpired:
+            raise
         except Exception as e:
             _filter_log(
                 f"[Filter] Market phase analysis failed "
@@ -900,7 +1064,10 @@ def get_market_regime(exchange) -> dict:
                 "fear_greed": None,
             }
 
-    return _cached_for_exchange("regime", exchange, fetch)
+    result=_cached_for_exchange("regime", exchange, fetch, **options)
+    check_deadline()
+    consume_original_spot_regime(original_spot_regime,result)
+    return result
 
 
 #
@@ -1113,6 +1280,8 @@ def can_buy_now(
     check_spread: bool = False,
     allow_shorts: bool = False,
     known_price: float = None,
+    *,
+    deadline_monotonic=None,
 ) -> tuple:
     """Gate check before opening a new position.
 
@@ -1144,8 +1313,11 @@ def can_buy_now(
 
     # raise_on_failure=True so we distinguish a real dump from an API outage
     # (otherwise an outage would look like a "0.00% in 1h" dump).
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
-        change = get_btc_change(exchange, hours=1, raise_on_failure=True)
+        change = get_btc_change(exchange, hours=1, raise_on_failure=True, **options)
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return False, "BTC trend scan deadline expired"
         if allow_shorts:
             # Only block extreme panic  regular dumps are SHORT signals
             if change <= -8.0:
@@ -1157,6 +1329,8 @@ def can_buy_now(
         else:
             if change <= -2.0:
                 return False, f"BTC dumping ({change:.2f}% in 1h)"
+    except MarketRegimeDeadlineExpired:
+        return False, "BTC trend scan deadline expired"
     except BTCPriceUnavailable:
         return (
             False,
@@ -1167,7 +1341,10 @@ def can_buy_now(
         return (False, f"BTC trend check error ({type(exc).__name__})  fail-closed")
 
     try:
-        fg = _normalized_fear_greed(get_fear_greed())
+        fg = _normalized_fear_greed(get_fear_greed(**options))
+        _fear_greed_remaining(deadline_monotonic)
+    except MarketRegimeDeadlineExpired:
+        return False, "Fear & Greed scan deadline expired"
     except Exception:
         fg = None
     if fg is None:
@@ -1283,7 +1460,9 @@ def can_buy_now(
             return False, reason
 
     try:
-        regime_data = get_market_regime(exchange)
+        regime_data = get_market_regime(exchange, **options)
+        from trading.original_futures_market_capture import record_original_futures_regime
+        record_original_futures_regime(exchange,regime_data)
         if not isinstance(regime_data, Mapping):
             raise TypeError("market regime payload must be a mapping")
         regime = regime_data.get("regime")

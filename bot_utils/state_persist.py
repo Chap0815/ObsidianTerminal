@@ -859,6 +859,16 @@ def _validate_state(trades: dict,
                 if _finite_float_or_none(v) is None:
                     d[field] = 0.0 if field != "highest" else buy
 
+        if 'futures_reduce_fill_ledger_v1' in d:
+            try:
+                if not require_position_type:
+                    raise ValueError('futures ledger on spot state')
+                from trading.futures_reduce_fill_ledger import validate_ledger
+                d['futures_reduce_fill_ledger_v1'] = validate_ledger(
+                    d['futures_reduce_fill_ledger_v1'], row=d, symbol=sym)
+            except (TypeError, ValueError, OverflowError):
+                rejected.append(f'{sym}(futures_reduce_fill_ledger_v1)')
+                continue
         d, _ = _replace_nonfinite_values(d)
         clean[sym] = d
 

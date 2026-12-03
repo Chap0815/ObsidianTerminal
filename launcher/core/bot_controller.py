@@ -188,6 +188,18 @@ def _stop_bot_process_verified(
     except Exception:
         prior_pid = None
         prior_run_id = ""
+    research_run = getattr(bot, "_research_serving_run", None)
+    if research_run is not None:
+        with bot._lifecycle_lock:
+            opener = research_run.spawn.proc
+            if (bot._research_serving_run is not research_run or bot.run_id != research_run.run_id
+                    or (opener is not bot.proc
+                        and (bot.proc is not None or research_run.spawn.product_release_attempted))):
+                raise RuntimeError("Research stop owner changed before verification")
+            prior_run_id = research_run.run_id
+            prior_pid = research_run.runtime_pid
+            if prior_pid is None:
+                prior_pid = getattr(opener, "pid", None)
     stop_error: Exception | None = None
     stop_error_detail = ""
     try:
@@ -205,6 +217,8 @@ def _stop_bot_process_verified(
         raise RuntimeError(
             f"bot is still running after stop escalation{detail}"
         ) from stop_error
+    if research_run is not None and (stop_error is not None or stopped_pid is None and prior_pid is not None):
+        raise RuntimeError("Research stop outcome could not be verified") from stop_error
     if stop_error is not None:
         stderr = sys.stderr
         if stderr is not None:
@@ -318,6 +332,15 @@ def _wait_for_bot_ready(
         return False, f"readiness unavailable: {e}"
 
     log_dir = BOT_META[name]["log_dir"]
+    from research_serving import current_binding
+    if current_binding() is not None:
+        log_dir = bot.runtime_log_dir(log_dir)
+        identity = bot.current_running_identity()
+        if type(identity) is not tuple or len(identity) != 2:
+            return False, "Research runtime peer unavailable"
+        if expected_pid is not None and expected_pid != identity[0]:
+            return False, "superseded by newer runtime peer"
+        expected_pid = identity[0]
     run_id = expected_run_id
     if run_id is None:
         run_id = getattr(bot, "run_id", None) or ""
@@ -340,6 +363,8 @@ def _wait_for_bot_ready(
     deadline = _time.monotonic() + timeout_sec
     last = {}
     while _time.monotonic() < deadline:
+        if current_binding() is not None and bot.current_running_identity() != (expected_pid, run_id):
+            return False, "Research runtime peer exited or changed"
         if not bot.is_running():
             return False, "process exited before readiness"
         if str(getattr(bot, "run_id", None) or "") != str(run_id):
@@ -379,6 +404,13 @@ def _start_readiness_monitor(app, name: str, bot, card) -> None:
     expected_run_id = str(getattr(bot, "run_id", None) or "")
     expected_proc = getattr(bot, "proc", None)
     expected_pid = positive_int_or_zero(getattr(expected_proc, "pid", 0))
+    from research_serving import current_binding
+    research_serving = current_binding() is not None
+    if research_serving:
+        identity = bot.current_running_identity()
+        if type(identity) is not tuple or len(identity) != 2 or identity[1] != expected_run_id:
+            raise RuntimeError('Research readiness requires the actual private runtime peer')
+        expected_pid = identity[0]
     state = {
         "run_id": expected_run_id,
         "pid": expected_pid,
@@ -395,6 +427,9 @@ def _start_readiness_monitor(app, name: str, bot, card) -> None:
             current_run_id = str(getattr(bot, "run_id", None) or "")
             current_proc = getattr(bot, "proc", None)
             current_pid = positive_int_or_zero(getattr(current_proc, "pid", 0))
+            if research_serving:
+                identity = bot.current_running_identity()
+                current_pid = identity[0] if type(identity) is tuple and len(identity) == 2 else 0
             if current_run_id != expected_run_id or (
                 expected_pid and current_pid != expected_pid
             ):

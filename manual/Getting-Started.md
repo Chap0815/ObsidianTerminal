@@ -61,6 +61,22 @@ Simulation means simulated order execution, not a completely offline or universa
 
 A healthy strategy may remain idle. No candidates, insufficient candle history, entry filters, insufficient usable balance, configured entry gating or exchange limits can all explain a lack of trades. Read the reason before changing parameters.
 
+### Prepare a new CROSS simulation
+
+Before the first CROSS start on a new, empty SIM database, create a risk epoch for the configured exchange. Open the launcher once to initialize the database, then close the launcher, dashboard, bots and TradingBot tools. Open PowerShell in the project directory and run the diagnostic.
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.reset_cross_risk_epoch --mode SIM
+```
+
+Proceed when the diagnostic reports `eligible_new_epoch` and its `old_sha256` matches the empty-epoch hash in the command below.
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.reset_cross_risk_epoch --mode SIM --reset-epoch --expected-old-sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --reason "First CROSS SIM risk epoch"
+```
+
+Reopen the launcher after `new_epoch_committed`. If there is an existing risk epoch, an open position or a `veto`, keep the current data and investigate before continuing.
+
 ## Understand the main controls
 
 | Control | Purpose |

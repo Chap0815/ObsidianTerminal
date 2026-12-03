@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from shared_limits import API_RATE_HARD_MAX_PER_MINUTE
+from sqlite_safety import remaining_sqlite_timeout
 
 
 def _read_limit_from_env(default: int = 300) -> int:
@@ -146,6 +147,14 @@ _MEXC_CONTRACT_DEPTH_SOURCES = frozenset({
 })
 
 
+_MEXC_CONTRACT_ADMIN_ENDPOINT = 'mexc_contract_position_change_leverage'
+# Current POST contract, distinct from GET position/leverage20/2s.
+# https://www.mexc.com/api-docs/futures/account-and-trading-endpoints/modify-leverage
+_MEXC_CONTRACT_ADMIN_SOURCES = frozenset({
+    'mexc_contract_set_leverage', 'mexc_contract_set_margin_mode',
+})
+
+
 def _durable_endpoint_policy(
     bot_name: str,
     endpoint: str,
@@ -160,6 +169,13 @@ def _durable_endpoint_policy(
             _MEXC_CONTRACT_DEPTH_BURST_MAX,
             _MEXC_CONTRACT_DEPTH_BURST_WINDOW_SECONDS,
         )
+    if endpoint in _MEXC_CONTRACT_ADMIN_SOURCES:
+        return _MEXC_CONTRACT_ADMIN_ENDPOINT, 10, 10
+    if endpoint == 'binance_um_oi_history_5m':
+        # Shared IP history quota is 1000/5min, separate from request weight.
+        # Existing durable SQL limiter supports <=60s windows. 100/60s is
+        # conservative even across adjacent sliding-window boundaries.
+        return endpoint, 100, 60
     return endpoint, None, None
 
 
@@ -434,12 +450,14 @@ def budget_exhausted() -> bool:
 
 def try_consume_api_call(endpoint: str = "", ok: int = 1,
                          critical: bool = False,
-                         return_reservation: bool = False):
+                         return_reservation: bool = False, *,
+                         deadline_monotonic: float | None = None):
     """Atomically check the global budget AND record the call in one
     SQLite transaction (BEGIN IMMEDIATE).
 
     Returns True if the call may proceed (the slot has been consumed),
     False if the cluster-wide budget is exhausted.
+    An exhausted optional caller deadline raises TimeoutError.
 
     Use this INSTEAD of the two-step ``if not budget_exhausted(): ...
     record_api_call()`` pattern  the two-step version has a race
@@ -457,6 +475,8 @@ def try_consume_api_call(endpoint: str = "", ok: int = 1,
         raise ValueError("critical must be boolean")
     if not isinstance(return_reservation, bool):
         raise ValueError("return_reservation must be boolean")
+    if deadline_monotonic is not None:
+        remaining_sqlite_timeout(deadline_monotonic)
 
     bot_name = _resolve_bot_name()
     ledger_endpoint, burst_max, burst_window = _durable_endpoint_policy(
@@ -510,6 +530,8 @@ def try_consume_api_call(endpoint: str = "", ok: int = 1,
             "return_reservation": True,
             "critical": critical,
         }
+        if deadline_monotonic is not None:
+            gate_kwargs["deadline_monotonic"] = deadline_monotonic
         if burst_max is not None and burst_window is not None:
             gate_kwargs.update({
                 "burst_max_per_window": burst_max,
@@ -540,7 +562,11 @@ def try_consume_api_call(endpoint: str = "", ok: int = 1,
         # estimate from.
         _record_fallback_admission()
         return _result(True, row_id)
-    except Exception:
+    except Exception as exc:
+        if deadline_monotonic is not None:
+            if isinstance(exc, TimeoutError):
+                raise
+            remaining_sqlite_timeout(deadline_monotonic)
         _mark_db_failed()
         # On unexpected exception, prefer fail-open with a per-proc
         # cap so trading continues during transient DB issues.

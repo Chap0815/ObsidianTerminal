@@ -611,6 +611,22 @@ def _bound_arrival_symbol(candidate_symbol, bot_name, arrival_time, arrival, bin
     return symbol
 
 
+def _is_calibration_symbol(value):
+    if not isinstance(value, str) or any(c.isspace() for c in value):
+        return False
+    base, _, quote = value.partition("/")
+    return bool(base and quote and "/" not in quote)
+
+
+def _calibration_symbols(values):
+    if isinstance(values, (str, bytes)):
+        raise ValueError("calibration symbols must be an iterable of venue symbols")
+    symbols = tuple(values)
+    if not symbols or not all(_is_calibration_symbol(symbol) for symbol in symbols):
+        raise ValueError("calibration symbols require full venue symbols")
+    return frozenset(symbols)
+
+
 def _calibration_scope(*, bot_name, venue, market_type, calibration_as_of):
     values = (bot_name, venue, market_type, calibration_as_of)
     if all(value is None for value in values):
@@ -826,6 +842,7 @@ def collect_sim_cost_evidence(
     venue: str | None = None,
     market_type: str | None = None,
     calibration_as_of: str | datetime | None = None,
+    symbols: Iterable[str] | None = None,
 ) -> dict:
     """Read one consistent SIM-TCA/markout evidence view without DB writes."""
     required = max(
@@ -851,6 +868,10 @@ def collect_sim_cost_evidence(
         bot_name=bot_name, venue=venue, market_type=market_type,
         calibration_as_of=calibration_as_of,
     )
+    if symbols is not None:
+        if scope is None:
+            raise ValueError("calibration symbols require a complete calibration scope")
+        symbols = _calibration_symbols(symbols)
     try:
         root = _absolute_without_links(Path(runtime_root))
     except ValueError as exc:
@@ -955,6 +976,20 @@ def collect_sim_cost_evidence(
         if scope is not None:
             tca_rows, markout_rows, arrival_bindings, availability_bindings = _project_historical_commit_snapshot(
                 tca_rows, markout_rows, arrival_bindings, availability_rejections, availability_bindings)
+            if symbols is not None:
+                # A conflicting witness has no provable original symbol. Retain
+                # it so filtering cannot conceal known integrity failures.
+                selected = {
+                    binding["proof"]["entry_id"]
+                    for binding in availability_bindings
+                    if binding["proof"]["fact_key"] == "entry_pair"
+                    and (binding["facts"] is None or binding["facts"]["arrival_book"]["symbol"] in symbols)
+                }
+                tca_rows = [row for row in tca_rows if str(row["entry_id"]) in selected]
+                markout_rows = [row for row in markout_rows if str(row["entry_id"]) in selected]
+                arrival_bindings = [row for row in arrival_bindings if str(row["entry_id"]) in selected]
+                availability_bindings = [binding for binding in availability_bindings
+                                         if binding["proof"]["entry_id"] in selected]
             visible_pairs = {binding["proof"]["entry_id"] for binding in availability_bindings
                              if binding["proof"]["fact_key"] == "entry_pair"}
             availability_rejections = {key: reason for key, reason in availability_rejections.items()
@@ -1147,6 +1182,8 @@ def collect_sim_cost_evidence(
             try:
                 venue_symbol = _bound_arrival_symbol(
                     symbol, bot_name, arrival_time, arrival, bindings_by_entry[entry_id])
+                if not _is_calibration_symbol(venue_symbol):
+                    raise ValueError("arrival symbol is invalid")
             except (TypeError, ValueError):
                 contract_rejected["arrival_book_binding_invalid"] += 1
                 continue
@@ -1275,6 +1312,7 @@ def collect_sim_cost_evidence(
             "capture_contract": {
                 "schema_version": SIM_CAPTURE_CONTRACT_SCHEMA,
                 "valid_samples": contract_valid_samples,
+                "symbol_samples": dict(sorted(Counter(contract_valid_symbols.values()).items())),
                 "total_samples": contract_total_samples,
                 "quality_coverage": contract_quality_coverage,
                 "component_samples": contract_component_count,
@@ -1416,6 +1454,15 @@ def validate_cost_evidence(evidence: dict) -> dict:
     valid_samples = _evidence_count(
         contract_costs.get("valid_samples"), "valid_samples"
     )
+    if "symbol_samples" in contract_costs:
+        symbol_samples = contract_costs["symbol_samples"]
+        if (
+            type(symbol_samples) is not dict
+            or any(not _is_calibration_symbol(symbol) or type(count) is not int or count <= 0
+                   for symbol, count in symbol_samples.items())
+            or sum(symbol_samples.values()) != valid_samples
+        ):
+            raise ValueError("cost evidence symbol sample counts are inconsistent")
     total_samples = _evidence_count(
         contract_costs.get("total_samples"), "total_samples"
     )
@@ -1577,7 +1624,8 @@ def load_cost_evidence(path: str | Path) -> dict:
 
 
 def require_cost_calibration_scope(
-    evidence: dict, *, bot_name: str, venue: str, market_type: str, not_after=None
+    evidence: dict, *, bot_name: str, venue: str, market_type: str, not_after=None,
+    replay_symbols: Iterable[str] | None = None,
 ) -> dict:
     """Bind a replay consumer to its ex-ante, venue-specific calibration."""
     body = validate_cost_evidence(evidence)
@@ -1592,6 +1640,12 @@ def require_cost_calibration_scope(
         raise ValueError("cost calibration scope does not match replay")
     if not_after is not None and _time_number(scope["calibration_as_of"]) > _time_number(not_after):
         raise ValueError("cost calibration cutoff is after initial training period")
+    if replay_symbols is not None:
+        samples = body["costs"]["capture_contract"].get("symbol_samples")
+        if not samples:
+            raise ValueError("cost calibration requires verified symbol samples")
+        if not _calibration_symbols(replay_symbols).issuperset(samples):
+            raise ValueError("cost calibration includes symbols outside the replay dataset")
     return body
 
 

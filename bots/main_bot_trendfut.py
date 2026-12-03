@@ -47,6 +47,8 @@ class TrendFuturesLauncher(TrendFuturesBot):
     )
 
     DEFAULTS = {
+        # Explicit GUI decision; None never chooses a coverage lag.
+        "DAY_COVERAGE_POLICY_SETUP": None,
         # -- Trend signal. Conservative 4h setup; fully configurable. --
         "TREND_TIMEFRAME":      "4h",
         "TREND_CHECK_MINUTES":  60,      # recompute signal cadence
@@ -105,6 +107,7 @@ class TrendFuturesLauncher(TrendFuturesBot):
         "TIME_DECAY_MIN_MFE_PCT": 0.5,
         "MAKER_FIRST_MODE": "disabled",
         "TCA_ENABLED": True,
+        "ORIGINAL_CAPTURE_MODE": "enabled",
         "TCA_DEPTH_LEVELS": 20,
         "DEPTH_GATE_MODE": "shadow",
     }

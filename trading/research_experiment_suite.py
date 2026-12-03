@@ -16,11 +16,13 @@ import statistics
 import time
 import uuid
 import zipfile
+from collections import Counter
 from collections.abc import Iterable
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
+from dataclasses import asdict, dataclass, fields, is_dataclass
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 
 import portalocker
 
@@ -1595,7 +1597,7 @@ def _projected_funding_periods_24h(median_interval_hours: float | None) -> float
     return min(3.0, 24.0 / interval)
 
 
-def _verified_carry_capture_scope(venue_root: Path) -> dict | None:
+def _verified_carry_capture_scope(venue_root: Path, *, analysis_time: datetime | None = None) -> dict | None:
     """Bind production carry evidence to immutable closed-day capture seals."""
     integrity_root = venue_root / "integrity"
     if not integrity_root.is_dir():
@@ -1608,11 +1610,13 @@ def _verified_carry_capture_scope(venue_root: Path) -> dict | None:
 
     eligible: dict[str, tuple[tuple[datetime, datetime], ...]] = {}
     eligible_reports: dict[str, dict] = {}
+    window_days = {}
     verification_cache: dict[str, tuple] = {}
     verified_reports = []
     invalid_days = 0
+    no_coverage_days = 0
     seal_errors = 0
-    first_open_day = datetime.now(timezone.utc).date()
+    first_open_day = (datetime.now(timezone.utc) if analysis_time is None else analysis_time).date()
     for report_path in sorted(integrity_root.glob("*.json")):
         try:
             report = _read_integrity_report(
@@ -1635,6 +1639,12 @@ def _verified_carry_capture_scope(venue_root: Path) -> dict | None:
                 invalid_days += 1
                 verified_reports.append(report)
                 continue
+            if (status == "no_coverage" and report.get("schema_version") == 2
+                    and report.get("availability", {}).get("contract")
+                    == "scoped_observation_coverage_v4"):
+                no_coverage_days += 1
+                verified_reports.append(report)
+                continue
             if status not in {"valid", "usable_with_gaps"}:
                 raise ValueError("capture seal status is unsupported")
             expected_partition = f"overview/{day}.sqlite3"
@@ -1646,6 +1656,18 @@ def _verified_carry_capture_scope(venue_root: Path) -> dict | None:
             if expected_partition not in manifest_paths:
                 raise ValueError("capture seal does not bind overview partition")
             availability = report.get("availability")
+            if (isinstance(availability, dict) and availability.get("contract")
+                    == "scoped_observation_coverage_v4"):
+                from trading.capture_window_eligibility import verified_capture_day
+
+                # The daily outage SLO is separate from scoped observation usability.
+                window_days[day] = verified_capture_day(
+                    venue_root, report, verification_cache=verification_cache,
+                )
+                eligible[day] = ()
+                eligible_reports[day] = report
+                verified_reports.append(report)
+                continue
             if (
                 not isinstance(availability, dict)
                 or availability.get("contract") not in {
@@ -1692,7 +1714,7 @@ def _verified_carry_capture_scope(venue_root: Path) -> dict | None:
         eligible = {
             day: intervals
             for day, intervals in eligible.items()
-            if start_day <= day <= end_day
+            if day in window_days or start_day <= day <= end_day
         }
         eligible_reports = {
             day: report
@@ -1702,31 +1724,34 @@ def _verified_carry_capture_scope(venue_root: Path) -> dict | None:
     return {
         "eligible": eligible,
         "eligible_reports": eligible_reports,
+        "window_days": {day: window for day, window in window_days.items() if day in eligible},
         "verification_cache": verification_cache,
         "invalid_days": invalid_days,
+        "no_coverage_days": no_coverage_days,
         "seal_errors": seal_errors,
         "continuity": continuity,
     }
 
 
-def _carry_history_report(
+def _load_carry_history_inputs(
     root: Path,
     *,
     minimum_samples: int = 90,
     require_verified_seals: bool = True,
 ) -> dict:
-    from trading.carry_sim import CarryEngine, CarryState, CarryTerms
     from trading.capture_integrity import _verify_sealed_report
 
     required = _positive_sample_count(minimum_samples)
     grouped: dict[str, dict[str, dict]] = {}
+    consumed_rows_digest = hashlib.sha256()
+    consumed_row_count = 0
     overview_counts: dict[str, int] = {}
     missing_settlement = 0
     noncausal_settlement_observations = 0
     unsettled_funding_periods: set[tuple[str, str]] = set()
     analysis_time = datetime.now(timezone.utc)
     folder = root / "data" / "venue_native" / "overview"
-    capture_scope = _verified_carry_capture_scope(folder.parent)
+    capture_scope = _verified_carry_capture_scope(folder.parent, analysis_time=analysis_time)
     capture_contract = (
         "verified_closed_day_seals"
         if capture_scope is not None
@@ -1743,9 +1768,11 @@ def _carry_history_report(
     )
     total_events = 0
     excluded_overview_events = 0
+    scoped_excluded_market_observations = 0
     skipped_unusable_partitions = 0
     for path in folder.glob("*.sqlite3"):
         exclusions: tuple[tuple[datetime, datetime], ...] = ()
+        window_day = None
         if capture_scope is None and require_verified_seals:
             skipped_unusable_partitions += 1
             continue
@@ -1755,6 +1782,7 @@ def _carry_history_report(
                 skipped_unusable_partitions += 1
                 continue
             exclusions = scoped
+            window_day = capture_scope["window_days"].get(path.stem)
         conn = None
         try:
             conn = harden_sqlite_connection(sqlite3.connect(
@@ -1769,6 +1797,10 @@ def _carry_history_report(
                 (RESEARCH_VENUE_PAYLOAD_MAX_BYTES,),
             )
             for event_id, exchange_time, received_time, encoded in rows:
+                for token in _suite_data_tokens((str(path.name), event_id, exchange_time, received_time, encoded)):
+                    consumed_rows_digest.update(token)
+                consumed_rows_digest.update(b"endrow;")
+                consumed_row_count += 1
                 snapshot_received_time = _utc_datetime(received_time)
                 if snapshot_received_time is None:
                     continue
@@ -1790,6 +1822,23 @@ def _carry_history_report(
                 markets = payload.get("markets") if isinstance(payload, dict) else None
                 if not isinstance(markets, dict):
                     continue
+                if window_day is not None:
+                    source_time = _utc_datetime(exchange_time)
+                    usable_markets = {}
+                    for market_id, market in markets.items():
+                        if source_time is not None and window_day.assess(
+                            required_streams=("overview",), market=market_id,
+                            start=min(source_time, snapshot_received_time),
+                            end=snapshot_received_time + timedelta(microseconds=1),
+                        )["eligible"] is True:
+                            usable_markets[market_id] = market
+                        else:
+                            scoped_excluded_market_observations += 1
+                    if markets and not usable_markets:
+                        excluded_overview_events += 1
+                        total_events -= 1
+                        continue
+                    markets = usable_markets
                 for market_id, market in markets.items():
                     if not isinstance(market, dict):
                         continue
@@ -1886,6 +1935,45 @@ def _carry_history_report(
                 expected_day=path.stem,
                 verification_cache=capture_scope["verification_cache"],
             )
+    scope = None if capture_scope is None else {
+        "eligible": tuple(capture_scope["eligible"]),
+        "invalid_days": capture_scope["invalid_days"],
+        "seal_errors": capture_scope["seal_errors"],
+        "continuity": capture_scope["continuity"],
+        "no_coverage_days": capture_scope["no_coverage_days"],
+        "window_days": bool(capture_scope["window_days"]),
+        "eligible_reports": capture_scope["eligible_reports"],
+        "exclusions": capture_scope["eligible"],
+    }
+    return {"required": required, "analysis_time": analysis_time,
+        "grouped": grouped, "overview_counts": overview_counts,
+        "missing_settlement": missing_settlement,
+        "noncausal_settlement_observations": noncausal_settlement_observations,
+        "unsettled_funding_periods": unsettled_funding_periods,
+        "capture_scope": scope, "capture_contract": capture_contract,
+        "capture_window_ready": capture_window_ready, "total_events": total_events,
+        "excluded_overview_events": excluded_overview_events,
+        "scoped_excluded_market_observations": scoped_excluded_market_observations,
+        "skipped_unusable_partitions": skipped_unusable_partitions,
+        "consumed_rows_sha256": consumed_rows_digest.hexdigest(),
+        "consumed_row_count": consumed_row_count}
+
+
+def _carry_history_from_inputs(inputs) -> dict:
+    from trading.carry_sim import CarryEngine, CarryState, CarryTerms
+    required = inputs["required"]
+    grouped = inputs["grouped"]
+    overview_counts = inputs["overview_counts"]
+    missing_settlement = inputs["missing_settlement"]
+    noncausal_settlement_observations = inputs["noncausal_settlement_observations"]
+    unsettled_funding_periods = inputs["unsettled_funding_periods"]
+    capture_scope = inputs["capture_scope"]
+    capture_contract = inputs["capture_contract"]
+    capture_window_ready = inputs["capture_window_ready"]
+    total_events = inputs["total_events"]
+    excluded_overview_events = inputs["excluded_overview_events"]
+    scoped_excluded_market_observations = inputs["scoped_excluded_market_observations"]
+    skipped_unusable_partitions = inputs["skipped_unusable_partitions"]
     summaries = []
     qualified = []
     for market_id, periods in grouped.items():
@@ -2032,9 +2120,17 @@ def _carry_history_report(
         "capture_continuity": (
             None if capture_scope is None else capture_scope["continuity"]
         ),
+        **({"no_coverage_sealed_days": capture_scope["no_coverage_days"]}
+           if capture_scope is not None and capture_scope["no_coverage_days"] else {}),
         "skipped_unusable_partitions": skipped_unusable_partitions,
         "excluded_overview_events": excluded_overview_events,
         "overview_events": total_events,
+        **({
+            "coverage_window_contract": "scoped_observation_coverage_v4",
+            "coverage_window_dependency": "overview_source_through_receipt_inclusive",
+            "excluded_market_observations": scoped_excluded_market_observations,
+            "continuous_funding_period_observation_verified": False,
+        } if capture_scope is not None and capture_scope["window_days"] else {}),
         "minimum_market_samples": required,
         "minimum_independent_funding_periods": required,
         "observations_without_settlement_id": missing_settlement,
@@ -2043,6 +2139,11 @@ def _carry_history_report(
         "qualified_markets": qualified,
         "markets": summaries[:100],
     }
+
+
+def _carry_history_report(root: Path, *, minimum_samples=90, require_verified_seals=True) -> dict:
+    return _carry_history_from_inputs(_load_carry_history_inputs(
+        root, minimum_samples=minimum_samples, require_verified_seals=require_verified_seals))
 
 
 def _result(ready: bool, evidence: dict, reason: str) -> dict:
@@ -2057,39 +2158,584 @@ def _result(ready: bool, evidence: dict, reason: str) -> dict:
     }
 
 
-def run_research_experiments(
-    root: str | Path,
-    *,
-    bot: str,
-    mode: str,
-    minimum_expectancy_rows: int = 1_200,
-    minimum_entry_rows: int = 200,
-    minimum_cost_samples: int = 50,
-    minimum_momentum_windows: int = 30,
-    as_of_ms: int | None = None,
-) -> dict:
-    """Run every currently measurable experiment without mutating the project."""
-    from trading.expectancy_telemetry import EXPECTANCY_FEATURES
-    from trading.profit_research_runner import (
-        build_carry_preview,
-        build_execution_cost_report,
-        build_execution_policy_report,
-        build_observation_readiness,
-        build_ofi_report,
-        select_expectancy_schema,
-    )
+# Composite preparation is bounded independently of source-file budgets.
+# No individual reader's existing limit or rejection rule is increased.
+_SUITE_PREPARED_MAX_BYTES = 512 * 1024 * 1024
+_SUITE_SOURCE_PATHS = (
+    "tools/profit_research.py", "tools/simulation_workspace.py", "tools/ohlcv_cache.py",
+    "trading/research_experiment_suite.py", "trading/profit_research_runner.py",
+    "trading/expectancy_training.py", "trading/expectancy_telemetry.py",
+    "trading/profit_experiments.py", "trading/xsec_signal.py",
+    "trading/range_grid_research.py", "trading/carry_sim.py",
+    "trading/execution_cost_model.py", "trading/execution_policy.py",
+    "trading/orderflow_experiment.py", "trading/funding_evidence.py",
+    "trading/position_cash_evidence.py", "trading/position_funding.py", "trading/exit_evidence.py",
+    "trading/capture_integrity.py", "trading/capture_window_eligibility.py",
+    "trading/experiment_registry.py", "trading/experiment_registry_contract.py",
+    "trading/file_paths.py", "sqlite_safety.py", "core/constants.py",
+    "requirements.lock.txt",
+)
 
-    project = Path(root)
-    normalized_bot = str(bot).strip().upper()
-    normalized_mode = str(mode).strip().upper()
+
+def _suite_data_tokens(value, active=None):
+    """Streaming, type/length-delimited DATA encoding, including invalid floats.
+
+    Mapping entries are sorted canonically. Their original key iteration order
+    is separately bound because equal-score/preview ties may observe that order.
+    No runtime authority is inferred from this digest.
+    """
+    active = set() if active is None else active
+    kind = type(value)
+    if value is None or kind in (bool, int, str):
+        raw = json.dumps(value, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        yield kind.__name__.encode() + b":" + str(len(raw)).encode() + b":"
+        yield raw
+        return
+    if kind is bytes:
+        yield b"bytes:" + str(len(value)).encode() + b":"
+        yield value
+        return
+    if kind is float:
+        raw = value.hex().encode("ascii")
+        yield b"float:" + str(len(raw)).encode() + b":" + raw
+        return
+    if kind in (datetime, date, timedelta):
+        text = value.isoformat() if kind is not timedelta else (value.days, value.seconds, value.microseconds)
+        yield kind.__name__.encode() + b":"
+        yield from _suite_data_tokens(text, active)
+        return
+    identity = id(value)
+    if identity in active:
+        raise ValueError("cyclic prepared suite data")
+    active.add(identity)
+    try:
+        if kind in (dict, MappingProxyType, Counter):
+            keys = list(value)
+            if any(type(key) not in (str, int) for key in keys):
+                raise ValueError("unsupported prepared mapping key")
+            yield b"mapping:"
+            yield from _suite_data_tokens(tuple(keys), active)
+            for key in sorted(keys, key=lambda item: (type(item).__name__, str(item))):
+                yield from _suite_data_tokens(key, active)
+                yield from _suite_data_tokens(value[key], active)
+            yield b"endmapping;"
+        elif kind in (list, tuple):
+            yield kind.__name__.encode() + b":" + str(len(value)).encode() + b":"
+            for item in value:
+                yield from _suite_data_tokens(item, active)
+            yield b"endsequence;"
+        elif kind in (set, frozenset):
+            # Only bounded date/market identifiers occur in the prepared carry cohort.
+            ordered = sorted(value)
+            yield kind.__name__.encode() + b":"
+            yield from _suite_data_tokens(ordered, active)
+        elif is_dataclass(value) and not isinstance(value, type):
+            yield b"dataclass:" + (kind.__module__ + "." + kind.__qualname__).encode() + b":"
+            for field in fields(value):
+                yield from _suite_data_tokens(field.name, active)
+                yield from _suite_data_tokens(getattr(value, field.name), active)
+            yield b"enddataclass;"
+        else:
+            raise ValueError("unsupported prepared suite data type")
+    finally:
+        active.remove(identity)
+
+
+def _suite_input_fingerprint(value):
+    digest, size = hashlib.sha256(), 0
+    for token in _suite_data_tokens(value):
+        size += len(token)
+        if size > _SUITE_PREPARED_MAX_BYTES:
+            raise ValueError("prepared suite canonical DATA exceeds 512 MiB combination budget (not RSS)")
+        digest.update(token)
+    return {"sha256": digest.hexdigest(), "canonical_bytes": size}
+
+
+def _suite_source_identity():
+    from tools.simulation_workspace import (_stable_file_fingerprint,
+        _environment_fingerprint, RUN_FINGERPRINT_TOTAL_MAX_BYTES)
+    source_root = Path(__file__).resolve().parents[1]
+    sources, total = {}, 0
+    for name in _SUITE_SOURCE_PATHS:
+        public, _observation = _stable_file_fingerprint(source_root / name,
+            public_path=name, label="registered experiment suite source")
+        total += public["bytes"]
+        if total > RUN_FINGERPRINT_TOTAL_MAX_BYTES:
+            raise ValueError("registered experiment suite source budget exceeded")
+        sources[name] = public["sha256"]
+    return {"sources": sources, "environment": _environment_fingerprint()}
+
+
+def _suite_evaluation_defaults():
+    from trading import profit_research_runner as runner
+    from trading.range_grid_research import evaluate_bounded_range_grid
+    from trading.carry_sim import CarryTerms
+    functions = (evaluate_score_thresholds, evaluate_abstention_grid,
+        expanding_walk_forward_fit, evaluate_momentum_panel, evaluate_regime_shift,
+        evaluate_bounded_range_grid, runner._observation_readiness_from_inputs,
+        runner._execution_cost_from_inputs, runner._execution_policy_from_rows,
+        runner._ofi_from_rows, runner._carry_preview_from_rows, CarryTerms.__init__,
+        runner.evaluate_shadow_execution_policy, runner.build_ofi_window,
+        select_retained_ranked_symbols, _crash_exposure)
+    return {"functions": {fn.__module__ + "." + fn.__qualname__: (fn.__defaults__, fn.__kwdefaults__)
+                          for fn in functions},
+            "positional_parameter_names": {
+                fn.__module__ + "." + fn.__qualname__: tuple(
+                    fn.__code__.co_varnames[fn.__code__.co_argcount - len(fn.__defaults__ or ()):
+                                           fn.__code__.co_argcount])
+                for fn in functions},
+            "readiness": {"retention_budget": runner._READINESS_PREPARED_MAX_BYTES,
+                "regime_max_age": runner.MARKET_REGIME_EVIDENCE_MAX_AGE_SECONDS,
+                "regime_coverage": runner._MINIMUM_REGIME_CANDIDATE_COVERAGE,
+                "direction_coverage": runner._MINIMUM_DIRECTION_CANDIDATE_COVERAGE,
+                "terminal_coverage": runner._MINIMUM_LIFECYCLE_TERMINAL_COVERAGE,
+                "terminal_stages": runner._TERMINAL_LIFECYCLE_STAGES},
+            "schemas": runner.EXPECTANCY_FEATURE_SCHEMAS,
+            "catalog": EXPERIMENT_CATALOG}
+
+
+
+def _suite_original_reader_identity(cost_policy=None):
+    """Additional source/default closure only for the explicit original reader."""
+    from types import FunctionType
+    from trading import original_futrend_training as original
+    from trading.expectancy_training import GROUPED_UTC_DAY_POLICY
+    sources = (original._sources_for_policy(cost_policy) if cost_policy == 'native_closed_receipt_pit_v1'
+        else original._sources())
+    reader = original.read_original_futrend_campaigns
+    if type(reader) is not FunctionType:
+        raise ValueError("original suite reader must retain its original function contract")
+    implementation = getattr(reader, "__wrapped__", None)
+    if (type(reader) is not FunctionType or type(implementation) is not FunctionType
+            or reader.__defaults__ is not None or reader.__kwdefaults__ is not None
+            or reader.__code__.co_freevars != ("function",)
+            or reader.__closure__ is None or len(reader.__closure__) != 1
+            or reader.__closure__[0].cell_contents is not implementation
+            or implementation.__defaults__ is not None
+            or type(implementation.__kwdefaults__) is not dict
+            or implementation.__kwdefaults__ != {
+                "raw_feature_mode": "legacy", "raw_policy_sha256": None, "finance_connection": None}
+            or GROUPED_UTC_DAY_POLICY != "entry_utc_day_v1"):
+        raise ValueError("original suite reader defaults or grouping policy changed")
+    return {"sources": sources, "cost_policy": cost_policy,
+        "reader_defaults": {"raw_feature_mode": "legacy", "raw_policy_sha256": None, "finance_connection": None},
+        "reader_call_overrides": {"raw_feature_mode": "legacy", "raw_policy_sha256": None},
+        "feature_schema": original.FEATURE_SCHEMA, "feature_order": list(original.FEATURE_ORDER),
+        "label_basis": original.LABEL_BASIS, "grouping_policy": GROUPED_UTC_DAY_POLICY}
+
+
+def _prepare_suite_original_futrend(connections, controls, finance_connection=None):
+    """Borrow caller-pinned handles; only the original reader may supply labels."""
+    from dataclasses import replace
+    from trading import original_futrend_training as original
+    from trading.expectancy_training import GroupedCandidateLabel
+    options = controls["original_futrend"]
+    labels, metadata = original.read_original_futrend_campaigns(connections,
+        scope=options["scope"], as_of=options["as_of"], cost_policy=options["cost_policy"],
+        raw_feature_mode="legacy", raw_policy_sha256=None, finance_connection=finance_connection)
+    if (any(type(row) is not GroupedCandidateLabel for row in labels)
+            or metadata["scope"] != options["scope"]
+            or metadata["as_of"] != options["as_of"]
+            or metadata["label_cost_policy"] != options["cost_policy"]):
+        raise ValueError("original suite corpus scope or label contract changed")
+    # The full original campaigns, exclusions and evidence hashes are retained.
+    # The small report projection is not a replacement for that input digest.
+    summary = {key: value for key, value in metadata.items() if key != "campaigns"}
+    def freeze(value):
+        if type(value) is dict:
+            return MappingProxyType({key: freeze(item) for key, item in value.items()})
+        if type(value) is list:
+            return tuple(freeze(item) for item in value)
+        return value
+    return {"labels": tuple(replace(row, features=MappingProxyType(dict(row.features)))
+                            for row in labels),
+        "metadata": freeze(metadata), "summary": summary,
+        "metadata_fingerprint": _suite_input_fingerprint(metadata)}
+
+
+def _evaluate_original_grouped_suite(inputs, controls, plan):
+    """A diagnostic fit does not satisfy empirical observation readiness."""
+    from trading import original_futrend_training as original
+    prepared = inputs["original_futrend"]
+    unit = next(row for row in plan["units"] if row["unit"] == "original_grouped_walk_forward")
+    labels = prepared["labels"]
+    result = {"kind": "original_grouped_expectancy_diagnostic_v1",
+        "research_only": True, "ready": False, "promotion_eligible": False,
+        "serving_eligible": False, "fit_available": False, "fit_attempted": False,
+        "empirical_readiness_verified": False, "independent_holdout_verified": False,
+        "qualified_labels": len(labels), "minimum_rows": unit["minimum_rows"],
+        "grouping_policy": unit["grouping_policy"], "final_as_of": unit["final_as_of"],
+        "skip_unready_folds": unit["skip_unready_folds"],
+        "min_train": unit["min_train"], "test_size": unit["test_size"],
+        "corpus": prepared["summary"], "corpus_metadata": prepared["metadata_fingerprint"]}
+    if len(labels) < unit["minimum_rows"]:
+        result["error"] = "insufficient original labels for the unchanged suite minimum"
+        return result
+    result["fit_attempted"] = True
+    try:
+        fitted = expanding_walk_forward_fit(labels,
+            feature_order=tuple(unit["feature_order"]), min_train=unit["min_train"],
+            test_size=unit["test_size"], grouping_policy=unit["grouping_policy"],
+            final_as_of=datetime.fromisoformat(unit["final_as_of"].replace("Z", "+00:00")),
+            skip_unready_folds=unit["skip_unready_folds"])
+        result.update(fit_available=True, folds=len(fitted.folds),
+            oos_predictions=len(fitted.predictions), calibration=asdict(fitted.calibration))
+        result.update(original._plain({
+            "grouping_audit": fitted.grouping_audit,
+            "final_grouping": fitted.final_grouping,
+            "skipped_unready_folds": [asdict(row) for row in fitted.skipped_unready_folds]}))
+    except ValueError as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def _suite_parameter_values(snapshot):
+    """Readable projection of the closed default roster, not a DATA decoder."""
+    def scalar(value):
+        if value is None or type(value) is bool:
+            return value
+        if type(value) is int and value.bit_length() <= 63:
+            return value
+        if type(value) is float and math.isfinite(value):
+            return value
+        if type(value) is str and len(value) <= 256:
+            return value
+        raise ValueError("unsupported readable suite parameter value")
+
+    def parameter(value):
+        if type(value) is timedelta:
+            return {"type": "timedelta", "days": value.days,
+                    "seconds": value.seconds, "microseconds": value.microseconds}
+        if type(value) is tuple and len(value) <= 64:
+            return [scalar(item) for item in value]
+        return scalar(value)
+
+    functions = snapshot["functions"]
+    if type(functions) is not dict or not 1 <= len(functions) <= 16:
+        raise ValueError("unsupported readable suite parameter roster")
+    projected = {}
+    for name, (positional, keyword) in functions.items():
+        if type(name) is not str or len(name) > 256:
+            raise ValueError("unsupported readable suite parameter name")
+        names = snapshot["positional_parameter_names"][name]
+        positional = () if positional is None else positional
+        keyword = {} if keyword is None else keyword
+        if (type(names) is not tuple or type(positional) is not tuple
+                or len(names) != len(positional) or len(names) > 32
+                or type(keyword) is not dict or len(keyword) > 32
+                or any(type(key) is not str or not key or len(key) > 128
+                       for key in (*names, *keyword))):
+            raise ValueError("unsupported readable suite parameter shape")
+        keyword_values = {}
+        for key, value in keyword.items():
+            try:
+                keyword_values[key] = parameter(value)
+            except ValueError as exc:
+                if key == "probability_thresholds":
+                    raise ValueError("unsupported readable abstention thresholds") from exc
+                raise
+        projected[name] = {
+            "positional_defaults": {key: parameter(value) for key, value in zip(names, positional)},
+            "keyword_defaults": keyword_values,
+        }
+    readiness = snapshot["readiness"]
+    stages = readiness["terminal_stages"]
+    if (type(stages) not in (set, frozenset) or len(stages) > 32
+            or any(type(stage) is not str or len(stage) > 128 for stage in stages)):
+        raise ValueError("unsupported readable suite terminal stages")
+    return {"kind": "named_research_parameter_defaults_v1",
+        "functions": projected,
+        "readiness": {**{key: scalar(value) for key, value in readiness.items()
+                          if key != "terminal_stages"}, "terminal_stages": sorted(stages)},
+        "meaning": "actual function defaults; explicit call overrides are listed separately"}
+
+
+def _suite_parameter_bindings(inputs, controls, plan):
+    """Document actual call arguments separately from defaults and computed results."""
+    walk_forward = next(unit for unit in plan["units"] if unit["unit"] == "walk_forward")
+    return {"explicit_call_overrides": {
+        "entry_selectivity": {"score_feature": plan["primary_score"],
+            "thresholds": list(plan["thresholds"]), "minimum_samples": controls["minimum_entry_rows"]},
+        "walk_forward": {"feature_order": list(plan["feature_order"]),
+            "min_train": walk_forward["min_train"], "test_size": walk_forward["test_size"]},
+        "abstention": {"minimum_samples": controls["minimum_entry_rows"]},
+        "execution_cost": {"minimum_samples": controls["minimum_cost_samples"]},
+        "execution_policy": {"minimum_samples": controls["minimum_cost_samples"]},
+        "order_flow": {"max_windows": 5000},
+        "momentum": {"minimum_windows": controls["minimum_momentum_windows"]},
+        "carry_history": {"minimum_samples": inputs["carry_history"]["required"],
+            "fixed_stress_terms": {"notional_usdt": 100.0, "taker_fee_rate": 0.001,
+                "maker_fee_rate": 0.0002, "entry_slippage_bps_per_leg": 2.0,
+                "exit_slippage_bps_per_leg": 2.0, "adl_stress_bps": 2.0,
+                "liquidation_buffer_pct": 25.0, "minimum_liquidation_buffer_pct": 10.0}},
+        },
+        "forwarded_call_arguments": {
+            "CarryTerms.preview": "normalized _carry_preview_from_rows notional, fee and slippage parameters override corresponding CarryTerms defaults",
+            "execution_policy.inner.minimum_samples": "minimum_cost_samples override is forwarded after original normalization",
+            "momentum.rank_selection": "basket_size and hold_rank_buffer are forwarded from momentum defaults",
+        },
+        "data_derived_arguments": {
+            "carry_history": ["lower funding quantile", "basis p95 or zero", "turnover capacity proxy",
+                              "funding periods from median settlement interval"],
+            "carry_preview.expected_funding_periods_by_market":
+                "computed after PLANNED from retained carry-history report; no precomputed parameter value",
+            "order_flow.exchange_time_and_sequence": "selected from retained depth/trade rows",
+            "momentum.retained_rank_and_crash_history": "computed inside original evaluator from held panel",
+        },
+        "conditional_execution": {"walk_forward": "original readiness and label-count gate",
+                                  "abstention": "successful original walk-forward"}}
+
+
+def _prepare_suite_inputs(root, controls, original_futrend_connections=None, original_futrend_finance_connection=None):
+    from trading import profit_research_runner as runner
+    inputs, charged = {}, 0
+
+    def keep(name, value):
+        nonlocal charged
+        charged += _suite_input_fingerprint(value)["canonical_bytes"]
+        if charged > _SUITE_PREPARED_MAX_BYTES:
+            raise ValueError("prepared suite canonical DATA exceeds 512 MiB combination budget (not RSS)")
+        inputs[name] = value
+
+    if original_futrend_connections is not None:
+        keep("original_futrend", _prepare_suite_original_futrend(original_futrend_connections, controls, original_futrend_finance_connection))
+    bot, mode = controls["bot"], controls["mode"]
+    keep("schemas", runner._load_expectancy_schema_inputs(root, bot=bot, mode=mode,
+         minimum_rows=max(30, int(controls["minimum_expectancy_rows"]))))
+    keep("readiness", runner._load_observation_readiness_inputs(root, bot=bot, mode=mode))
+    keep("cost", runner._load_execution_cost_inputs(root, bot=bot, mode=mode))
+    keep("shadow", runner._venue_rows(Path(root), "execution_shadow", limit=50_000))
+    keep("depth", runner._venue_rows(Path(root), "depth", limit=5_000))
+    keep("trades", runner._venue_rows(Path(root), "trades", limit=5_000))
+    keep("carry_history", _load_carry_history_inputs(Path(root)))
+    keep("overview", runner._venue_rows(Path(root), "overview", limit=100))
+    keep("panel_snapshot", load_cached_ohlcv_snapshot(root, as_of_ms=controls["as_of_ms"]))
+    return inputs
+
+
+def _suite_trial_units(inputs, controls):
+    from trading import profit_research_runner as runner
+    selected, features, labels, counts = runner._select_expectancy_schema_from_inputs(inputs["schemas"], rejection_counts=None)
+    primary = "score" if "score" in features else features[0]
+    thresholds = (1., 2., 3., 4.) if primary == "trend_votes" else (50., 60., 70., 80.)
+    abstention_thresholds = evaluate_abstention_grid.__kwdefaults__["probability_thresholds"]
+    if (type(abstention_thresholds) is not tuple
+            or any(type(value) not in (int, float) or not math.isfinite(value)
+                   or not 0.0 <= value <= 1.0 for value in abstention_thresholds)):
+        raise ValueError("registered abstention thresholds require a finite numeric probability tuple")
+    # Match the original evaluator's sorted/deduplicated numeric variant set.
+    abstention_thresholds = sorted(set(float(value) for value in abstention_thresholds))
+    units = [{"unit": "suite", "conditional": False,
+              "baseline": "all_fixed_declared_comparisons"}]
+    units.extend({"unit": "entry_threshold_" + str(value), "threshold": value,
+                  "conditional": False, "baseline": "available_labels_coverage_denominator"}
+                 for value in thresholds)
+    units.append({"unit": "walk_forward", "conditional": True,
+                  "condition": "original_readiness_and_minimum_labels",
+                  "baseline": "purged_original_linear_calibration",
+                  "min_train": max(100, min(1000, len(labels) - 400)),
+                  "test_size": min(200, max(1, len(labels) - max(100, min(1000, len(labels) - 400))))})
+    units.extend({"unit": "abstention_" + str(value), "probability_threshold": value,
+                  "conditional": True, "condition": "successful_original_walk_forward",
+                  "baseline": "all_finite_oos_predictions_coverage_denominator"}
+                 for value in abstention_thresholds)
+    units.extend({"unit": name, "conditional": False, "baseline": baseline} for name, baseline in (
+        ("execution_cost", "observed_valid_causal_arrival_fill"),
+        ("execution_policy_taker", "same_shadow_cost_evidence"),
+        ("execution_policy_maker", "same_shadow_cost_evidence"),
+        ("execution_policy_abstain", "same_shadow_cost_evidence"),
+        ("order_flow", "observed_book_trade_windows"),
+        ("carry_history", "original_fixed_conservative_stress_terms"),
+        ("carry_preview", "history_projected_periods_else_original_one_period"),
+        ("cross_sectional", "original_ranked_long_short"),
+        ("cross_sectional_hysteresis", "cross_sectional"),
+        ("winner_long_only", "cross_sectional"),
+        ("winner_market_hedged", "winner_long_only"),
+        ("liquid_short", "cross_sectional"),
+        ("dispersion_scaled", "cross_sectional"),
+        ("time_series", "original_unprotected_tsmom"),
+        ("crash_guard", "time_series"),
+        ("regime_shift", "original_prior_contiguous_window"),
+        ("bounded_regime_grid", "original_long_only_inventory_mark_to_market")))
+    if "original_futrend" in inputs:
+        corpus = inputs["original_futrend"]
+        count = len(corpus["labels"])
+        minimum_train = max(100, min(1000, count - 400))
+        units.append({"unit": "original_grouped_walk_forward", "conditional": True,
+            "condition": "original_label_count_then_original_grouped_fitter_validation",
+            "baseline": "original_grouped_purged_linear_calibration_diagnostic_only",
+            "minimum_rows": max(30, int(controls["minimum_expectancy_rows"])),
+            "min_train": minimum_train, "test_size": min(200, max(1, count - minimum_train)),
+            "feature_order": list(corpus["metadata"]["feature_order"]),
+            "grouping_policy": "entry_utc_day_v1", "final_as_of": controls["original_futrend"]["as_of"],
+            "skip_unready_folds": True, "corpus_dataset_sha256": corpus["metadata"]["dataset_sha256"],
+            "corpus_metadata": corpus["metadata_fingerprint"],
+            "empirical_readiness_verified": False})
+    return {"units": units, "schema_version": selected, "feature_order": list(features),
+            "closed_labels_by_schema": {str(schema): int(count) for schema, count in counts.items()},
+            "primary_score": primary,
+            "thresholds": list(thresholds)}
+
+
+def run_research_experiments(
+    root: str | Path, *, registry_root: str | Path, trial_id: str,
+    bot: str, mode: str, minimum_expectancy_rows: int = 1_200,
+    minimum_entry_rows: int = 200, minimum_cost_samples: int = 50,
+    minimum_momentum_windows: int = 30, as_of_ms: int | None = None,
+    original_futrend_connections=None, original_futrend_scope=None,
+    original_futrend_as_of=None, original_futrend_cost_policy=None, original_futrend_finance_connection=None,
+) -> dict:
+    """Prepare once, commit all fixed plans, then evaluate retained inputs.
+
+    Registry writes are explicit; numerical analysis remains diagnostic. The
+    separately observed cohorts are not a globally atomic or historical PIT view.
+    The optional original FUTREND corpus borrows caller-owned pinned snapshots
+    for one synchronous Prepare read. It neither opens/closes those handles nor
+    substitutes grouped-fit availability for empirical readiness.
+    """
+    from tools.simulation_workspace import validate_trial_registry_options, register_planned_trial
+    from trading.expectancy_telemetry import EXPECTANCY_FEATURES
+    if registry_root is None or trial_id is None:
+        raise ValueError("experiment suite requires explicit registry_root and trial_id")
+    validate_trial_registry_options(registry_root, trial_id)
+    if len(trial_id) > 87:
+        raise ValueError("suite trial_id must be at most 87 characters")
+    normalized_bot, normalized_mode = str(bot).strip().upper(), str(mode).strip().upper()
     if EXPECTANCY_FEATURES.get(normalized_bot) is None or normalized_mode not in {"LIVE", "SIM"}:
         raise ValueError("unsupported bot or mode")
-    selected_schema, features, labels, schema_counts = select_expectancy_schema(
-        project,
-        bot=normalized_bot,
-        mode=normalized_mode,
-        minimum_rows=max(30, int(minimum_expectancy_rows)),
-    )
+    original_arguments = (original_futrend_connections, original_futrend_scope,
+                          original_futrend_as_of, original_futrend_cost_policy)
+    original_requested = any(value is not None for value in original_arguments)
+    if original_requested and (any(value is None for value in original_arguments)
+                               or normalized_bot != "FUTREND"):
+        raise ValueError("original suite corpus requires all four options and FUTREND")
+    if (original_futrend_cost_policy == "native_closed_receipt_pit_v1") != (original_futrend_finance_connection is not None):
+        raise ValueError("actual finance connection requires the explicit native closed PIT policy")
+    original_identity = _suite_original_reader_identity(original_futrend_cost_policy) if original_requested else None
+    original_options = None
+    if original_requested:
+        from trading import original_futrend_training as original
+        scope = original._scope(original_futrend_scope)
+        if scope["mode"] != normalized_mode:
+            raise ValueError("original suite corpus mode differs from suite mode")
+        original_options = {"scope": scope,
+            "as_of": original._plain(original._utc(original_futrend_as_of)),
+            "cost_policy": original_futrend_cost_policy,
+            "raw_feature_mode": "legacy", "raw_policy_sha256": None}
+    controls = {"bot": normalized_bot, "mode": normalized_mode,
+        "project_path": str(Path(root).resolve()),
+        "minimum_expectancy_rows": minimum_expectancy_rows,
+        "minimum_entry_rows": minimum_entry_rows,
+        "minimum_cost_samples": minimum_cost_samples,
+        "minimum_momentum_windows": minimum_momentum_windows, "as_of_ms": as_of_ms,
+        "as_of_scope": "OHLCV_only", "global_point_in_time_verified": False,
+        "prepared_combination_max_bytes": _SUITE_PREPARED_MAX_BYTES,
+        "prepared_budget_basis": "canonical_DATA_bytes_not_process_RSS",
+        "readiness_retention_basis": "512MiB_scalar_bytes_plus_128_per_row_and_64_per_field_not_RSS",
+        "venue_cohort_scope": "original_unfiltered_market_streams_not_bot_mode_attributed"}
+    if original_requested:
+        controls["original_futrend"] = original_options
+    source = _suite_source_identity()
+    registration_sources = dict(source["sources"])
+    if original_requested:
+        for name, value in original_identity["sources"].items():
+            if name in registration_sources and registration_sources[name] != value["sha256"]:
+                raise ValueError("original suite source closures disagree")
+            registration_sources[name] = value["sha256"]
+    defaults_snapshot = _suite_evaluation_defaults()
+    defaults = _suite_input_fingerprint(defaults_snapshot)
+    parameter_values = _suite_parameter_values(defaults_snapshot)
+    inputs = (_prepare_suite_inputs(root, controls, original_futrend_connections, original_futrend_finance_connection)
+              if original_requested else _prepare_suite_inputs(root, controls))
+    fingerprint = _suite_input_fingerprint(inputs)
+    plan = _suite_trial_units(inputs, controls)
+    parameter_bindings = _suite_parameter_bindings(inputs, controls, plan)
+    if original_requested:
+        parameter_bindings["explicit_call_overrides"]["original_grouped_walk_forward"] = {
+            key: value for key, value in plan["units"][-1].items()
+            if key in ("feature_order", "min_train", "test_size", "grouping_policy",
+                       "final_as_of", "skip_unready_folds")}
+        parameter_bindings["conditional_execution"]["original_grouped_walk_forward"] = (
+            "unchanged suite label minimum, then original grouped fitter; not empirical readiness")
+        controls["original_reader_options"] = {
+            key: value for key, value in original_identity.items() if key != "sources"}
+    controls["parameter_values"] = parameter_values
+    controls["parameter_bindings"] = parameter_bindings
+    control_fingerprint = _suite_input_fingerprint((controls, plan))
+    ids = [(trial_id if index == 0 else trial_id + ":" + hashlib.sha256(unit["unit"].encode()).hexdigest()[:40])
+           for index, unit in enumerate(plan["units"])]
+    for identity in ids:
+        validate_trial_registry_options(registry_root, identity)
+
+    def recheck():
+        if (original_requested and _suite_original_reader_identity(original_futrend_cost_policy) != original_identity):
+            raise ValueError("original suite reader sources or defaults changed")
+        if (_suite_source_identity() != source
+                or _suite_input_fingerprint(_suite_evaluation_defaults()) != defaults
+                or _suite_input_fingerprint(inputs) != fingerprint
+                or _suite_input_fingerprint((controls, _suite_trial_units(inputs, controls))) != control_fingerprint):
+            raise ValueError("registered suite inputs, controls, defaults or sources changed")
+
+    recheck()
+    receipts = []
+    for identity, unit in zip(ids, plan["units"]):
+        receipts.append(register_planned_trial(registry_root, identity,
+            experiment_name="prepared-research-suite",
+            sources=registration_sources, dataset={**fingerprint,
+                "basis": "all_retained_cohorts_including_invalid_and_exclusion_metadata",
+                "global_point_in_time_verified": False},
+            controls={**controls, "unit": unit, "plan": plan,
+                      "defaults": defaults, "environment": source["environment"]},
+            baseline={"declared_comparison": unit["baseline"], "runtime_execution_parity_verified": False},
+            split_policy={"conditional_walk_forward": True,
+                "purge_and_calibration": "original_source_and_fresh_defaults_bound",
+                "as_of_scope": "OHLCV_only", "independent_holdout_verified": False}))
+    recheck()
+    result = _evaluate_prepared_research(inputs, controls)
+    if original_requested:
+        recheck()
+        result["original_grouped_expectancy"] = _evaluate_original_grouped_suite(inputs, controls, plan)
+    recheck()
+    result["research_parameters"] = {"defaults": parameter_values, "bindings": parameter_bindings}
+    result["preregistration"] = {"kind": "prepared_research_suite_v1",
+        "receipts": receipts, "source_identity": source,
+        "inputs": fingerprint, "controls_sha256": control_fingerprint["sha256"],
+        "defaults": defaults, "registered_before_evaluation": True,
+        "independent_trial_count_verified": False,
+        "historical_preregistration_verified": False,
+        "global_point_in_time_verified": False,
+        "independent_holdout_verified": False, "promotion_eligible": False,
+        "evaluated_payload_sha256": _suite_input_fingerprint(result)["sha256"]}
+    if original_requested:
+        result["preregistration"]["original_futrend_reader"] = original_identity
+    return result
+
+
+def _verify_registered_suite_publication(payload):
+    registration = payload.get("preregistration")
+    if registration is None:
+        return  # Existing archived/standalone diagnostic DATA is not an evaluation.
+    original_identity = registration.get("original_futrend_reader")
+    if (("original_grouped_expectancy" in payload) != (original_identity is not None)
+            or (original_identity is not None
+                and original_identity != _suite_original_reader_identity(original_identity.get("cost_policy")))):
+        raise ValueError("registered original corpus source or reader defaults changed before publication")
+    if (registration.get("kind") != "prepared_research_suite_v1"
+            or registration.get("source_identity") != _suite_source_identity()
+            or registration.get("defaults") != _suite_input_fingerprint(_suite_evaluation_defaults())
+            or registration.get("evaluated_payload_sha256") != _suite_input_fingerprint(
+                {key: value for key, value in payload.items() if key != "preregistration"})["sha256"]):
+        raise ValueError("registered experiment changed before publication")
+
+
+def _evaluate_prepared_research(inputs, controls) -> dict:
+    from trading import profit_research_runner as runner
+    normalized_bot, normalized_mode = controls["bot"], controls["mode"]
+    minimum_expectancy_rows = controls["minimum_expectancy_rows"]
+    minimum_entry_rows = controls["minimum_entry_rows"]
+    minimum_cost_samples = controls["minimum_cost_samples"]
+    minimum_momentum_windows = controls["minimum_momentum_windows"]
+    selected_schema, features, labels, schema_counts = runner._select_expectancy_schema_from_inputs(inputs["schemas"], rejection_counts=None)
     primary_score = "score" if "score" in features else features[0]
     score_thresholds = (
         (1.0, 2.0, 3.0, 4.0)
@@ -2112,14 +2758,11 @@ def run_research_experiments(
         },
         "minimum_rows": max(30, int(minimum_expectancy_rows)),
     }
-    observation_readiness = build_observation_readiness(
-        project,
-        bot=normalized_bot,
-        mode=normalized_mode,
-    )
+    observation_readiness = runner._observation_readiness_from_inputs(inputs["readiness"])
     expectancy_evidence["observation_readiness"] = observation_readiness
     abstention = None
     expectancy_ready = False
+    fit_attempted = False
     if (
         observation_readiness["ready"] is True
         and len(labels) >= max(30, int(minimum_expectancy_rows))
@@ -2129,6 +2772,7 @@ def run_research_experiments(
                 100,
                 min(1_000, len(labels) - 400),
             )
+            fit_attempted = True
             fitted = expanding_walk_forward_fit(
                 labels,
                 feature_order=features,
@@ -2150,26 +2794,17 @@ def run_research_experiments(
         except ValueError as exc:
             expectancy_evidence["error"] = str(exc)
 
-    cost = build_execution_cost_report(
-        project,
-        bot=normalized_bot,
-        mode=normalized_mode,
-        minimum_samples=minimum_cost_samples,
-    )
-    execution_policy = build_execution_policy_report(
-        project, minimum_samples=minimum_cost_samples
-    )
-    ofi = build_ofi_report(project, max_windows=5_000)
-    carry_history = _carry_history_report(project)
+    cost = runner._execution_cost_from_inputs(inputs["cost"], minimum_samples=minimum_cost_samples)
+    execution_policy = runner._execution_policy_from_rows(inputs["shadow"], minimum_samples=minimum_cost_samples)
+    ofi = runner._ofi_from_rows(inputs["depth"], inputs["trades"], max_windows=5_000)
+    carry_history = _carry_history_from_inputs(inputs["carry_history"])
     carry_periods = {
         str(row["market_id"]): float(row["projected_funding_periods_24h"])
         for row in carry_history.get("markets", [])
         if row.get("projected_funding_periods_24h") is not None
     }
-    carry = build_carry_preview(
-        project,
-        expected_funding_periods_by_market=carry_periods,
-    )
+    carry = runner._carry_preview_from_rows(inputs["overview"],
+        expected_funding_periods_by_market=carry_periods)
     accepted_markets = {
         str(row.get("market_id"))
         for row in carry.get("rows", [])
@@ -2179,7 +2814,7 @@ def run_research_experiments(
         accepted_markets.intersection(carry_history["qualified_markets"])
     )
 
-    panel_snapshot = load_cached_ohlcv_snapshot(project, as_of_ms=as_of_ms)
+    panel_snapshot = inputs["panel_snapshot"]
     panel = panel_snapshot["panel"]
     panel_source = panel_snapshot["source"]
     panel_source_complete = panel_source["complete"] is True
@@ -2328,9 +2963,11 @@ def run_research_experiments(
     }
     ready_count = sum(result["ready"] for result in results.values())
     return {
+        "execution_status": {"walk_forward_attempted": fit_attempted,
+                             "abstention_evaluated": abstention is not None},
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "root": str(project.resolve()),
+        "root": controls["project_path"],
         "bot": normalized_bot,
         "mode": normalized_mode,
         "ohlcv_panel_source": panel_source,
@@ -2779,6 +3416,7 @@ def _locked_ohlcv_archive_lifecycle(root: str | Path):
 
 def write_immutable_experiment_report(root: str | Path, payload: dict) -> Path:
     """Write a uniquely named research artifact; never overwrite an old report."""
+    _verify_registered_suite_publication(payload)
     encoded = _encode_research_report(payload)
     payload_snapshot = json.loads(encoded.decode("utf-8"))
     is_suite_report = "results" in payload_snapshot or "catalog" in payload_snapshot

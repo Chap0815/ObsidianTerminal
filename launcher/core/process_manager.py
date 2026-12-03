@@ -32,6 +32,8 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
+from types import MethodType, FunctionType
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -230,6 +232,10 @@ def _fresh_runtime_status_requires_close_retention(
             return None
         if raw_open_positions > 0:
             return True
+    # A completed preserve operation does not acknowledge a close request.
+    # This matters when a preserve-to-close upgrade has no wait budget left.
+    if shutdown.get("positions_preserved") is True:
+        return True
     if shutdown.get("complete") is True:
         return (
             False
@@ -541,10 +547,80 @@ class BotProcess:
         self._stop_close_operation_active = False
         self._stop_requested_run_id: str | None = None
         self._stop_requested_mode: str | None = None
+        self._stop_wait_budget: tuple[object, str, float, float] | None = None
+        self._research_serving_run = None
+        self._research_stop_deadline = None
+        self._runtime_read_subject = None
+
+    def current_runtime_read_subject(self):
+        """One retained FUTREND owner/run selects both logs and a read-only DB."""
+        if (type(self) is not BotProcess or not _subject_provider_current()
+                or type(self.bot_name) is not str or self.bot_name != 'FUTREND'):
+            return False
+        # current_running_identity acquires the ordinary lifecycle Lock in the
+        # Research path. Never call it while already holding that same Lock.
+        previous = (self.proc, self.run_id, self._research_serving_run)
+        if previous[1] is not None and type(previous[1]) is not str:
+            return False
+        identity = _SUBJECT_IDENTITY(self)
+        if identity is None or identity is False:
+            with self._lifecycle_lock:
+                if (self.proc is not previous[0] or self.run_id is not previous[1]
+                        or self._research_serving_run is not previous[2]):
+                    return False
+                self._runtime_read_subject = None
+            return identity
+        if (type(identity) is not tuple or len(identity) != 2
+                or type(identity[0]) is not int or identity[0] <= 0
+                or type(identity[1]) is not str or not identity[1]):
+            return False
+        with self._lifecycle_lock:
+            proc, run_id = self.proc, self.run_id
+            run = self._research_serving_run
+            if proc is None or type(run_id) is not str or run_id != identity[1]:
+                return False
+            if run is not None:
+                from research_serving import _BotRun
+                from research_runtime import research_runtime_paths, _resolve_without_reparse
+                if type(run) is not _BotRun or run.spawn.proc is not proc or run.run_id != run_id:
+                    return False
+                runtime = research_runtime_paths(PROJECT_ROOT)
+                if runtime is None or type(run.root) is not type(Path()):
+                    return False
+                root = _resolve_without_reparse(run.root)
+                if root.parent != runtime.runtime_root or root.name != 'bot_' + run_id:
+                    return False
+                log_dir, db_path = str(root / 'logs' / 'FuTrend'), str(root / 'data' / 'trading_bot.db')
+            else:
+                from launcher.config.settings import BOT_META, DB_PATH
+                log_dir, db_path = BOT_META['FUTREND']['log_dir'], DB_PATH
+                if type(log_dir) is not str or type(db_path) is not str or not log_dir or not db_path:
+                    return False
+            current = self._runtime_read_subject
+            values = (self, proc, run, identity[0], run_id, log_dir, db_path)
+            if type(current) is not _RuntimeReadSubject or not _subject_values_match(current, values):
+                current = _RuntimeReadSubject(_READ_SUBJECT_SEAL, values)
+                self._runtime_read_subject = current
+        if _SUBJECT_IDENTITY(self) != identity:
+            with self._lifecycle_lock:
+                if self._runtime_read_subject is current:
+                    self._runtime_read_subject = None
+            return False
+        return current
+
+    def runtime_log_dir(self, fallback):
+        run = getattr(self, '_research_serving_run', None)
+        if run is None:
+            return fallback
+        if self.bot_name != 'FUTREND':
+            raise RuntimeError('Research runtime subject changed')
+        return str(run.root / 'logs' / 'FuTrend')
 
     #  Lifecycle 
 
     def start(self, current_config_snapshot: dict | None = None) -> None:
+        if getattr(self, '_research_serving_run', None) is not None:
+            raise RuntimeError("previous Research serving ownership requires cooperative stop")
         with self._lifecycle_lock:
             if self._stop_close_operation_active:
                 raise RuntimeError("bot stop/close operation is still in progress")
@@ -627,6 +703,7 @@ class BotProcess:
                 env["OBSIDIAN_LAUNCHER_PRESTART_OK"] = "1"
             self._stop_requested_run_id = None
             self._stop_requested_mode = None
+            self._stop_wait_budget = None
             self.run_id = uuid.uuid4().hex
             env["BOT_RUN_ID"] = self.run_id
 
@@ -639,27 +716,35 @@ class BotProcess:
 
             spawned_proc = None
             try:
-                control_path = prepare_shutdown_control(
-                    PROJECT_ROOT,
-                    self.bot_name or "BOT",
-                    self.run_id,
-                )
-                self._shutdown_control_path = control_path
-                env[SHUTDOWN_CONTROL_ENV] = control_path
-                with process_start_guard(PROJECT_ROOT):
-                    spawned_proc = subprocess.Popen(
-                        argv,
-                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        # Python 3.13: bufsize=1 (line-buffered) raises RuntimeWarning
-                        # on binary pipes. The bot uses -u (unbuffered stdout) anyway,
-                        # so bufsize=-1 (OS default) gives identical behaviour.
-                        text=True, bufsize=-1, encoding="utf-8", errors="replace",
-                        env=env, cwd=PROJECT_ROOT, **kw
+                from research_serving import current_binding, spawn_bot
+                if current_binding() is not None:
+                    with process_start_guard(PROJECT_ROOT):
+                        spawned_proc, control_path = spawn_bot(self, current_config_snapshot,
+                            env, dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=-1, encoding="utf-8", errors="replace", **kw),
+                            _get_python_exe())
+                else:
+                    control_path = prepare_shutdown_control(
+                        PROJECT_ROOT,
+                        self.bot_name or "BOT",
+                        self.run_id,
                     )
-                    # Publish ownership before the guard's exit boundary. Its
-                    # __exit__ may fail after Popen already created the child.
-                    self.proc = spawned_proc
-                    self.start_config = current_config_snapshot
+                    self._shutdown_control_path = control_path
+                    env[SHUTDOWN_CONTROL_ENV] = control_path
+                    with process_start_guard(PROJECT_ROOT):
+                        spawned_proc = subprocess.Popen(
+                            argv,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            # Python 3.13: bufsize=1 (line-buffered) raises RuntimeWarning
+                            # on binary pipes. The bot uses -u (unbuffered stdout) anyway,
+                            # so bufsize=-1 (OS default) gives identical behaviour.
+                            text=True, bufsize=-1, encoding="utf-8", errors="replace",
+                            env=env, cwd=PROJECT_ROOT, **kw
+                        )
+                        # Publish ownership before the guard's exit boundary. Its
+                        # __exit__ may fail after Popen already created the child.
+                        self.proc = spawned_proc
+                        self.start_config = current_config_snapshot
             except BaseException as primary_error:
                 self._settle_failed_start(
                     spawned_proc,
@@ -668,6 +753,8 @@ class BotProcess:
                 )
                 raise
             reader_run_id = self.run_id
+            reader_research_run = getattr(self, "_research_serving_run", None)
+            reader_options = {} if reader_research_run is None else {"research_run": reader_research_run}
             reader_state = {
                 "proc": spawned_proc,
                 "run_id": reader_run_id,
@@ -685,6 +772,7 @@ class BotProcess:
                         reader_run_id,
                         control_path,
                         True,
+                        **reader_options,
                     )
                 except BaseException as exc:
                     reader_state["fatal"] = exc
@@ -702,6 +790,7 @@ class BotProcess:
                     with self._lifecycle_lock:
                         if (
                             self._reader_state is reader_state
+                            and reader_research_run is None
                             and reader_state["fatal"] is None
                         ):
                             self._reader_state = None
@@ -826,6 +915,24 @@ class BotProcess:
     ) -> None:
         """Reap or retain exact ownership without masking a start failure."""
         rollback_complete = proc is None
+        if getattr(self, '_research_serving_run', None) is not None:
+            run = self._research_serving_run
+            if not run.spawn.release_attempted:
+                try:
+                    if run.spawn.abort_unreleased():
+                        self._research_serving_run = None
+                        self.proc = None
+                        self.run_id = None
+                        return
+                except BaseException as cleanup_error:
+                    self._note_start_cleanup_failure(primary_error, 'unreleased Research child', cleanup_error)
+            else:
+                try:
+                    run.spawn.cancel()
+                except BaseException as cleanup_error:
+                    self._note_start_cleanup_failure(primary_error, 'Research control EOF', cleanup_error)
+            self._failed_start_owned_proc = run.spawn.proc
+            return
         if proc is not None:
             try:
                 rollback_complete = self._rollback_failed_start(proc)
@@ -862,7 +969,9 @@ class BotProcess:
         if not path:
             return True
         try:
-            cleanup_shutdown_control(path, project_root=PROJECT_ROOT)
+            run = getattr(self, '_research_serving_run', None)
+            root = run.root if run is not None and run.control_path == path else PROJECT_ROOT
+            cleanup_shutdown_control(path, project_root=root)
         except Exception as exc:
             stderr = sys.stderr
             if stderr is not None:
@@ -904,12 +1013,19 @@ class BotProcess:
                 path = self._shutdown_control_path
                 if not path:
                     return False
+                publish_root, publish_pid = PROJECT_ROOT, int(proc.pid)
+                research = getattr(self, '_research_serving_run', None)
+                if research is not None:
+                    if (research.spawn.proc is not proc or research.run_id != run_id
+                            or not research.spawn.peer_current(research.runtime_pid)):
+                        return False
+                    publish_root, publish_pid = research.root, research.runtime_pid
             publish_shutdown_request(
                 path,
                 run_id=run_id,
-                pid=int(proc.pid),
+                pid=publish_pid,
                 mode=publish_mode,
-                project_root=PROJECT_ROOT,
+                project_root=publish_root,
             )
         return True
 
@@ -929,6 +1045,15 @@ class BotProcess:
                 current_pid = positive_int_or_zero(
                     getattr(self.proc, "pid", 0)
                 )
+                research = getattr(self, '_research_serving_run', None)
+                if (research is not None and research.spawn.proc is self.proc
+                        and research.run_id == current_run_id):
+                    # Original stdout reader supplies its Popen PID. Join that
+                    # opener to the already bound private runtime peer; do not
+                    # rewrite Popen.pid or compare runtime status to a redirector.
+                    if expected_pid == current_pid:
+                        expected_pid = research.runtime_pid or current_pid
+                    current_pid = research.runtime_pid or current_pid
                 if (
                     expected_run_id
                     and current_run_id
@@ -939,7 +1064,7 @@ class BotProcess:
                     return
 
                 meta = BOT_META.get(self.bot_name, {})
-                log_dir = meta.get("log_dir")
+                log_dir = self.runtime_log_dir(meta.get("log_dir"))
                 if not log_dir:
                     return
                 last = read_runtime_status(log_dir)
@@ -1088,6 +1213,12 @@ class BotProcess:
                 except Exception:
                     pass
 
+    def _clear_stop_wait_budget(self, proc, run_id: str) -> None:
+        """Clear only this departed process's budget, under the lifecycle lock."""
+        budget = getattr(self, "_stop_wait_budget", None)
+        if budget is not None and budget[0] is proc and budget[1] == run_id:
+            self._stop_wait_budget = None
+
     def stop(self, graceful_close: bool = False) -> int | None:
         """Stop the bot subprocess.
 
@@ -1096,15 +1227,18 @@ class BotProcess:
             ``False``, request a clean shutdown which preserves positions.
             Unmanaged legacy children retain the hard-stop fallback.
 
-        The graceful path allows 75s total (see ``_GRACEFUL_TIMEOUT_SEC``) so
-        there is headroom past the bot's own SHUTDOWN_DEADLINE_SEC for the
-        thread-join cleanup and interpreter shutdown. Escalation after that is
+        The first stop attempt fixes a 75s deadline for this process/run;
+        retries and preserve-to-close upgrades reuse its remaining time.
+        Retention can keep the process alive after that deadline. Escalation is
         withheld while a fresh PID-/run-ID-bound status proves that the
         position action remains incomplete. ``self.proc`` is cleared the
         moment the OS-level process exits  before the teardown finishes  so
         the launcher's
         ``is_running()`` poll sees the death immediately.
         """
+        if getattr(self, '_research_serving_run', None) is not None:
+            from research_serving import stop_bot
+            return stop_bot(self, graceful_close)
         # Snapshot proc under the lock, then release the lock for the
         # long blocking wait. Holding the lifecycle_lock for 75s would
         # block ``is_running()`` if it ever needed the same lock  and
@@ -1122,6 +1256,7 @@ class BotProcess:
                 run_id_to_mark = self.run_id or ""
                 pid_to_mark = proc_to_mark.pid
                 self.proc = None
+                self._clear_stop_wait_budget(proc_to_mark, run_id_to_mark)
                 close_failed_start_stdout = (
                     self._failed_start_owned_proc is proc_to_mark
                 )
@@ -1154,6 +1289,13 @@ class BotProcess:
                         "close-position shutdown is already pending; "
                         "preserve-position stop rejected"
                     )
+                budget = getattr(self, "_stop_wait_budget", None)
+                if budget is None or budget[0] is not proc_to_stop or budget[1] != run_id_to_stop:
+                    started = time.monotonic()
+                    budget = (proc_to_stop, run_id_to_stop, started,
+                              started + self._GRACEFUL_TIMEOUT_SEC)
+                    self._stop_wait_budget = budget
+                stop_deadline = budget[3]
                 self._stop_requested_run_id = run_id_to_stop
                 self._stop_requested_mode = control_mode
         if already_exited is not None:
@@ -1250,7 +1392,8 @@ class BotProcess:
         if signal_ok:
             # Signal sent  give the bot time to clean up gracefully.
             try:
-                proc_to_stop.wait(timeout=self._GRACEFUL_TIMEOUT_SEC)
+                remaining = max(0.0, stop_deadline - time.monotonic())
+                proc_to_stop.wait(timeout=remaining)
             except Exception as exc:
                 if not graceful_close and control_ok:
                     raise RuntimeError(
@@ -1340,6 +1483,7 @@ class BotProcess:
             #  a concurrent start() shouldn't be clobbered.
             if self.proc is proc_to_stop:
                 self.proc = None
+            self._clear_stop_wait_budget(proc_to_stop, run_id_to_stop)
             if self._stop_requested_run_id == run_id_to_stop:
                 self._stop_requested_run_id = None
                 self._stop_requested_mode = None
@@ -1358,7 +1502,33 @@ class BotProcess:
         )
         return pid_to_stop
 
+    def current_running_identity(self) -> tuple[int, str] | bool | None:
+        """Return child identity, None if absent, or False if it cannot be proved."""
+        if getattr(self, '_research_serving_run', None) is not None:
+            from research_serving import bound_bot_identity
+            return bound_bot_identity(self)
+        proc = self.proc
+        run_id = self.run_id
+        if proc is None:
+            return None
+        if not isinstance(run_id, str) or not run_id or run_id != run_id.strip():
+            return False
+        try:
+            pid = proc.pid
+            if type(pid) is not int or pid <= 0:
+                return False
+            exit_code = proc.poll()
+        except Exception:
+            return False
+        if self.proc is not proc or self.run_id != run_id:
+            return False
+        if exit_code is not None:
+            return None
+        return pid, run_id
+
     def is_running(self) -> bool:
+        if getattr(self, '_research_serving_run', None) is not None:
+            return True  # Ownership is live until cooperative stop confirms tree/reader closure.
         # Lock-free read by design  Python's GIL makes the attribute load
         # atomic, and Popen.poll() is documented as thread-safe. This lets
         # the launcher's polling loop check status while a slow stop() is
@@ -1422,6 +1592,8 @@ class BotProcess:
         expected_run_id: str | None = None,
         expected_control_path: str | None = None,
         require_owned_exit: bool = False,
+        *,
+        research_run=None,
     ) -> None:
         if not proc or not proc.stdout:
             return
@@ -1488,9 +1660,8 @@ class BotProcess:
             # EOF normally means the owned child exited.  Publish that fact
             # immediately instead of leaving its last ``ready`` heartbeat for
             # the next launcher session to diagnose as a stale live PID.  A
-            # process is cleared only when both its object and run generation
-            # are still current; concurrent stop/restart paths retain authority
-            # over every other generation.
+            # non-Research process is cleared only when the opener and run
+            # generation are current. Research stop owns resource retirement.
             returncode = None
             with self._lifecycle_lock:
                 retain_exit_watch = (
@@ -1525,23 +1696,33 @@ class BotProcess:
                 expected_stop_mode = None
                 with self._lifecycle_lock:
                     if self.proc is proc and self.run_id == expected_run_id:
-                        expected_stop = (
-                            getattr(self, "_stop_requested_run_id", None)
-                            == expected_run_id
-                        )
-                        if expected_stop:
-                            expected_stop_mode = getattr(
-                                self,
-                                "_stop_requested_mode",
-                                None,
+                        if getattr(self, "_research_serving_run", None) is not research_run:
+                            raise RuntimeError("Research stdout reader owner changed")
+                        if research_run is not None:
+                            if (research_run.spawn.proc is not proc
+                                    or research_run.run_id != expected_run_id):
+                                raise RuntimeError("Research stdout reader subject mismatch")
+                            # Research stop still owns the Job and reader. An
+                            # opener exit alone cannot publish its terminal marker.
+                        else:
+                            expected_stop = (
+                                getattr(self, "_stop_requested_run_id", None)
+                                == expected_run_id
                             )
-                        self.proc = None
-                        if expected_stop:
-                            self._stop_requested_run_id = None
-                            self._stop_requested_mode = None
-                        if self._failed_start_owned_proc is proc:
-                            self._failed_start_owned_proc = None
-                        owned_exit = True
+                            if expected_stop:
+                                expected_stop_mode = getattr(
+                                    self,
+                                    "_stop_requested_mode",
+                                    None,
+                                )
+                            self.proc = None
+                            self._clear_stop_wait_budget(proc, expected_run_id)
+                            if expected_stop:
+                                self._stop_requested_run_id = None
+                                self._stop_requested_mode = None
+                            if self._failed_start_owned_proc is proc:
+                                self._failed_start_owned_proc = None
+                            owned_exit = True
                 if owned_exit:
                     self._cleanup_shutdown_control(expected_control_path)
                     report_exit = not expected_stop or (
@@ -1580,3 +1761,103 @@ class BotProcess:
                         "stdout reader reached EOF while its owned child "
                         "process is still running"
                     )
+
+
+# Source-born private read selection, not a financial/row/capture capability.
+_READ_SUBJECT_SEAL = object()
+
+
+class _RuntimeReadSubject:
+    __slots__ = ('owner', 'proc', 'run', 'pid', 'run_id', 'log_dir', 'db_path')
+
+    def __init__(self, seal, values):
+        if seal is not _READ_SUBJECT_SEAL:
+            raise TypeError('original BotProcess read subject required')
+        (self.owner, self.proc, self.run, self.pid, self.run_id,
+         self.log_dir, self.db_path) = values
+
+
+def _subject_values_match(subject, values):
+    return (subject.owner is values[0] and subject.proc is values[1] and subject.run is values[2]
+        and type(subject.pid) is int and subject.pid == values[3]
+        and all(type(value) is str for value in (subject.run_id, subject.log_dir, subject.db_path))
+        and (subject.run_id, subject.log_dir, subject.db_path) == values[4:])
+
+
+_SUBJECT_OWNER = BotProcess
+_SUBJECT_TYPE = _RuntimeReadSubject
+_SUBJECT_CTOR = _RuntimeReadSubject.__init__
+_SUBJECT_CTOR_CODE = _SUBJECT_CTOR.__code__
+_SUBJECT_CTOR_GLOBALS = _SUBJECT_CTOR.__globals__
+_SUBJECT_SLOTS = tuple((_RuntimeReadSubject.__dict__[name], name)
+                      for name in _RuntimeReadSubject.__slots__)
+_SUBJECT_PROVIDER = BotProcess.current_runtime_read_subject
+_SUBJECT_PROVIDER_CODE = _SUBJECT_PROVIDER.__code__
+_SUBJECT_PROVIDER_GLOBALS = _SUBJECT_PROVIDER.__globals__
+_SUBJECT_IDENTITY = BotProcess.current_running_identity
+_SUBJECT_IDENTITY_CODE = _SUBJECT_IDENTITY.__code__
+_SUBJECT_IDENTITY_GLOBALS = _SUBJECT_IDENTITY.__globals__
+
+
+def _subject_provider_current():
+    return (BotProcess is _SUBJECT_OWNER and _RuntimeReadSubject is _SUBJECT_TYPE
+        and type(_SUBJECT_TYPE) is type
+        and _SUBJECT_TYPE.__getattribute__ is object.__getattribute__
+        and _SUBJECT_TYPE.__setattr__ is object.__setattr__
+        and _SUBJECT_TYPE.__new__ is object.__new__
+        and _SUBJECT_TYPE.__dict__.get('__init__') is _SUBJECT_CTOR
+        and type(_SUBJECT_CTOR) is FunctionType
+        and _SUBJECT_CTOR.__code__ is _SUBJECT_CTOR_CODE
+        and _SUBJECT_CTOR.__globals__ is _SUBJECT_CTOR_GLOBALS
+        and _SUBJECT_CTOR.__defaults__ is None and _SUBJECT_CTOR.__kwdefaults__ is None
+        and _SUBJECT_CTOR.__closure__ is None
+        and all(_SUBJECT_TYPE.__dict__.get(name) is slot for slot, name in _SUBJECT_SLOTS)
+        and type(_SUBJECT_PROVIDER) is FunctionType
+        and _SUBJECT_PROVIDER.__code__ is _SUBJECT_PROVIDER_CODE
+        and _SUBJECT_PROVIDER.__globals__ is _SUBJECT_PROVIDER_GLOBALS
+        and _SUBJECT_PROVIDER.__defaults__ is None and _SUBJECT_PROVIDER.__kwdefaults__ is None
+        and _SUBJECT_PROVIDER.__closure__ is None
+        and BotProcess.__dict__.get('current_runtime_read_subject') is _SUBJECT_PROVIDER
+        and type(_SUBJECT_IDENTITY) is FunctionType
+        and _SUBJECT_IDENTITY.__code__ is _SUBJECT_IDENTITY_CODE
+        and _SUBJECT_IDENTITY.__globals__ is _SUBJECT_IDENTITY_GLOBALS
+        and _SUBJECT_IDENTITY.__defaults__ is None and _SUBJECT_IDENTITY.__kwdefaults__ is None
+        and _SUBJECT_IDENTITY.__closure__ is None
+        and BotProcess.__dict__.get('current_running_identity') is _SUBJECT_IDENTITY)
+
+
+def read_runtime_subject_provider(provider):
+    """Reject an unowned provider before invoking any supplied callback."""
+    if (type(provider) is not MethodType or type(provider.__self__) is not BotProcess
+            or provider.__func__ is not _SUBJECT_PROVIDER or not _subject_provider_current()):
+        return False
+    return _SUBJECT_PROVIDER(provider.__self__)
+
+
+def runtime_read_subject_paths(subject):
+    """Only the currently retained original owner can select a different DB."""
+    if type(subject) is not _RuntimeReadSubject or not _subject_provider_current():
+        raise ValueError('original retained runtime read subject required')
+    owner = subject.owner
+    if type(owner) is not BotProcess or owner._runtime_read_subject is not subject:
+        raise ValueError('runtime read subject retired')
+    if _SUBJECT_PROVIDER(owner) is not subject:
+        raise ValueError('runtime read subject changed')
+    if subject.run is not None:
+        from research_runtime import _resolve_without_reparse
+        for raw_path in (subject.log_dir, subject.db_path):
+            candidate = Path(raw_path)
+            # Missing child logs/DB stay missing; never select the GUI's files.
+            # Validate the existing ancestor chain without creating anything.
+            while not candidate.exists() and not candidate.is_symlink():
+                parent = candidate.parent
+                if parent == candidate:
+                    raise ValueError('runtime read path has no retained root')
+                candidate = parent
+            _resolve_without_reparse(candidate)
+    return subject.log_dir, subject.db_path
+
+
+def runtime_read_subject_identity(subject):
+    runtime_read_subject_paths(subject)
+    return subject.pid, subject.run_id

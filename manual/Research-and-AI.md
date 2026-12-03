@@ -16,6 +16,16 @@ Keep bot, exchange, direction, mode and time range distinct. Fees, slippage, fun
 
 ## Launcher research tools
 
+The **Training & model readiness** panel shows the available data and validation
+results, the latest recorded training time in UTC, and whether model approval
+has been recorded. **Start SIM Research**, **Finish Capture & Evaluate**, and
+**Cancel** control the isolated research workflow.
+
+![Training and model readiness panel in the isolated Research LAB](media/obsidian-research-readiness.png)
+
+In this LAB example, no model approval has been recorded. The balance and the
+strategy mode shown are fixture data.
+
 **Run Backtest** runs the supported historical strategy path with its chosen inputs. **Optimize Parameters** explores parameter combinations and produces validation output. **Win/Loss Heatmap** summarizes observed outcomes by time buckets. Each is an analytical view, not a trading recommendation.
 
 The supported strategy selection is tool-specific. Do not assume that because five bots appear in the launcher, every tool implements a full historical counterpart for all five. The general backtester includes SPOT/TREND/FUTURES paths; specialized trend, cross-sectional and capture tools have their own contracts.

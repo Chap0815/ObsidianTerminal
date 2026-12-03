@@ -27,6 +27,7 @@ from core.logger import _date as _utc_now_str
 
 import math
 import os
+import time
 
 from shared_limits import normalize_gate_mode
 from bot_utils import (
@@ -70,15 +71,24 @@ class FuturesScanMixin:
         symbol_full: str,
         *,
         timeout: float,
+        total_timeout: bool = False,
+        deadline_monotonic: float | None = None,
+        quote_timing: dict | None = None,
     ) -> dict:
-        """Fetch an entry quote without the extended rate-limit stale window."""
-        return self.ticker_cache.get(
-            self.ex,
-            symbol_full,
-            timeout=timeout,
-            critical=False,
-            allow_extended_rate_limit_stale=False,
+        """Fetch an entry quote within the earlier applicable deadline."""
+        deadline = deadline_monotonic
+        if total_timeout:
+            ticker_deadline = time.monotonic() + timeout
+            deadline = ticker_deadline if deadline is None else min(deadline, ticker_deadline)
+        from trading.original_futures_market_capture import invoke_original_futures_ticker_cache
+        timing_options = {} if quote_timing is None else {"quote_timing": quote_timing}
+        ticker = invoke_original_futures_ticker_cache(
+            self, symbol_full, timeout=timeout, deadline_monotonic=deadline,
+            **timing_options,
         )
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"entry ticker deadline expired for {symbol_full}")
+        return ticker
 
     @staticmethod
     def _bool_cfg_value(value, default: bool = False) -> bool:
@@ -181,9 +191,16 @@ class FuturesScanMixin:
         try:
             from trading.risk_manager import is_bot_paused
 
+            no_send_admission = None
+            if self.BOT_NAME == 'FUTREND' and getattr(self, 'simulation', None) is False:
+                import sys
+                no_send_owner = sys.modules.get('core.futrend_episode_intent_v1')
+                if no_send_owner is not None:
+                    no_send_admission = no_send_owner.get_actual_no_send_guard_admission(self)
             paused, _reason = is_bot_paused(
                 self.BOT_NAME, exchange=None,
-                simulation=getattr(self, "simulation", None),
+                simulation=getattr(self, "simulation", None), settlement_host=self,
+                **({'_no_send_admission': no_send_admission} if no_send_admission is not None else {}),
             )
             if paused is not False:
                 return False
@@ -514,9 +531,12 @@ class FuturesScanMixin:
 
     #  One scan tick 
 
-    def _scan_tick(self) -> None:
+    def _scan_tick(self, *, deadline_monotonic=None) -> None:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return
+
         from core.logger import log_event
-        from trading.market_filters import (can_buy_now, get_market_regime)
+        from trading.market_filters import (MarketRegimeDeadlineExpired, can_buy_now, get_market_regime)
         from trading.risk_manager import is_bot_paused, is_bad_hour
         from trading.screener import get_top_momentum_coins
 
@@ -558,7 +578,7 @@ class FuturesScanMixin:
 
         # Risk gates
         paused, pause_reason = is_bot_paused(
-            self.BOT_NAME, exchange=self.ex, simulation=self.simulation)
+            self.BOT_NAME, exchange=self.ex, simulation=self.simulation, settlement_host=self)
         if paused:
             log_event(f"[{self.BOT_NAME}] Pausiert: {pause_reason}", "WAIT")
             return
@@ -581,15 +601,21 @@ class FuturesScanMixin:
         # candidate  that asymmetric logic is already in place. Without
         # allow_shorts=True, a BEAR regime silently blocked ALL futures
         # entries even though BEAR is exactly when shorts should be active.
+        deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
         allowed, reason = can_buy_now(
             self.ex, bot_name=self.BOT_NAME, open_symbols=open_syms,
-            allow_shorts=True,
+            allow_shorts=True, **deadline_options,
         )
         if not allowed:
             log_event(f"[{self.BOT_NAME}] Markt-Filter: {reason}", "WAIT")
             return
 
-        regime = get_market_regime(self.ex)
+        try:
+            regime = get_market_regime(self.ex, **deadline_options)
+        except MarketRegimeDeadlineExpired:
+            return
+        from trading.original_futures_market_capture import record_original_futures_regime
+        record_original_futures_regime(self.ex,regime)
         log_event(
             f"Scanning | Pump {min_pump}% | Phase: {regime['regime']} | "
             f"F&G: {regime['fear_greed']}",
@@ -608,6 +634,7 @@ class FuturesScanMixin:
                 bot_name=self.BOT_NAME,
                 direction="both",
                 quiet_market=_is_quiet,
+                deadline_monotonic=deadline_monotonic,
             )
         except Exception as e:
             log_event(f"Screener error: {e}", "WARN")
@@ -627,6 +654,8 @@ class FuturesScanMixin:
         self._llm_calls_this_tick = 0
 
         for _, r in cand.iterrows():
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return
             if self._shutdown_event.is_set():
                 return
             if self._entry_admission_disabled_by_config():
@@ -641,13 +670,16 @@ class FuturesScanMixin:
             # No exchange arg  cheap DB read, doesn't repeat the per-cycle
             # BTC-crash API call from the pre-loop gate.
             _paused, _pr = is_bot_paused(
-                self.BOT_NAME, simulation=self.simulation)
+                self.BOT_NAME, simulation=self.simulation, settlement_host=self)
             if _paused:
                 log_event(f"[{self.BOT_NAME}] Kill-switch mid-scan ({_pr})  "
                           f"stopping further entries this cycle", "WAIT")
                 break
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return
             try:
-                self._try_open_trade(r, regime)
+                from trading.original_futures_market_capture import invoke_original_futures_scan_entry
+                invoke_original_futures_scan_entry(self, r, regime, **deadline_options)
             except Exception as e:
                 log_event(f"Open-trade {r['symbol']} failed: {e}", "WARN")
                 self._log_error(f"_try_open_trade {r['symbol']}", e)
@@ -663,9 +695,12 @@ class FuturesScanMixin:
 
     #  One candidate 
 
-    def _try_open_trade(self, r, regime: dict) -> None:
+    def _try_open_trade(self, r, regime: dict, *, deadline_monotonic: float | None = None) -> None:
         """Analyze one screener candidate and place a LONG/SHORT order
         if all quality + risk filters pass."""
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return
+
         from core.logger import log_event, log_buy, send_telegram, log_struct
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
         from trading.risk_manager import (check_blacklist, get_position_size)
@@ -780,7 +815,20 @@ class FuturesScanMixin:
             f"{'Analyzing' if use_llm else 'Signal check'} {sym} (Futures) ...",
             "INFO")
         # Funding + OI
-        funding_rate, oi_usdt, oi_change = get_funding_info(self.ex, symbol_full)
+        from trading.original_futures_runtime_capture import invoke_original_futures_funding
+        from config.exchange_config import FuturesScanFundingDeadlineExpired
+        try:
+            if deadline_monotonic is None:
+                funding = invoke_original_futures_funding(self, get_funding_info, self.ex, symbol_full)
+            else:
+                funding = invoke_original_futures_funding(
+                    self, get_funding_info, self.ex, symbol_full, deadline_monotonic=deadline_monotonic,
+                )
+        except FuturesScanFundingDeadlineExpired:
+            return
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return
+        funding_rate, oi_usdt, oi_change = funding
 
         # screener_direction is "LONG" or "SHORT" based on which pipeline
         # found this candidate. Pass it to the LLM as a bias hint so the
@@ -797,7 +845,9 @@ class FuturesScanMixin:
                 not in ("0", "false", "no", "off")
         # BTC 24h move for the relative-strength gate (#3), from the regime
         # snapshot already computed this tick - NO extra API call.
-        btc_chg = float(regime.get("btc_24h", 0.0))
+        btc_change_input_present = "btc_24h" in regime
+        btc_change_input_raw = regime.get("btc_24h", 0.0)
+        btc_chg = float(btc_change_input_raw)
 
         ans = None
         news = ""
@@ -805,11 +855,22 @@ class FuturesScanMixin:
         analysis_is_keyword = False
 
         if use_llm:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return
             # LLM analysis: in veto-only mode a failure must NOT block the trade.
             try:
-                news = self._news.get_latest_news(sym)
+                news_brain = self._news
+                news = news_brain.get_latest_news(sym)
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    return
+                analysis_options = {}
+                if (deadline_monotonic is not None
+                        and getattr(news_brain, "SUPPORTS_SCAN_DEADLINE", False) is True):
+                    analysis_options["deadline_monotonic"] = deadline_monotonic
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    return
                 try:
-                    ans = self._news.analyze_sentiment(
+                    ans = news_brain.analyze_sentiment(
                         sym, r["change_percent"],
                         r["rsi_15m"], r["rsi_1h"], r["rsi_4h"], news,
                         market_regime=regime, price=entry_price,
@@ -817,18 +878,24 @@ class FuturesScanMixin:
                         funding_rate=funding_rate,
                         open_interest_usdt=oi_usdt, oi_change=oi_change,
                         screener_direction=screener_dir,
+                        **analysis_options,
                     )
                 except TypeError:
                     # Older news_brain without the screener_direction kwarg.
-                    ans = self._news.analyze_sentiment(
+                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                        return
+                    ans = news_brain.analyze_sentiment(
                         sym, r["change_percent"],
                         r["rsi_15m"], r["rsi_1h"], r["rsi_4h"], news,
                         market_regime=regime, price=entry_price,
                         leverage=int(self.C("LEVERAGE")),
                         funding_rate=funding_rate,
                         open_interest_usdt=oi_usdt, oi_change=oi_change,
+                        **analysis_options,
                     )
             except Exception as e:
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    return
                 if not veto_only:
                     log_event(f"Analysis {sym} failed: {e}", "WARN")
                     self._log_error(f"Analyze {sym}", e)
@@ -836,6 +903,8 @@ class FuturesScanMixin:
                 log_event(f"{sym}: LLM unavailable ({type(e).__name__}) - "
                           f"proceeding on price signal", "INFO")
 
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return
             # Parse the LLM verdict (best-effort).
             analysis_is_keyword = "[keyword fallback" in str(ans or "").lower()
             try:
@@ -964,16 +1033,31 @@ class FuturesScanMixin:
 
         # Spread check (live only)
         entry_spread_pct = None
+        entry_submit_until = deadline_monotonic
         if not self.simulation:
             try:
+                _entry_spread_stage = "ticker_call"
+                deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+                quote_timing = {}
                 entry_ticker = self._entry_ticker(
                     symbol_full,
                     timeout=4.0,
+                    total_timeout=True,
+                    quote_timing=quote_timing,
+                    **deadline_options,
+                )
+                _entry_spread_stage = "ticker_quote_validation"
+                quote_received_at = (
+                    quote_timing.get("received_at") if quote_timing.get("result") is entry_ticker else None
                 )
                 if not has_valid_spread_quotes(entry_ticker):
+                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                        return
+                    _entry_spread_stage = "spread_book_budget"
                     spread_book_reservation = try_consume_api_call(
                         "futures_entry_fetch_spread_book",
                         return_reservation=True,
+                        **deadline_options,
                     )
                     if not spread_book_reservation:
                         log_event(
@@ -982,12 +1066,32 @@ class FuturesScanMixin:
                             "WAIT",
                         )
                         return
+                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                        return
+                    from trading.original_futures_market_capture import (
+                        OriginalFuturesSpreadBookDeadlineExpired,
+                        observe_original_futures_public_call,
+                    )
+                    _entry_spread_stage = "order_book_call"
                     try:
-                        ob = self.ex.fetch_order_book(symbol_full, limit=5)
+                        original_book_fetch = self.ex.fetch_order_book
+                        with observe_original_futures_public_call(
+                            self.ex, "fetch_order_book", original_book_fetch,
+                        ) as native_trace:
+                            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                                veto = OriginalFuturesSpreadBookDeadlineExpired()
+                                if native_trace is not None:
+                                    native_trace.scan_dispatch_veto = veto
+                                raise veto
+                            ob = original_book_fetch(symbol_full, limit=5)
+                            book_received_at = time.monotonic()
+                        _entry_spread_stage = "order_book_symbol_validation"
                         if not explicit_trade_symbol_matches(ob, symbol_full):
                             raise ValueError(
                                 "futures entry spread book changed requested symbol"
                             )
+                    except OriginalFuturesSpreadBookDeadlineExpired:
+                        return
                     except Exception:
                         if isinstance(
                             spread_book_reservation, ApiCallReservation
@@ -1000,6 +1104,9 @@ class FuturesScanMixin:
                             except Exception:
                                 pass
                         raise
+                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                        return
+                    _entry_spread_stage = "order_book_quote_validation"
                     top = extract_valid_top_of_book(ob)
                     if top is None:
                         if isinstance(
@@ -1024,11 +1131,29 @@ class FuturesScanMixin:
                         else {}
                     )
                     entry_ticker["bid"], entry_ticker["ask"] = top
+                    quote_received_at = book_received_at
+                from core.constants import TICKER_STALE_MAX_SEC
+
+                _entry_spread_stage = "quote_freshness"
+                now = time.monotonic()
+                if (
+                    type(quote_received_at) is not float
+                    or not math.isfinite(quote_received_at)
+                    or not 0 <= quote_received_at <= now
+                ):
+                    raise ValueError("entry quote receive time unavailable")
+                quote_until = quote_received_at + TICKER_STALE_MAX_SEC
+                if now >= quote_until:
+                    raise TimeoutError("entry quote freshness expired before spread validation")
+                if entry_submit_until is None or quote_until < entry_submit_until:
+                    entry_submit_until = quote_until
+                _entry_spread_stage = "spread_validation"
                 entry_spread_pct = self._spread_pct_from_ticker(entry_ticker)
                 if not check_spread_ok(entry_ticker, log_event=log_event,
                                        symbol=sym, missing_ok=False):
                     log_event(f"{sym}: {direction} blocked  spread too wide", "WAIT")
                     return
+                _entry_spread_stage = "chase_validation"
                 from core.constants import FUT_MAX_CHASE_PCT
                 chase_pct = self._adverse_chase_pct(
                     entry_price,
@@ -1051,16 +1176,65 @@ class FuturesScanMixin:
                     )
                     return
             except Exception as e:
-                log_event(f"{sym}: {direction} blocked  spread check unavailable "
-                          f"({type(e).__name__})", "WAIT")
+                suffix = ""
+                try:
+                    if type(e) is TimeoutError:
+                        origin = getattr(e, 'ticker_timeout_origin', None)
+                        if type(origin) is str and origin in ('wait_budget', 'worker_timeout', 'unknown'):
+                            suffix = f' timeout_origin={origin}'
+                        worker = getattr(e, 'ticker_timeout_worker', None)
+                        if type(worker) is tuple and len(worker) == 6:
+                            stage, relation, delta_before, delta_after, returned, seen = worker
+                            if (type(stage) is str and stage in (
+                                    'unobserved', 'pending_cancelled', 'worker_pre',
+                                    'public_pre', 'fetch_selected', 'fetch_call', 'public_post',
+                                    'worker_post', 'finalize', 'handoff')
+                                    and type(relation) is str and relation in (
+                                        'unproven', 'clock_before_nominal_wait_boundary')
+                                    and type(returned) is bool and type(seen) is bool
+                                    and ((delta_before is None and delta_after is None) or (
+                                        type(delta_before) is int and type(delta_after) is int
+                                        and -2**63 < delta_before <= delta_after < 2**63))):
+                                suffix += (f' worker_stage={stage} clock_relation={relation}'
+                                           f' worker_mark_clock_delta_ms={delta_before}:{delta_after}'
+                                           f' fetch_returned={returned}'
+                                           f' worker_seen_before_wait={seen}')
+                        join = getattr(e, 'ticker_timeout_join_v1', None)
+                        if type(join) is tuple and len(join) == 3:
+                            future_id, wait_timeout, caught_after = join
+                            if (type(future_id) is int and 0 < future_id < 2**64
+                                    and (type(wait_timeout) is int or type(wait_timeout) is float)
+                                    and 0 <= wait_timeout < 2**31
+                                    and type(caught_after) is int
+                                    and 0 <= caught_after < 2**63):
+                                suffix += (f' ticker_future_id={future_id}'
+                                           f' ticker_wait_timeout_s={wait_timeout!r}'
+                                           f' ticker_caught_after_ns={caught_after}')
+                except Exception:
+                    pass
+                log_event(
+                    f"{sym}: {direction} blocked  spread check unavailable "
+                    f"({type(e).__name__}) stage={_entry_spread_stage}{suffix}",
+                    "WAIT",
+                )
                 return
 
-        from trading.entry_lifecycle import (emit_entry_lifecycle,
+        from trading.entry_lifecycle import (emit_entry_lifecycle, record_entry_abort_locally,
                                              new_entry_id)
         entry_mode = "SIM" if self.simulation else "LIVE"
         entry_id = new_entry_id(
             bot=self.BOT_NAME, symbol=sym, mode=entry_mode,
             direction=direction)
+        from trading.original_futures_runtime_capture import (
+            begin_original_futures_features,finish_original_futures_features,
+            invoke_original_futures_expectancy,record_original_futures_entry,
+        )
+        futures_feature_pending = begin_original_futures_features(
+            self, entry_id=entry_id, symbol=symbol_full, direction=direction,
+            raw_features={"spread_bps":entry_spread_pct,"funding_rate_pct":funding_rate,
+                "oi_change_pct":oi_change,"change_pct":r.get("change_percent"),
+                "btc_change_pct":btc_change_input_raw if btc_change_input_present else None},
+        )
         try:
             quality = score_futures_entry(
                 direction=direction,
@@ -1118,6 +1292,9 @@ class FuturesScanMixin:
             "change_pct": expectancy_feature_value(r.get("change_percent")),
             "btc_change_pct": expectancy_feature_value(btc_chg),
         }
+        futures_feature_observation = finish_original_futures_features(
+            self, futures_feature_pending, features=expectancy_features, raw_score=quality.score,
+        )
         from trading.expectancy_telemetry import emit_expectancy_candidate
 
         feature_receipt_out = {}
@@ -1179,11 +1356,23 @@ class FuturesScanMixin:
         expectancy_mode = normalize_gate_mode(
             self.C("NET_EXPECTANCY_MODE", "shadow")
         )
-        expectancy = evaluate_runtime_expectancy(
-            bot_name=self.BOT_NAME,
-            mode=expectancy_mode,
-            features=expectancy_features,
+        from trading.entry_model_pin import (
+            prepare_entry_model_context, entry_model_decision_scope, entry_model_protocol_ready,
         )
+        try:
+            model_context = prepare_entry_model_context(self, entry_id=entry_id,
+                symbol=symbol_full, direction=direction, execution_mode=entry_mode)
+        except (ValueError, TypeError):
+            emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=sym,
+                stage="blocked", mode=entry_mode, reason="entry_model_pin_unavailable", direction=direction)
+            return
+        with entry_model_decision_scope(model_context):
+            expectancy = invoke_original_futures_expectancy(
+                self, futures_feature_observation, evaluate_runtime_expectancy,
+                bot_name=self.BOT_NAME,
+                mode=expectancy_mode,
+                features=expectancy_features,
+            )
         try:
             log_struct(
                 "net_expectancy_decision",
@@ -1200,6 +1389,10 @@ class FuturesScanMixin:
             )
         except Exception:
             pass
+        if not entry_model_protocol_ready(model_context):
+            emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=sym,
+                stage="blocked", mode=entry_mode, reason="entry_model_pin_unavailable", direction=direction)
+            return
         if not expectancy.allowed:
             emit_entry_lifecycle(
                 entry_id, bot=self.BOT_NAME, symbol=sym,
@@ -1212,6 +1405,14 @@ class FuturesScanMixin:
             )
             return
 
+        def abort_if_scan_expired() -> bool:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                record_entry_abort_locally(entry_id, bot=self.BOT_NAME, symbol=sym)
+                return True
+            return False
+
+        if abort_if_scan_expired():
+            return
         #  Bull/Bear devil's-advocate veto (2nd LLM call, ~3-4s) 
         # Skipped in veto-only mode by default: direction is already price-based
         # and the hard-signal filters (#2-#5) gate quality, so a second LLM veto
@@ -1221,10 +1422,19 @@ class FuturesScanMixin:
             "FUT_BULL_BEAR_IN_VETO", "0").strip().lower() in ("1", "true", "yes", "on")
         if _do_challenge and ans is not None:
             try:
-                challenge = getattr(self._news, "futures_bull_bear_challenge", None)
+                news_brain = self._news
+                challenge = getattr(news_brain, "futures_bull_bear_challenge", None)
                 if callable(challenge):
+                    challenge_options = {}
+                    if (deadline_monotonic is not None
+                            and getattr(news_brain, "SUPPORTS_CHALLENGE_SCAN_DEADLINE", False) is True):
+                        challenge_options["deadline_monotonic"] = deadline_monotonic
+                    if abort_if_scan_expired():
+                        return
                     verdict = challenge(sym, direction, ans,
-                                         context_brief=(news or "")[:300])
+                                        context_brief=(news or "")[:300], **challenge_options)
+                    if abort_if_scan_expired():
+                        return
                     if verdict == "OVERRIDE_WAIT":
                         log_event(
                             f"{sym}: Bull/Bear-Veto  {direction} verworfen "
@@ -1236,11 +1446,15 @@ class FuturesScanMixin:
                             reason="bull_bear_veto")
                         return
             except Exception as e:
+                if abort_if_scan_expired():
+                    return
                 # Veto ist best-effort; ein Fehler darf den Trade nicht hart
                 # blockieren (auer fail-closed greift bereits in der Fn).
                 log_event(f"{sym}: Bull/Bear-Veto uebersprungen "
                           f"({type(e).__name__})", "INFO")
 
+        if abort_if_scan_expired():
+            return
         # Position sizing
         margin_usdt = get_position_size(self.BOT_NAME)
         try:
@@ -1595,6 +1809,8 @@ class FuturesScanMixin:
                         action_label=f"open {sym}",
                         log_event=log_event,
                         log_struct=log_struct,
+                        **({"entry_deadline_monotonic": entry_submit_until}
+                           if entry_submit_until is not None else {}),
                     )
 
                 from trading.entry_executor import (
@@ -1649,7 +1865,8 @@ class FuturesScanMixin:
                 # ownership claim have passed.
                 try:
                     must_set_leverage(self.ex, leverage, symbol_full,
-                                      direction=direction, margin_mode=margin_mode)
+                                      direction=direction, margin_mode=margin_mode,
+                                      shutdown_event=self._shutdown_event)
                 except LeverageNotSetError as lev_e:
                     log_event(
                         f"set_leverage failed for {sym} at {leverage}x  "
@@ -1679,7 +1896,8 @@ class FuturesScanMixin:
                             )
                     return
                 safe_set_margin_mode(self.ex, margin_mode, symbol_full,
-                                     leverage=leverage, direction=direction)
+                                     leverage=leverage, direction=direction,
+                                     shutdown_event=self._shutdown_event)
                 entry_basis_checkpoint_attempted = True
                 if not _checkpoint_futures_entry_basis(
                     self.state, sym, {
@@ -1715,7 +1933,12 @@ class FuturesScanMixin:
                     maker_order_params=maker_order_params,
                     pre_submit_guard=self._entry_pre_submit_allowed,
                     config=maker_config,
+                    **({"deadline_monotonic": entry_submit_until}
+                       if entry_submit_until is not None else {}),
                 )
+                # Preserve the original native result before later refreshes.
+                # Optional capture keeps full maker/fallback legs out of _order.
+                entry_fill_source_order = order
                 # Prefer the ACTUAL filled amount. Bitget often returns
                 # filled=0/None on the initial market-order response (the fill
                 # settles ~200-500ms later); on a missing filled, briefly
@@ -2702,8 +2925,11 @@ class FuturesScanMixin:
         # the Monitor-Thread may have written between the provisional add and
         # this point (a plain state.add would wipe them).
         from bot_utils.trade_state import promote_position_generation
-
-        state_ok = promote_position_generation(
+        record_original_futures_entry(self)
+        from trading.original_futures_state_capture import invoke_original_futures_state_promotion
+        state_ok = invoke_original_futures_state_promotion(
+            self,
+            promote_position_generation,
             self.state,
             sym,
             trade_data,

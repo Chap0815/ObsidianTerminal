@@ -697,13 +697,18 @@ def walk_forward_simulate(
 # uses BTC change_% from the indexed data  no extra fetch needed.
 
 
-def _btc_regime_reference(indexed: dict):
-    """Return the exact BTC series used by spot or linear-perpetual datasets."""
+def _btc_regime_reference(indexed: dict, all_times: list):
+    """Choose one canonical BTC series that is present in the evaluation window."""
     if not isinstance(indexed, dict):
         return None
     for symbol in ("BTC", "BTC/USDT", "BTC/USDT:USDT"):
-        if symbol in indexed:
-            return indexed[symbol]
+        if symbol not in indexed:
+            continue
+        series = indexed[symbol]
+        # An invalid source still vetoes. A valid series wholly outside the
+        # window cannot shadow the reference that is present.
+        if not isinstance(series, dict) or any(timestamp in series for timestamp in all_times):
+            return series
     return None
 
 
@@ -716,7 +721,7 @@ def detect_regimes(indexed: dict, all_times: list) -> dict:
       CHOP: in between (low volatility / sideways)
     """
     buckets = {"BULL": [], "BEAR": [], "CHOP": []}
-    btc_data = _btc_regime_reference(indexed)
+    btc_data = _btc_regime_reference(indexed, all_times)
     if not isinstance(btc_data, dict) or not btc_data:
         # Missing reference data is not evidence for a sideways market.
         return buckets
@@ -788,7 +793,7 @@ def regime_split_simulate(
         return _invalid_regime_split_result(
             regimes, all_times, "invalid_regime_source", 1
         )
-    btc_data = _btc_regime_reference(indexed)
+    btc_data = _btc_regime_reference(indexed, all_times)
     invalid_source_sample_count = 0
     if not isinstance(btc_data, dict) or not btc_data:
         regimes = detect_regimes(indexed, all_times)
@@ -2209,6 +2214,21 @@ def build_pbo_block_matrix(
 #  Sensitivitts-Analyse
 
 
+def _sensitivity_variants(base_params, search_space):
+    for param, values in search_space.items():
+        if param not in base_params:
+            continue
+        base_val = base_params[param]
+        try:
+            index = values.index(base_val)
+        except ValueError:
+            index = min(range(len(values)), key=lambda i: abs(values[i] - base_val))
+        for delta in (-1, 1):
+            neighbor = index + delta
+            if 0 <= neighbor < len(values):
+                yield param, base_val, values[neighbor], delta, {**base_params, param: values[neighbor]}
+
+
 def sensitivity_check(
     indexed: dict,
     all_times: list,
@@ -2216,6 +2236,8 @@ def sensitivity_check(
     strategy: str,
     use_maker: bool,
     search_space: dict,
+    *,
+    variants=None,
 ) -> dict:
     """
     Variiert jeden Parameter um 1 Schritt im Suchraum.
@@ -2231,50 +2253,36 @@ def sensitivity_check(
 
     perturbations = []  # (param_name, delta, new_net, change_pct)
 
-    for param, values in search_space.items():
-        if param not in base_params:
-            continue
-        base_val = base_params[param]
-        try:
-            idx = values.index(base_val)
-        except ValueError:
-            # Nchster Wert finden
-            idx = min(range(len(values)), key=lambda i: abs(values[i] - base_val))
-
-        # 1 Schritt prfen
-        for delta in (-1, +1):
-            new_idx = idx + delta
-            if not (0 <= new_idx < len(values)):
-                continue
-            new_params = dict(base_params)
-            new_params[param] = values[new_idx]
-            s = simulate_fast(indexed, all_times, strategy, use_maker, new_params)
-            new_net_value = _finite_optimizer_net(s)
-            new_net_valid = new_net_value is not None
-            new_net = new_net_value if new_net_valid else 0.0
-            change_pct = None
-            if base_net_valid and new_net_valid:
-                try:
-                    change = (
-                        ((new_net - base_net) / abs(base_net) * 100)
-                        if base_net != 0
-                        else 0.0
-                    )
-                except ArithmeticError:
-                    change = float("nan")
-                if math.isfinite(change):
-                    change_pct = change
-            perturbations.append(
-                {
-                    "param": param,
-                    "from": base_val,
-                    "to": values[new_idx],
-                    "delta": delta,
-                    "new_net": new_net,
-                    "change_pct": change_pct,
-                    "evidence_valid": change_pct is not None,
-                }
-            )
+    if variants is None:
+        variants = _sensitivity_variants(base_params, search_space)
+    for param, base_val, varied_value, delta, new_params in variants:
+        s = simulate_fast(indexed, all_times, strategy, use_maker, new_params)
+        new_net_value = _finite_optimizer_net(s)
+        new_net_valid = new_net_value is not None
+        new_net = new_net_value if new_net_valid else 0.0
+        change_pct = None
+        if base_net_valid and new_net_valid:
+            try:
+                change = (
+                    ((new_net - base_net) / abs(base_net) * 100)
+                    if base_net != 0
+                    else 0.0
+                )
+            except ArithmeticError:
+                change = float("nan")
+            if math.isfinite(change):
+                change_pct = change
+        perturbations.append(
+            {
+                "param": param,
+                "from": base_val,
+                "to": varied_value,
+                "delta": delta,
+                "new_net": new_net,
+                "change_pct": change_pct,
+                "evidence_valid": change_pct is not None,
+            }
+        )
 
     if not perturbations:
         return {
@@ -3898,6 +3906,7 @@ def _reproducible_code_files() -> list[str]:
         os.path.join(root, "tools", "backtester.py"),
         os.path.join(root, "tools", "promotion_bundle.py"),
         os.path.join(root, "tools", "simulation_workspace.py"),
+        os.path.join(root, "trading", "file_paths.py"),
         os.path.join(root, "bot_utils", "indicators.py"),
         os.path.join(root, "bot_utils", "futures_funding.py"),
         os.path.join(root, "bot_utils", "futures_math.py"),
@@ -4311,6 +4320,14 @@ def run_optimizer(
             "resolved_live_risk": live_risk_params,
             "production_baseline": baseline_params,
             "parameter_space": space,
+            "evaluation_plan": {
+                "status": "PLANNED",
+                "baseline_sha256": canonical_evidence_sha256(baseline_params),
+                "ordered_grid_sha256": [canonical_evidence_sha256(params) for params in p_list],
+                "baseline_and_grid_checks": ["tuning", "chronological_bar_folds"],
+                "adaptive_stages": ["deep_validation", "final_holdout", "sensitivity"],
+                "grid_diagnostics": ["deflated_sharpe_ratio", "pbo_cscv"],
+            },
             "requested_parallel_backend": backend,
             "effective_executor": effective_executor,
         }
@@ -4324,8 +4341,11 @@ def run_optimizer(
             code_files=_reproducible_code_files(),
             dependency_lock_file=_reproducible_dependency_lock_file(),
             resume=resume,
+            reserve_optimizer_split=True,
         )
         print(f"  Reproduzierbarer Run: {reproducible_run.run_id}")
+    else:
+        raise ValueError("optimizer requires an immutable dataset and evaluation plan")
 
     # The unchanged production baseline is always evaluated before the grid.
     # A reproducible resume reuses only evidence bound to the exact run spec.
@@ -4491,6 +4511,17 @@ def run_optimizer(
     # crumbles.
     deep_k = len(deep_candidates)
     if deep_k > 0:
+        reproducible_run.record_evaluation_plan("deep_validation", {
+            "scope": "tuning",
+            "checks": ["walk_forward", "regime_split", "outlier_test", "monte_carlo"],
+            "monte_carlo_seed": run_seed,
+            "candidates": [
+                {"index": candidate["candidate_index"],
+                 "params": candidate["params"],
+                 "grid_stats_sha256": canonical_evidence_sha256(candidate["stats"])}
+                for candidate in deep_candidates
+            ],
+        })
         print(
             f"\n Deep-validating top {deep_k} robust config(s) "
             f"(walk-forward  regime  outlier  monte-carlo)"
@@ -4524,12 +4555,17 @@ def run_optimizer(
     # this optimizer run is a NO-GO; the same holdout is not reused to select a
     # runner-up.
     if holdout_times and sorted_results:
-        freeze_and_evaluate_final_holdout(
-            sorted_results,
-            lambda params: holdout_simulate(
-                indexed, holdout_times, strategy, use_maker, params
-            ),
-        )
+        def evaluate_reserved_holdout(params):
+            if reproducible_run is None:
+                raise ValueError("final holdout requires a reproducible run")
+            return reproducible_run.evaluate_final_holdout(
+                strategy, params,
+                lambda reserved: holdout_simulate(
+                    indexed, holdout_times, strategy, use_maker, reserved
+                ),
+            )
+
+        freeze_and_evaluate_final_holdout(sorted_results, evaluate_reserved_holdout)
 
     for r in sorted_results:
         r["cmd"] = _cmd(r["params"], strategy, days, use_maker, dataset=dataset_path,
@@ -4801,13 +4837,21 @@ def run_optimizer(
     optimizer_candidate_fingerprint = canonical_evidence_sha256(
         optimizer_candidate_params
     )
-    best_sensitivity = (
-        sensitivity_check(
-            indexed, tune_times, optimizer_candidate_params, strategy, use_maker, space
+    best_sensitivity = None
+    if do_sensitivity:
+        sensitivity_params = [optimizer_candidate_params, *(row["params"] for row in sorted_results[1:3])]
+        sensitivity_variants = [list(_sensitivity_variants(params, space)) for params in sensitivity_params]
+        reproducible_run.record_evaluation_plan("sensitivity", {
+            "scope": "tuning",
+            "candidates": [
+                {"base": params, "variants": [variant[-1] for variant in variants]}
+                for params, variants in zip(sensitivity_params, sensitivity_variants)
+            ],
+        })
+        best_sensitivity = sensitivity_check(
+            indexed, tune_times, optimizer_candidate_params, strategy, use_maker, space,
+            variants=sensitivity_variants[0],
         )
-        if do_sensitivity
-        else None
-    )
     optimizer_promotion_fragment = None
     optimizer_promotion_fragment_error = None
     optimizer_promotion_inputs = {
@@ -4927,7 +4971,8 @@ def run_optimizer(
                 best_sensitivity
                 if rank == 0
                 else sensitivity_check(
-                    indexed, tune_times, cfg["params"], strategy, use_maker, space
+                    indexed, tune_times, cfg["params"], strategy, use_maker, space,
+                    variants=sensitivity_variants[rank],
                 )
             )
             print(f"  Rang {rank + 1}: {_label(cfg['params'], strategy)}")

@@ -79,10 +79,13 @@ def bot_instance_guard(bot_name: str) -> Iterator[None]:
 
     import portalocker
 
+    from research_runtime import research_runtime_paths
+    research = research_runtime_paths(BOT_PROJECT_ROOT)
+    lock_root = research.runtime_root if research is not None else BOT_PROJECT_ROOT
     lock_relative = Path("logs") / f".{normalized.lower()}_instance.lock"
     lock = None
     try:
-        lock_path = prepare_root_bound_lock_path(BOT_PROJECT_ROOT, lock_relative)
+        lock_path = prepare_root_bound_lock_path(lock_root, lock_relative)
         lock = portalocker.Lock(
             str(lock_path),
             mode="a+",
@@ -91,7 +94,7 @@ def bot_instance_guard(bot_name: str) -> Iterator[None]:
             fail_when_locked=True,
         )
         handle = lock.acquire()
-        assert_root_bound_lock_handle(BOT_PROJECT_ROOT, lock_relative, handle)
+        assert_root_bound_lock_handle(lock_root, lock_relative, handle)
     except (portalocker.LockException, OSError, UpdateInProgressError) as exc:
         if lock is not None:
             try:

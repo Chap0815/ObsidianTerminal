@@ -59,6 +59,17 @@ def _artifact_owner_alive(pid: int) -> bool:
         return True
 
 
+def _control_io_path(path: Path) -> Path:
+    """Keep the logical control identity separate from long Win32 I/O."""
+    if os.name != "nt":
+        return path
+    # Leave headroom for directory enumeration's legacy wildcard suffix.
+    if len(str(path).encode("utf-16-le", "surrogatepass")) < 248 * 2:
+        return path
+    from trading.file_paths import io_path
+    return io_path(path)
+
+
 def _sync_directory(path: Path) -> None:
     directory = path.resolve(strict=True)
     if os.name == "nt":
@@ -85,7 +96,7 @@ def _sync_directory(path: Path) -> None:
         close_handle.restype = wintypes.BOOL
 
         handle = create_file(
-            str(directory),
+            str(_control_io_path(directory)),
             0x40000000,  # GENERIC_WRITE
             0x00000007,  # FILE_SHARE_READ | WRITE | DELETE
             None,
@@ -161,7 +172,7 @@ def _restore_claim_for_retry(
         else:
             for attempt in range(2):
                 try:
-                    os.link(claimed, target)
+                    os.link(_control_io_path(claimed), _control_io_path(target))
                 except FileExistsError:
                     restored_or_superseded = True
                     break
@@ -209,7 +220,7 @@ def _restore_claim_for_retry(
 
     cleanup_error: BaseException | None = None
     try:
-        claimed.unlink()
+        _control_io_path(claimed).unlink()
     except FileNotFoundError:
         pass
     except BaseException as exc:
@@ -240,7 +251,7 @@ def _cleanup_stale_control_artifacts(control_root: Path, bot_name: str) -> int:
     removed = 0
     try:
         candidates = islice(
-            control_root.glob(f".{bot_name}-*.json.*"),
+            _control_io_path(control_root).glob(f".{bot_name}-*.json.*"),
             _STALE_ARTIFACT_SCAN_LIMIT,
         )
         for candidate in candidates:
@@ -248,14 +259,15 @@ def _cleanup_stale_control_artifacts(control_root: Path, bot_name: str) -> int:
             if match is None or match.group("bot") != bot_name:
                 continue
             try:
-                info = candidate.lstat()
+                candidate_io = _control_io_path(candidate)
+                info = candidate_io.lstat()
                 if (
                     not stat.S_ISREG(info.st_mode)
                     or not 0.0 <= info.st_mtime <= cutoff
                     or _artifact_owner_alive(int(match.group("pid")))
                 ):
                     continue
-                candidate.unlink()
+                candidate_io.unlink()
                 removed += 1
             except Exception as exc:
                 _log_cleanup_failure(
@@ -267,11 +279,18 @@ def _cleanup_stale_control_artifacts(control_root: Path, bot_name: str) -> int:
     return removed
 
 
+def _default_runtime_root():
+    from research_runtime import research_runtime_paths
+    source = Path(__file__).resolve().parent.parent
+    record = research_runtime_paths(source)
+    return record.runtime_root if record is not None else source
+
+
 def _project_root(project_root: str | os.PathLike[str] | None) -> Path:
     root = (
         Path(project_root)
         if project_root is not None
-        else Path(__file__).resolve().parent.parent
+        else _default_runtime_root()
     )
     return root.absolute()
 
@@ -305,7 +324,7 @@ def _validate_target(
 
 def _regular_file_identity(path: Path) -> tuple[int, int] | None:
     try:
-        info = path.stat(follow_symlinks=False)
+        info = _control_io_path(path).stat(follow_symlinks=False)
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(info.st_mode):
@@ -337,7 +356,7 @@ def prepare_shutdown_control(
         project_root=root,
     )
     _cleanup_stale_control_artifacts(control_root, name)
-    target.unlink(missing_ok=True)
+    _control_io_path(target).unlink(missing_ok=True)
     return str(target)
 
 
@@ -377,7 +396,8 @@ def publish_shutdown_request(
     temporary_identity: tuple[int, int] | None = None
     primary_error: BaseException | None = None
     try:
-        stream = temporary.open("xb")
+        temporary_io = _control_io_path(temporary)
+        stream = temporary_io.open("xb")
         temporary_owned = True
         write_primary: BaseException | None = None
         try:
@@ -409,7 +429,7 @@ def publish_shutdown_request(
             raise RuntimeError(
                 "shutdown control temporary generation changed before publish"
             )
-        os.replace(temporary, target)
+        os.replace(temporary_io, _control_io_path(target))
         temporary_owned = False
         _sync_directory(target.parent)
     except BaseException as exc:
@@ -427,7 +447,7 @@ def publish_shutdown_request(
                 cleanup_error = exc
         if same_generation:
             try:
-                temporary.unlink()
+                temporary_io.unlink()
             except FileNotFoundError:
                 pass
             except BaseException as exc:
@@ -467,7 +487,7 @@ def consume_shutdown_request(
         target_identity = _regular_file_identity(target)
         reserved_epoch = _CLAIM_EPOCHS.get(pending_key, 0) + 1
         try:
-            os.replace(target, claimed)
+            os.replace(_control_io_path(target), _control_io_path(claimed))
         except BaseException as exc:
             claimed_identity = _regular_file_identity(claimed)
             if (
@@ -501,7 +521,7 @@ def consume_shutdown_request(
     if post_accept_error is not None:
         if obsolete_pending is not None and obsolete_pending != claimed:
             try:
-                obsolete_pending.unlink(missing_ok=True)
+                _control_io_path(obsolete_pending).unlink(missing_ok=True)
             except BaseException as cleanup_error:
                 try:
                     post_accept_error.add_note(
@@ -515,13 +535,13 @@ def consume_shutdown_request(
     try:
         if obsolete_pending is not None and obsolete_pending != claimed:
             try:
-                obsolete_pending.unlink(missing_ok=True)
+                _control_io_path(obsolete_pending).unlink(missing_ok=True)
             except OSError as exc:
                 _log_cleanup_failure(
                     "shutdown control superseded pending claim cleanup",
                     exc,
                 )
-        with claimed.open("rb") as stream:
+        with _control_io_path(claimed).open("rb") as stream:
             raw = stream.read(_MAX_REQUEST_BYTES + 1)
         if len(raw) > _MAX_REQUEST_BYTES:
             raise ValueError("shutdown control request exceeds size limit")
@@ -581,7 +601,7 @@ def consume_shutdown_request(
         if discard_claim:
             removed = False
             try:
-                claimed.unlink(missing_ok=True)
+                _control_io_path(claimed).unlink(missing_ok=True)
                 removed = True
             except BaseException as exc:
                 _log_cleanup_failure("shutdown control claim cleanup", exc)
@@ -603,4 +623,4 @@ def cleanup_shutdown_control(
     if not path:
         return
     target = _validate_target(path, project_root=project_root)
-    target.unlink(missing_ok=True)
+    _control_io_path(target).unlink(missing_ok=True)

@@ -540,16 +540,38 @@ def _fit_model(
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()[:16]
-    return LinearExpectancyModel(
-        feature_order=feature_order,
+    # Bind the single original constructor result to the operands that the
+    # existing estimator actually calculated. Same-class constructor mutation
+    # must not change the fitted numbers while retaining the class identity.
+    operands = dict(
+        feature_order=tuple(feature_order),
         coefficients=tuple(float(value) for value in coefficients[1:]),
         intercept=float(coefficients[0]),
-        probability_scale=platt_scale,
-        probability_intercept=platt_intercept,
+        probability_scale=float(platt_scale),
+        probability_intercept=float(platt_intercept),
         version=f"ridge-platt-cal-{fingerprint}",
         feature_means=tuple(float(value) for value in means),
         feature_scales=tuple(float(value) for value in scales),
     )
+    model = LinearExpectancyModel(**operands)
+
+    def same_operand(actual, expected):
+        if type(actual) is not type(expected):
+            return False
+        if type(expected) is tuple:
+            return len(actual) == len(expected) and all(
+                same_operand(left, right) for left, right in zip(actual, expected)
+            )
+        if type(expected) is float:
+            return actual.hex() == expected.hex()
+        return actual == expected
+
+    if type(model) is not LinearExpectancyModel or any(
+        not same_operand(getattr(model, name, None), expected)
+        for name, expected in operands.items()
+    ):
+        raise ValueError("fitted model differs from calculated constructor operands")
+    return model
 
 
 def _fit_platt(scores: np.ndarray, labels: np.ndarray) -> tuple[float, float]:

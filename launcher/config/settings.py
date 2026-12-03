@@ -35,8 +35,11 @@ _THIS_DIR  = os.path.dirname(os.path.abspath(__file__))  # /launcher/config
 LAUNCHER_DIR = os.path.dirname(_THIS_DIR)  # /launcher
 PROJECT_ROOT = os.path.dirname(LAUNCHER_DIR)  # /  (project root)
 
-DB_PATH      = os.path.join(PROJECT_ROOT, "data", "trading_bot.db")
-CONFIG_FILE  = os.path.join(PROJECT_ROOT, "bot_config.json")
+from research_runtime import research_runtime_paths
+_RESEARCH_PATHS = research_runtime_paths(PROJECT_ROOT)
+_RUNTIME_ROOT = str(_RESEARCH_PATHS.runtime_root) if _RESEARCH_PATHS is not None else PROJECT_ROOT
+DB_PATH      = os.path.join(_RUNTIME_ROOT, "data", "trading_bot.db")
+CONFIG_FILE  = os.path.join(_RUNTIME_ROOT, "bot_config.json")
 DEFAULT_CONFIG_FILE = os.path.join(PROJECT_ROOT, "bot_config.default.json")
 
 
@@ -350,6 +353,7 @@ DEFAULT_CONFIG = {
     # Leveraged trend-following futures (per-coin, long/flat). SIM-first.
     # Conservative 4h setup; risk thresholds are raw price %, not leverage-scaled.
     "FUTREND": {
+        "DAY_COVERAGE_POLICY_SETUP": None,
         "TREND_TIMEFRAME":       "4h",
         "TREND_CHECK_MINUTES":   60,
         "TREND_SMA_FAST":        300,
@@ -881,7 +885,7 @@ def _audit_log_path() -> str:
         from core.paths import LOGS_DIR
         return os.path.join(str(LOGS_DIR), "config_audit.jsonl")
     except Exception:
-        return os.path.join(PROJECT_ROOT, "logs", "config_audit.jsonl")
+        return os.path.join(_RUNTIME_ROOT, "logs", "config_audit.jsonl")
 
 
 def _config_diff(old: dict, new: dict) -> dict:
@@ -1392,6 +1396,7 @@ def save_config_merge(
     section_replacements: dict | None = None,
     *,
     expected_section_values: dict | None = None,
+    merge_ui_param_collapse: bool = False,
     audit_source: str = "save_config",
     audit_context: dict | None = None,
 ) -> dict:
@@ -1400,6 +1405,8 @@ def save_config_merge(
     Use this from the launcher UI when saving a bot's parameter edits or UI
     preferences. It avoids writing a stale full-memory snapshot over newer
     values changed by hotfixes, another UI action, or a running bot.
+    With merge_ui_param_collapse, apply the supplied per-bot collapse values
+    to the current UI map inside the same write transaction.
     """
     section_updates = section_updates or {}
     section_replacements = section_replacements or {}
@@ -1429,6 +1436,14 @@ def save_config_merge(
                     cur = cfg.get(section)
                     if not isinstance(cur, dict):
                         cur = {}
+                    if merge_ui_param_collapse and section == "UI" and "params_collapsed" in values:
+                        values = {
+                            **values,
+                            "params_collapsed": {
+                                **cur.get("params_collapsed", {}),
+                                **values["params_collapsed"],
+                            },
+                        }
                     cur.update(values)
                     cfg[section] = cur
                 else:

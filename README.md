@@ -4,8 +4,9 @@
 
 # Obsidian Trading Terminal
 
-Run and monitor five cryptocurrency trading strategies from one Windows desktop.<br />
-**Spot and perpetuals · Simulation by default · Optional local AI with Ollama**
+Obsidian Trading Terminal 5.1 runs and monitors five cryptocurrency strategies
+from one Windows desktop.<br />
+**Spot and USDT perpetuals · Simulation by default · Optional local Ollama**
 
 [Get started](manual/Getting-Started.md) · [Deutsch](manual/Getting-Started-DE.md) · [Wiki](https://github.com/Chap0815/ObsidianTerminal/wiki) · [Strategy guide](manual/Strategies.md) · [Operating safely](manual/Operating-Safely.md) · [Updates](UPDATE_SETUP.md)
 
@@ -47,6 +48,20 @@ disabled by default. Venue recording and L2 research capture are also disabled b
 default; ordinary users do not need to collect research data to run the terminal.
 
 [Explore how the strategies differ →](manual/Strategies.md)
+
+## Research and model readiness
+
+The launcher shows whether research data, validation results and model approval
+are available. The research controls let you start a SIM research run, finish
+capture and evaluate the collected data, or cancel the run. A readiness label
+describes the available evidence for that run.
+
+![Research LAB view showing training and model readiness, capture status, and SIM research controls](manual/media/obsidian-research-readiness.png)
+
+*Screenshot from the isolated Research LAB. The displayed balance is part of the
+lab fixture, and the LIVE card is a test configuration.*
+
+[Research tools and evidence guide](manual/Research-and-AI.md)
 
 ## What you can do
 
@@ -149,7 +164,7 @@ exchange. Simulation may still make network requests and account probes.
 
 [Configuration and account setup →](manual/Configuration.md)
 
-## AI-compatible, not AI-dependent
+## Optional local AI
 
 The optional integration uses **Ollama** for local model inference in SPOT and
 FUTURES. TREND, CROSS and FUTREND are mechanical strategies. Disabling the AI filter

@@ -21,7 +21,12 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # DB lives in data/trading_bot.db. core.paths is the single source of truth;
 # runtime directories are created only when a connection is actually opened.
-from sqlite_safety import harden_sqlite_connection
+from sqlite_safety import (
+    open_sqlite_rw, verify_sqlite_rw_policy, apply_remaining_busy_timeout,
+    remaining_sqlite_timeout, execute_sqlite_before_deadline,
+    rollback_sqlite_without_wait,
+    retry_sqlite_busy_before_deadline,
+)
 from core.paths import DB_PATH_STR as DB_PATH, ensure_runtime_dirs
 from core.constants import (
     MARKET_FILTER_CACHE_TTL_SECONDS,
@@ -49,8 +54,10 @@ MARKET_REGIME_RETENTION_ROWS = 75_000
 # UTC  "today's PnL" shows the wrong row.
 try:
     from dotenv import load_dotenv as _load_dotenv
-    from core.paths import ENV_FILE as _ENV_FILE
-    _load_dotenv(str(_ENV_FILE))
+    from core.paths import ENV_FILE as _ENV_FILE, PROJECT_ROOT as _DOTENV_SOURCE_ROOT
+    from research_runtime import research_runtime_paths as _dotenv_research_paths
+    if _dotenv_research_paths(_DOTENV_SOURCE_ROOT) is None:
+        _load_dotenv(str(_ENV_FILE))
 except Exception:
     pass
 
@@ -520,40 +527,87 @@ def _optional_bounded_text_db(
 
 _conn_local = threading.local()
 _tight_conn_local = threading.local()
+_retired_conn_local = threading.local()
+_retired_tight_conn_local = threading.local()
 
 
-def _close_failed_connection_init(conn: sqlite3.Connection) -> None:
+def _close_failed_connection_init(conn, retired_owner, primary) -> None:
+    retired_owner.conn = conn
     try:
         conn.close()
-    except Exception:
-        pass
+    except BaseException as cleanup:
+        primary.add_note('SQLite rejected handle close: ' + type(cleanup).__name__)
+    else:
+        retired_owner.conn = None
+
+
+def _drain_retired_core_connection(owner, *, deadline=None):
+    conn = getattr(owner, 'conn', None)
+    if conn is not None:
+        if deadline is not None:
+            remaining_sqlite_timeout(deadline)
+        conn.close()
+        owner.conn = None
+        if deadline is not None:
+            remaining_sqlite_timeout(deadline)
 
 
 def get_connection() -> sqlite3.Connection:
+    _drain_retired_core_connection(_retired_conn_local)
     conn = getattr(_conn_local, "conn", None)
     if conn is not None:
+        try:
+            verify_sqlite_rw_policy(conn)
+        except BaseException as primary:
+            _close_failed_connection_init(conn, _retired_conn_local, primary)
+            _conn_local.conn = None
+            raise
         return conn
     ensure_runtime_dirs()
-    conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=20.0))
+    conn = None
+    def retain(handle):
+        nonlocal conn
+        conn = handle
+        _retired_conn_local.conn = handle
     try:
+        conn = open_sqlite_rw(DB_PATH, timeout=20.0, on_open=retain, close_on_failure=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=20000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-20000")
-    except BaseException:
-        _close_failed_connection_init(conn)
+    except BaseException as primary:
+        if conn is not None:
+            _close_failed_connection_init(conn, _retired_conn_local, primary)
         raise
     _conn_local.conn = conn
+    _retired_conn_local.conn = None
     return conn
+
+
+def _retire_failed_native_publication_connection_db(conn, primary):
+    """Quarantine the actual main-thread handle after an unsuccessful rollback."""
+    if type(conn) is not sqlite3.Connection or not isinstance(primary, BaseException):
+        raise ValueError('actual SQLite connection and transaction primary failure required')
+    if getattr(_conn_local, 'conn', None) is not conn:
+        if getattr(_retired_conn_local, 'conn', None) is conn:
+            _close_failed_connection_init(conn, _retired_conn_local, primary)
+            return getattr(_retired_conn_local, 'conn', None) is None
+        raise ValueError('actual original main SQLite owner changed before retirement')
+    if getattr(_retired_conn_local, 'conn', None) not in (None, conn):
+        # get_connection drains this slot before handing out the active handle.
+        # Do not overwrite an unrelated retained resource.
+        raise ValueError('actual original SQLite retired slot is unexpectedly occupied')
+    _retired_conn_local.conn = conn
+    _conn_local.conn = None
+    _close_failed_connection_init(conn, _retired_conn_local, primary)
+    return getattr(_retired_conn_local, 'conn', None) is None
 
 
 def close_thread_local_conn(*, deadline: float | None = None) -> bool:
     """Close the per-thread SQLite connection for the CURRENT thread. Call from
     worker threads' ``finally`` block at shutdown (or a ``Thread`` join-wrapper)
-    so the file descriptor and WAL header tracker are released  thread-pool
+    so the SQLite file descriptors are released  thread-pool
     threads in ws_feed and the screener spawn/die during normal operation and
     would otherwise accumulate FDs over multi-day uptime.
 
@@ -561,7 +615,7 @@ def close_thread_local_conn(*, deadline: float | None = None) -> bool:
     only after ``close()`` succeeds, so a persistent failure remains retryable.
     """
     all_closed = True
-    for local in (_conn_local, _tight_conn_local):
+    for local in (_conn_local, _tight_conn_local, _retired_conn_local, _retired_tight_conn_local):
         conn = getattr(local, "conn", None)
         if conn is None:
             continue
@@ -598,7 +652,7 @@ def close_thread_local_conn(*, deadline: float | None = None) -> bool:
 
 
 def _enable_full_sync_for_venue_boundary(conn) -> int:
-    """Select FULL durability for one pre-venue journal transaction only."""
+    """Require at least FULL, preserving an actual EXTRA setting."""
     if getattr(conn, "in_transaction", False):
         raise RuntimeError(
             "venue-boundary durability must be selected before BEGIN"
@@ -608,7 +662,8 @@ def _enable_full_sync_for_venue_boundary(conn) -> int:
         raise RuntimeError("SQLite synchronous mode is unavailable")
     previous = int(row[0])
     try:
-        conn.execute("PRAGMA synchronous=FULL")
+        if previous < 2:
+            conn.execute("PRAGMA synchronous=FULL")
         confirmed = conn.execute("PRAGMA synchronous").fetchone()
         if confirmed is None or int(confirmed[0]) < 2:
             raise RuntimeError("SQLite FULL durability could not be confirmed")
@@ -627,7 +682,7 @@ def _restore_sync_after_venue_boundary(
     try:
         conn.execute(f"PRAGMA synchronous={int(previous)}")
     except BaseException as exc:
-        # Remaining at FULL is safe and affects only this connection. Make a
+        # Remaining at least FULL affects only this connection. Make a
         # failed performance-mode restore observable without downgrading the
         # already committed venue boundary.
         if primary is not None:
@@ -647,23 +702,50 @@ def _restore_sync_after_venue_boundary(
             raise
 
 
-def _tight_connection() -> sqlite3.Connection:
+def _tight_connection(*, deadline: float | None = None, retry_busy: bool = False) -> sqlite3.Connection:
     from core.constants import API_RATE_DB_TIMEOUT_SEC
+    if deadline is None:
+        deadline = _time.monotonic() + API_RATE_DB_TIMEOUT_SEC
+    policy_options = {"retry_busy": True} if retry_busy else {}
+    _drain_retired_core_connection(_retired_tight_conn_local, deadline=deadline)
     conn = getattr(_tight_conn_local, "conn", None)
     if conn is not None:
+        try:
+            verify_sqlite_rw_policy(conn, deadline=deadline, **policy_options)
+        except BaseException as primary:
+            _close_failed_connection_init(conn, _retired_tight_conn_local, primary)
+            _tight_conn_local.conn = None
+            raise
         return conn
     ensure_runtime_dirs()
-    conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=API_RATE_DB_TIMEOUT_SEC))
+    conn = None
+    def retain(handle):
+        nonlocal conn
+        conn = handle
+        _retired_tight_conn_local.conn = handle
     try:
+        conn = open_sqlite_rw(DB_PATH, timeout=API_RATE_DB_TIMEOUT_SEC, deadline=deadline,
+            on_open=retain, close_on_failure=False, **policy_options)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute(f"PRAGMA busy_timeout={int(API_RATE_DB_TIMEOUT_SEC*1000)}")
-    except BaseException:
-        _close_failed_connection_init(conn)
+        apply_remaining_busy_timeout(conn, deadline)
+    except BaseException as primary:
+        if conn is not None:
+            _close_failed_connection_init(conn, _retired_tight_conn_local, primary)
         raise
     _tight_conn_local.conn = conn
+    _retired_tight_conn_local.conn = None
     return conn
+
+
+def _rollback_api_gate(conn):
+    """Retire a writer whose rollback could not be confirmed; retain ownership."""
+    try:
+        rollback_sqlite_without_wait(conn)
+    except BaseException as primary:
+        if getattr(_tight_conn_local, 'conn', None) is conn:
+            _tight_conn_local.conn = None
+        _close_failed_connection_init(conn, _retired_tight_conn_local, primary)
+        raise
 
 
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1174,6 +1256,171 @@ def _strict_claim_extra_object(raw) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _physical_claim_generic_delete_allowed_db(raw):
+    """Absent-carrier legacy cleanup only; no Anchorfinalizer authority here."""
+    extra = _strict_claim_extra_object(raw)
+    return (extra is not None and 'futures_physical_close_pending_v1' not in extra
+        and 'futrend_cash_abort_fence_v1' not in extra
+        and 'futrend_exit_reporting_v1' not in extra
+        and 'futrend_zero_terminal_checkpoint_v1' not in extra
+        and 'futrend_cash_retired_batch_v1' not in extra
+        and 'futrend_locally_unsent_full_checkpoint_v1' not in extra)
+
+
+def _assert_no_generic_futrend_cash_write_db(conn, *, bot_name, symbol, trade_is_sim, is_futures,
+        entry_id=None, exchange_order_id=None):
+    """Protected carrier cash may only use the original typed fenced writer.
+
+    The old generic trade writer has no full batch/source/event/Fence protocol;
+    it cannot bypass a pending carrier through an otherwise valid API payload.
+    """
+    if bot_name != 'FUTREND' or trade_is_sim != 0 or not is_futures:
+        return
+    if not conn.in_transaction:
+        raise ValueError('original generic trade transaction required')
+    rows = conn.execute('''SELECT CASE WHEN extra_json IS NULL THEN NULL
+        WHEN length(CAST(extra_json AS BLOB))<=65536
+        THEN extra_json ELSE '' END FROM bot_open_positions WHERE bot_name='FUTREND'
+        AND (UPPER(TRIM(symbol))=? OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!'
+            OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!') LIMIT 2''',
+        _literal_symbol_match_params(_base_symbol(symbol))).fetchall()
+    if len(rows) > 1 or any(not _physical_claim_generic_delete_allowed_db(row[0]) for row in rows):
+        raise ValueError('protected FUTREND cash requires actual typed plan/event/fence writer')
+    _assert_no_closed_futrend_generic_trade_db(conn, symbol=symbol,
+        entry_id=entry_id, exchange_order_id=exchange_order_id)
+
+
+def _assert_no_physical_claim_delete_db(conn, bot_name, symbol, *, aliases=False):
+    if not conn.in_transaction:
+        raise ValueError('physical claim cleanup guard requires original transaction')
+    if aliases:
+        rows = conn.execute('''SELECT CASE WHEN extra_json IS NULL THEN NULL
+            WHEN length(CAST(extra_json AS BLOB))<=65536
+            THEN extra_json ELSE '' END FROM bot_open_positions WHERE bot_name=?
+            AND (symbol=? OR symbol LIKE ? ESCAPE '!' OR symbol LIKE ? ESCAPE '!') LIMIT 129''',
+            (bot_name, *_literal_symbol_match_params(_base_symbol(symbol)))).fetchall()
+    else:
+        rows = conn.execute('''SELECT CASE WHEN extra_json IS NULL THEN NULL
+            WHEN length(CAST(extra_json AS BLOB))<=65536
+            THEN extra_json ELSE '' END FROM bot_open_positions WHERE bot_name=? AND symbol=? LIMIT 2''',
+            (bot_name, symbol)).fetchall()
+    if len(rows) > (128 if aliases else 1):
+        raise ValueError('ambiguous physical claim cleanup scope')
+    if any(not _physical_claim_generic_delete_allowed_db(row[0]) for row in rows):
+        raise ValueError('physical pending claim requires original atomic anchor finalizer')
+
+
+def _assert_physical_claim_upsert_db(conn, *, bot_name, symbol, incoming_row,
+        state, physical_carrier_runtime_scope):
+    """Validate actual old/new SQL claim DATA in the original write transaction."""
+    if not conn.in_transaction:
+        raise ValueError('physical claim transition requires original transaction')
+    _assert_no_closed_futrend_claim_recreation_db(conn, bot_name=bot_name,
+        symbol=symbol, incoming_row=incoming_row)
+    field = 'futures_physical_close_pending_v1'
+    abort_field = 'futrend_cash_abort_fence_v1'
+    reporting_field = 'futrend_exit_reporting_v1'
+    zero_field = 'futrend_zero_terminal_checkpoint_v1'
+    retired_field = 'futrend_cash_retired_batch_v1'
+    unsent_field = 'futrend_locally_unsent_full_checkpoint_v1'
+    rows = conn.execute('''SELECT CASE WHEN extra_json IS NULL THEN NULL
+        WHEN length(CAST(extra_json AS BLOB))<=65536
+        THEN extra_json ELSE '' END,buy_price,buy_time,amount,invested_usdt,leverage,position_type,state
+        FROM bot_open_positions WHERE bot_name=? AND symbol=? LIMIT 2''',
+        (bot_name, symbol)).fetchall()
+    if len(rows) > 1:
+        raise ValueError('ambiguous actual claim row')
+    previous = _strict_claim_extra_object(rows[0][0]) if rows else {}
+    if previous is None:
+        raise ValueError('malformed actual claim preimage')
+    if rows:
+        previous = dict(previous, buy=rows[0][1], buy_price=rows[0][1], buy_time=rows[0][2],
+            amount=rows[0][3], invested_usdt=rows[0][4], leverage=rows[0][5], position_type=rows[0][6])
+    from core.futrend_cash_orphan_sql import assert_retained_restore_claim_cas_db
+    assert_retained_restore_claim_cas_db(conn, incoming_row,
+        runtime_scope=physical_carrier_runtime_scope, symbol=symbol)
+    if (bot_name == 'FUTREND' and rows and field not in previous
+            and any(key in previous or key in incoming_row for key in
+                    ('futrend_open_funding_revision', 'futrend_open_funding_observation_v1', 'futrend_open_source_body_ref_v1'))):
+        from trading.futrend_cash_batch_plan import canonical
+        funding_keys = ('funding_paid', 'funding_next_check_at', 'futrend_open_funding_revision',
+                        'futrend_open_funding_observation_v1', 'futrend_open_source_body_ref_v1')
+        prior = {key: previous[key] for key in funding_keys if key in previous}
+        incoming = {key: incoming_row[key] for key in funding_keys if key in incoming_row}
+        if canonical(prior) != canonical(incoming):
+            raise ValueError('generic OPEN claim mirror cannot change protected funding revision')
+    recovery_flag = 'futrend_open_source_recovery_unverified_v1'
+    if bot_name == 'FUTREND' and (recovery_flag in incoming_row or recovery_flag in previous):
+        if (recovery_flag in incoming_row and incoming_row[recovery_flag] is not True
+                or previous.get(recovery_flag) is True and incoming_row.get(recovery_flag) is not True):
+            raise ValueError('generic claim mirror cannot heal OPEN source recovery data')
+    if not any(key in previous or key in incoming_row for key in (field, abort_field, reporting_field, zero_field, retired_field, unsent_field)):
+        return
+    if rows and rows[0][7] != 'OPEN':
+        raise ValueError('actual protected claim must already be OPEN')
+    if field in previous and field not in incoming_row:
+        raise ValueError('physical carrier cannot disappear from claim mirror')
+    if bot_name != 'FUTREND' or state != 'OPEN' or physical_carrier_runtime_scope is None:
+        raise ValueError('physical carrier requires actual LIVE runtime context and open claim')
+    if incoming_row.get('claim_release_pending', False) is not False:
+        raise ValueError('physical pending claim cannot stage generic release')
+    from trading.futures_physical_close_pending import (validate_physical_pending,
+        assert_carrier_transition, assert_reporting_transition, validate_zero_terminal_checkpoint)
+    if field in previous:
+        validate_physical_pending(previous[field], row=previous, bot_name=bot_name,
+            mode_is_sim=False, symbol=symbol, runtime_scope=physical_carrier_runtime_scope)
+    if field in incoming_row:
+        validate_physical_pending(incoming_row[field], row=incoming_row, bot_name=bot_name,
+            mode_is_sim=False, symbol=symbol, runtime_scope=physical_carrier_runtime_scope)
+    if previous.get(zero_field) is not None:
+        validate_zero_terminal_checkpoint(previous[zero_field], row=previous,
+            runtime_scope=physical_carrier_runtime_scope)
+        if incoming_row.get(zero_field) is None:
+            raise ValueError('generic claim mirror cannot remove terminal-zero checkpoint')
+    if incoming_row.get(zero_field) is not None:
+        validate_zero_terminal_checkpoint(incoming_row[zero_field], row=incoming_row,
+            runtime_scope=physical_carrier_runtime_scope)
+    retired_mirror = False
+    if previous.get(retired_field) is not None or incoming_row.get(retired_field) is not None:
+        from trading.futures_physical_close_pending import validate_retired_batch_checkpoint
+        if previous.get(retired_field) is not None:
+            validate_retired_batch_checkpoint(previous[retired_field], row=previous,
+                runtime_scope=physical_carrier_runtime_scope)
+            if incoming_row.get(retired_field) is None:
+                raise ValueError('generic claim mirror cannot remove retired-batch checkpoint')
+        if incoming_row.get(retired_field) is not None:
+            validate_retired_batch_checkpoint(incoming_row[retired_field], row=incoming_row,
+                runtime_scope=physical_carrier_runtime_scope)
+        retired_mirror = _is_futrend_completed_batch_mirror_db(conn, previous, incoming_row,
+            runtime_scope=physical_carrier_runtime_scope, symbol=symbol)
+    zero_mirror = _is_futrend_zero_terminal_mirror_db(conn, previous, incoming_row,
+        runtime_scope=physical_carrier_runtime_scope, symbol=symbol)
+    if abort_field in previous:
+        _verify_futrend_cash_abort_fence_reference_db(conn, previous[abort_field],
+            runtime_scope=physical_carrier_runtime_scope, entry_id=previous.get('entry_id'))
+        if abort_field not in incoming_row:
+            raise ValueError('generic claim mirror cannot remove retained abort fence')
+    if abort_field in incoming_row:
+        _verify_futrend_cash_abort_fence_reference_db(conn, incoming_row[abort_field],
+            runtime_scope=physical_carrier_runtime_scope, entry_id=incoming_row.get('entry_id'))
+        if incoming_row.get(abort_field) != previous.get(abort_field):
+            if _is_futrend_fenced_reset_mirror_db(conn, previous, incoming_row,
+                    runtime_scope=physical_carrier_runtime_scope, symbol=symbol):
+                return
+    unsent_mirror = _is_futrend_locally_unsent_claim_mirror(
+        previous, incoming_row, runtime_scope=physical_carrier_runtime_scope, symbol=symbol,
+    )
+    if zero_mirror or retired_mirror or unsent_mirror:
+        return
+    # Original trigger telemetry was frozen by TradeState before submit; stale
+    # SQL quote/reporting columns cannot reconstruct its historical values.
+    assert_reporting_transition(previous, incoming_row)
+    assert_carrier_transition(previous, incoming_row)
+    from core.futrend_cash_orphan_sql import assert_new_claim_wal_db
+    assert_new_claim_wal_db(conn, previous, incoming_row,
+        runtime_scope=physical_carrier_runtime_scope, symbol=symbol)
+
+
 def _purge_junk_claims(conn) -> None:
     """One-shot startup cleanup of the claims registry:
       old, exactly empty CLAIMING/ADOPTING placeholders = leaked transients
@@ -1205,7 +1452,7 @@ def _purge_junk_claims(conn) -> None:
         ).fetchall()
         for bot_name, symbol, extra_json in stale_rows:
             extra = _strict_claim_extra_object(extra_json)
-            if extra is None:
+            if extra is None or not _physical_claim_generic_delete_allowed_db(extra_json):
                 continue
             entry_id = None
             if "entry_id" in extra:
@@ -1619,20 +1866,47 @@ def init_db(*, start_background_workers: bool = True) -> None:
             "verifying no migration is active."
         )
     schema_lock_released = False
+    startup_error = None
+    release_allowed = True
     try:
-        _run_migrations(conn)
         try:
-            _purge_junk_claims(conn)
-        except Exception as exc:
-            _log_db_background_failure("startup junk claim purge", exc)
-        _reconcile_portfolio_reservations(conn)
+            _run_migrations(conn)
+            if conn.in_transaction:
+                raise RuntimeError("schema migration returned with an active transaction")
+            try:
+                _purge_junk_claims(conn)
+            except Exception as exc:
+                _log_db_background_failure("startup junk claim purge", exc)
+            _reconcile_portfolio_reservations(conn)
+        except BaseException as error:
+            startup_error = error
+            rolled_back = _rollback_transaction_preserving(conn, error, "database startup")
+            try:
+                release_allowed = rolled_back and conn.in_transaction is False
+            except BaseException:
+                release_allowed = False
+            if not release_allowed:
+                try:
+                    error.add_note("schema lock retained until TTL: failed startup transaction was not rolled back")
+                except BaseException:
+                    pass
+            raise
     finally:
-        schema_lock_released = _release_schema_lock(conn, holder_id)
+        if release_allowed:
+            try:
+                schema_lock_released = _release_schema_lock(conn, holder_id)
+            except BaseException as release_error:
+                if startup_error is None:
+                    raise
+                _log_db_background_failure_preserving(
+                    "release schema migration lock", release_error, primary=startup_error)
         if schema_lock_released is False:
-            _log_db_background_failure(
-                "release schema migration lock",
-                RuntimeError("schema lock remains until TTL expiry"),
-            )
+            lock_error = RuntimeError("schema lock remains until TTL expiry")
+            if startup_error is not None:
+                _log_db_background_failure_preserving(
+                    "release schema migration lock", lock_error, primary=startup_error)
+            else:
+                _log_db_background_failure("release schema migration lock", lock_error)
     if not schema_lock_released:
         raise RuntimeError(
             "Database schema migration lock release failed; "
@@ -1654,7 +1928,91 @@ def init_db(*, start_background_workers: bool = True) -> None:
         pass   # log_event may not be wired up yet in very early boot
 
 
+def _migrate_cross_rebalance_schema28_db(conn) -> None:
+    """Add the CROSS protection terminal phase without rewriting journal data."""
+    previous_schema = """(
+        operation_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK(length(CAST(scope AS BLOB))<=64),
+        revision INTEGER NOT NULL CHECK(revision >= 0),
+        owner_nonce TEXT NOT NULL CHECK(length(CAST(owner_nonce AS BLOB))=32),
+        phase TEXT NOT NULL CHECK(phase IN
+            ('CLOSES','OPEN_READY','APPLYING','READY_COMMIT','COMMITTED','UNCHANGED')),
+        plan_json TEXT NOT NULL CHECK(length(CAST(plan_json AS BLOB)) <= 262144),
+        plan_sha256 TEXT NOT NULL CHECK(length(CAST(plan_sha256 AS BLOB))=64),
+        before_risk TEXT NOT NULL CHECK(length(CAST(before_risk AS BLOB))<=2048),
+        pending_risk TEXT NOT NULL CHECK(length(CAST(pending_risk AS BLOB))<=2048),
+        target_risk TEXT NOT NULL CHECK(length(CAST(target_risk AS BLOB))<=2048),
+        open_budget_json TEXT,
+        progress_json TEXT NOT NULL DEFAULT '{}',
+        CHECK(open_budget_json IS NULL OR length(CAST(open_budget_json AS BLOB)) <= 32768),
+        CHECK(length(CAST(progress_json AS BLOB)) <= 32768)
+    )"""
+    current_schema = previous_schema.replace(
+        "'COMMITTED','UNCHANGED'", "'COMMITTED','UNCHANGED','SUPERSEDED'"
+    )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        marked = conn.execute("SELECT 1 FROM main.schema_versions WHERE version=28").fetchone()
+        existing = conn.execute(
+            "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='cross_rebalance_operations'"
+        ).fetchone()
+        if existing is None and not marked:
+            conn.execute("CREATE TABLE main.cross_rebalance_operations " + current_schema)
+        else:
+            body = " ".join(existing[0].partition("(")[2].split()) if existing else None
+            if body == " ".join(previous_schema[1:].split()) and not marked:
+                # Preserve explicit schema objects. The primary-key autoindex
+                # is recreated by the table definition itself.
+                objects = conn.execute(
+                    "SELECT sql FROM main.sqlite_schema WHERE tbl_name='cross_rebalance_operations' "
+                    "AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid"
+                ).fetchall()
+                conn.execute("CREATE TABLE main.cross_rebalance_operations_v28 " + current_schema)
+                conn.execute("""
+                    INSERT INTO main.cross_rebalance_operations_v28 (
+                        rowid, operation_id, scope, revision, owner_nonce, phase,
+                        plan_json, plan_sha256, before_risk, pending_risk, target_risk,
+                        open_budget_json, progress_json
+                    ) SELECT rowid, operation_id, scope, revision, owner_nonce, phase,
+                        plan_json, plan_sha256, before_risk, pending_risk, target_risk,
+                        open_budget_json, progress_json
+                    FROM main.cross_rebalance_operations
+                """)
+                conn.execute("DROP TABLE main.cross_rebalance_operations")
+                conn.execute("ALTER TABLE main.cross_rebalance_operations_v28 RENAME TO cross_rebalance_operations")
+                for (sql,) in objects:
+                    statement = re.sub(
+                        r"\A(CREATE\s+(?:UNIQUE\s+)?(?:INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?)",
+                        r"\g<1>main.", sql, count=1, flags=re.IGNORECASE,
+                    )
+                    if statement == sql:
+                        raise ValueError("CROSS journal schema object differs")
+                    conn.execute(statement)
+            elif body != " ".join(current_schema[1:].split()):
+                raise ValueError("CROSS journal schema28 table differs")
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS main.cross_rebalance_one_active_scope
+            ON cross_rebalance_operations(scope)
+            WHERE phase IN ('CLOSES','OPEN_READY','APPLYING','READY_COMMIT')
+        """)
+        if not marked:
+            conn.execute("INSERT INTO main.schema_versions(version, applied_at) VALUES (28, ?)", (_utcnow_str(),))
+        conn.commit()
+    except BaseException as error:
+        _rollback_transaction_preserving(conn, error, "CROSS journal schema28 migration")
+        raise
+
+
 def _run_migrations(conn) -> None:
+    from trading.native_training_qualification import _origin
+
+    if not conn.in_transaction:
+        # Prime the source compiler before acquiring the SQLite writer lock.
+        # Nested migrations still read and verify fresh source bytes in place.
+        _origin('core.futrend_allocation_sql_v3', 'migrate_futrend_allocation_schema19')
+        _origin('core.futrend_cash_day_v4', 'verified_day_schema_extensions_db')
+        _origin('core.futrend_cash_publication_sql_v1', 'verified_legacy_publication_schema_extension_db')
+        _origin(__name__, '_run_migrations')
     c = conn.cursor()
     c.execute("""
     CREATE TABLE IF NOT EXISTS schema_versions (
@@ -1701,6 +2059,8 @@ def _run_migrations(conn) -> None:
     _add_column_if_missing(conn, "trades", "entry_quality_label", "TEXT")
     _add_column_if_missing(conn, "trades", "entry_quality_reasons", "TEXT")
     _add_column_if_missing(conn, "trades", "entry_id", "TEXT")
+    _add_column_if_missing(conn, "trades", "spot_acquisition_record_json", "TEXT")
+    _add_column_if_missing(conn, "trades", "cross_terminal_close_json", "TEXT")
     # exchange order id participates in the dedup key so two genuinely distinct
     # LIVE trades on the same symbol in the same wall-clock second can't
     # collapse into one row (which would drop the second trade's PnL from
@@ -1891,6 +2251,11 @@ def _run_migrations(conn) -> None:
         created_at         TEXT NOT NULL,
         updated_at         TEXT NOT NULL
     )""")
+    # Exact episode owner objects are created only by this administrative pass.
+    if not conn.in_transaction:
+        conn.execute('BEGIN IMMEDIATE')
+    from core.futrend_episode_intent_v1 import ensure_episode_schema_v1
+    ensure_episode_schema_v1(conn)
     _add_column_if_missing(
         conn, "order_intents", "mode", "TEXT NOT NULL DEFAULT 'UNKNOWN'"
     )
@@ -2276,10 +2641,20 @@ def _run_migrations(conn) -> None:
         updated_at         TEXT NOT NULL
     )""")
 
-    # Record current schema version  every successful migration run leaves a
-    # fingerprint, useful for diagnostics ("did the migration run?") and for
-    # future versioned migrations.
-    _CURRENT_SCHEMA_VERSION = 14
+    # Schema19 verifies and invokes the original Schema18 predecessor,
+    # which in turn verifies and invokes the AB5 migration.
+    from core import futrend_allocation_sql_v3
+    upgrade19, upgrade19_proof = _origin('core.futrend_allocation_sql_v3', 'migrate_futrend_allocation_schema19')
+    if (upgrade19 is not futrend_allocation_sql_v3.migrate_futrend_allocation_schema19
+            or not upgrade19_proof.matches(upgrade19)):
+        raise ValueError('actual original schema19 administrative owner differs')
+    upgrade19(conn)
+    if (upgrade19 is not futrend_allocation_sql_v3.migrate_futrend_allocation_schema19
+            or not upgrade19_proof.matches(upgrade19)):
+        raise ValueError('actual original schema19 administrative owner changed')
+    from core.futrend_allocation_dag_sql_v1 import migrate_futrend_allocation_dag_schema20
+    migrate_futrend_allocation_dag_schema20(conn)
+    _CURRENT_SCHEMA_VERSION = 17
     try:
         existing = conn.execute(
             "SELECT version FROM schema_versions WHERE version=?",
@@ -2298,6 +2673,175 @@ def _run_migrations(conn) -> None:
         pass
 
     conn.commit()
+    # Version21 changes existing CHECK constraints and adds explicit native
+    # index versions. Complete the original valid version20 boundary first;
+    # the supported create/copy/drop/rename upgrade has its own atomic TX.
+    # PRAGMA foreign_keys cannot change inside a transaction.
+    native21=tuple(tuple(row) for row in conn.execute('SELECT version FROM schema_versions WHERE version=21 LIMIT 2'))
+    if native21 not in ((),((21,),)):
+        raise ValueError('ambiguous native schema21 marker')
+    if not native21:
+        from core.futrend_allocation_schema21 import migrate_futrend_allocation_schema21
+        upgrade21,upgrade21_proof=_origin('core.futrend_allocation_schema21','migrate_futrend_allocation_schema21')
+        if upgrade21 is not migrate_futrend_allocation_schema21 or not upgrade21_proof.matches(upgrade21):
+            raise ValueError('actual original schema21 administrative owner differs')
+        prior_fk=conn.execute('PRAGMA foreign_keys').fetchone()[0]
+        if prior_fk not in (0,1) or conn.in_transaction:
+            raise ValueError('actual clean administrative schema21 boundary required')
+        primary21=None;started21=False
+        try:
+            conn.execute('PRAGMA foreign_keys=OFF')
+            if conn.execute('PRAGMA foreign_keys').fetchone()[0]!=0:
+                raise ValueError('administrative schema21 FK disable failed')
+            conn.execute('BEGIN IMMEDIATE');started21=True
+            migrate_futrend_allocation_schema21(conn)
+            if not upgrade21_proof.matches(upgrade21):raise ValueError('actual original schema21 administrative owner changed')
+            if conn.execute('PRAGMA foreign_key_check').fetchone() is not None:
+                raise ValueError('administrative schema21 FK check failed')
+            conn.commit();started21=False
+        except BaseException as error:
+            primary21=error
+            if started21:_rollback_transaction_preserving(conn,error,'administrative native schema21 upgrade')
+            raise
+        finally:
+            try:
+                if conn.in_transaction:raise ValueError('administrative schema21 transaction did not close')
+                conn.execute('PRAGMA foreign_keys='+str(prior_fk))
+                if conn.execute('PRAGMA foreign_keys').fetchone()[0]!=prior_fk:
+                    raise ValueError('administrative schema21 original FK setting not restored')
+            except BaseException as restore_error:
+                # A failed rollback/PRAGMA restore must not leave a reusable
+                # startup connection with foreign-key enforcement disabled.
+                try:conn.close()
+                except BaseException as close_error:
+                    try:restore_error.add_note('schema21 failed connection close: '+type(close_error).__name__)
+                    except BaseException:pass
+                if primary21 is not None:
+                    try:primary21.add_note('schema21 original FK setting restore failed: '+type(restore_error).__name__)
+                    except BaseException:pass
+                else:raise
+
+
+    # This independent additive version never modifies the native v21 tables.
+    from core.futrend_trade_receipt_sql_v1 import migrate_schema22, _require_schema
+    upgrade22, upgrade22_proof = _origin('core.futrend_trade_receipt_sql_v1', 'migrate_schema22')
+    if upgrade22 is not migrate_schema22 or not upgrade22_proof.matches(upgrade22):
+        raise ValueError('actual trade receipt schema22 owner differs')
+    marker22 = conn.execute('SELECT COUNT(*) FROM schema_versions WHERE version=22').fetchone()[0]
+    if marker22 not in (0, 1):
+        raise ValueError('ambiguous trade receipt schema22 marker')
+    if marker22 == 0:
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            actual_marker22 = conn.execute('SELECT COUNT(*) FROM schema_versions WHERE version=22').fetchone()[0]
+            if actual_marker22 == 0:
+                migrate_schema22(conn)
+            elif actual_marker22 != 1:
+                raise ValueError('ambiguous locked trade receipt schema22 marker')
+            if not upgrade22_proof.matches(upgrade22):
+                raise ValueError('trade receipt schema22 owner changed')
+            _require_schema(conn)
+            if conn.execute('PRAGMA foreign_key_check').fetchone() is not None:
+                raise ValueError('schema22 foreign key check failed')
+            conn.commit()
+        except BaseException as error:
+            _rollback_transaction_preserving(conn, error, 'trade receipt schema22 upgrade')
+            raise
+    else:
+        _require_schema(conn)
+
+
+    # Publication23 composes exact independent Receipt/DAY owners. It never
+    # creates or repairs these objects from a runtime reader/claim writer.
+    from core.futrend_cash_publication_sql_v1 import migrate_schema23,verify_schema23
+    upgrade23,upgrade23_proof=_origin('core.futrend_cash_publication_sql_v1','migrate_schema23')
+    if upgrade23 is not migrate_schema23 or not upgrade23_proof.matches(upgrade23):
+        raise ValueError('actual publication schema23 owner differs')
+    marker23=conn.execute('SELECT COUNT(*) FROM schema_versions WHERE version=23').fetchone()[0]
+    if marker23 not in (0,1):raise ValueError('ambiguous publication schema23 marker')
+    try:
+        conn.execute('BEGIN IMMEDIATE' if marker23==0 else 'BEGIN')
+        current23=conn.execute('SELECT COUNT(*) FROM schema_versions WHERE version=23').fetchone()[0]
+        if current23==0:migrate_schema23(conn)
+        elif current23!=1:raise ValueError('ambiguous locked publication schema23 marker')
+        if verify_schema23(conn) is not True or not upgrade23_proof.matches(upgrade23):
+            raise ValueError('actual publication schema23 changed during migration')
+        if conn.execute('PRAGMA foreign_key_check').fetchone() is not None:
+            raise ValueError('publication schema23 foreign key check failed')
+        conn.commit()
+    except BaseException as error:
+        _rollback_transaction_preserving(conn,error,'actual publication schema23 administrative migration')
+        raise
+
+    # Schema24 changes only immutable prefix-index structural guards. Historical
+    # unsealed rows are checked completely only in this original admin entry.
+    from core.futrend_prefix_index_schema24 import migrate_prefix_index_schema24_db,verify_prefix_index_schema24_db
+    upgrade24,upgrade24_proof=_origin('core.futrend_prefix_index_schema24','migrate_prefix_index_schema24_db')
+    if upgrade24 is not migrate_prefix_index_schema24_db or not upgrade24_proof.matches(upgrade24):
+        raise ValueError('actual prefix-index schema24 owner differs')
+    marker24=tuple(tuple(row) for row in conn.execute('SELECT version FROM main.schema_versions WHERE version=24 LIMIT 2'))
+    if marker24 not in ((),((24,),)):raise ValueError('ambiguous prefix-index schema24 marker')
+    try:
+        conn.execute('BEGIN IMMEDIATE' if not marker24 else 'BEGIN')
+        if migrate_prefix_index_schema24_db(conn) is not True or verify_prefix_index_schema24_db(conn) is not True:
+            raise ValueError('actual prefix-index schema24 postimage differs')
+        if not upgrade24_proof.matches(upgrade24):raise ValueError('actual prefix-index schema24 source changed')
+        conn.commit()
+    except BaseException as error:
+        _rollback_transaction_preserving(conn,error,'actual prefix-index schema24 administrative migration')
+        raise
+
+
+    # Schema25 is the independent claimless closed-allocation owner. Only this
+    # original administrative entry may create it; runtime readers only verify.
+    from core.futrend_native_closed_schema25 import migrate_native_closed_schema25_db
+    upgrade25,upgrade25_proof=_origin('core.futrend_native_closed_schema25','migrate_native_closed_schema25_db')
+    if upgrade25 is not migrate_native_closed_schema25_db or not upgrade25_proof.matches(upgrade25):
+        raise ValueError('actual closed allocation Schema25 administrative owner differs')
+    marker25=tuple(tuple(row) for row in conn.execute('SELECT version FROM main.schema_versions WHERE version=25 LIMIT 2'))
+    if marker25 not in ((),((25,),)):raise ValueError('ambiguous closed allocation Schema25 marker')
+    try:
+        conn.execute('BEGIN IMMEDIATE' if not marker25 else 'BEGIN')
+        if migrate_native_closed_schema25_db(conn) is not True or not upgrade25_proof.matches(upgrade25):
+            raise ValueError('actual closed allocation Schema25 administrative postimage differs')
+        conn.commit()
+    except BaseException as error:
+        _rollback_transaction_preserving(conn,error,'actual closed allocation Schema25 administrative migration')
+        raise
+
+
+    # WholeDAY/Inventory is separately administered only after real Closed25.
+    from core.futrend_day_schema26 import migrate_futrend_day_schema26_db
+    upgrade26,upgrade26_proof=_origin('core.futrend_day_schema26','migrate_futrend_day_schema26_db')
+    if upgrade26 is not migrate_futrend_day_schema26_db or not upgrade26_proof.matches(upgrade26):
+        raise ValueError('actual inventory/DAY Schema26 administrative owner differs')
+    marker26=tuple(tuple(row) for row in conn.execute('SELECT version FROM main.schema_versions WHERE version=26 LIMIT 2'))
+    if marker26 not in ((),((26,),)):raise ValueError('ambiguous actual DAY Schema26 marker')
+    try:
+        conn.execute('BEGIN IMMEDIATE' if not marker26 else 'BEGIN')
+        if migrate_futrend_day_schema26_db(conn) is not True or not upgrade26_proof.matches(upgrade26):
+            raise ValueError('actual inventory/DAY Schema26 administrative postimage differs')
+        conn.commit()
+    except BaseException as error:
+        _rollback_transaction_preserving(conn,error,'actual inventory/DAY Schema26 administrative migration')
+        raise
+
+    # Explicit original administration; never performed by the cash worker.
+    from core.futrend_day_schema26 import migrate_futrend_day_schema27_db
+    upgrade27,upgrade27_proof=_origin('core.futrend_day_schema26','migrate_futrend_day_schema27_db')
+    if upgrade27 is not migrate_futrend_day_schema27_db or not upgrade27_proof.matches(upgrade27):
+        raise ValueError('actual DAY/Entry Schema27 administrative owner differs')
+    marker27=tuple(tuple(row) for row in conn.execute('SELECT version FROM main.schema_versions WHERE version=27 LIMIT 2'))
+    if marker27 not in ((),((27,),)):raise ValueError('ambiguous actual DAY Schema27 marker')
+    try:
+        conn.execute('BEGIN IMMEDIATE' if not marker27 else 'BEGIN')
+        if migrate_futrend_day_schema27_db(conn) is not True or not upgrade27_proof.matches(upgrade27):
+            raise ValueError('actual DAY/Entry Schema27 administrative postimage differs')
+        conn.commit()
+    except BaseException as error:
+        _rollback_transaction_preserving(conn,error,'actual DAY/Entry Schema27 administrative migration')
+        raise
+    _migrate_cross_rebalance_schema28_db(conn)
 
 
 #
@@ -2324,7 +2868,7 @@ def _maintenance_loop() -> None:
         while not _MAINT_STOP_EVENT.wait(wait_seconds):
             conn = None
             try:
-                conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=10.0))
+                conn = open_sqlite_rw(DB_PATH, timeout=10.0)
                 acquired = _try_or_renew_advisory_lease(
                     conn,
                     _MAINTENANCE_LOCK_NAME,
@@ -2352,7 +2896,7 @@ def _maintenance_loop() -> None:
         if lease_held:
             conn = None
             try:
-                conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=2.0))
+                conn = open_sqlite_rw(DB_PATH, timeout=2.0)
                 if not _release_advisory_lock(
                     conn,
                     _MAINTENANCE_LOCK_NAME,
@@ -2382,7 +2926,7 @@ def _maintenance_cycle() -> None:
     primary_error = None
     try:
         try:
-            conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=10.0))
+            conn = open_sqlite_rw(DB_PATH, timeout=10.0)
         except Exception as exc:
             _log_db_background_failure_preserving(
                 "open DB maintenance connection",
@@ -2535,7 +3079,7 @@ def _gc_api_rate_global() -> None:
     latest_plausible = (now + timedelta(minutes=5)).strftime(
         "%Y-%m-%d %H:%M:%S"
     )
-    conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=10.0))
+    conn = open_sqlite_rw(DB_PATH, timeout=10.0)
     primary_error: BaseException | None = None
     try:
         conn.execute(
@@ -2616,7 +3160,7 @@ def _run_maintenance_delete(
     *,
     context: str,
 ) -> None:
-    conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=10.0))
+    conn = open_sqlite_rw(DB_PATH, timeout=10.0)
     primary_error: BaseException | None = None
     try:
         conn.execute(statement, params)
@@ -2659,7 +3203,7 @@ def _run_maintenance_delete(
 
 def _gc_market_regime_top_n() -> None:
     """Effizientes DELETE via id-threshold statt NOT IN."""
-    conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=10.0))
+    conn = open_sqlite_rw(DB_PATH, timeout=10.0)
     primary_error: BaseException | None = None
     try:
         row = conn.execute(
@@ -2797,7 +3341,7 @@ def _drain_pending_vacuum_release(*, timeout: float = 2.0) -> bool:
     try:
         budget = max(0.0, float(timeout))
         deadline = _steady_monotonic() + budget
-        conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=budget))
+        conn = open_sqlite_rw(DB_PATH, timeout=budget, deadline=deadline)
         released = _release_advisory_lock_before_deadline(
             conn,
             _VACUUM_LOCK_NAME,
@@ -2897,7 +3441,7 @@ def _vacuum_worker_loop() -> None:
         )
         if should_consider:
             try:
-                conn = harden_sqlite_connection(sqlite3.connect(DB_PATH, timeout=30.0))
+                conn = open_sqlite_rw(DB_PATH, timeout=30.0)
                 have_lock = False
                 keep_cooldown_lock = False
                 holder_id = ""
@@ -3264,6 +3808,93 @@ _TRADE_DEDUP_PAYLOAD_COLUMNS = """
 """
 
 
+def read_position_cash_bookings_db(symbol, entry_id, identity):
+    """Read the original private partials in one bounded, read-only snapshot.
+
+    A successful read proves the current journal contents, not an earlier
+    commit acknowledgement or exchange/account authority. Legacy costs cannot
+    become private PID bookings through retained state flags.
+    """
+    from hashlib import sha256
+    from trading.original_position_identity import normalize_entry_position_identity
+    from trading.position_cash_evidence import MAX_BOOKINGS, build_position_bookings_read
+    from trading.funding_evidence import decode_funding_evidence, serialize_funding_evidence
+
+    conn, own_snapshot = None, False
+    try:
+        identity = normalize_entry_position_identity(identity, entry_id=entry_id,
+            symbol=symbol + '/USDT:USDT')
+        if identity['submission_lower_ms'] is None:
+            return None
+        conn = get_connection()
+        if conn.in_transaction:
+            return None
+        conn.execute('BEGIN')
+        own_snapshot = True
+        columns = ('id', 'bot_name', 'symbol', 'buy_time', 'sell_time', 'is_sim',
+            'is_futures', 'is_partial', 'position_type', 'entry_id', 'exchange_order_id',
+            'funding_paid', 'buy_price', 'invested_usdt', 'leverage', 'funding_evidence_json')
+        rows = conn.execute('''SELECT id, bot_name, symbol, buy_time, sell_time, is_sim,
+            is_futures, is_partial, position_type, entry_id, exchange_order_id,
+            funding_paid, buy_price, invested_usdt, leverage,
+            CASE WHEN length(CAST(funding_evidence_json AS BLOB)) <= 8192
+                 THEN funding_evidence_json ELSE NULL END
+            FROM trades WHERE entry_id = ? ORDER BY id LIMIT ?''',
+            (entry_id, MAX_BOOKINGS + 1)).fetchall()
+        if len(rows) > MAX_BOOKINGS:
+            return None
+        bookings, entry_basis = [], None
+        for original_row in rows:
+            row = dict(zip(columns, original_row))
+            if (row['bot_name'] != 'FUTREND' or row['symbol'] != symbol
+                    or type(row['is_sim']) is not int or row['is_sim'] != 0
+                    or type(row['is_futures']) is not int or row['is_futures'] != 1
+                    or type(row['is_partial']) is not int or row['is_partial'] != 1
+                    or row['position_type'] != 'LONG' or row['entry_id'] != entry_id):
+                return None
+            evidence = decode_funding_evidence(row['funding_evidence_json'])
+            if evidence is None or evidence['schema_version'] != 2:
+                return None
+            encoded = serialize_funding_evidence(evidence, bot_name='FUTREND',
+                mode_is_sim=False, symbol=symbol, entry_id=entry_id,
+                buy_time=row['buy_time'], sell_time=row['sell_time'], is_futures=True,
+                is_partial=True, exchange_order_id=row['exchange_order_id'],
+                funding_paid=row['funding_paid'])
+            position = evidence['position']
+            if (position['entry_identity_sha256'] != identity['identity_sha256']
+                    or position['position_id'] != identity['position_id']
+                    or position['entry_order_id'] != identity['order_id']
+                    or position['contract_size'] != identity['contract_size']
+                    or position['original_contracts'] != identity['filled_contracts']
+                    or position['prior_bookings'] != bookings):
+                return None
+            quantity = evidence['allocation']['fragment_base_quantity'] / identity['contract_size']
+            basis = (row['buy_time'], row['buy_price'], row['leverage'])
+            if entry_basis is not None and basis != entry_basis:
+                return None
+            entry_basis = basis
+            price = _required_finite_float_db(row['buy_price'], 'buy_price')
+            leverage = _required_finite_float_db(row['leverage'], 'leverage')
+            margin = _required_finite_float_db(row['invested_usdt'], 'invested_usdt')
+            if (min(price, leverage, margin) <= 0 or not math.isclose(margin, quantity * identity['contract_size'] * price / max(leverage, 1.),
+                                rel_tol=1e-9, abs_tol=0.)):
+                return None
+            bookings.append(dict(trade_id=row['id'], order_id=row['exchange_order_id'],
+                closed_contracts=quantity, cost_usdt_decimal=position['fragment_cost_decimal'],
+                evidence_sha256=sha256(encoded.encode('utf-8')).hexdigest()))
+        return build_position_bookings_read(symbol=symbol, entry_id=entry_id,
+            identity_sha256=identity['identity_sha256'], bookings=bookings)
+    except Exception:
+        return None
+    finally:
+        if own_snapshot:
+            primary = sys.exception()
+            if primary is not None:
+                _rollback_transaction_preserving(conn, primary, 'position cash read snapshot')
+            else:
+                conn.rollback()
+
+
 def _trade_dedup_payload_matches(row, expected: tuple) -> bool:
     try:
         return row is not None and tuple(row) == expected
@@ -3413,6 +4044,7 @@ def save_trade_db(
     exchange_order_id=None, mfe_pct=None, mae_pct=None, giveback_pct=None,
     mode_is_sim=None, entry_quality_score=None, entry_quality_label=None,
     entry_quality_reasons=None, entry_id=None, funding_evidence=None,
+    *, spot_acquisition_record=None, cross_close_evidence=None,
 ) -> bool:
     metadata_error = None
     if not isinstance(bot_name, str) or not bot_name.strip():
@@ -3710,11 +4342,47 @@ def save_trade_db(
     fragment_eligible = (bot_name == "FUTURES (SIM)" and trade_is_sim == 1
                          and is_futures_db == 1 and entry_id is not None)
     fragment_trade_id = fragment_pending = None
+    native_finance_capture_ticket = None
     try:
+        from trading.spot_acquisition_basis import validate_journal_record
+        if spot_acquisition_record is not None and is_futures_db:
+            raise ValueError("spot acquisition record cannot change futures policy")
+        spot_record_json = validate_journal_record(spot_acquisition_record,
+            bot_name=bot_name,symbol=symbol,entry_id=entry_id,
+            exchange_order_id=exchange_order_id,mode_is_sim=bool(trade_is_sim),
+            invested_usdt=invested_usdt,sell_price=sell_price)
+        cross_record_json = None
+        if cross_close_evidence is not None:
+            from trading.cross_close_evidence import encode_trade_close_evidence
+
+            cross_record_json = encode_trade_close_evidence(cross_close_evidence,
+                bot_name=bot_name, is_futures=is_futures_db, is_partial=is_partial_db, is_sim=trade_is_sim,
+                symbol=symbol, entry_id=entry_id, buy_time=buy_time, position_side=position_type,
+                exchange_order_id=exchange_order_id)
         # The read-before-insert idempotency checks must be one cross-process
         # critical section. Without an IMMEDIATE transaction, two bot/reconcile
         # workers can both observe "missing" and book the same exchange fill.
         conn.execute("BEGIN IMMEDIATE")
+        _assert_no_generic_futrend_cash_write_db(conn, bot_name=bot_name, symbol=symbol,
+            trade_is_sim=trade_is_sim, is_futures=is_futures_db,
+            entry_id=entry_id, exchange_order_id=exchange_order_id)
+        if spot_record_json is not None:
+            subject_cursor=conn.execute("""SELECT id FROM trades
+                WHERE bot_name=? AND symbol=? AND entry_id=?
+                  AND COALESCE(is_sim,0)=? AND COALESCE(is_futures,0)=0
+                  AND COALESCE(is_partial,0)=?
+                  AND COALESCE(exchange_order_id,'')=COALESCE(?,'')
+                  AND spot_acquisition_record_json=?
+                  AND (COALESCE(buy_time,'')<>? OR buy_price<>?) LIMIT 1""",
+                (bot_name,symbol,entry_id,trade_is_sim,is_partial_db,
+                 str(exchange_order_id)if exchange_order_id is not None else None,
+                 spot_record_json,buy_time,buy_price))
+            try:subject_conflict=subject_cursor.fetchone()is not None
+            finally:subject_cursor.close()
+            if subject_conflict:
+                conn.rollback()
+                _log_trade_dedup_conflict(bot_name,symbol,is_partial)
+                return False
         if is_partial and exchange_order_id is not None:
             existing_partial = conn.execute(f"""
             SELECT {_TRADE_DEDUP_PAYLOAD_COLUMNS},id FROM trades
@@ -3734,12 +4402,30 @@ def save_trade_db(
                 matches = _trade_dedup_payload_matches(
                     existing_partial[:-1], dedup_payload
                 )
+                matches = matches and _spot_acquisition_record_matches_db(
+                    conn,existing_partial[-1],spot_record_json)
+                accounting_recovery_read_prepared = None
+                if matches:
+                    try:
+                        from trading.original_persistence_receipts import prepare_accounting_recovery_read
+                        accounting_recovery_read_prepared = prepare_accounting_recovery_read(
+                            conn, existing_partial[-1], existing_partial[:-1], dedup_payload,
+                            'partial_exchange_order')
+                    except Exception:
+                        pass
                 conn.commit() if matches else conn.rollback()
+                if accounting_recovery_read_prepared is not None:
+                    try:
+                        from trading.original_persistence_receipts import acknowledge_accounting_recovery_read
+                        acknowledge_accounting_recovery_read(accounting_recovery_read_prepared)
+                    except Exception:
+                        pass
                 if matches and fragment_eligible:
                     _finish_sim_trade_fragment_availability(conn, existing_partial[-1], recovery=True)
                 if not matches:
                     _log_trade_dedup_conflict(bot_name, symbol, is_partial)
-                return matches
+                return matches and _spot_acquisition_committed_readback_db(
+                    conn,existing_partial[-1],spot_record_json)
         if not is_partial:
             if exchange_order_id is not None:
                 existing_final = conn.execute(f"""
@@ -3789,26 +4475,37 @@ def save_trade_db(
                 matches = _trade_dedup_payload_matches(
                     existing_final[:-1], dedup_payload
                 )
+                matches = matches and _spot_acquisition_record_matches_db(
+                    conn,existing_final[-1],spot_record_json)
+                if matches and bot_name == "CROSS":
+                    matches = _cross_terminal_close_matches_db(conn, existing_final[-1], cross_record_json)
+                accounting_recovery_read_prepared = None
+                if matches:
+                    try:
+                        from trading.original_persistence_receipts import prepare_accounting_recovery_read
+                        accounting_recovery_read_prepared = prepare_accounting_recovery_read(
+                            conn, existing_final[-1], existing_final[:-1], dedup_payload,
+                            'final_exchange_order' if exchange_order_id is not None else
+                            'final_entry_id' if entry_id is not None else 'final_buy_time')
+                    except Exception:
+                        pass
                 conn.commit() if matches else conn.rollback()
+                if accounting_recovery_read_prepared is not None:
+                    try:
+                        from trading.original_persistence_receipts import acknowledge_accounting_recovery_read
+                        acknowledge_accounting_recovery_read(accounting_recovery_read_prepared)
+                    except Exception:
+                        pass
                 if matches and fragment_eligible:
                     _finish_sim_trade_fragment_availability(conn, existing_final[-1], recovery=True)
                 if not matches:
                     _log_trade_dedup_conflict(bot_name, symbol, is_partial)
-                return matches
+                return matches and _spot_acquisition_committed_readback_db(
+                    conn,existing_final[-1],spot_record_json)
 
-        cur = conn.execute("""
-        INSERT OR IGNORE INTO trades
-            (bot_name, symbol, buy_price, sell_price, buy_time, sell_time,
-             profit_pct, profit_usdt, invested_usdt, reason,
-             rsi_15m, rsi_1h, rsi_4h, change_pct,
-             hour_of_day, day_of_week, is_win, is_partial,
-             btc_trend, fear_greed,
-             is_futures, position_type, leverage,
-             liquidation_price, funding_paid, fees_usdt,
-             exchange_order_id, mfe_pct, mae_pct, giveback_pct,
-             is_sim, mode_source, entry_quality_score, entry_quality_label,
-             entry_quality_reasons, entry_id, funding_evidence_json)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+        # This exact tuple is both the native request and the actual INSERT
+        # input. No observer reconstructs or renormalizes the financial values.
+        native_finance_sql_params = (
             bot_name, symbol, buy_price, sell_price, buy_time, sell_time,
             profit_pct, profit_usdt, invested_usdt, reason,
             _sanitize_float(rsi_15m, None) if rsi_15m is not None else None,
@@ -3828,8 +4525,50 @@ def save_trade_db(
             mfe_pct, mae_pct, giveback_pct,
             trade_is_sim, mode_source, entry_quality_score, entry_quality_label,
             entry_quality_reasons, entry_id, funding_evidence_json,
-        ))
+        )
+        try:
+            from trading.native_finance_capture import prepare_native_finance_capture
+            native_finance_capture_ticket = prepare_native_finance_capture(
+                conn, native_finance_sql_params)
+        except Exception:
+            # Capture is optional; unavailable evidence never changes the
+            # original trade amount or turns an accounting success into failure.
+            pass
+        cur = conn.execute("""
+        INSERT OR IGNORE INTO trades
+            (bot_name, symbol, buy_price, sell_price, buy_time, sell_time,
+             profit_pct, profit_usdt, invested_usdt, reason,
+             rsi_15m, rsi_1h, rsi_4h, change_pct,
+             hour_of_day, day_of_week, is_win, is_partial,
+             btc_trend, fear_greed,
+             is_futures, position_type, leverage,
+             liquidation_price, funding_paid, fees_usdt,
+             exchange_order_id, mfe_pct, mae_pct, giveback_pct,
+             is_sim, mode_source, entry_quality_score, entry_quality_label,
+             entry_quality_reasons, entry_id, funding_evidence_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            native_finance_sql_params)
         inserted = cur.rowcount > 0
+        spot_record_trade_id = cur.lastrowid if inserted else None
+        if inserted and spot_record_json is not None:
+            # Only this NEW original INSERT may acquire supplemental data.
+            # The original INSERT and normalized37 operands remain intact.
+            extra = conn.execute("UPDATE trades SET spot_acquisition_record_json=? "
+                "WHERE id=? AND spot_acquisition_record_json IS NULL",
+                (spot_record_json,spot_record_trade_id))
+            try:
+                if extra.rowcount!=1:raise sqlite3.IntegrityError("new acquisition record not attached")
+            finally:extra.close()
+            if not _spot_acquisition_record_matches_db(conn,spot_record_trade_id,spot_record_json):
+                raise sqlite3.IntegrityError("new acquisition record readback differs")
+        if inserted and cross_record_json is not None:
+            _attach_cross_terminal_close_db(conn, spot_record_trade_id, cross_close_evidence, cross_record_json)
+        if inserted and native_finance_capture_ticket is not None:
+            try:
+                from trading.native_finance_capture import attach_native_finance_capture
+                attach_native_finance_capture(native_finance_capture_ticket, cur.lastrowid)
+            except Exception:
+                pass
         if inserted:
             # Accounting retries can cross local midnight. Bucket the result
             # by the validated economic event time, not by commit/retry time.
@@ -3864,25 +4603,79 @@ def save_trade_db(
                 entry_id,
             )).fetchone()
             matches = _trade_dedup_payload_matches(existing[:-1] if existing else None, dedup_payload)
+            matches = matches and _spot_acquisition_record_matches_db(conn,existing[-1],spot_record_json)
+            if matches and bot_name == "CROSS":
+                matches = _cross_terminal_close_matches_db(conn, existing[-1], cross_record_json)
+            spot_record_trade_id = existing[-1] if existing else None
             if not matches:
                 conn.rollback()
                 _log_trade_dedup_conflict(bot_name, symbol, is_partial)
                 return False
             if fragment_eligible:
                 fragment_trade_id = existing[-1]
+        accounting_recovery_read_prepared = None
+        if not inserted:
+            try:
+                from trading.original_persistence_receipts import prepare_accounting_recovery_read
+                accounting_recovery_read_prepared = prepare_accounting_recovery_read(
+                    conn, existing[-1], existing[:-1], dedup_payload, 'insert_ignore_recovery')
+            except Exception:
+                pass
+        accounting_commit_prepared = None
+        if inserted:
+            try:
+                from trading.original_persistence_receipts import prepare_accounting_commit
+                accounting_commit_prepared = prepare_accounting_commit(conn, cur.lastrowid)
+            except Exception:
+                # Optional capture must not replace the original accounting
+                # result. The transaction guard below still protects against
+                # a lost original trade/daily-PnL transaction.
+                pass
+        if inserted and native_finance_capture_ticket is not None:
+            try:
+                from trading.native_finance_capture import begin_native_finance_capture_commit
+                begin_native_finance_capture_commit(native_finance_capture_ticket)
+            except Exception:
+                pass
         if not conn.in_transaction:
             raise sqlite3.OperationalError("original trade transaction was lost before commit")
         conn.commit()
+        if inserted and native_finance_capture_ticket is not None:
+            try:
+                from trading.native_finance_capture import acknowledge_native_finance_capture
+                acknowledge_native_finance_capture(native_finance_capture_ticket)
+            except Exception:
+                # The original COMMIT already returned. Missing ACK evidence
+                # cannot justify inserting the same financial result again.
+                pass
+        if accounting_recovery_read_prepared is not None:
+            try:
+                from trading.original_persistence_receipts import acknowledge_accounting_recovery_read
+                acknowledge_accounting_recovery_read(accounting_recovery_read_prepared)
+            except Exception:
+                pass
+        if inserted and accounting_commit_prepared is not None:
+            try:
+                from trading.original_persistence_receipts import acknowledge_accounting_commit
+                acknowledge_accounting_commit(accounting_commit_prepared)
+            except Exception:
+                # The trade has committed. Missing capture/clock evidence is
+                # unknown, never permission to book this accounting twice.
+                pass
         if fragment_eligible and fragment_trade_id is not None:
             _finish_sim_trade_fragment_availability(
                 conn, fragment_trade_id, fragment_pending, recovery=not inserted)
-        return True
+        if cross_record_json is not None and not _cross_terminal_close_matches_db(
+                conn, spot_record_trade_id, cross_record_json):
+            return False
+        return _spot_acquisition_committed_readback_db(conn,spot_record_trade_id,spot_record_json)
     except sqlite3.IntegrityError:
         try:
             conn.rollback()
         except Exception:
             pass
         return False
+
     except Exception as e:
         try:
             from core.logger import log_struct, log_event
@@ -3896,6 +4689,32 @@ def save_trade_db(
         except Exception:
             pass
         return False
+    except BaseException as native_finance_primary_error:
+        # Interrupted pre-COMMIT work must not remain pending on the shared
+        # thread-local connection. After COMMIT rollback is harmless; the
+        # original interruption still propagates and no old ACK is minted.
+        if not _rollback_transaction_preserving(
+                conn, native_finance_primary_error, 'interrupted trade'):
+            if getattr(_conn_local, 'conn', None) is conn:
+                _conn_local.conn = None
+            _close_failed_connection_init(conn, _retired_conn_local,
+                                          native_finance_primary_error)
+        raise
+    finally:
+        if native_finance_capture_ticket is not None:
+            # Cleanup must not replace an original error or an acknowledged
+            # financial result. A deferred ticket is retried by its session.
+            import sys
+            native_finance_primary_error = sys.exception()
+            try:
+                from trading.native_finance_capture import release_native_finance_capture
+                release_native_finance_capture(native_finance_capture_ticket)
+            except BaseException as cleanup_error:
+                if native_finance_primary_error is not None:
+                    native_finance_primary_error.add_note(
+                        'Native finance capture release: '+type(cleanup_error).__name__)
+                elif not isinstance(cleanup_error, Exception):
+                    raise
 
 
 def _candidate_symbol_matches_db(candidate_symbol, evidence_symbol) -> bool:
@@ -4164,6 +4983,15 @@ def save_expectancy_candidate(
                 feature_fact = None
         except Exception:
             feature_fact = None
+    # Optional genuine CROSS observer; the original sink owns its transaction.
+    import sys
+    cross_candidate_module = sys.modules.get('trading.original_cross_runtime_capture')
+    cross_candidate_ticket = None
+    try:
+        if callable(getattr(cross_candidate_module, 'prepare_original_cross_candidate_commit', None)):
+            cross_candidate_ticket = cross_candidate_module.prepare_original_cross_candidate_commit(conn)
+    except Exception:
+        pass
     try:
         conn.execute("BEGIN IMMEDIATE")
         child_scopes = conn.execute(
@@ -4184,13 +5012,14 @@ def save_expectancy_candidate(
         ):
             conn.rollback()
             return False
+        native_cross_candidate_sql_params = (*values, _utcnow_str())
         cursor = conn.execute(
             """INSERT INTO expectancy_candidates
                (entry_id, bot_name, symbol, mode, candidate_time,
                 schema_version, features_json, created_at)
                VALUES (?,?,?,?,?,?,?,?)
                ON CONFLICT(entry_id) DO NOTHING""",
-            (*values, _utcnow_str()),
+            native_cross_candidate_sql_params,
         )
         inserted_candidate = cursor.rowcount != 0
         if cursor.rowcount == 0:
@@ -4336,7 +5165,17 @@ def save_expectancy_candidate(
             feature_pending = _stage_candidate_feature_availability(conn, feature_fact)
         if not conn.in_transaction:
             raise sqlite3.OperationalError("original candidate transaction was lost before commit")
+        try:
+            if cross_candidate_ticket is not None:
+                cross_candidate_module.begin_original_cross_candidate_commit(cross_candidate_ticket)
+        except Exception:
+            pass
         conn.commit()
+        try:
+            if cross_candidate_ticket is not None:
+                cross_candidate_module.acknowledge_original_cross_candidate_commit(cross_candidate_ticket)
+        except Exception:
+            pass
         if feature_fact is not None:
             try:
                 _finish_candidate_feature_availability(conn, normalized_entry_id, feature_pending)
@@ -4350,12 +5189,60 @@ def save_expectancy_candidate(
                 if type(feature_receipt_out) is dict:
                     feature_receipt_out.clear()
         return True
-    except sqlite3.Error:
+    except sqlite3.Error as candidate_sql_error:
         try:
             conn.rollback()
-        except Exception:
-            pass
+        except BaseException as rollback_error:
+            # Failed optional telemetry must not leave its transaction on the
+            # cached handle later used by mandatory state/claim operations.
+            if getattr(_conn_local, 'conn', None) is conn:
+                _conn_local.conn = None
+            _retired_conn_local.conn = conn
+            cleanup_control = rollback_error if not isinstance(rollback_error, Exception) else None
+            try:
+                conn.close()
+            except BaseException as close_error:
+                if cleanup_control is None and not isinstance(close_error, Exception):
+                    cleanup_control = close_error
+                elif cleanup_control is not None:
+                    try:
+                        cleanup_control.add_note('Candidate retired close: '+type(close_error).__name__)
+                    except BaseException:
+                        pass
+            else:
+                if getattr(_retired_conn_local, 'conn', None) is conn:
+                    _retired_conn_local.conn = None
+            if cleanup_control is not None:
+                try:
+                    cleanup_control.add_note('Original candidate SQL failure: '+type(candidate_sql_error).__name__)
+                except BaseException:
+                    pass
+                raise cleanup_control
         return False
+    except BaseException as candidate_primary_error:
+        # This sink owns BEGIN IMMEDIATE. An interrupted write must not leak
+        # into the next user of its cached connection; a completed COMMIT is
+        # still durable and rollback cannot turn it into an uncommitted write.
+        if not _rollback_transaction_preserving(
+                conn, candidate_primary_error, 'interrupted candidate'):
+            if getattr(_conn_local, 'conn', None) is conn:
+                _conn_local.conn = None
+            _close_failed_connection_init(conn, _retired_conn_local,
+                                          candidate_primary_error)
+        raise
+    finally:
+        if cross_candidate_ticket is not None:
+            primary = sys.exception()
+            try:
+                cross_candidate_module.release_original_cross_candidate_commit(
+                    cross_candidate_ticket, primary=primary)
+            except Exception:
+                pass
+            except BaseException as cleanup:
+                if primary is None:
+                    raise
+                primary.add_note('Candidate observer cleanup: '+type(cleanup).__name__)
+
 
 
 def save_entry_lifecycle_stage(
@@ -5433,7 +6320,7 @@ def _complete_trade_positions_from_snapshot(
         where += " AND sell_time >= ?"
         params.append(cutoff)
     terminal_sql = (
-        f"SELECT * FROM trades WHERE {where} ORDER BY sell_time DESC, id DESC"
+        f"SELECT {_TRADE_HISTORY_PUBLIC_COLUMNS} FROM trades WHERE {where} ORDER BY sell_time DESC, id DESC"
     )
     if terminal_limit is not None:
         terminal_sql += " LIMIT ?"
@@ -5459,7 +6346,7 @@ def _complete_trade_positions_from_snapshot(
         chunk = entry_ids[offset:offset + chunk_size]
         placeholders = ",".join("?" for _ in chunk)
         fragments.extend(conn.execute(
-            f"""SELECT * FROM trades
+            f"""SELECT {_TRADE_HISTORY_PUBLIC_COLUMNS} FROM trades
                  WHERE bot_name=? AND TRIM(COALESCE(entry_id, ''))
                        IN ({placeholders})""",
             (bot_name, *chunk),
@@ -5468,7 +6355,7 @@ def _complete_trade_positions_from_snapshot(
         chunk = legacy_buy_times[offset:offset + chunk_size]
         placeholders = ",".join("?" for _ in chunk)
         fragments.extend(conn.execute(
-            f"""SELECT * FROM trades
+            f"""SELECT {_TRADE_HISTORY_PUBLIC_COLUMNS} FROM trades
                  WHERE bot_name=? AND TRIM(COALESCE(entry_id, ''))=''
                    AND buy_time IN ({placeholders})""",
             (bot_name, *chunk),
@@ -5765,9 +6652,12 @@ def upsert_futures_state(symbol, bot_name, position_type, entry_price,
     normalized_liq_distance = _required_finite_float_db(
         liq_distance_pct, "liq_distance_pct"
     )
-    normalized_funding = _required_finite_float_db(
-        funding_paid, "funding_paid"
-    )
+    # FUTREND LIVE has an explicit unknown funding state; the existing nullable
+    # futures_state.funding_paid column must not manufacture numeric zero.
+    if canonical_bot == 'FUTREND' and parsed_mode is False and funding_paid is None:
+        normalized_funding = None
+    else:
+        normalized_funding = _required_finite_float_db(funding_paid, "funding_paid")
     normalized_opened_at, _opened_at_dt = _trade_timestamp_db(
         opened_at, "opened_at"
     )
@@ -6232,22 +7122,50 @@ def set_param(bot_name: str, param_name: str, value, reason: str = "") -> None:
         reason, "reason", max_length=500, allow_empty=True
     )
     conn = get_connection()
+    # No import/activation on the normal path. Only an explicitly installed DEV
+    # session can observe this call; source, actor and capability checks are there.
+    import sys
+    _native_param_capture_module = sys.modules.get('trading.native_cross_risk_param_capture')
+    _native_param_capture = None
+    _native_param_committed = False
     try:
-        conn.execute("""
+        _native_param_execute = conn.execute
+        _native_param_values = (
+            validated_bot, validated_param, validated_value,
+            _utcnow_str(), validated_reason)
+        if _native_param_capture_module is not None:
+            _native_param_capture = _native_param_capture_module.prepare_native_cross_risk_param_commit(
+                conn, _native_param_values)
+        _native_param_cursor = _native_param_execute("""
         INSERT INTO bot_params (bot_name, param_name, param_value, updated_at, reason)
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(bot_name, param_name) DO UPDATE SET
             param_value = excluded.param_value,
             updated_at  = excluded.updated_at,
-            reason      = excluded.reason""", (
-            validated_bot, validated_param, validated_value,
-            _utcnow_str(), validated_reason))
+            reason      = excluded.reason""", _native_param_values)
+        if _native_param_capture_module is not None:
+            _native_param_capture_module.attach_native_cross_risk_param_effect(
+                _native_param_capture, _native_param_cursor)
         with _PARAM_CACHE_LOCK:
             key = (validated_bot, validated_param)
             _PARAM_CACHE_EPOCHS[key] = _PARAM_CACHE_EPOCHS.get(key, 0) + 1
             _PARAM_CACHE.pop(key, None)
-            conn.commit()
+            _native_param_commit = conn.commit
+            if _native_param_capture_module is not None:
+                _native_param_capture_module.begin_native_cross_risk_param_commit(_native_param_capture)
+            _native_param_commit()
+            _native_param_committed = True
+            if _native_param_capture_module is not None:
+                _native_param_capture_module.acknowledge_native_cross_risk_param_commit(_native_param_capture)
     except BaseException as exc:
+        if _native_param_capture_module is not None:
+            try:
+                _native_param_capture_module.abort_native_cross_risk_param_commit(_native_param_capture, exc)
+            except BaseException as capture_error:
+                try:
+                    exc.add_note('CROSS parameter capture abort: '+type(capture_error).__name__)
+                except BaseException:
+                    pass
         try:
             conn.rollback()
         except BaseException as rollback_error:
@@ -6259,6 +7177,20 @@ def set_param(bot_name: str, param_name: str, value, reason: str = "") -> None:
             except BaseException:
                 pass
         raise
+    finally:
+        if _native_param_capture_module is not None:
+            _native_param_primary = sys.exception()
+            try:
+                _native_param_capture_module.release_native_cross_risk_param_commit(
+                    _native_param_capture, primary=_native_param_primary)
+            except BaseException as capture_error:
+                if _native_param_primary is not None:
+                    try:
+                        _native_param_primary.add_note('CROSS parameter capture release: '+type(capture_error).__name__)
+                    except BaseException:
+                        pass
+                elif not isinstance(capture_error, Exception):
+                    raise
 
 
 #  Blacklist
@@ -6701,9 +7633,12 @@ def get_historical_winrate_for_setup(bot_name: str, rsi_1h_bucket: int,
             change = abs(change)
         return rsi_lo <= rsi < rsi_hi and chg_lo <= change < chg_hi
 
+    from trading.spot_upstream_capture import begin_original_spot_history_read,publish_original_spot_history_read
+    original_history_read=begin_original_spot_history_read()
     try:
+        original_history_connection=get_connection()
         positions = _complete_trade_positions(
-            get_connection(),
+            original_history_connection,
             validated_bot,
             strict=True,
             terminal_predicate=setup_candidate,
@@ -6712,7 +7647,9 @@ def get_historical_winrate_for_setup(bot_name: str, rsi_1h_bucket: int,
         return neutral
     n = len(positions)
     if n < min_sample:
-        return {"winrate": None, "avg_pnl": 0.0, "trade_count": n}
+        result={"winrate": None, "avg_pnl": 0.0, "trade_count": n}
+        publish_original_spot_history_read(original_history_read,result)
+        return result
     winrate = sum(position["profit_pct"] >= 0.0 for position in positions) / n
     avg_pnl = math.fsum(position["profit_pct"] for position in positions) / n
     if not (
@@ -6721,11 +7658,13 @@ def get_historical_winrate_for_setup(bot_name: str, rsi_1h_bucket: int,
         and math.isfinite(avg_pnl)
     ):
         return neutral
-    return {
+    result={
         "winrate": winrate,
         "avg_pnl": avg_pnl,
         "trade_count": n,
     }
+    publish_original_spot_history_read(original_history_read,result)
+    return result
 
 
 #  F&G cache
@@ -6735,9 +7674,12 @@ def get_cached_fear_greed(max_age_sec: int = 290) -> Optional[int]:
         raise ValueError("max_age_sec must be an integer")
     if not 1 <= max_age_sec <= 7 * 24 * 3600:
         raise ValueError("max_age_sec must be between 1 and 604800")
+    from trading.spot_upstream_capture import begin_original_spot_fg_read,publish_original_spot_fg_read
+    original_spot_fg_read=begin_original_spot_fg_read()
     try:
         now = _utcnow()
-        row = get_connection().execute("""
+        original_spot_fg_connection=get_connection()
+        row = original_spot_fg_connection.execute("""
         SELECT fear_greed, timestamp FROM market_regime
         WHERE fear_greed IS NOT NULL AND timestamp <= ?
         ORDER BY timestamp DESC LIMIT 1""", (
@@ -6755,7 +7697,10 @@ def get_cached_fear_greed(max_age_sec: int = 290) -> Optional[int]:
             return None
         if isinstance(value, bool) or not isinstance(value, int):
             return None
-        return value if 0 <= value <= 100 else None
+        if 0 <= value <= 100:
+            publish_original_spot_fg_read(original_spot_fg_read,value)
+            return value
+        return None
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -7030,16 +7975,19 @@ def check_and_consume_global_api(bot_name: str, endpoint: str = "",
                                  return_reservation: bool = False,
                                  critical: bool = False,
                                  burst_max_per_window: int | None = None,
-                                 burst_window_seconds: int | None = None):
+                                 burst_window_seconds: int | None = None, *,
+                                 deadline_monotonic: float | None = None):
     """Atomically reserve one global API slot.
 
     Returns ``False`` only for a non-critical cap denial, ``None`` when the
     durable gate is unavailable, and otherwise ``True`` or the reservation id.
     Critical calls bypass the normal cap but are still durably accounted.
+    A shorter caller deadline raises TimeoutError on contention or expiry.
     """
     from core.constants import (
         API_LEDGER_CLOCK_ROLLBACK_TOLERANCE_SECONDS,
         API_RATE_HARD_MAX_PER_MINUTE,
+        API_RATE_DB_TIMEOUT_SEC,
     )
 
     validated_bot = _required_text_db(
@@ -7086,10 +8034,26 @@ def check_and_consume_global_api(bot_name: str, endpoint: str = "",
             )
 
     global _API_PRUNE_COUNTER
+    deadline = _time.monotonic() + API_RATE_DB_TIMEOUT_SEC
+    caller_limited = False
+    if deadline_monotonic is not None:
+        remaining_sqlite_timeout(deadline_monotonic)
+        caller_limited = deadline_monotonic <= deadline
+        deadline = min(deadline, deadline_monotonic)
     try:
-        conn = _tight_connection()
+        if caller_limited:
+            conn = _tight_connection(deadline=deadline, retry_busy=True)
+        else:
+            conn = _tight_connection(deadline=deadline)
+        conn.set_progress_handler(lambda: int(_time.monotonic() >= deadline), 1000)
+        def execute(statement, parameters=()):
+            return execute_sqlite_before_deadline(conn, deadline, statement, parameters)
+        control_error = None
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            # Poll for short gaps between other writers under the same deadline.
+            retry_sqlite_busy_before_deadline(
+                conn, deadline, lambda: conn.execute("BEGIN IMMEDIATE"), in_transaction=False,
+            )
             now = _utcnow()
             now_str = now.strftime("%Y-%m-%d %H:%M:%S")
             cutoff = (now - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
@@ -7099,29 +8063,29 @@ def check_and_consume_global_api(bot_name: str, endpoint: str = "",
                     seconds=API_LEDGER_CLOCK_ROLLBACK_TOLERANCE_SECONDS
                 )
             ).strftime("%Y-%m-%d %H:%M:%S")
-            row = conn.execute(
+            row = execute(
                 "SELECT COUNT(*) FROM api_rate_global "
                 "WHERE called_at >= ? AND called_at <= ?",
                 (cutoff, latest_recent),
             ).fetchone()
             count = row[0] if row else 0
             if count >= max_per_minute and not critical:
-                conn.execute("ROLLBACK")
+                _rollback_api_gate(conn)
                 return False
             if burst_max_per_window is not None and not critical:
                 burst_cutoff = (
                     now - timedelta(seconds=burst_window_seconds)
                 ).strftime("%Y-%m-%d %H:%M:%S")
-                burst_row = conn.execute(
+                burst_row = execute(
                     "SELECT COUNT(*) FROM api_rate_global "
                     "WHERE endpoint=? AND called_at >= ? AND called_at <= ?",
                     (validated_endpoint, burst_cutoff, latest_recent),
                 ).fetchone()
                 burst_count = burst_row[0] if burst_row else 0
                 if burst_count >= burst_max_per_window:
-                    conn.execute("ROLLBACK")
+                    _rollback_api_gate(conn)
                     return False
-            inserted = conn.execute(
+            inserted = execute(
                 "INSERT INTO api_rate_global "
                 "(called_at, bot_name, endpoint, ok) VALUES (?,?,?,?)",
                 (now_str, validated_bot, validated_endpoint, ok))
@@ -7139,43 +8103,82 @@ def check_and_consume_global_api(bot_name: str, endpoint: str = "",
                 latest_plausible = (now + timedelta(minutes=5)).strftime(
                     "%Y-%m-%d %H:%M:%S"
                 )
-                conn.execute(
+                execute(
                     "DELETE FROM api_rate_global "
                     "WHERE called_at < ? OR called_at > ?",
                     (prune_cut, latest_plausible),
                 )
-            conn.commit()
-            if return_reservation:
-                return int(inserted.lastrowid)
-            return True
+            if caller_limited:
+                retry_sqlite_busy_before_deadline(conn, deadline, conn.commit, in_transaction=True)
+            else:
+                # The DB wait budget limits native lock acquisition. A
+                # confirmed commit still consumed the durable slot.
+                apply_remaining_busy_timeout(conn, deadline)
+                conn.commit()
+            result = int(inserted.lastrowid) if return_reservation else True
         except sqlite3.OperationalError:
             # Preserve the distinction between a real cap denial and an
             # unavailable durable gate. The wrapper activates its conservative
             # per-process fallback and DB retry backoff for this state.
             try:
-                conn.execute("ROLLBACK")
+                _rollback_api_gate(conn)
             except Exception:
                 pass
+            if caller_limited:
+                raise
             return None
         except Exception as _e:
             # Non-lock errors still mean the cross-process budget is not
             # trustworthy. This gate protects scanners/entry plumbing, not
             # emergency closes, so fail closed instead of firing uncounted calls.
             try:
-                conn.execute("ROLLBACK")
+                _rollback_api_gate(conn)
             except Exception:
                 pass
+            if caller_limited and (isinstance(_e, TimeoutError) or _time.monotonic() >= deadline):
+                raise
             _log_api_gate_error(_e)
             return None
+        except BaseException as exc:
+            control_error = exc
+            try:
+                _rollback_api_gate(conn)
+            except BaseException as cleanup:
+                exc.add_note('API reservation rollback: ' + type(cleanup).__name__)
+            raise
+        finally:
+            try:
+                if getattr(_tight_conn_local, "conn", None) is conn:
+                    conn.set_progress_handler(None, 0)
+            except BaseException as cleanup:
+                if control_error is None:
+                    raise
+                control_error.add_note('API reservation progress cleanup: ' + type(cleanup).__name__)
     except Exception as _e:
+        if caller_limited and (
+            isinstance(_e, TimeoutError)
+            or _time.monotonic() >= deadline
+            or (
+                isinstance(_e, sqlite3.OperationalError)
+                and (getattr(_e, "sqlite_errorcode", 0) & 0xFF)
+                in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            )
+        ):
+            raise TimeoutError("API reservation exhausted the caller deadline") from _e
         _log_api_gate_error(_e)
         return None
+
+    if deadline_monotonic is not None:
+        remaining_sqlite_timeout(deadline_monotonic)
+    return result
 
 
 def mark_global_api_call_error(
     reservation_id: int,
     bot_name: str,
     endpoint: str = "",
+    *,
+    deadline_monotonic: float | None = None,
 ) -> Optional[bool]:
     """Reclassify one already-budgeted request as failed without inserting
     a second ledger row.
@@ -7195,33 +8198,59 @@ def mark_global_api_call_error(
     validated_endpoint = _bounded_text_db(
         endpoint, "endpoint", max_length=256, allow_empty=True
     )
+    from core.constants import API_RATE_DB_TIMEOUT_SEC
+    deadline = _time.monotonic() + API_RATE_DB_TIMEOUT_SEC
     try:
-        conn = _tight_connection()
+        if deadline_monotonic is not None:
+            remaining_sqlite_timeout(deadline_monotonic)
+            deadline = min(deadline, deadline_monotonic)
+        conn = _tight_connection(deadline=deadline)
+        conn.set_progress_handler(lambda: int(_time.monotonic() >= deadline), 1000)
+        def execute(statement, parameters=()):
+            return execute_sqlite_before_deadline(conn, deadline, statement, parameters)
+        control_error = None
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute(
+            execute("BEGIN IMMEDIATE")
+            cur = execute(
                 "UPDATE api_rate_global SET ok=0 "
                 "WHERE id=? AND bot_name=? AND endpoint=? AND ok=1",
                 (reservation_id, validated_bot, validated_endpoint),
             )
             if cur.rowcount != 1:
-                conn.execute("ROLLBACK")
+                _rollback_api_gate(conn)
                 return False
+            # The deadline bounds the write attempt. A successful commit
+            # confirms the outcome of the request already made.
+            apply_remaining_busy_timeout(conn, deadline)
             conn.commit()
             return True
         except sqlite3.OperationalError:
             try:
-                conn.execute("ROLLBACK")
+                _rollback_api_gate(conn)
             except Exception:
                 pass
             return None
         except Exception as exc:
             try:
-                conn.execute("ROLLBACK")
+                _rollback_api_gate(conn)
             except Exception:
                 pass
             _log_api_gate_error(exc)
             return None
+        except BaseException as exc:
+            control_error = exc
+            try:
+                _rollback_api_gate(conn)
+            except BaseException as cleanup:
+                exc.add_note('API error marking rollback: ' + type(cleanup).__name__)
+            raise
+        finally:
+            try:
+                conn.set_progress_handler(None, 0)
+            except BaseException as cleanup:
+                if control_error is None:
+                    raise
+                control_error.add_note('API error marking progress cleanup: ' + type(cleanup).__name__)
     except Exception as exc:
         _log_api_gate_error(exc)
         return None
@@ -7309,7 +8338,8 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
                          state="OPEN", rsi_15m=None, rsi_1h=None, rsi_4h=None,
                          change_pct=None, btc_trend=None, fear_greed=None,
                          extra: dict = None, *,
-                         preserve_existing_generation: bool = False) -> bool:
+                         preserve_existing_generation: bool = False,
+                         physical_carrier_runtime_scope=None) -> bool:
     """Upsert one open-position mirror row.
 
     Returns True when the row was written or updated. Returns False when a
@@ -7367,6 +8397,30 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
     else:
         safe_extra["entry_id"] = incoming_entry_id
 
+    if 'futrend_original_order_coverage_v1' in safe_extra:
+        try:
+            if normalized_position_type not in ('LONG', 'SHORT'):
+                return False
+            from trading.futrend_original_order_coverage import validate_order_coverage
+            coverage=validate_order_coverage(safe_extra['futrend_original_order_coverage_v1'],
+                row=dict(safe_extra,position_type=normalized_position_type,buy_time=buy_time),symbol=normalized_symbol)
+            if coverage['scope']['bot']!=normalized_bot or coverage['scope']['mode']!='LIVE':
+                return False
+        except (TypeError,ValueError,OverflowError):
+            return False
+
+    if 'futures_reduce_fill_ledger_v1' in safe_extra:
+        try:
+            if normalized_position_type not in ('LONG', 'SHORT'):
+                return False
+            from trading.futures_reduce_fill_ledger import validate_ledger
+            ledger = validate_ledger(safe_extra['futures_reduce_fill_ledger_v1'],
+                row=dict(safe_extra, position_type=normalized_position_type, buy_time=buy_time), symbol=normalized_symbol)
+            if ledger['scope']['bot'] != normalized_bot or ledger['scope']['mode'] != 'LIVE':
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+
     safe_metrics = tuple(
         _optional_signed_finite_db(value)
         for value in (rsi_15m, rsi_1h, rsi_4h, change_pct, btc_trend)
@@ -7384,6 +8438,12 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
 
         transaction_maybe_active = True
         conn.execute("BEGIN IMMEDIATE")
+        no_send_ticket = _observe_no_send_db('begin', conn, 'upsert_open_position')
+        _assert_physical_claim_upsert_db(conn, bot_name=normalized_bot, symbol=normalized_symbol,
+            incoming_row=dict(safe_extra, buy=safe_buy, buy_price=safe_buy, buy_time=buy_time,
+                amount=safe_amount, invested_usdt=safe_invested, leverage=safe_leverage,
+                position_type=normalized_position_type), state=state_norm,
+            physical_carrier_runtime_scope=physical_carrier_runtime_scope)
         if state_norm not in {"CLOSED", "FLAT"}:
             base = _base_symbol(normalized_symbol)
             class_clause = (
@@ -7417,14 +8477,39 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
                     position_type=normalized_position_type,
                 )
                 return False
-            if preserve_existing_generation:
-                own_rows = conn.execute(
+            own_rows = conn.execute(
                     """SELECT symbol, extra_json FROM bot_open_positions
                          WHERE bot_name=? AND symbol=?
                            AND UPPER(TRIM(COALESCE(state, '')))
                                NOT IN ('CLOSED', 'FLAT')""",
                     (normalized_bot, normalized_symbol),
                 ).fetchall()
+            for own_row in own_rows:
+                previous_extra = _strict_claim_extra_object(dict(own_row).get('extra_json'))
+                if previous_extra is None:
+                    conn.execute('ROLLBACK'); transaction_maybe_active = False
+                    return False
+                if 'futrend_original_order_coverage_v1' in previous_extra:
+                    try:
+                        if normalized_position_type not in ('LONG', 'SHORT'):
+                            conn.execute('ROLLBACK'); transaction_maybe_active = False
+                            return False
+                        from trading.futrend_original_order_coverage import assert_order_coverage_transition
+                        assert_order_coverage_transition(previous_extra,safe_extra)
+                    except (TypeError,ValueError,OverflowError):
+                        conn.execute('ROLLBACK'); transaction_maybe_active = False
+                        return False
+                if 'futures_reduce_fill_ledger_v1' in previous_extra:
+                    try:
+                        if normalized_position_type not in ('LONG', 'SHORT'):
+                            conn.execute('ROLLBACK'); transaction_maybe_active = False
+                            return False
+                        from trading.futures_reduce_fill_ledger import assert_ledger_transition
+                        assert_ledger_transition(previous_extra, safe_extra)
+                    except (TypeError, ValueError, OverflowError):
+                        conn.execute('ROLLBACK'); transaction_maybe_active = False
+                        return False
+            if preserve_existing_generation:
                 if _claim_generation_conflicts_db(
                     own_rows,
                     normalized_symbol=normalized_symbol,
@@ -7466,7 +8551,9 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
             normalized_position_type, safe_leverage, state_norm,
             *safe_metrics, extra_json, opened_at,
         ))
+        _observe_no_send_db('prepare_commit', conn, no_send_ticket)
         conn.commit()
+        _observe_no_send_db('committed', conn, no_send_ticket)
         transaction_maybe_active = False
         return True
     except BaseException as e:
@@ -7569,6 +8656,10 @@ def remove_open_position(
     conn = None
     try:
         conn = get_connection()
+        # This guarded API owns its transaction. Do not BEGIN inside or roll
+        # back an unrelated caller's transaction on the legacy no-entry path.
+        if conn.in_transaction:
+            return False
         base = _base_symbol(symbol)
         if not bot_name or not base:
             return False
@@ -7581,6 +8672,7 @@ def remove_open_position(
             except (TypeError, ValueError):
                 return False
             conn.execute("BEGIN IMMEDIATE")
+            _assert_no_physical_claim_delete_db(conn, bot_name, base, aliases=True)
             if not _release_active_reservation_for_claim_db(
                 conn,
                 bot_name=bot_name,
@@ -7633,6 +8725,8 @@ def remove_open_position(
                 tuple(matching_rowids),
             )
         else:
+            conn.execute("BEGIN IMMEDIATE")
+            _assert_no_physical_claim_delete_db(conn, bot_name, base, aliases=True)
             conn.execute(
             """DELETE FROM bot_open_positions
                WHERE bot_name=?
@@ -7730,6 +8824,9 @@ def remove_pending_open_position_claim(bot_name: str, symbol: str) -> bool:
             return True
         extra = _strict_claim_extra_object(row["extra_json"])
         if extra is None:
+            conn.execute("ROLLBACK")
+            return False
+        if not _physical_claim_generic_delete_allowed_db(row["extra_json"]):
             conn.execute("ROLLBACK")
             return False
         if (
@@ -8069,8 +9166,14 @@ def _try_claim(bot_name, symbol, position_type, claim_state,
     class_clause = ("position_type != 'SPOT'" if _is_futures_ptype(normalized_position_type)
                     else "position_type = 'SPOT'")
     conn = None
+    native_owner_capture_ticket = None
     try:
         conn = get_connection()
+        if conn.in_transaction:
+            # Neither schema setup nor the claim may commit a caller's
+            # unrelated transaction. The caller keeps its handle and txn.
+            conn = None
+            return False
         if validated_intent_id is not None:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS portfolio_reservations (
@@ -8083,6 +9186,7 @@ def _try_claim(bot_name, symbol, position_type, claim_state,
                 )""")
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
+        no_send_ticket = _observe_no_send_db('begin', conn, '_try_claim')
         now_str = claim_opened_at or _utcnow_str()
         # Entry callers pre-check their bot-scoped blacklist for observability,
         # but only this write transaction can close the final check-to-claim
@@ -8155,6 +9259,7 @@ def _try_claim(bot_name, symbol, position_type, claim_state,
             owners = {dict(r).get("bot_name") for r in rows}
             if owners:
                 if owners == {bot_name}:
+                    _assert_no_physical_claim_delete_db(conn, bot_name, base, aliases=True)
                     conn.execute(
                         """UPDATE bot_open_positions
                               SET state=?, opened_at=?
@@ -8169,6 +9274,15 @@ def _try_claim(bot_name, symbol, position_type, claim_state,
                     return True
                 conn.rollback()
                 return False
+        native_owner_claim_sql_params = (
+            bot_name, base, normalized_position_type, claim_state,
+            claim_extra_json, now_str, *_literal_symbol_match_params(base))
+        try:
+            from trading.native_owner_write_capture import prepare_native_owner_capture
+            native_owner_capture_ticket = prepare_native_owner_capture(
+                conn, native_owner_claim_sql_params)
+        except Exception:
+            pass
         cur = conn.execute(
             f"""INSERT INTO bot_open_positions
                    (bot_name, symbol, buy_price, buy_time, amount,
@@ -8195,41 +9309,77 @@ def _try_claim(bot_name, symbol, position_type, claim_state,
                    opened_at=excluded.opened_at
                WHERE UPPER(TRIM(COALESCE(bot_open_positions.state, '')))
                      IN ('CLOSED', 'FLAT')""",
-            (bot_name, base, normalized_position_type, claim_state,
-             claim_extra_json, now_str,
-             *_literal_symbol_match_params(base)))
+            native_owner_claim_sql_params)
+        native_owner_reservation_cursor = None
         if cur.rowcount > 0 and validated_intent_id is not None:
             expires = (_utcnow() + timedelta(seconds=120)).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
-            conn.execute(
+            native_owner_reservation_sql_params = (
+                f"res:{validated_intent_id}", validated_intent_id,
+                bot_name, base, reserved, normalized_reservation_mode,
+                now_str, expires,
+            )
+            if native_owner_capture_ticket is not None:
+                try:
+                    from trading.native_owner_write_capture import prepare_native_owner_reservation_capture
+                    prepare_native_owner_reservation_capture(
+                        native_owner_capture_ticket, native_owner_reservation_sql_params)
+                except Exception:
+                    pass
+            native_owner_reservation_cursor = conn.execute(
                 """INSERT INTO portfolio_reservations
                    (reservation_id, intent_id, bot_name, symbol,
                     notional_usdt, mode, status, created_at, expires_at)
                    VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)""",
-                (
-                    f"res:{validated_intent_id}", validated_intent_id,
-                    bot_name, base, reserved, normalized_reservation_mode,
-                    now_str, expires,
-                ),
+                native_owner_reservation_sql_params,
             )
+            if native_owner_capture_ticket is not None:
+                try:
+                    from trading.native_owner_write_capture import attach_native_owner_capture
+                    attach_native_owner_capture(native_owner_capture_ticket, cur,
+                                                native_owner_reservation_cursor)
+                except Exception:
+                    pass
+        if native_owner_capture_ticket is not None:
+            try:
+                from trading.native_owner_write_capture import begin_native_owner_capture_commit
+                begin_native_owner_capture_commit(native_owner_capture_ticket)
+            except Exception:
+                pass
+        if not conn.in_transaction:
+            raise sqlite3.OperationalError('original owner claim transaction lost before commit')
+        _observe_no_send_db('prepare_commit', conn, no_send_ticket)
         conn.commit()
+        _observe_no_send_db('committed', conn, no_send_ticket)
+        if native_owner_capture_ticket is not None:
+            try:
+                from trading.native_owner_write_capture import acknowledge_native_owner_capture
+                acknowledge_native_owner_capture(native_owner_capture_ticket)
+            except Exception:
+                pass
         return cur.rowcount > 0
     except BaseException as exc:
         if conn is not None:
-            try:
-                conn.rollback()
-            except BaseException as rollback_error:
-                try:
-                    exc.add_note(
-                        "rollback atomic position claim: "
-                        f"{type(rollback_error).__name__}: {rollback_error}"
-                    )
-                except BaseException:
-                    pass
+            if not _rollback_transaction_preserving(conn, exc, 'atomic position claim'):
+                if getattr(_conn_local, 'conn', None) is conn:
+                    _conn_local.conn = None
+                _close_failed_connection_init(conn, _retired_conn_local, exc)
         if not isinstance(exc, Exception):
             raise
         return False
+    finally:
+        if native_owner_capture_ticket is not None:
+            import sys
+            primary = sys.exception()
+            try:
+                from trading.native_owner_write_capture import release_native_owner_capture
+                release_native_owner_capture(native_owner_capture_ticket)
+            except BaseException as cleanup:
+                if primary is not None:
+                    primary.add_note('Native owner observation cleanup: '+type(cleanup).__name__)
+                elif not isinstance(cleanup, Exception):
+                    raise
 
 
 def claim_symbol_for_entry(bot_name: str, symbol: str,
@@ -8838,6 +9988,8 @@ def create_order_intent(
     target_amount: float,
     target_price: float | None,
     client_order_id: str,
+    episode_prepare=None,
+    markout_venue: str | None = None,
 ) -> None:
     """Persist PREPARED before any exchange order is submitted."""
     validated_intent_id = _required_text_db(
@@ -8853,6 +10005,11 @@ def create_order_intent(
     ).upper()
     if normalized_mode not in {"LIVE", "SIM"}:
         raise ValueError("order intent mode must be LIVE or SIM")
+    markout_origin = None
+    if markout_venue is not None:
+        if normalized_mode != "LIVE" or validated_bot not in {"CROSS", "FUTREND", "FUTURES"}:
+            raise ValueError("swap markout origin requires a LIVE futures intent")
+        markout_origin = _swap_markout_origin_payload_db(markout_venue)
     validated_symbol = _required_text_db(symbol, "symbol", max_length=64)
     validated_direction = _required_text_db(
         direction, "direction", max_length=5
@@ -8875,12 +10032,23 @@ def create_order_intent(
     )
     now = _utcnow_str()
     conn = get_connection()
+    episode_insert = None
+    if validated_bot == 'FUTREND' and normalized_mode == 'LIVE':
+        if episode_prepare is None:
+            raise ValueError('actual FUTREND LIVE episode preparation required')
+        from core.futrend_episode_intent_v1 import (preflight_actual_episode_intent,
+            insert_actual_episode_intent_db)
+        preflight_actual_episode_intent(episode_prepare, conn)
+        episode_insert = insert_actual_episode_intent_db
+    elif episode_prepare is not None:
+        raise ValueError('episode preparation only applies to FUTREND LIVE')
 
     def _insert() -> None:
         previous_sync = _enable_full_sync_for_venue_boundary(conn)
         primary_error = None
         try:
             conn.execute("BEGIN IMMEDIATE")
+            no_send_ticket = _observe_no_send_db('begin', conn, 'create_order_intent')
             try:
                 reservation = conn.execute(
                     "SELECT * FROM portfolio_reservations WHERE intent_id=?",
@@ -8924,7 +10092,7 @@ def create_order_intent(
                         "new order intent"
                     )
             collision = conn.execute(
-                """SELECT 1 FROM order_intents
+                """SELECT 1 FROM main.order_intents
                      WHERE client_order_id=? OR fallback_client_order_id=?
                      LIMIT 1""",
                 (validated_client_order_id, validated_client_order_id),
@@ -8934,7 +10102,7 @@ def create_order_intent(
                     "order intent or client order id already exists"
                 )
             conn.execute(
-                """INSERT INTO order_intents
+                """INSERT INTO main.order_intents
                    (intent_id, bot_name, mode, symbol, direction, target_amount,
                      target_price, client_order_id, fallback_client_order_id,
                      fallback_exchange_order_id, fallback_filled_amount,
@@ -8950,7 +10118,16 @@ def create_order_intent(
                     now, now,
                 ),
             )
+            if episode_insert is not None:
+                episode_insert(conn, episode_prepare, intent_id=validated_intent_id,
+                    symbol=validated_symbol, client_order_id=validated_client_order_id, created_at=now)
+            if markout_origin is not None:
+                _persist_execution_tca_stage(
+                    conn, validated_intent_id, now, "markout_origin", markout_origin
+                )
+            _observe_no_send_db('prepare_commit', conn, no_send_ticket)
             conn.commit()
+            _observe_no_send_db('committed', conn, no_send_ticket)
         except BaseException as exc:
             primary_error = exc
             _rollback_transaction_preserving(
@@ -9157,6 +10334,7 @@ def transition_order_intent(
     primary_error = None
     try:
         conn.execute("BEGIN IMMEDIATE")
+        no_send_ticket = _observe_no_send_db('begin', conn, 'transition_order_intent')
         row = conn.execute(
             "SELECT * FROM order_intents WHERE intent_id=?", (validated_intent_id,)
         ).fetchone()
@@ -9520,6 +10698,7 @@ def transition_order_intent(
                     "portfolio reservation transition lost generation"
                 )
         if delete_terminal_zero_claim:
+            _assert_no_physical_claim_delete_db(conn, row["bot_name"], claim_base)
             deleted = conn.execute(
                 """DELETE FROM bot_open_positions
                     WHERE bot_name=? AND symbol=?""",
@@ -9527,7 +10706,9 @@ def transition_order_intent(
             )
             if deleted.rowcount != 1:
                 raise ValueError("terminal zero-fill claim release lost generation")
+        _observe_no_send_db('prepare_commit', conn, no_send_ticket)
         conn.commit()
+        _observe_no_send_db('committed', conn, no_send_ticket)
     except sqlite3.IntegrityError as exc:
         _rollback_transaction_preserving(
             conn,
@@ -10758,6 +11939,7 @@ def finalize_qualified_zero_fill_order_intent(
             )
             if released.rowcount != 1:
                 raise ValueError("zero-fill reservation release lost generation")
+            _assert_no_physical_claim_delete_db(conn, validated_bot, claim_base)
             deleted = conn.execute(
                 """DELETE FROM bot_open_positions
                     WHERE bot_name=? AND symbol=? AND state='CLAIMING'
@@ -11414,10 +12596,44 @@ def _markout_parent_scope_row_db(row, *, expected_mode: str) -> dict:
     return result
 
 
+def _swap_markout_origin_payload_db(venue: str) -> str:
+    if not isinstance(venue, str) or not venue or len(venue) > 64 or not venue.isascii() or not venue.isalnum():
+        raise ValueError("swap markout venue is invalid")
+    return json.dumps({"venue": venue}, separators=(",", ":"))
+
+
+def _live_swap_markout_venue_filter_db(venue: str | None) -> tuple[str, tuple[str, ...]]:
+    if venue is None:
+        return "", ()
+    return ("""
+        AND EXISTS (
+            SELECT 1 FROM execution_tca AS origin
+            WHERE origin.intent_id=execution_markouts.intent_id AND origin.stage='markout_origin'
+            GROUP BY origin.intent_id
+            HAVING COUNT(*)=1 AND MAX(origin.payload_json)=?
+        )""", (_swap_markout_origin_payload_db(venue),))
+
+
+def _sim_swap_markout_venue_filter_db(venue: str | None) -> tuple[str, tuple[str, ...]]:
+    if venue is None:
+        return "", ()
+    return ("""
+        AND EXISTS (
+            SELECT 1 FROM sim_execution_availability AS origin
+            JOIN expectancy_candidates AS parent ON parent.entry_id=origin.entry_id
+            WHERE origin.entry_id=sim_execution_markouts.entry_id
+              AND origin.fact_key='entry_pair' AND origin.state IN ('PENDING', 'ACKED')
+              AND origin.bot_name=parent.bot_name AND origin.mode='SIM' AND parent.mode='SIM'
+              AND origin.market_type='swap' AND origin.venue=?
+        )""", (venue,))
+
+
 def list_due_execution_markouts(
     limit: int = 25,
     *,
     producer_bots=None,
+    sim_swap_venue: str | None = None,
+    live_swap_venue: str | None = None,
 ) -> list[dict]:
     conn = get_connection()
     row_limit = max(1, min(250, int(limit)))
@@ -11429,6 +12645,9 @@ def list_due_execution_markouts(
         identity_column="intent_id",
         producer_table="order_intents",
     )
+    venue_filter, venue_params = _live_swap_markout_venue_filter_db(live_swap_venue)
+    live_filter += venue_filter
+    live_filter_params += venue_params
     rows = [
         {
             **_markout_parent_scope_row_db(row, expected_mode="LIVE"),
@@ -11480,12 +12699,10 @@ def list_due_execution_markouts(
             ),
         ).fetchall()
     ]
-    rows.extend(
-        list_due_simulated_execution_markouts(
-            limit=row_limit,
-            producer_bots=normalized_bots,
-        )
-    )
+    sim_kwargs = {"producer_bots": normalized_bots}
+    if sim_swap_venue is not None:
+        sim_kwargs["sim_swap_venue"] = sim_swap_venue
+    rows.extend(list_due_simulated_execution_markouts(limit=row_limit, **sim_kwargs))
     def queue_sort_key(row):
         raw_horizon = row.get("horizon_seconds")
         try:
@@ -11533,7 +12750,9 @@ def has_due_execution_markouts(*, producer_bots=None) -> bool:
     )["due_count"] > 0
 
 
-def execution_markout_due_summary(*, producer_bots=None) -> dict:
+def execution_markout_due_summary(
+    *, producer_bots=None, sim_swap_venue: str | None = None, live_swap_venue: str | None = None
+) -> dict:
     """Summarize runnable work and the next valid LIVE/SIM queue deadline."""
     conn = get_connection()
     now_dt = _utcnow()
@@ -11547,12 +12766,18 @@ def execution_markout_due_summary(*, producer_bots=None) -> dict:
         identity_column="intent_id",
         producer_table="order_intents",
     )
+    venue_filter, venue_params = _live_swap_markout_venue_filter_db(live_swap_venue)
+    live_filter += venue_filter
+    live_filter_params += venue_params
     sim_filter, sim_filter_params = _markout_producer_filter_db(
         normalized_bots,
         queue_table="sim_execution_markouts",
         identity_column="entry_id",
         producer_table="expectancy_candidates",
     )
+    venue_filter, venue_params = _sim_swap_markout_venue_filter_db(sim_swap_venue)
+    sim_filter += venue_filter
+    sim_filter_params += venue_params
     rows = conn.execute(
         f"""SELECT scope,
                    COALESCE(SUM(is_due), 0) AS due_count,
@@ -14543,6 +15768,7 @@ def list_due_simulated_execution_markouts(
     limit: int = 25,
     *,
     producer_bots=None,
+    sim_swap_venue: str | None = None,
 ) -> list[dict]:
     conn = get_connection()
     now = _utcnow_str()
@@ -14553,6 +15779,9 @@ def list_due_simulated_execution_markouts(
         identity_column="entry_id",
         producer_table="expectancy_candidates",
     )
+    venue_filter, venue_params = _sim_swap_markout_venue_filter_db(sim_swap_venue)
+    sim_filter += venue_filter
+    sim_filter_params += venue_params
     return [
         _markout_parent_scope_row_db(row, expected_mode="SIM")
         for row in conn.execute(
@@ -15080,7 +16309,7 @@ def reset_cross_risk_epoch(
     slot, history, crash_flat = _decode_rebalance_state(payload)
     parsed = json.loads(payload)
     risk = validate_risk_evidence(parsed.get("risk"))
-    if (parsed.get("schema") != 2 or slot < 0 or history or crash_flat
+    if (parsed.get("schema") != 3 or slot < 0 or history or crash_flat
             or risk["pending"] is not None or risk["reentry_slot"] is not None
             or not risk["scope"].startswith("SIM:" if mode_is_sim else "LIVE:")):
         raise ValueError("epoch reset requires a new empty risk history")
@@ -15167,3 +16396,4285 @@ def reset_cross_risk_epoch(
     except BaseException as exc:
         _rollback_transaction_preserving(conn, exc, "CROSS risk epoch reset")
         raise
+
+
+def _cross_terminal_close_matches_db(connection, trade_id, expected_json):
+    row = connection.execute(
+        "SELECT CASE WHEN length(CAST(cross_terminal_close_json AS BLOB)) > 8192 "
+        "THEN char(0) ELSE cross_terminal_close_json END FROM main.trades WHERE id=?",
+        (trade_id,),
+    ).fetchone()
+    return row is not None and row[0] == expected_json
+
+
+def _attach_cross_terminal_close_db(conn, trade_id, evidence, encoded):
+    from trading.cross_close_evidence import FIELD
+
+    claim = conn.execute(
+        "SELECT buy_time, position_type, amount, CASE WHEN length(CAST(extra_json AS BLOB)) <= 65536 "
+        "THEN extra_json END FROM main.bot_open_positions "
+        "WHERE bot_name='CROSS' AND symbol=? AND state='OPEN'",
+        (evidence["symbol"],),
+    ).fetchone()
+    if (claim is None or tuple(claim[:3]) != (evidence["buy_time"], evidence["position_side"], evidence["contracts"])
+            or claim[3] is None):
+        raise sqlite3.IntegrityError("CROSS terminal close claim subject differs")
+    extra = _strict_claim_extra_object(claim[3])
+    if extra is None or extra.get("entry_id") != evidence["entry_id"] or extra.get(FIELD) != evidence:
+        raise sqlite3.IntegrityError("CROSS terminal close claim evidence differs")
+    attached = conn.execute(
+        "UPDATE main.trades SET cross_terminal_close_json=? WHERE id=? AND cross_terminal_close_json IS NULL",
+        (encoded, trade_id),
+    )
+    try:
+        if attached.rowcount != 1 or not _cross_terminal_close_matches_db(conn, trade_id, encoded):
+            raise sqlite3.IntegrityError("CROSS terminal close evidence was not attached")
+    finally:
+        attached.close()
+
+
+def _spot_acquisition_record_matches_db(connection,trade_id,expected_json):
+    """Strict supplemental duplicate equality; NULL is never backfilled."""
+    cursor=connection.execute("SELECT CASE WHEN spot_acquisition_record_json IS NULL "
+        "OR length(CAST(spot_acquisition_record_json AS BLOB))<=65536 "
+        "THEN spot_acquisition_record_json ELSE char(0) END FROM trades WHERE id=?",(trade_id,))
+    try:row=cursor.fetchone()
+    finally:cursor.close()
+    return row is not None and row[0]==expected_json
+
+
+def _spot_acquisition_committed_readback_db(connection,trade_id,expected_json):
+    """A later successful read is durability data, never a reconstructed ACK."""
+    if expected_json is None:return True
+    if connection.in_transaction:return False
+    try:return _spot_acquisition_record_matches_db(connection,trade_id,expected_json)
+    except Exception:return False
+
+
+def confirm_committed_spot_acquisition_record(payload,*,expected_subject=None):
+    """Bounded supported production journal read; no financial mutation."""
+    from trading.spot_acquisition_basis import validate_journal_record
+    if type(payload)is not dict:return False
+    try:
+        bot=payload['bot_name'];symbol=payload['symbol'];entry_id=payload['entry_id']
+        oid=payload['exchange_order_id'];mode=payload['mode_is_sim']
+        if (type(bot)is not str or not 1<=len(bot)<=80 or type(symbol)is not str or not 1<=len(symbol)<=80
+                or type(entry_id)is not str or not 1<=len(entry_id)<=64 or type(mode)is not bool
+                or(oid is not None and(type(oid)is not str or not 1<=len(oid)<=256))):return False
+        subject_sql='';subject_params=()
+        if expected_subject is not None:
+            if(type(expected_subject)is not dict or set(expected_subject)!={'buy_price','buy_time','sell_time','is_partial'}
+                    or type(expected_subject['is_partial'])is not bool
+                    or type(expected_subject['buy_price'])not in(int,float)
+                    or not math.isfinite(expected_subject['buy_price'])or expected_subject['buy_price']<=0):return False
+            from datetime import datetime
+            for key in('buy_time','sell_time'):
+                value=expected_subject[key]
+                if type(value)is not str or len(value)!=19 or datetime.strptime(value,'%Y-%m-%d %H:%M:%S').strftime('%Y-%m-%d %H:%M:%S')!=value:return False
+            subject_sql=' AND buy_price IS ? AND buy_time=? AND sell_time=? AND COALESCE(is_partial,0)=?'
+            subject_params=(expected_subject['buy_price'],expected_subject['buy_time'],expected_subject['sell_time'],int(expected_subject['is_partial']))
+        connection=get_connection()
+        if connection.in_transaction:return False
+        encoded=json.dumps(payload,sort_keys=True,separators=(',',':'),allow_nan=False)
+        if len(encoded.encode('utf-8'))>65536:return False
+        cursor=connection.execute("SELECT id,invested_usdt,sell_price,"
+            "CASE WHEN length(CAST(spot_acquisition_record_json AS BLOB))<=65536 "
+            "THEN spot_acquisition_record_json END FROM trades WHERE bot_name=? "
+            "AND symbol=? AND entry_id=? AND COALESCE(exchange_order_id,'')=COALESCE(?,'') "
+            "AND is_sim=? AND COALESCE(is_futures,0)=0 AND spot_acquisition_record_json=? "
+            +subject_sql+" ORDER BY id DESC LIMIT 2",
+            (_metric_bot_for_mode(bot,mode),symbol,entry_id,oid,int(mode),encoded,*subject_params))
+        try:rows=cursor.fetchall()
+        finally:cursor.close()
+        if len(rows)!=1 or rows[0][3]is None:return False
+        _,invested,price,stored=rows[0]
+        expected=validate_journal_record(payload,bot_name=_metric_bot_for_mode(bot,mode),
+            symbol=symbol,entry_id=entry_id,exchange_order_id=oid,mode_is_sim=mode,
+            invested_usdt=invested,sell_price=price)
+        return stored==expected
+    except Exception:return False
+
+
+_TRADE_HISTORY_PUBLIC_COLUMNS = 'id,bot_name,symbol,buy_price,sell_price,buy_time,sell_time,profit_pct,profit_usdt,invested_usdt,reason,rsi_15m,rsi_1h,rsi_4h,change_pct,hour_of_day,day_of_week,is_win,is_partial,btc_trend,fear_greed,is_futures,position_type,leverage,liquidation_price,funding_paid,funding_evidence_json,fees_usdt,mfe_pct,mae_pct,giveback_pct,is_sim,mode_source,entry_quality_score,entry_quality_label,entry_quality_reasons,entry_id,exchange_order_id'
+
+"""B-only excerpt for core/database.py; one original-normalization validator.
+
+No financial formula is introduced. Matching normalized SQL operands does not
+prove that the source-bound producer computed the PnL or fees correctly.
+"""
+
+
+def normalize_futrend_trade_arguments(api):
+    """Original save_trade_db API arguments -> 36 immutable plan operands.
+
+    Pure normalization only: no init_db, connection, evidence fabrication or
+    financial algebra. Evidence is bound later to the actual SQL prefixes.
+    """
+    from trading.futrend_cash_batch_plan import OPERAND_FIELDS, canonical
+    derived = {'hour_of_day', 'day_of_week', 'is_win', 'is_sim', 'mode_source'}
+    allowed = (set(OPERAND_FIELDS) - derived) | {'mode_is_sim'}
+    required = {'bot_name', 'symbol', 'buy_price', 'sell_price', 'buy_time', 'sell_time',
+        'profit_pct', 'profit_usdt', 'invested_usdt', 'reason', 'mode_is_sim',
+        'is_futures', 'position_type', 'entry_id', 'exchange_order_id',
+        'is_partial', 'leverage', 'funding_paid', 'fees_usdt'}
+    if type(api) is not dict or not required <= set(api) or not set(api) <= allowed:
+        raise ValueError('closed original FUTREND trade API arguments required')
+    canonical(api, 16384)
+    api = dict(api)
+    for key in allowed - set(api):
+        api[key] = {'is_partial': False, 'funding_paid': 0.0, 'fees_usdt': 0.0}.get(key)
+    if (api['bot_name'] != 'FUTREND' or api['mode_is_sim'] is not False
+            or api['is_futures'] is not True or api['position_type'] != 'LONG'
+            or type(api['is_partial']) is not bool):
+        raise ValueError('original explicit FUTREND LIVE LONG API arguments required')
+    rejection = trade_db_payload_rejection_reason(api)
+    if rejection is not None:
+        raise ValueError(rejection)
+    payload = {key: value for key, value in api.items() if key != 'mode_is_sim'}
+    normalized = dict(payload, is_sim=0, mode_source='runtime',
+        is_futures=1, is_partial=int(api['is_partial']))
+    normalized['bot_name'] = _required_text_db(payload['bot_name'], 'bot_name', max_length=64)
+    normalized['symbol'] = _required_text_db(payload['symbol'], 'symbol', max_length=64)
+    normalized['reason'] = _required_text_db(payload['reason'], 'reason', max_length=256)
+    for key in ('buy_time', 'sell_time'):
+        normalized[key] = _trade_timestamp_db(payload[key], key)[0]
+    normalized['entry_id'] = _causal_entry_id_db(payload['entry_id'], required=True)
+    normalized['exchange_order_id'] = _trade_exchange_order_id_db(payload['exchange_order_id'])
+    if normalized['exchange_order_id'] is None:
+        raise ValueError('physical close requires actual order ID')
+    critical = ('buy_price', 'sell_price', 'profit_pct', 'profit_usdt', 'invested_usdt', 'funding_paid', 'fees_usdt')
+    optional = ('rsi_15m', 'rsi_1h', 'rsi_4h', 'change_pct', 'btc_trend', 'leverage', 'liquidation_price')
+    for key in critical + optional:
+        value = payload[key]
+        if key in optional and value is None:
+            continue
+        normalized[key] = _sanitize_float(value, None if key in optional else 0.0)
+    normalized['fear_greed'] = _optional_fear_greed_db(payload['fear_greed'])
+    normalized['entry_quality_score'] = _optional_bounded_float_db(
+        payload['entry_quality_score'], minimum=0.0, maximum=100.0)
+    normalized['entry_quality_label'] = _optional_bounded_text_db(
+        payload['entry_quality_label'], max_length=16, uppercase=True,
+        allowed={'LOW', 'MID', 'HIGH', 'UNKNOWN'})
+    normalized['entry_quality_reasons'] = _optional_bounded_text_db(payload['entry_quality_reasons'], max_length=512)
+    normalized['mfe_pct'] = _optional_bounded_float_db(payload['mfe_pct'], minimum=0.0, maximum=float('inf'))
+    normalized['mae_pct'] = _optional_bounded_float_db(payload['mae_pct'], minimum=float('-inf'), maximum=0.0)
+    normalized['giveback_pct'] = _optional_bounded_float_db(payload['giveback_pct'], minimum=0.0, maximum=float('inf'))
+    # This is the original save_trade_db execution-range normalization, not PnL.
+    close_move_pct = (normalized['sell_price'] - normalized['buy_price']) / normalized['buy_price'] * 100.0
+    if math.isfinite(close_move_pct):
+        if normalized['mfe_pct'] is not None and close_move_pct > normalized['mfe_pct']:
+            if close_move_pct - normalized['mfe_pct'] > MAX_SLIPPAGE_PCT:
+                raise ValueError('close move exceeds MFE')
+            normalized['mfe_pct'] = close_move_pct
+        if normalized['mae_pct'] is not None and close_move_pct < normalized['mae_pct']:
+            if normalized['mae_pct'] - close_move_pct > MAX_SLIPPAGE_PCT:
+                raise ValueError('close move is below MAE')
+            normalized['mae_pct'] = close_move_pct
+    try:
+        normalized['hour_of_day'], normalized['day_of_week'] = _local_hour_dow(normalized['buy_time'])
+    except Exception:
+        normalized['hour_of_day'] = normalized['day_of_week'] = None
+    normalized['is_win'] = int(normalized['profit_usdt'] >= 0)
+    # Re-check the exact operands that the actual original INSERT would receive.
+    rejection = trade_pnl_sanity_reason(profit_pct=normalized['profit_pct'],
+        profit_usdt=normalized['profit_usdt'], invested_usdt=normalized['invested_usdt'],
+        is_futures=True, leverage=normalized['leverage'], fees_usdt=normalized['fees_usdt'],
+        funding_paid=normalized['funding_paid'])
+    if rejection is not None:
+        raise ValueError(rejection)
+    if set(normalized) != set(OPERAND_FIELDS):
+        raise ValueError('original normalized operand columns differ')
+    canonical(normalized, 16384)
+    return normalized
+
+
+def validate_futrend_normalized_trade_payload(payload):
+    from trading.futrend_cash_batch_plan import TRADE_FIELDS, canonical
+    from trading.funding_evidence import decode_funding_evidence, serialize_funding_evidence
+    if type(payload) is not dict or set(payload) != set(TRADE_FIELDS):
+        raise ValueError('exact 37 original normalized trade columns required')
+    canonical(payload, 16384)
+    for key in ('is_partial', 'is_futures', 'is_sim', 'is_win'):
+        if type(payload[key]) is not int or payload[key] not in (0, 1):
+            raise ValueError('normalized SQL flags must be exact ints')
+    if (payload['bot_name'] != 'FUTREND' or payload['is_sim'] != 0
+            or payload['is_futures'] != 1 or payload['position_type'] != 'LONG'
+            or payload['mode_source'] != 'runtime'):
+        raise ValueError('original explicit FUTREND LIVE LONG SQL payload required')
+    evidence = decode_funding_evidence(payload['funding_evidence_json'])
+    if evidence is None or type(evidence.get('schema_version')) is not int:
+        raise ValueError('actual versioned original funding evidence required')
+    if evidence['schema_version'] == 4:
+        # Closed DATA only: genuine Publication/Claim/WAL CAS is a separate SQL owner.
+        from trading.native_cash_price_evidence_v4 import validate_native_cash_price_evidence
+        evidence = validate_native_cash_price_evidence(evidence)
+    elif evidence['schema_version'] not in (1, 2, 3):
+        raise ValueError('actual versioned original funding evidence required')
+    api = {key: value for key, value in payload.items() if key not in {
+        'hour_of_day', 'day_of_week', 'is_win', 'is_sim', 'mode_source', 'funding_evidence_json'}}
+    api.update(is_partial=bool(payload['is_partial']), is_futures=True, mode_is_sim=False)
+    normalized = normalize_futrend_trade_arguments(api)
+    normalized['funding_evidence_json'] = serialize_funding_evidence(
+        evidence, bot_name='FUTREND', mode_is_sim=False, symbol=normalized['symbol'],
+        entry_id=normalized['entry_id'], buy_time=normalized['buy_time'], sell_time=normalized['sell_time'],
+        is_futures=True, is_partial=bool(normalized['is_partial']),
+        exchange_order_id=normalized['exchange_order_id'], funding_paid=normalized['funding_paid'])
+    if canonical(normalized, 16384) != canonical(payload, 16384):
+        raise ValueError('payload is not the exact original normalized SQL tuple')
+    return normalized
+
+"""UNINTEGRATED source excerpt proposed for core/database.py, not standalone.
+
+No imports/tests run. No financial INSERT, receipt, anchor, cleanup, claim UPDATE
+or JSON write. Existing original database helpers remain the only DB access.
+Call migration explicitly from the existing original schema transaction.
+Root must freeze the new carrier-validator/hash/reference ABI before wiring.
+"""
+
+
+def _create_futrend_cash_batch_plan_schema_db(conn):
+    # Never executescript(): that can commit an existing caller transaction.
+    if not conn.in_transaction:
+        raise ValueError('original schema transaction required')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_cash_batch_plans_v1 (
+        plan_sha256 TEXT PRIMARY KEY NOT NULL CHECK(length(plan_sha256)=64),
+        header_json TEXT NOT NULL CHECK(length(CAST(header_json AS BLOB))<=16384),
+        source_facts_json TEXT NOT NULL CHECK(length(CAST(source_facts_json AS BLOB))<=8388608),
+        fragment_count INTEGER NOT NULL CHECK(fragment_count BETWEEN 1 AND 128),
+        payment_count INTEGER NOT NULL CHECK(payment_count BETWEEN 0 AND 500),
+        plan_bytes INTEGER NOT NULL CHECK(plan_bytes BETWEEN 1 AND 8388608))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_cash_batch_fragments_v1 (
+        plan_sha256 TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 127),
+        consumer_id TEXT NOT NULL, fragment_json TEXT NOT NULL
+            CHECK(length(CAST(fragment_json AS BLOB))<=16384),
+        PRIMARY KEY(plan_sha256,ordinal), UNIQUE(plan_sha256,consumer_id),
+        FOREIGN KEY(plan_sha256) REFERENCES futrend_cash_batch_plans_v1(plan_sha256))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_cash_batch_payments_v1 (
+        plan_sha256 TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 499),
+        event_id TEXT NOT NULL, payment_json TEXT NOT NULL
+            CHECK(length(CAST(payment_json AS BLOB))<=2048),
+        PRIMARY KEY(plan_sha256,ordinal), UNIQUE(plan_sha256,event_id),
+        FOREIGN KEY(plan_sha256) REFERENCES futrend_cash_batch_plans_v1(plan_sha256))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_cash_batch_selection_v1 (
+        scope_sha256 TEXT NOT NULL, entry_id TEXT NOT NULL, position_id TEXT NOT NULL,
+        physical_revision INTEGER NOT NULL CHECK(physical_revision>0),
+        base_carrier_revision INTEGER NOT NULL CHECK(base_carrier_revision>=physical_revision),
+        physical_set_sha256 TEXT NOT NULL, plan_sha256 TEXT NOT NULL,
+        PRIMARY KEY(scope_sha256,entry_id,position_id,physical_revision,base_carrier_revision),
+        FOREIGN KEY(plan_sha256) REFERENCES futrend_cash_batch_plans_v1(plan_sha256))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_cash_batch_descriptors_v1 (
+        batch_sha256 TEXT PRIMARY KEY NOT NULL CHECK(length(batch_sha256)=64),
+        plan_sha256 TEXT NOT NULL UNIQUE CHECK(length(plan_sha256)=64),
+        descriptor_json TEXT NOT NULL CHECK(length(CAST(descriptor_json AS BLOB))<=16384),
+        FOREIGN KEY(plan_sha256) REFERENCES futrend_cash_batch_plans_v1(plan_sha256))''')
+    # Rows are append-only. No REPLACE, UPSERT update, retention or DELETE API.
+    for table in ('futrend_cash_batch_plans_v1', 'futrend_cash_batch_fragments_v1',
+            'futrend_cash_batch_payments_v1', 'futrend_cash_batch_selection_v1',
+            'futrend_cash_batch_descriptors_v1'):
+        for operation in ('UPDATE', 'DELETE'):
+            name = table + '_no_' + operation.lower()
+            conn.execute(f'''CREATE TRIGGER IF NOT EXISTS {name} BEFORE {operation}
+                ON {table} BEGIN SELECT RAISE(ABORT,'immutable cash batch plan'); END''')
+
+
+def _batch_plan_json_db(raw, limit):
+    from trading.futrend_cash_batch_plan import canonical
+    if type(raw) is not str or len(raw.encode('utf8')) > limit:
+        raise ValueError('bounded stored batch JSON required')
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise ValueError('duplicate stored batch key')
+            result[key] = value
+        return result
+    def invalid_constant(value):
+        raise ValueError('invalid stored batch constant')
+    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
+    if canonical(value, limit).decode('utf8') != raw:
+        raise ValueError('stored batch payload is not exact canonical DATA')
+    return value
+
+
+def _futrend_cash_plan_raw_transfer_size_db(conn,key):
+    """Metadata-only preflight before genuine old JSON readers transfer payload."""
+    from trading.futrend_cash_batch_plan import hash_text
+    hash_text(key)
+    rows=conn.execute("""SELECT typeof(header_json),length(CAST(header_json AS BLOB)),
+        typeof(source_facts_json),length(CAST(source_facts_json AS BLOB)),fragment_count,payment_count,plan_bytes
+        FROM futrend_cash_batch_plans_v1 WHERE plan_sha256=? LIMIT 2""",(key,)).fetchall()
+    if len(rows)!=1:raise ValueError('one actual legacy source plan required')
+    ht,hn,st,sn,nf,np,size=tuple(rows[0])
+    if (ht!='text' or st!='text' or type(hn) is not int or not 0<hn<=16384
+            or type(sn) is not int or not 0<sn<=8388608
+            or type(nf) is not int or not 0<=nf<=128 or type(np) is not int or not 0<=np<=500
+            or type(size) is not int or not 0<size<=8388608):
+        raise ValueError('actual legacy source metadata exceeds closed transfer bounds')
+    total=hn+sn+1024
+    for table,field,name,limit,count,item_cap,key_cap in (
+            ('futrend_cash_batch_fragments_v1','fragment_json','consumer_id',129,nf,16384,256),
+            ('futrend_cash_batch_payments_v1','payment_json','event_id',501,np,2048,20)):
+        row=conn.execute(f"""SELECT COUNT(*),COALESCE(SUM(n),0),COALESCE(SUM(k),0),
+            COALESCE(MAX(n),0),COALESCE(MAX(k),0),COALESCE(SUM(valid),0) FROM
+            (SELECT length(CAST({field} AS BLOB)) n,length(CAST({name} AS BLOB)) k,
+            CASE WHEN typeof({field})='text' AND typeof({name})='text' THEN 1 ELSE 0 END valid
+            FROM {table} WHERE plan_sha256=? ORDER BY ordinal LIMIT {limit})""",(key,)).fetchone()
+        n,ns,ks,nmax,kmax,valid=tuple(row)
+        if n!=count or valid!=n or nmax>item_cap or kmax>key_cap:
+            raise ValueError('actual legacy rows exceed complete preflight budget')
+        total+=ns+ks+n*32
+    return total
+
+
+
+def _read_futrend_cash_batch_plan_raw_db(conn, plan_sha256, *, budget=None):
+    from trading.futrend_cash_batch_plan import hash_text
+    hash_text(plan_sha256)
+    if not conn.in_transaction:
+        raise ValueError('one bounded actual SQL snapshot required')
+    if budget is not None:
+        if (type(budget) is not dict or set(budget) != {'bytes','maximum'}
+                or type(budget['bytes']) is not int or type(budget['maximum']) is not int
+                or not 0 <= budget['bytes'] <= budget['maximum'] <= 16777216):
+            raise ValueError('bounded actual SQL transfer budget required')
+        size = _futrend_cash_plan_raw_transfer_size_db(conn, plan_sha256)
+        if size > budget['maximum'] - budget['bytes']:
+            raise ValueError('combined immutable SQL payload exceeds snapshot budget')
+        budget['bytes'] += size
+    # CASE protects even against an older/foreign table without CHECK constraints.
+    rows = conn.execute('''SELECT
+        CASE WHEN length(CAST(header_json AS BLOB))<=16384 THEN header_json END,
+        CASE WHEN length(CAST(source_facts_json AS BLOB))<=8388608 THEN source_facts_json END,
+        fragment_count,payment_count,plan_bytes
+        FROM futrend_cash_batch_plans_v1 WHERE plan_sha256=? LIMIT 2''',
+        (plan_sha256,)).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError('ambiguous batch identity')
+    header_raw, sources_raw, fragment_count, payment_count, plan_bytes = tuple(rows[0])
+    fragments = conn.execute('''SELECT ordinal,consumer_id,
+        CASE WHEN length(CAST(fragment_json AS BLOB))<=16384 THEN fragment_json END
+        FROM futrend_cash_batch_fragments_v1 WHERE plan_sha256=? ORDER BY ordinal LIMIT 129''',
+        (plan_sha256,)).fetchall()
+    payments = conn.execute('''SELECT ordinal,event_id,
+        CASE WHEN length(CAST(payment_json AS BLOB))<=2048 THEN payment_json END
+        FROM futrend_cash_batch_payments_v1 WHERE plan_sha256=? ORDER BY ordinal LIMIT 501''',
+        (plan_sha256,)).fetchall()
+    return dict(header=tuple(rows[0]), fragments=[tuple(x) for x in fragments],
+        payments=[tuple(x) for x in payments])
+
+
+def _validate_futrend_cash_batch_plan_raw_db(plan_sha256, snapshot):
+    """Validate the exact bounded rows read by the original actual SQL reader."""
+    from trading.futrend_cash_batch_plan import (hash_text, canonical, digest,
+        validate_plan, MAX_HEADER_BYTES, MAX_FRAGMENT_BYTES, MAX_PAYMENT_BYTES)
+    hash_text(plan_sha256)
+    if snapshot is None:
+        return None
+    if type(snapshot) is not dict or set(snapshot) != {'header','fragments','payments'}:
+        raise ValueError('closed original batch snapshot required')
+    header_raw, sources_raw, fragment_count, payment_count, plan_bytes = snapshot['header']
+    fragments, payments = snapshot['fragments'], snapshot['payments']
+    if (type(fragment_count) is not int or type(payment_count) is not int
+            or len(fragments) != fragment_count or len(payments) != payment_count):
+        raise ValueError('stored batch row counts differ')
+    def items(rows, identity, limit):
+        result = []
+        for expected, row in enumerate(rows):
+            ordinal, key, raw = tuple(row)
+            item = _batch_plan_json_db(raw, limit)
+            if type(ordinal) is not int or ordinal != expected or item.get(identity) != key:
+                raise ValueError('stored batch order/identity differs')
+            result.append(item)
+        return result
+    plan = validate_plan(dict(header=_batch_plan_json_db(header_raw, MAX_HEADER_BYTES),
+        fragments=items(fragments, 'consumer_id', MAX_FRAGMENT_BYTES),
+        payments=items(payments, 'event_id', MAX_PAYMENT_BYTES),
+        source_facts=_batch_plan_json_db(sources_raw, 8 * 1024 * 1024)))
+    if (digest(plan) != plan_sha256 or type(plan_bytes) is not int
+            or len(canonical(plan)) != plan_bytes):
+        raise ValueError('stored batch content digest/bytes differ')
+    return plan
+
+
+
+def _read_futrend_cash_batch_plan_rows_db(conn, plan_sha256):
+    return _validate_futrend_cash_batch_plan_raw_db(plan_sha256,
+        _read_futrend_cash_batch_plan_raw_db(conn, plan_sha256))
+
+
+def _read_futrend_batch_prefixes_raw_db(conn, header):
+    """Read the actual bounded trade and event prefixes in one SQL snapshot."""
+    from trading.futrend_cash_batch_plan import TRADE_FIELDS, digest
+    if not conn.in_transaction:
+        raise ValueError('actual prefix transaction required')
+    columns = ('id',) + TRADE_FIELDS
+    # Keep evidence and scalar payloads bounded before transferring them to Python.
+    lengths = '+'.join(f'COALESCE(length(CAST({key} AS BLOB)),0)' for key in columns)
+    projections = ','.join(f'CASE WHEN ({lengths})<=16384 THEN {key} END' for key in columns)
+    rows = conn.execute(f'''SELECT {projections} FROM trades
+        WHERE entry_id=? ORDER BY id LIMIT 129''', (header['entry_id'],)).fetchall()
+    booking_rows = [tuple(x) for x in rows]
+    event_columns = ('committed_record_id', 'scope_sha256', 'venue', 'position_id', 'event_id',
+        'entry_id', 'symbol', 'position_type', 'settle_time_ms', 'signed_cost_decimal',
+        'native_payment_sha256', 'canonical_payload_sha256', 'policy_id', 'disposition',
+        'allocation_consumer_id', 'trade_id', 'batch_sha256', 'source_facts_sha256',
+        'activity_facts_sha256', 'observation_lower_ms', 'observation_upper_ms')
+    lengths = '+'.join(f'COALESCE(length(CAST({key} AS BLOB)),0)' for key in event_columns)
+    projections = ','.join(f'CASE WHEN ({lengths})<=4096 THEN {key} END' for key in event_columns)
+    scope_sha256 = digest(header['scope'])
+    rows = conn.execute(f'''SELECT {projections} FROM futrend_position_cash_events_v1
+        WHERE (scope_sha256=? AND venue=? AND position_id=?) OR entry_id=?
+        ORDER BY committed_record_id LIMIT 501''',
+        (scope_sha256, header['scope']['venue'], header['position_id'], header['entry_id'])).fetchall()
+    return dict(bookings=booking_rows, events=[tuple(x) for x in rows])
+
+
+def _validate_futrend_batch_prefixes_raw_db(header, snapshot):
+    """Validate original prefixes from the exact bounded actual SQL rows."""
+    from trading.futrend_cash_batch_plan import TRADE_FIELDS, canonical, digest
+    if type(snapshot) is not dict or set(snapshot) != {'bookings','events'}:
+        raise ValueError('closed actual prefix snapshot required')
+    if len(snapshot['events']) > 500:
+        raise ValueError('actual payment prefix exceeds current native collector cap')
+    return _validate_futrend_batch_prefix_pages_data(header, snapshot['bookings'],
+        (snapshot['events'][start:start+128] for start in range(0,len(snapshot['events']),128)))
+
+
+def _validate_futrend_batch_prefix_pages_data(header, booking_rows, event_pages, *, expected_events=None):
+    """Original row invariants with exact incremental canonical-array hashing.
+
+    A page bounds transport only. Every actual row is validated, in SQL order;
+    an expected inventory is compared item by item and must end at the same
+    ordinal. This DATA helper neither selects a Source nor grants authority.
+    """
+    from hashlib import sha256
+    from trading.futrend_cash_batch_plan import TRADE_FIELDS, canonical, digest
+    from trading.futrend_cash_event_schema import validate_event_record
+    if expected_events is not None and type(expected_events) is not list:
+        raise ValueError('actual ordered original event inventory required')
+    columns = ('id',) + TRADE_FIELDS
+    rows = booking_rows
+    if len(rows) > 128:
+        raise ValueError('actual booking prefix exceeds physical fragment cap')
+    bookings = []
+    for row in rows:
+        item = dict(zip(columns, tuple(row)))
+        if (type(item['id']) is not int or item['id'] <= 0
+                or item['bot_name'] != 'FUTREND' or item['symbol'] != header['symbol']
+                or item['entry_id'] != header['entry_id'] or item['buy_time'] != header['buy_time']
+                or item['position_type'] != 'LONG' or type(item['is_sim']) is not int or item['is_sim'] != 0
+                or type(item['is_futures']) is not int or item['is_futures'] != 1):
+            raise ValueError('actual booking prefix scope/size differs')
+        # The assigned SQL id is already validated separately above.
+        # Preserve the original producer cap on its exact 37 payload fields.
+        canonical({key: item[key] for key in TRADE_FIELDS}, 16384)
+        bookings.append(item)
+    event_columns = ('committed_record_id', 'scope_sha256', 'venue', 'position_id', 'event_id',
+        'entry_id', 'symbol', 'position_type', 'settle_time_ms', 'signed_cost_decimal',
+        'native_payment_sha256', 'canonical_payload_sha256', 'policy_id', 'disposition',
+        'allocation_consumer_id', 'trade_id', 'batch_sha256', 'source_facts_sha256',
+        'activity_facts_sha256', 'observation_lower_ms', 'observation_upper_ms')
+    scope_sha256 = digest(header['scope'])
+    events = [] if expected_events is None else expected_events
+    event_digest=sha256();event_digest.update(b'[');ordinal=0;previous=0
+    for page in event_pages:
+        if type(page) not in (list,tuple) or len(page)>128:
+            raise ValueError('bounded actual event prefix page required')
+        for row in page:
+            if type(row) not in (tuple,list) or len(row)!=len(event_columns):
+                raise ValueError('actual event prefix row shape differs')
+            item = dict(zip(event_columns, row))
+            if (type(item['committed_record_id']) is not int or item['committed_record_id'] <= previous
+                    or item['scope_sha256'] != scope_sha256 or item['venue'] != header['scope']['venue']
+                    or item['position_id'] != header['position_id'] or item['entry_id'] != header['entry_id']
+                    or item['symbol'] != header['symbol'] or item['position_type'] != 'LONG'):
+                raise ValueError('actual event prefix scope/order differs')
+            validate_event_record(item)
+            encoded=canonical(item,4096)
+            if expected_events is not None:
+                if ordinal>=len(expected_events) or encoded!=canonical(expected_events[ordinal],4096):
+                    raise ValueError('actual complete ordered legacy event prefix changed')
+            else:events.append(item)
+            if ordinal:event_digest.update(b',')
+            event_digest.update(encoded);ordinal+=1;previous=item['committed_record_id']
+    if expected_events is not None and ordinal!=len(expected_events):
+        raise ValueError('actual complete ordered legacy event prefix shortened')
+    event_digest.update(b']')
+    return dict(bookings=bookings, events=events,
+        bookings_sha256=digest(bookings), events_sha256=event_digest.hexdigest())
+
+
+
+def _read_futrend_batch_prefixes_db(conn, header):
+    return _validate_futrend_batch_prefixes_raw_db(header,
+        _read_futrend_batch_prefixes_raw_db(conn, header))
+
+
+def _read_futrend_cash_descriptor_raw_db(conn, batch_sha256, *, budget=None, plan_cache=None):
+    """Read actual bounded descriptor, membership and immutable plan rows in one transaction."""
+    from trading.futrend_cash_batch_plan import hash_text, digest
+    hash_text(batch_sha256)
+    if not conn.in_transaction:
+        raise ValueError('actual descriptor and plan require one SQL snapshot')
+    if plan_cache is not None and type(plan_cache) is not dict:
+        raise ValueError('snapshot-local original plan cache required')
+    def actual_plan(key):
+        hash_text(key)
+        if plan_cache is None:
+            return _read_futrend_cash_batch_plan_raw_db(conn,key,budget=budget)
+        if key not in plan_cache:
+            plan_cache[key] = _read_futrend_cash_batch_plan_raw_db(conn,key,budget=budget)
+        return plan_cache[key]
+    if budget is not None:
+        if (type(budget) is not dict or set(budget) != {'bytes','maximum'}
+                or type(budget['bytes']) is not int or type(budget['maximum']) is not int
+                or not 0 <= budget['bytes'] <= budget['maximum'] <= 16777216):
+            raise ValueError('bounded actual SQL transfer budget required')
+        meta = conn.execute("""SELECT typeof(descriptor_json),length(CAST(descriptor_json AS BLOB))
+            FROM futrend_cash_batch_descriptors_v1 WHERE batch_sha256=? LIMIT 2""", (batch_sha256,)).fetchall()
+        if len(meta) != 1 or meta[0][0] != 'text' or type(meta[0][1]) is not int or not 0 < meta[0][1] <= 16384:
+            raise ValueError('one bounded original descriptor required')
+        amount = meta[0][1] + 256
+        if amount > budget['maximum'] - budget['bytes']:
+            raise ValueError('combined immutable SQL payload exceeds snapshot budget')
+        budget['bytes'] += amount
+    rows = conn.execute("""SELECT CASE WHEN typeof(plan_sha256)='text' AND length(CAST(plan_sha256 AS BLOB))=64 THEN plan_sha256 END,
+        CASE WHEN length(CAST(descriptor_json AS BLOB))<=16384 THEN descriptor_json END
+        FROM futrend_cash_batch_descriptors_v1 WHERE batch_sha256=? LIMIT 2""", (batch_sha256,)).fetchall()
+    if len(rows) != 1:
+        raise ValueError('actual original batch descriptor absent/ambiguous')
+    plan_key, raw = tuple(rows[0])
+    hash_text(plan_key)
+    snapshot = actual_plan(plan_key)
+    if snapshot is None:
+        raise ValueError('actual original source plan absent')
+    # This bounded parse only selects exact source rows; it grants no validity.
+    h = _batch_plan_json_db(snapshot['header'][0], 16384)
+    slot = (digest(h['scope']), h['entry_id'], h['position_id'], h['physical_revision'], h['base_carrier_revision'])
+    selection = conn.execute("""SELECT CASE WHEN typeof(physical_set_sha256)='text' AND length(CAST(physical_set_sha256 AS BLOB))=64 THEN physical_set_sha256 END,
+        CASE WHEN typeof(plan_sha256)='text' AND length(CAST(plan_sha256 AS BLOB))=64 THEN plan_sha256 END FROM futrend_cash_batch_selection_v1
+        WHERE scope_sha256=? AND entry_id=? AND position_id=? AND physical_revision=?
+        AND base_carrier_revision=? LIMIT 2""",slot).fetchall()
+    replacements = []
+    selected_raw = replacement_raw = None
+    if len(selection) == 1:
+        selected_key = selection[0][1]
+        hash_text(selection[0][0]); hash_text(selected_key)
+        replacements = conn.execute("""SELECT CASE WHEN typeof(new_plan_sha256)='text' AND length(CAST(new_plan_sha256 AS BLOB))=64 THEN new_plan_sha256 END,
+            CASE WHEN typeof(scope_sha256)='text' AND length(CAST(scope_sha256 AS BLOB))=64 THEN scope_sha256 END,
+            CASE WHEN typeof(entry_id)='text' AND length(CAST(entry_id AS BLOB))<=256 THEN entry_id END,
+            CASE WHEN typeof(position_id)='text' AND length(CAST(position_id AS BLOB))<=20 THEN position_id END,
+            CASE WHEN typeof(physical_revision)='integer' THEN physical_revision END,
+            CASE WHEN typeof(base_carrier_revision)='integer' THEN base_carrier_revision END,
+            CASE WHEN typeof(physical_set_sha256)='text' AND length(CAST(physical_set_sha256 AS BLOB))=64 THEN physical_set_sha256 END
+            FROM futrend_cash_orphan_replacements_v1 WHERE old_plan_sha256=? LIMIT 2""", (selected_key,)).fetchall()
+        if len(replacements) == 1:
+            hash_text(replacements[0][0])
+            selected_raw = actual_plan(selected_key)
+            replacement_raw = actual_plan(replacements[0][0])
+    return dict(plan_key=plan_key, descriptor=raw, plan=snapshot, selection=[tuple(x) for x in selection],
+        replacements=[tuple(x) for x in replacements], selected=selected_raw, replacement=replacement_raw)
+
+
+def _validate_futrend_cash_descriptor_raw_db(batch_sha256, snapshot, *, plan_cache=None):
+    """Original descriptor and orphan-membership validation over actual retained DATA."""
+    from trading.futrend_cash_batch_plan import hash_text, batch_descriptor
+    hash_text(batch_sha256)
+    if type(snapshot) is not dict or set(snapshot) != {'plan_key','descriptor','plan','selection','replacements','selected','replacement'}:
+        raise ValueError('closed actual descriptor snapshot required')
+    if plan_cache is not None and type(plan_cache) is not dict:
+        raise ValueError('snapshot-local validated plan cache required')
+    def validated_plan(key, raw):
+        if plan_cache is None:
+            return _validate_futrend_cash_batch_plan_raw_db(key, raw)
+        if key in plan_cache:
+            if plan_cache[key][0] is not raw:
+                raise ValueError('same-snapshot original plan DATA identity differs')
+            return plan_cache[key][1]
+        result = _validate_futrend_cash_batch_plan_raw_db(key, raw)
+        plan_cache[key] = (raw, result)
+        return result
+    key = snapshot['plan_key']
+    plan = validated_plan(key, snapshot['plan'])
+    selection = snapshot['selection']
+    replacements = snapshot['replacements']
+    old = new = None
+    if replacements:
+        if len(selection) != 1:
+            raise ValueError('actual original selection slot is missing or conflicting')
+        if len(replacements) > 1:
+            raise ValueError('ambiguous orphan replacement')
+        selected_key = selection[0][1]
+        replacement_key = hash_text(replacements[0][0])
+        old = validated_plan(selected_key, snapshot['selected'])
+        new = validated_plan(replacement_key, snapshot['replacement'])
+    elif snapshot['selected'] is not None or snapshot['replacement'] is not None:
+        raise ValueError('unexpected orphan snapshots without replacement')
+    descriptor = _validate_futrend_cash_descriptor_parts_data(
+        batch_sha256, key, snapshot['descriptor'], batch_descriptor(plan), plan['header'], selection, replacements,
+        None if old is None else old['header'], None if new is None else new['header'])
+    return descriptor, plan
+
+
+def _validate_futrend_cash_descriptor_parts_data(batch_sha256, key, descriptor_raw, original_descriptor, header,
+        selection, replacements, old_header, new_header):
+    """Original descriptor/slot DATA validator shared with paged validation.
+
+    Validated plan DATA here grants no source or cash authority. A caller must
+    bind these parts to actual SQL pages and the original plan validator.
+    """
+    from trading.futrend_cash_batch_plan import hash_text, canonical, digest
+    hash_text(batch_sha256); hash_text(key)
+    descriptor = _batch_plan_json_db(descriptor_raw, 16384)
+    if descriptor.get('batch_sha256') != batch_sha256 or canonical(descriptor) != canonical(original_descriptor):
+        raise ValueError('persisted original descriptor differs from its complete plan')
+    h = header
+    if len(selection) != 1 or selection[0][0] != h['physical_set_sha256']:
+        raise ValueError('actual original selection slot is missing or conflicting')
+    selected_key = selection[0][1]
+    if len(replacements) > 1:
+        raise ValueError('ambiguous orphan replacement')
+    active_key = selected_key
+    if replacements:
+        replacement = replacements[0]
+        slot = (digest(h['scope']), h['entry_id'], h['position_id'], h['physical_revision'], h['base_carrier_revision'])
+        if tuple(replacement[1:]) != (*slot, h['physical_set_sha256']):
+            raise ValueError('orphan replacement does not bind its exact original slot')
+        active_key = hash_text(replacement[0])
+        def source_slot(header):
+            return (digest(header['scope']), header['entry_id'], header['position_id'],
+                header['physical_revision'], header['base_carrier_revision'])
+        if (old_header is None or new_header is None or old_header['schema'] != 1 or new_header['schema'] != 2
+                or source_slot(old_header) != source_slot(new_header)
+                or old_header['physical_set_sha256'] != new_header['physical_set_sha256']):
+            raise ValueError('replacement must retain one exact schema1/schema2 physical slot')
+    elif old_header is not None or new_header is not None:
+        raise ValueError('unexpected orphan snapshots without replacement')
+    if key not in (selected_key, active_key):
+        raise ValueError('plan is not an immutable member of the selected slot')
+    return descriptor
+
+
+def _read_futrend_cash_descriptor_plan_db(conn, batch_sha256):
+    return _validate_futrend_cash_descriptor_raw_db(batch_sha256,
+        _read_futrend_cash_descriptor_raw_db(conn, batch_sha256))
+
+
+def _guard_futrend_batch_plan_db(conn, plan, *, runtime_scope, expected_claim_revision,
+        expected_claim_sha256, expected_carrier_sha256, expected_bookings_sha256,
+        expected_events_sha256):
+    from trading.futrend_cash_batch_plan import (FIELD, canonical, digest,
+        hash_text, integer, physical_set_sha256)
+    # This concrete import intentionally fails until the separately reviewed
+    # physical carrier validator is integrated. No fallback/shadow validator.
+    from trading.futures_physical_close_pending import validate_physical_pending
+    from trading.original_position_identity import normalize_entry_position_identity
+    from datetime import datetime, timezone
+    if not conn.in_transaction:
+        raise ValueError('claim and both prefix predicates require one transaction')
+    integer(expected_claim_revision, 1)
+    for expected in (expected_claim_sha256, expected_carrier_sha256,
+            expected_bookings_sha256, expected_events_sha256):
+        hash_text(expected)
+    h = plan['header']
+    # Actual fresh worker/host runtime scope is a separate argument. Source
+    # closure must bind this operand; SQL/header cannot manufacture it.
+    if runtime_scope != h['scope']:
+        raise ValueError('actual runtime scope differs from persisted plan')
+    columns = ('bot_name', 'symbol', 'buy_price', 'buy_time', 'amount', 'invested_usdt',
+        'position_type', 'leverage', 'state', 'rsi_15m', 'rsi_1h', 'rsi_4h', 'change_pct',
+        'btc_trend', 'fear_greed', 'extra_json', 'opened_at')
+    # Include other active futures owners/aliases: exactly one physical claim.
+    rows = conn.execute('''SELECT bot_name,symbol,buy_price,buy_time,amount,invested_usdt,
+        position_type,leverage,state,rsi_15m,rsi_1h,rsi_4h,change_pct,btc_trend,fear_greed,
+        CASE WHEN length(CAST(extra_json AS BLOB))<=65536 THEN extra_json END,opened_at
+        FROM bot_open_positions WHERE UPPER(TRIM(COALESCE(state,''))) NOT IN ('CLOSED','FLAT')
+        AND UPPER(TRIM(COALESCE(position_type,'SPOT'))) <> 'SPOT'
+        AND (UPPER(TRIM(symbol))=? OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!'
+            OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!') LIMIT 2''',
+        _literal_symbol_match_params(_base_symbol(h['symbol']))).fetchall()
+    if len(rows) != 1:
+        raise ValueError('missing/conflicting actual claim')
+    claim = dict(zip(columns, tuple(rows[0])))
+    extra = _strict_claim_extra_object(claim['extra_json'])
+    if (claim['bot_name'] != 'FUTREND' or claim['symbol'] != h['symbol']
+            or claim['state'] != 'OPEN'
+            or claim['position_type'] != 'LONG' or claim['buy_time'] != h['buy_time']
+            or extra is None or extra.get('entry_id') != h['entry_id']
+            or extra.get('claim_registry_pending', False) is not False
+            or extra.get('claim_conflict', False) is not False
+            or extra.get('claim_release_pending', False) is not False):
+        raise ValueError('claim generation/scope/pending differs')
+    claim['extra_json'] = extra
+    canonical(claim, 128 * 1024)
+    if digest(claim) != expected_claim_sha256:
+        raise ValueError('claim CAS predicate failed')
+    row = dict(extra, buy=claim['buy_price'], buy_price=claim['buy_price'],
+        buy_time=claim['buy_time'], position_type=claim['position_type'],
+        amount=claim['amount'], invested_usdt=claim['invested_usdt'], leverage=claim['leverage'])
+    carrier = validate_physical_pending(extra.get(FIELD), row=row,
+        bot_name='FUTREND', mode_is_sim=False, symbol=h['symbol'], runtime_scope=runtime_scope)
+    if (carrier['revision'] != expected_claim_revision or digest(carrier) != expected_carrier_sha256
+            or carrier['physical_revision'] != h['physical_revision']
+            or physical_set_sha256(carrier) != h['physical_set_sha256']
+            or carrier['scope'] != h['scope']):
+        raise ValueError('carrier CAS/physical predicate failed')
+    actual_fragments = {f['consumer_id']: f for f in carrier['fragments']}
+    if set(actual_fragments) != {f['consumer_id'] for f in plan['fragments']}:
+        raise ValueError('batch must bind every actual physical fragment')
+    for fragment in plan['fragments']:
+        actual = actual_fragments[fragment['consumer_id']]
+        for key in ('kind', 'client_id', 'order_id', 'requested_contracts', 'cumulative_filled_contracts',
+                'closed_contracts', 'observed_remaining_contracts', 'reporting_snapshot', 'reporting_origin', 'native_fill_ms',
+                'execution_price', 'execution_fee_usdt', 'execution_evidence_sha256', 'accounting_basis'):
+            if canonical(fragment[key]) != canonical(actual[key]):
+                raise ValueError('frozen batch operand differs from actual physical checkpoint')
+        if fragment['trade_operands']['sell_time'] != actual['observed_close_time']:
+            raise ValueError('frozen original close observation differs')
+    identity = normalize_entry_position_identity(extra.get('entry_position_identity_v1'),
+        entry_id=h['entry_id'], symbol=h['symbol'] + '/USDT:USDT', contract_size=h['contract_size'])
+    if identity['identity_sha256'] != h['entry_identity_sha256'] or identity['position_id'] != h['position_id']:
+        raise ValueError('original PID binding differs')
+    for fragment in plan['fragments']:
+        if utc_to_local_date_str(fragment['trade_operands']['sell_time']) != fragment['economic_day']:
+            raise ValueError('fragment economic-day policy differs')
+    for event in plan['payments']:
+        stamp = datetime.fromtimestamp(event['settle_time_ms'] / 1000, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        if utc_to_local_date_str(stamp) != event['economic_day']:
+            raise ValueError('settlement economic-day policy differs')
+    prefixes = _read_futrend_batch_prefixes_db(conn, h)
+    if (prefixes['bookings_sha256'] != expected_bookings_sha256
+            or prefixes['events_sha256'] != expected_events_sha256):
+        raise ValueError('actual trade/event prefix CAS predicate failed')
+    from trading.futrend_cash_batch_plan import durable_ref, batch_descriptor
+    batch = carrier.get('batch')
+    if batch is not None and batch.get('durable_ref') != durable_ref(plan):
+        raise ValueError('actual carrier selected another immutable plan')
+    if batch is None:
+        if h['base_carrier_revision'] != carrier['revision']:
+            raise ValueError('new/orphan plan must use the unchanged actual cash revision slot')
+    elif (h['base_carrier_revision'] > carrier['revision']
+            or canonical(dict(batch, commit_ready=None)) != canonical(batch_descriptor(plan))):
+        raise ValueError('actual batch differs from the immutable selected source plan')
+    for fragment in plan['fragments']:
+        if fragment['committed_at_plan_start'] and actual_fragments[fragment['consumer_id']]['cash_state'] != 'BOOKED':
+            raise ValueError('new plan requires real previously acknowledged physical bookings')
+    _validate_futrend_batch_actual_prefix_db(conn, plan, prefixes, batch=batch)
+    return prefixes
+
+
+def _validate_futrend_batch_actual_prefix_db(conn, plan, prefixes, *, batch):
+    """Every retained prefix row must be an actual immutable member of this plan.
+
+    Mixed historical schema2 conversion is deliberately unsupported. No event
+    allocation is inferred from a cumulative historical funding amount.
+    """
+    from trading.futrend_cash_batch_plan import canonical, digest, hash_text, integer, TRADE_FIELDS
+    from trading.position_cash_evidence import bind_position_cash_batch_evidence
+    initial_trades = [row for row in prefixes['bookings'] if any(
+        f['order_id'] == row['exchange_order_id'] and f['committed_at_plan_start'] for f in plan['fragments'])]
+    initial_events = [row for row in prefixes['events'] if any(
+        p['event_id'] == row['event_id'] and p['committed_at_plan_start'] for p in plan['payments'])]
+    if (len(initial_trades) != sum(f['committed_at_plan_start'] for f in plan['fragments'])
+            or len(initial_events) != sum(p['committed_at_plan_start'] for p in plan['payments'])
+            or digest(initial_trades) != plan['header']['initial_bookings_sha256']
+            or digest(initial_events) != plan['header']['initial_events_sha256']):
+        raise ValueError('initial membership flags are not the exact actual committed SQL prefix')
+    if batch is None and (len(initial_trades) != len(prefixes['bookings'])
+            or len(initial_events) != len(prefixes['events'])):
+        raise ValueError('unselected new plan cannot invent later committed prefix members')
+    fragments = {f['order_id']: f for f in plan['fragments']}
+    trades_by_consumer, seen_orders = {}, set()
+    for trade in prefixes['bookings']:
+        order = trade['exchange_order_id']
+        if order not in fragments or order in seen_orders:
+            raise ValueError('foreign/duplicate actual trade in batch prefix')
+        seen_orders.add(order)
+        fragment = fragments[order]
+        operands = fragment['trade_operands']
+        if canonical({key: trade[key] for key in operands}) != canonical(operands):
+            raise ValueError('actual trade payload differs from immutable planned operands')
+        evidence = _batch_plan_json_db(trade['funding_evidence_json'], 8192)
+        if type(evidence.get('schema_version')) is not int or evidence['schema_version'] != 3:
+            raise ValueError('historical schema2 prefix requires separate evidenced bridge')
+        # Closed schema3 meaning remains the separately reviewed real validator,
+        # never schema_version-only qualification or an injected callback.
+        from trading.position_cash_evidence import validate_position_cash_batch_evidence
+        validate_position_cash_batch_evidence(evidence)
+        validate_futrend_normalized_trade_payload({key: trade[key] for key in TRADE_FIELDS})
+        original_descriptor, original_plan = _read_futrend_cash_descriptor_plan_db(
+            conn, evidence['batch']['batch_sha256'])
+        for key in ('scope', 'entry_id', 'position_id', 'entry_identity_sha256', 'symbol',
+                'position_type', 'buy_time', 'original_contracts', 'contract_size'):
+            if original_plan['header'][key] != plan['header'][key]:
+                raise ValueError('original booked source plan belongs to another generation')
+        if (not fragment['committed_at_plan_start'] and digest(original_plan) != digest(plan)):
+            raise ValueError('later booking cannot be borrowed from another plan')
+        bind_position_cash_batch_evidence(evidence, plan=original_plan,
+            batch_sha256=original_descriptor['batch_sha256'],
+            actual_bookings=prefixes['bookings'], actual_events=prefixes['events'])
+        trades_by_consumer[fragment['consumer_id']] = trade['id']
+    payments = {p['event_id']: p for p in plan['payments']}
+    seen_events = set()
+    for event in prefixes['events']:
+        identity = event['event_id']
+        if identity not in payments or identity in seen_events:
+            raise ValueError('actual event is absent/duplicated in full immutable inventory')
+        seen_events.add(identity)
+        payment = payments[identity]
+        for key in ('settle_time_ms', 'signed_cost_decimal', 'native_payment_sha256',
+                'disposition', 'allocation_consumer_id'):
+            if event[key] != payment[key]:
+                raise ValueError('actual event differs from immutable payment disposition')
+        if payment['disposition'] == 'trade_allocation':
+            consumer = payment['allocation_consumer_id']
+            if consumer not in trades_by_consumer or event['trade_id'] != trades_by_consumer[consumer]:
+                raise ValueError('actual allocation lacks its real linked trade')
+        elif event['trade_id'] is not None:
+            raise ValueError('standalone settlement cannot have a fictional trade')
+        original_descriptor, original_plan = _read_futrend_cash_descriptor_plan_db(conn, event['batch_sha256'])
+        for key in ('scope', 'entry_id', 'position_id', 'entry_identity_sha256', 'symbol',
+                'position_type', 'buy_time', 'original_contracts', 'contract_size'):
+            if original_plan['header'][key] != plan['header'][key]:
+                raise ValueError('original event source plan belongs to another generation')
+        if not payment['committed_at_plan_start'] and digest(original_plan) != digest(plan):
+            raise ValueError('later event cannot be borrowed from another plan')
+        old_payments = [p for p in original_plan['payments'] if p['event_id'] == identity]
+        if len(old_payments) != 1 or any(old_payments[0][key] != payment[key] for key in (
+                'settle_time_ms', 'signed_cost_decimal', 'native_payment_sha256',
+                'disposition', 'allocation_consumer_id', 'economic_day')):
+            raise ValueError('committed event changed its original immutable payment disposition')
+        # Exact economic body from the agreed V3 contract. No receipt/witness
+        # or availability field is inferred from retained SQL.
+        payload_fields = ('scope_sha256', 'venue', 'position_id', 'event_id', 'entry_id',
+            'symbol', 'position_type', 'settle_time_ms', 'signed_cost_decimal',
+            'native_payment_sha256', 'policy_id', 'disposition', 'allocation_consumer_id',
+            'batch_sha256', 'source_facts_sha256', 'activity_facts_sha256',
+            'observation_lower_ms', 'observation_upper_ms')
+        payload = {key: event[key] for key in payload_fields}
+        if digest(payload) != hash_text(event['canonical_payload_sha256']):
+            raise ValueError('actual immutable event economic payload digest differs')
+        h = original_plan['header']
+        w = h['source_windows']
+        if (event['policy_id'] != h['policy_id'] or event['batch_sha256'] != original_descriptor['batch_sha256']
+                or event['source_facts_sha256'] != h['funding_facts_sha256']
+                or event['activity_facts_sha256'] != h['activity_facts_sha256']
+                or event['observation_lower_ms'] != w['observation_lower_ms']
+                or event['observation_upper_ms'] != w['observation_upper_ms']):
+            raise ValueError('actual event policy/source/observation/batch differs')
+        integer(event['committed_record_id'], 1)
+    # A real committed trade requires all its payment reservations, atomically.
+    for payment in payments.values():
+        if (payment['allocation_consumer_id'] in trades_by_consumer
+                and payment['event_id'] not in seen_events):
+            raise ValueError('real booked trade is missing a required allocation event')
+
+
+def _select_futrend_cash_batch_plan_db(conn, plan, *, inserting):
+    """First selection wins for the actual physical/cash base revision slot."""
+    from trading.futrend_cash_batch_plan import digest
+    h, key = plan['header'], digest(plan)
+    subject = (digest(h['scope']), h['entry_id'], h['position_id'], h['physical_revision'],
+        h['base_carrier_revision'])
+    if inserting:
+        conn.execute('''INSERT OR IGNORE INTO futrend_cash_batch_selection_v1
+            (scope_sha256,entry_id,position_id,physical_revision,base_carrier_revision,physical_set_sha256,plan_sha256)
+            VALUES (?,?,?,?,?,?,?)''', (*subject, h['physical_set_sha256'], key))
+    rows = conn.execute('''SELECT physical_set_sha256,plan_sha256
+        FROM futrend_cash_batch_selection_v1
+        WHERE scope_sha256=? AND entry_id=? AND position_id=? AND physical_revision=?
+        AND base_carrier_revision=? LIMIT 2''',
+        subject).fetchall()
+    from core.futrend_cash_orphan_sql import assert_open_selection_membership
+    assert_open_selection_membership(conn, plan, rows)
+
+
+def _persist_futrend_cash_plan_rows_db(conn, plan):
+    """Single original bounded row writer shared by selection and orphan CAS."""
+    from trading.futrend_cash_batch_plan import validate_plan, digest, canonical, batch_descriptor
+    if not conn.in_transaction:
+        raise ValueError('actual plan row writer transaction required')
+    plan = validate_plan(plan)
+    key = digest(plan)
+    prefixes = _read_futrend_batch_prefixes_db(conn, plan['header'])
+    existing = _read_futrend_cash_batch_plan_rows_db(conn, key)
+    inserted = existing is None
+    if inserted:
+        if (plan['header']['initial_bookings_sha256'] != prefixes['bookings_sha256']
+                or plan['header']['initial_events_sha256'] != prefixes['events_sha256']):
+            raise ValueError('new plan must bind the real initial SQL prefix')
+        conn.execute('''INSERT INTO futrend_cash_batch_plans_v1
+            (plan_sha256,header_json,source_facts_json,fragment_count,payment_count,plan_bytes)
+            VALUES (?,?,?,?,?,?)''',
+            (key, canonical(plan['header']).decode('utf8'), canonical(plan['source_facts']).decode('utf8'), len(plan['fragments']),
+                len(plan['payments']), len(canonical(plan))))
+        for ordinal, fragment in enumerate(plan['fragments']):
+            conn.execute('''INSERT INTO futrend_cash_batch_fragments_v1
+                (plan_sha256,ordinal,consumer_id,fragment_json) VALUES (?,?,?,?)''',
+                (key, ordinal, fragment['consumer_id'], canonical(fragment).decode('utf8')))
+        for ordinal, payment in enumerate(plan['payments']):
+            conn.execute('''INSERT INTO futrend_cash_batch_payments_v1
+                (plan_sha256,ordinal,event_id,payment_json) VALUES (?,?,?,?)''',
+                (key, ordinal, payment['event_id'], canonical(payment).decode('utf8')))
+    descriptor = batch_descriptor(plan)
+    conn.execute('''INSERT OR IGNORE INTO futrend_cash_batch_descriptors_v1
+        (batch_sha256,plan_sha256,descriptor_json) VALUES (?,?,?)''',
+        (descriptor['batch_sha256'], key, canonical(descriptor, 16384).decode('utf8')))
+    return descriptor, inserted
+
+
+def insert_futrend_cash_batch_plan_db(plan, *, runtime_scope, expected_claim_revision,
+        expected_claim_sha256, expected_carrier_sha256, expected_bookings_sha256,
+        expected_events_sha256):
+    """Persist DATA atomically before A. No commit-availability is returned.
+
+    Claim predicates are actual reads under BEGIN IMMEDIATE, not a caller's
+    boolean. We do NOT rewrite the claim mirror separately from TradeState.
+    The live worker must separately prove its actual runtime/source ownership.
+    """
+    from trading.futrend_cash_batch_plan import validate_plan, digest, canonical, batch_descriptor
+    plan = validate_plan(plan)
+    if plan['header']['schema'] != 2:
+        raise ValueError('new immutable plan insertion requires explicit ActivityV2')
+    key = digest(plan)
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('batch plan writer refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN IMMEDIATE')
+        prefixes = _guard_futrend_batch_plan_db(conn, plan,
+            runtime_scope=runtime_scope,
+            expected_claim_revision=expected_claim_revision,
+            expected_claim_sha256=expected_claim_sha256,
+            expected_carrier_sha256=expected_carrier_sha256,
+            expected_bookings_sha256=expected_bookings_sha256,
+            expected_events_sha256=expected_events_sha256)
+        descriptor, inserted = _persist_futrend_cash_plan_rows_db(conn, plan)
+        _select_futrend_cash_batch_plan_db(conn, plan, inserting=True)
+        actual_descriptor, actual_plan = _read_futrend_cash_descriptor_plan_db(conn, descriptor['batch_sha256'])
+        if canonical(actual_descriptor) != canonical(descriptor) or canonical(actual_plan) != canonical(plan):
+            raise ValueError('original descriptor/plan readback differs')
+        if canonical(_read_futrend_cash_batch_plan_rows_db(conn, key)) != canonical(plan):
+            raise ValueError('exact persisted batch replay/readback differs')
+        if not conn.in_transaction:
+            raise ValueError('batch plan transaction disappeared')
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('batch-plan transaction remains active after commit')
+        return dict(plan_sha256=key, inserted=inserted, plan=plan, batch_descriptor=descriptor, **prefixes)
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'immutable FUTREND cash batch plan')
+        raise
+
+
+def read_futrend_cash_batch_plan_db(plan_sha256, *, runtime_scope, expected_claim_revision,
+        expected_claim_sha256, expected_carrier_sha256, expected_bookings_sha256,
+        expected_events_sha256):
+    """One current retained SQL snapshot, never a reminted old ACK or authority."""
+    from trading.futrend_cash_batch_plan import batch_descriptor
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('batch plan reader refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN')
+        plan = _read_futrend_cash_batch_plan_rows_db(conn, plan_sha256)
+        if plan is None:
+            raise ValueError('required durable batch plan absent')
+        prefixes = _guard_futrend_batch_plan_db(conn, plan,
+            runtime_scope=runtime_scope,
+            expected_claim_revision=expected_claim_revision,
+            expected_claim_sha256=expected_claim_sha256,
+            expected_carrier_sha256=expected_carrier_sha256,
+            expected_bookings_sha256=expected_bookings_sha256,
+            expected_events_sha256=expected_events_sha256)
+        _select_futrend_cash_batch_plan_db(conn, plan, inserting=False)
+        descriptor, _ = _read_futrend_cash_descriptor_plan_db(conn, batch_descriptor(plan)['batch_sha256'])
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('batch-plan snapshot remains active after commit')
+        return dict(plan_sha256=plan_sha256, plan=plan, batch_descriptor=descriptor, **prefixes)
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'retained FUTREND cash batch plan read')
+        raise
+
+
+def read_selected_futrend_cash_batch_plan_db(*, runtime_scope, symbol, expected_row,
+        expected_claim_extra, expected_claim_sha256, expected_carrier_sha256,
+        expected_bookings_sha256, expected_events_sha256):
+    """Recover a real orphan plan selection before any new exchange collection.
+
+    None means this exact actual claim/physical/cash slot has no selection.
+    Conflicts and missing/corrupt selected records raise instead. No old ACK is
+    inferred from an immutable plan INSERT or from this later snapshot read.
+    """
+    from trading.futrend_cash_batch_plan import (digest, hash_text, canonical,
+        physical_set_sha256, batch_descriptor)
+    from trading.original_position_identity import normalize_entry_position_identity
+    for expected in (expected_claim_sha256, expected_carrier_sha256,
+            expected_bookings_sha256, expected_events_sha256):
+        hash_text(expected)
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('selected-plan reader refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN')
+        actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        row, carrier = actual['row'], actual['carrier']
+        if (actual['claim_sha256'] != expected_claim_sha256
+                or digest(carrier) != expected_carrier_sha256):
+            raise ValueError('selected-plan actual claim/carrier CAS differs')
+        if carrier['batch'] is not None:
+            raise ValueError('selected-plan orphan reader requires an unadopted cash slot')
+        identity = normalize_entry_position_identity(row.get('entry_position_identity_v1'),
+            entry_id=carrier['entry_id'], symbol=carrier['symbol'], contract_size=carrier['contract_size'])
+        prefix_header = dict(scope=runtime_scope, entry_id=carrier['entry_id'], symbol=symbol,
+            position_id=identity['position_id'], buy_time=carrier['buy_time'])
+        prefixes = _read_futrend_batch_prefixes_db(conn, prefix_header)
+        if (prefixes['bookings_sha256'] != expected_bookings_sha256
+                or prefixes['events_sha256'] != expected_events_sha256):
+            raise ValueError('selected-plan actual trade/event prefix CAS differs')
+        reference = row.get('futrend_cash_abort_fence_v1')
+        if reference is not None:
+            _verify_futrend_cash_abort_fence_reference_db(conn, reference,
+                runtime_scope=runtime_scope, entry_id=carrier['entry_id'])
+        selected = conn.execute('''SELECT physical_set_sha256,plan_sha256
+            FROM futrend_cash_batch_selection_v1
+            WHERE scope_sha256=? AND entry_id=? AND position_id=? AND physical_revision=?
+            AND base_carrier_revision=? LIMIT 2''',
+            (digest(runtime_scope), carrier['entry_id'], identity['position_id'],
+                carrier['physical_revision'], carrier['revision'])).fetchall()
+        result = None
+        if selected:
+            if len(selected) != 1 or selected[0][0] != physical_set_sha256(carrier):
+                raise ValueError('selected physical/cash slot differs from actual carrier')
+            key = hash_text(selected[0][1])
+            original = _read_futrend_cash_batch_plan_rows_db(conn, key)
+            if original is None:
+                raise ValueError('selected original plan is absent')
+            from core.futrend_cash_orphan_sql import active_open_plan_key
+            key = active_open_plan_key(conn, original['header'], key)
+            plan = _read_futrend_cash_batch_plan_rows_db(conn, key)
+            if plan is None:
+                raise ValueError('selected immutable plan record is absent')
+            verified = _guard_futrend_batch_plan_db(conn, plan, runtime_scope=runtime_scope,
+                expected_claim_revision=carrier['revision'], expected_claim_sha256=expected_claim_sha256,
+                expected_carrier_sha256=expected_carrier_sha256,
+                expected_bookings_sha256=expected_bookings_sha256,
+                expected_events_sha256=expected_events_sha256)
+            _select_futrend_cash_batch_plan_db(conn, plan, inserting=False)
+            descriptor, retained = _read_futrend_cash_descriptor_plan_db(conn,
+                batch_descriptor(plan)['batch_sha256'])
+            if canonical(retained) != canonical(plan):
+                raise ValueError('selected plan and actual descriptor differ')
+            result = dict(plan_sha256=key, plan=plan, batch_descriptor=descriptor, **verified)
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('selected-plan snapshot remains active after commit')
+        return result
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'actual selected FUTREND cash plan snapshot')
+        raise
+
+"""B-only original database excerpt: actual atomic fence and retained readers.
+
+No original trade/event writer or receipt authority is granted. Every future
+cash writer must call the same fence guard in its own original write transaction.
+Private plan source closure remains an independent caller obligation.
+"""
+
+
+def _create_futrend_cash_abort_fence_schema_db(conn):
+    if not conn.in_transaction:
+        raise ValueError('original schema transaction required')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_cash_abort_fences_v1 (
+        fence_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_sha256 TEXT NOT NULL CHECK(length(scope_sha256)=64
+            AND scope_sha256 NOT GLOB '*[^0-9a-f]*'),
+        entry_id TEXT NOT NULL CHECK(length(CAST(entry_id AS BLOB)) BETWEEN 1 AND 256),
+        plan_sha256 TEXT NOT NULL CHECK(length(plan_sha256)=64
+            AND plan_sha256 NOT GLOB '*[^0-9a-f]*'),
+        consumer_id TEXT NOT NULL CHECK(length(CAST(consumer_id AS BLOB)) BETWEEN 1 AND 2048),
+        payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256)=64
+            AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+        UNIQUE(scope_sha256,entry_id,plan_sha256,consumer_id,payload_sha256),
+        FOREIGN KEY(plan_sha256) REFERENCES futrend_cash_batch_plans_v1(plan_sha256))''')
+    for operation in ('UPDATE', 'DELETE'):
+        conn.execute(f'''CREATE TRIGGER IF NOT EXISTS futrend_cash_abort_fence_no_{operation.lower()}
+            BEFORE {operation} ON futrend_cash_abort_fences_v1
+            BEGIN SELECT RAISE(ABORT,'immutable original cash abort fence'); END''')
+
+
+def _verify_futrend_cash_abort_fence_reference_db(conn, reference, *, runtime_scope, entry_id):
+    """Compare the seven-field DATA reference with the actual immutable SQL row.
+
+    Call inside the original claim/write transaction; an absent schema or row
+    fails closed. This proves only retained fence identity, never a trade ACK.
+    """
+    if type(reference) is dict and reference.get('schema')==2:
+        from core.futrend_cash_publication_sql_v1 import verify_native_cash_abort_reference_db
+        return verify_native_cash_abort_reference_db(conn,reference,runtime_scope=runtime_scope,entry_id=entry_id)
+    from trading.futures_physical_close_pending import validate_abort_fence_reference
+    from trading.futrend_cash_batch_plan import canonical, digest
+    if not conn.in_transaction:
+        raise ValueError('actual fence and claim require one SQL transaction')
+    ref = validate_abort_fence_reference(reference, row={'entry_id': entry_id},
+        bot_name='FUTREND', mode_is_sim=False, runtime_scope=runtime_scope)
+    columns = ('fence_id', 'scope_sha256', 'entry_id', 'plan_sha256', 'consumer_id', 'payload_sha256')
+    rows = conn.execute('''SELECT fence_id,scope_sha256,
+        CASE WHEN length(CAST(entry_id AS BLOB))<=256 THEN entry_id END,
+        plan_sha256,CASE WHEN length(CAST(consumer_id AS BLOB))<=2048 THEN consumer_id END,
+        payload_sha256 FROM futrend_cash_abort_fences_v1 WHERE fence_id=? LIMIT 2''',
+        (ref['fence_id'],)).fetchall()
+    if len(rows) != 1:
+        raise ValueError('actual immutable abort fence absent/ambiguous')
+    actual = dict(zip(columns, tuple(rows[0])))
+    actual['fence_record_sha256'] = digest(actual)
+    validate_abort_fence_reference(actual, row={'entry_id': entry_id},
+        bot_name='FUTREND', mode_is_sim=False, runtime_scope=runtime_scope)
+    if canonical(actual, 4096) != canonical(ref, 4096):
+        raise ValueError('retained abort reference differs from actual immutable fence')
+    return actual
+
+
+def _select_futrend_owned_claim_rows_db(conn, *, symbol):
+    """Bound every actual SQL column before transfer, retaining native NULL.
+
+    Invalid values project only bounded NULL plus an explicit false validity
+    bit; that row is rejected before metadata parsing. Oversize is not absence.
+    """
+    if not conn.in_transaction or type(symbol) is not str or not 1 <= len(symbol) <= 64 or _base_symbol(symbol) != symbol:
+        raise ValueError('owned claim selector requires one actual symbol snapshot')
+    columns = ('bot_name', 'symbol', 'buy_price', 'buy_time', 'amount', 'invested_usdt',
+        'position_type', 'leverage', 'state', 'rsi_15m', 'rsi_1h', 'rsi_4h', 'change_pct',
+        'btc_trend', 'fear_greed', 'extra_json', 'opened_at')
+    text_bounds = {'bot_name':64, 'symbol':128, 'buy_time':64,
+        'position_type':16, 'state':32, 'extra_json':65536, 'opened_at':64}
+    nullable = {'leverage', 'rsi_15m', 'rsi_1h', 'rsi_4h', 'change_pct',
+        'btc_trend', 'fear_greed', 'extra_json'}
+    guards = {}
+    for name in columns:
+        if name in text_bounds:
+            check = f"typeof({name})='text' AND length(CAST({name} AS BLOB))<={text_bounds[name]}"
+        elif name == 'fear_greed':
+            check = f"typeof({name})='integer'"
+        else:
+            check = (f"typeof({name}) IN ('integer','real') AND "
+                f"{name}>=-1.7976931348623157e308 AND {name}<=1.7976931348623157e308")
+        guards[name] = f"({name} IS NULL OR ({check}))" if name in nullable else f"({check})"
+    projection = ','.join(f"CASE WHEN {guards[name]} THEN {name} END" for name in columns)
+    valid = ' AND '.join(guards[name] for name in columns)
+    rows = conn.execute(f"""SELECT {projection},CASE WHEN {valid} THEN 1 ELSE 0 END
+        FROM bot_open_positions WHERE UPPER(TRIM(COALESCE(state,''))) NOT IN ('CLOSED','FLAT')
+        AND UPPER(TRIM(COALESCE(position_type,'SPOT'))) <> 'SPOT'
+        AND (UPPER(TRIM(symbol))=? OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!'
+            OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!') LIMIT 2""",
+        _literal_symbol_match_params(_base_symbol(symbol))).fetchall()
+    if any(len(row) != len(columns) + 1 or row[-1] != 1 for row in rows):
+        raise ValueError('owned claim SQL type/byte bound violated; not absent metadata')
+    return [dict(zip(columns, tuple(row[:-1]))) for row in rows]
+
+
+def _validate_futrend_owned_claim_rows_db(rows, *, runtime_scope, symbol):
+    """Original owned-claim semantics over actual bounded selector DATA."""
+    from trading.futrend_cash_batch_plan import canonical, digest
+    if (type(runtime_scope) is not dict or set(runtime_scope) != {'bot', 'mode', 'venue', 'account_scope'}
+            or runtime_scope['bot'] != 'FUTREND' or runtime_scope['mode'] != 'LIVE'
+            or runtime_scope['venue'] != 'mexc' or type(runtime_scope['account_scope']) is not str
+            or len(runtime_scope['account_scope']) != 64
+            or any(ch not in '0123456789abcdef' for ch in runtime_scope['account_scope'])):
+        raise ValueError('exact FUTREND LIVE runtime scope required')
+    if len(rows) != 1:
+        raise ValueError('actual cash claim absent/conflicting')
+    claim = rows[0]
+    raw_claim = dict(claim)
+    extra = _strict_claim_extra_object(claim['extra_json'])
+    if (claim['bot_name'] != 'FUTREND' or claim['symbol'] != symbol or claim['state'] != 'OPEN'
+            or extra is None
+            or any(extra.get(k, False) is not False for k in (
+                'claim_registry_pending', 'claim_conflict', 'claim_release_pending'))):
+        raise ValueError('actual claim differs from complete expected registry projection')
+    claim['extra_json'] = extra
+    row = dict(extra, buy=claim['buy_price'], buy_price=claim['buy_price'],
+        buy_time=claim['buy_time'], amount=claim['amount'], invested_usdt=claim['invested_usdt'],
+        leverage=claim['leverage'], position_type=claim['position_type'])
+    canonical(claim, 128 * 1024)
+    return dict(claim=claim, raw_claim=raw_claim, row=row, claim_sha256=digest(claim))
+
+
+
+def _read_futrend_owned_claim_row_db(conn, *, runtime_scope, symbol):
+    if not conn.in_transaction:
+        raise ValueError('owned claim selector requires an actual SQL snapshot')
+    rows = _select_futrend_owned_claim_rows_db(conn, symbol=symbol)
+    return _validate_futrend_owned_claim_rows_db(rows, runtime_scope=runtime_scope, symbol=symbol)
+
+
+def read_futrend_owned_claim_snapshot_db(*, runtime_scope, symbol):
+    """One scoped original owned-row snapshot; raw metadata is exact SQL DATA."""
+    from copy import deepcopy
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('scoped owned claim snapshot refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN')
+        actual = _read_futrend_owned_claim_row_db(conn, runtime_scope=runtime_scope, symbol=symbol)
+        result = deepcopy(actual['raw_claim'])
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('owned claim snapshot transaction remains active')
+        return result
+    except BaseException as error:
+        _rollback_transaction_preserving(conn, error, 'scoped actual owned claim snapshot')
+        raise
+
+
+def _validate_futrend_actual_cash_claim_raw_db(raw, *, runtime_scope, symbol, expected_row=None, expected_claim_extra=None):
+    """H10 claim/CAS validation over exactly the genuine scoped SQL row."""
+    from trading.futrend_cash_batch_plan import canonical, digest, FIELD
+    from trading.futures_physical_close_pending import validate_physical_pending
+    expected_present = expected_row is not None or expected_claim_extra is not None
+    if expected_present:
+        if type(expected_row) is not dict or type(expected_claim_extra) is not dict:
+            raise ValueError('both exact original expected claim projections required')
+        canonical(expected_row, 128 * 1024); canonical(expected_claim_extra, 65536)
+    owned = _validate_futrend_owned_claim_rows_db([raw], runtime_scope=runtime_scope, symbol=symbol)
+    claim, extra = owned['claim'], owned['claim']['extra_json']
+    if expected_present:
+        # These two original quote marks intentionally piggyback on later
+        # registry updates. They do not prove money, intent or generation.
+        quote_marks = {'highest', 'last_price'}
+        if (canonical({k: v for k, v in extra.items() if k not in quote_marks}, 65536)
+                != canonical({k: v for k, v in expected_claim_extra.items() if k not in quote_marks}, 65536)
+                or extra.get('entry_id') != expected_row.get('entry_id')):
+            raise ValueError('actual complete registry projection CAS differs')
+        expected_values = dict(buy_price=expected_row.get('buy_price')
+            if expected_row.get('buy_price') is not None else expected_row.get('buy'),
+            buy_time=expected_row.get('buy_time'), amount=expected_row.get('amount'),
+            invested_usdt=expected_row.get('invested_usdt'), leverage=expected_row.get('leverage'),
+            position_type=expected_row.get('position_type'))
+        if any(claim[k] != value for k, value in expected_values.items()):
+            raise ValueError('actual SQL scalar preimage differs from locked position')
+    row = dict(extra, buy=claim['buy_price'], buy_price=claim['buy_price'],
+        buy_time=claim['buy_time'], amount=claim['amount'], invested_usdt=claim['invested_usdt'],
+        leverage=claim['leverage'], position_type=claim['position_type'])
+    carrier = validate_physical_pending(row.get(FIELD), row=row, bot_name='FUTREND',
+        mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope)
+    if expected_present:
+        expected_carrier = validate_physical_pending(expected_row.get(FIELD), row=expected_row,
+            bot_name='FUTREND', mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope)
+        if canonical(carrier) != canonical(expected_carrier):
+            raise ValueError('actual carrier/WAL differs from locked position')
+    claim['extra_json'] = extra
+    return dict(claim=claim, row=row, carrier=carrier, claim_sha256=digest(claim))
+
+
+
+def _read_futrend_actual_cash_claim_db(conn, *, runtime_scope, symbol, expected_row=None, expected_claim_extra=None):
+    rows = _select_futrend_owned_claim_rows_db(conn, symbol=symbol)
+    if len(rows) != 1:
+        raise ValueError('actual cash claim absent/conflicting')
+    return _validate_futrend_actual_cash_claim_raw_db(rows[0], runtime_scope=runtime_scope,
+        symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+
+
+def read_futrend_physical_claim_snapshot_db(*, runtime_scope, symbol, expected_row, expected_claim_extra):
+    """Actual physical claim CAS without inventing a private PID or cash plan.
+
+    An original terminal-zero caller still must supply genuine order/side facts;
+    this read proves only the current local claim and physical carrier snapshot.
+    """
+    from copy import deepcopy
+    from trading.futrend_cash_batch_plan import digest
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('actual physical claim reader refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN')
+        actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        reference = actual['row'].get('futrend_cash_abort_fence_v1')
+        if reference is not None:
+            _verify_futrend_cash_abort_fence_reference_db(conn, reference,
+                runtime_scope=runtime_scope, entry_id=actual['carrier']['entry_id'])
+        result = dict(schema=1, kind='original_futrend_physical_claim_snapshot_v1',
+            scope=deepcopy(runtime_scope), claim=actual['claim'], row=actual['row'],
+            carrier=actual['carrier'], claim_sha256=actual['claim_sha256'],
+            carrier_sha256=digest(actual['carrier']))
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('physical claim snapshot transaction remains active')
+        return result
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'actual physical claim snapshot')
+        raise
+
+
+def read_selected_futrend_cash_batch_plan_v2_db(*,host,snapshot,runtime_scope,symbol,expected_row,expected_claim_extra,
+        expected_claim_sha256,expected_carrier_sha256,expected_bookings_sha256,expected_events_sha256):
+    """Actual legacy orphan selection with OPEN-v2 or terminal-v3 prefix evidence."""
+    from core.futrend_allocation_native_batches_v2 import _read_actual_versioned_orphan_db
+    return _read_actual_versioned_orphan_db(host=host,snapshot=snapshot,runtime_scope=runtime_scope,symbol=symbol,
+        expected_row=expected_row,expected_claim_extra=expected_claim_extra,expected_claim_sha256=expected_claim_sha256,
+        expected_carrier_sha256=expected_carrier_sha256,expected_bookings_sha256=expected_bookings_sha256,
+        expected_events_sha256=expected_events_sha256)
+
+
+def read_futrend_cash_source_snapshot_v2_db(*,host,runtime_scope,symbol,expected_row,expected_claim_extra):
+    """Actual OPEN-only bounded PrefixSequence snapshot before collection."""
+    from core.futrend_allocation_native_batches_v2 import _read_actual_open_source_snapshot_v2_db
+    return _read_actual_open_source_snapshot_v2_db(host=host,runtime_scope=runtime_scope,symbol=symbol,
+        expected_row=expected_row,expected_claim_extra=expected_claim_extra)
+
+
+def read_futrend_cash_source_snapshot_db(*, runtime_scope, symbol, expected_row, expected_claim_extra):
+    """Bounded actual pre-collector SQL snapshot; transaction ends before SDK I/O.
+
+    This inventories retained rows, without granting their financial/source or
+    FirstACK qualification. Genuine private PID identity is mandatory here;
+    an original legacy source requires its separate genuine legacy adapter.
+    """
+    from trading.futrend_cash_batch_plan import canonical, digest
+    from trading.original_position_identity import normalize_entry_position_identity
+    if type(expected_row) is not dict or type(expected_claim_extra) is not dict:
+        raise ValueError('locked original position and exact registry projection required')
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('source snapshot refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN')
+        actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope, symbol=symbol,
+            expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        row, carrier = actual['row'], actual['carrier']
+        identity = normalize_entry_position_identity(row.get('entry_position_identity_v1'),
+            entry_id=carrier['entry_id'], symbol=carrier['symbol'], contract_size=carrier['contract_size'])
+        header = dict(scope=runtime_scope, entry_id=carrier['entry_id'], symbol=symbol,
+            position_id=identity['position_id'], buy_time=carrier['buy_time'])
+        prefixes = _read_futrend_batch_prefixes_db(conn, header)
+        marker = 'futrend_cash_abort_fence_v1'
+        if marker in row:
+            _verify_futrend_cash_abort_fence_reference_db(conn, row[marker],
+                runtime_scope=runtime_scope, entry_id=carrier['entry_id'])
+        result = dict(schema=1, kind='original_futrend_cash_sql_snapshot_v1',
+            scope=runtime_scope, entry_identity=identity, claim=actual['claim'], row=row,
+            carrier=carrier, claim_sha256=actual['claim_sha256'], carrier_sha256=digest(carrier),
+            **prefixes)
+        canonical(result, 8 * 1024 * 1024)
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('source snapshot remains in a transaction')
+        return result
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'actual pre-collector cash SQL snapshot')
+        raise
+
+
+def _futrend_cash_held_fence_subject_db(carrier):
+    from trading.futrend_cash_batch_plan import digest
+    batch = carrier['batch']
+    ready = None if batch is None else batch['commit_ready']
+    if ready is None:
+        raise ValueError('actual unresolved cash WAL required')
+    if ready['kind'] == 'cash_event' and ready['consumer_id'] != 'funding:' + ready['payload']['event_id']:
+        raise ValueError('cash event fence consumer must bind its exact native event ID')
+    return dict(scope_sha256=digest(carrier['scope']), entry_id=carrier['entry_id'],
+        plan_sha256=batch['durable_ref']['plan_sha256'], consumer_id=ready['consumer_id'],
+        payload_sha256=ready['payload_sha256'])
+
+
+def _read_futrend_held_cash_fence_reference_db(conn, *, carrier):
+    """Actual immutable fence lookup for crash recovery before state mirroring."""
+    from trading.futrend_cash_batch_plan import digest
+    if not conn.in_transaction:
+        raise ValueError('actual original writer transaction required')
+    subject = _futrend_cash_held_fence_subject_db(carrier)
+    rows = conn.execute('''SELECT fence_id FROM futrend_cash_abort_fences_v1
+        WHERE scope_sha256=? AND entry_id=? AND plan_sha256=? AND consumer_id=?
+        AND payload_sha256=? LIMIT 2''', tuple(subject.values())).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError('ambiguous actual cash abort fence')
+    reference = dict(subject, fence_id=rows[0][0])
+    reference['fence_record_sha256'] = digest(reference)
+    return _verify_futrend_cash_abort_fence_reference_db(conn, reference,
+        runtime_scope=carrier['scope'], entry_id=carrier['entry_id'])
+
+
+def _assert_futrend_cash_payload_not_fenced_db(conn, *, carrier):
+    """Mandatory inside every original cash write transaction, before INSERT."""
+    if _read_futrend_held_cash_fence_reference_db(conn, carrier=carrier) is not None:
+        raise ValueError('exact immutable cash payload is fenced; no later writer may insert it')
+
+
+def _is_futrend_locally_unsent_claim_mirror(previous, incoming, *, runtime_scope, symbol):
+    """Reconstruct the non-submit undo from the actual claim preimage."""
+    from trading.futrend_cash_batch_plan import canonical
+    from trading.futures_physical_close_pending import (
+        FIELD, UNSENT_FIELD, clear_locally_unsent_full_intent, validate_locally_unsent_full_checkpoint,
+    )
+
+    prior = previous.get(UNSENT_FIELD)
+    checkpoint = incoming.get(UNSENT_FIELD)
+    if prior is not None:
+        validate_locally_unsent_full_checkpoint(prior, row=previous, runtime_scope=runtime_scope)
+        if checkpoint is None:
+            raise ValueError('generic claim mirror cannot remove local non-submit checkpoint')
+    if checkpoint is None:
+        return False
+    validate_locally_unsent_full_checkpoint(checkpoint, row=incoming, runtime_scope=runtime_scope)
+    if canonical(checkpoint) == canonical(prior):
+        return False
+    patch = clear_locally_unsent_full_intent(
+        previous, expected_revision=previous[FIELD]['revision'], client_order_id=checkpoint['client_id'],
+        bot_name='FUTREND', mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope,
+    )
+    if any(canonical(incoming.get(key)) != canonical(value) for key, value in patch.items()):
+        raise ValueError('local non-submit claim differs from the exact actual-preimage postimage')
+    excluded = set(patch) | {'highest', 'last_price'}
+    if canonical({k: v for k, v in previous.items() if k not in excluded}, 128 * 1024) != canonical(
+            {k: v for k, v in incoming.items() if k not in excluded}, 128 * 1024):
+        raise ValueError('local non-submit claim changed another position field')
+    return True
+
+
+def _is_futrend_zero_terminal_mirror_db(conn, previous, incoming, *, runtime_scope, symbol):
+    """Exact actual-claim zero-clear postimage; native caller proof is separate.
+
+    This is a local CAS/restore guard, not authority derived from the DATA
+    checkpoint hashes. Original runtime must prove terminal zero/side reads.
+    """
+    from trading.futures_physical_close_pending import (
+        FIELD, ZERO_FIELD, ZERO_EVIDENCE_FIELDS, clear_zero_terminal_reporting_intent,
+        validate_zero_terminal_checkpoint)
+    from trading.futrend_cash_batch_plan import canonical
+    if not conn.in_transaction:
+        raise ValueError('zero mirror requires actual claim write transaction')
+    checkpoint = incoming.get(ZERO_FIELD)
+    if checkpoint is None or canonical(checkpoint) == canonical(previous.get(ZERO_FIELD)):
+        return False
+    if FIELD not in previous or FIELD not in incoming:
+        raise ValueError('zero clear cannot reconstruct an absent original claim')
+    checkpoint = validate_zero_terminal_checkpoint(checkpoint, row=incoming, runtime_scope=runtime_scope)
+    patch = clear_zero_terminal_reporting_intent(previous,
+        expected_revision=previous[FIELD]['revision'],
+        zero_evidence={key: checkpoint[key] for key in ZERO_EVIDENCE_FIELDS},
+        bot_name='FUTREND', mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope)
+    if any(canonical(incoming.get(key)) != canonical(value) for key, value in patch.items()):
+        raise ValueError('zero SQL mirror differs from exact actual-preimage postimage')
+    excluded = set(patch) | {'highest', 'last_price'}
+    if canonical({k: v for k, v in previous.items() if k not in excluded}, 128 * 1024) != canonical(
+            {k: v for k, v in incoming.items() if k not in excluded}, 128 * 1024):
+        raise ValueError('zero clear mirror changed another original position field')
+    return True
+
+
+def _is_futrend_fenced_reset_mirror_db(conn, previous, incoming, *, runtime_scope, symbol):
+    """Allow only the actual immutable-fence-backed exact pure reset postimage.
+
+    An unchanged reference is not a reset grant. It remains independently
+    checked on ordinary later mirrors. No absent-claim recreation is authorized.
+    """
+    native_marker=incoming.get('futrend_cash_abort_fence_v1')
+    if type(native_marker) is dict and native_marker.get('schema')==2:
+        if native_marker==previous.get('futrend_cash_abort_fence_v1'):return False
+        from core.futrend_cash_publication_sql_v1 import is_native_marker_mirror_db
+        return is_native_marker_mirror_db(conn,previous,incoming,runtime_scope=runtime_scope,symbol=symbol,kind='fence2')
+    from trading.futures_physical_close_pending import FIELD, ABORT_FIELD, discard_uncommitted_cash_commit
+    from trading.futrend_cash_batch_plan import canonical
+    if ABORT_FIELD not in incoming or incoming.get(ABORT_FIELD) == previous.get(ABORT_FIELD):
+        return False
+    if FIELD not in previous or FIELD not in incoming:
+        raise ValueError('fenced reset mirror requires the actual previous carrier')
+    ref = _verify_futrend_cash_abort_fence_reference_db(conn, incoming[ABORT_FIELD],
+        runtime_scope=runtime_scope, entry_id=previous.get('entry_id'))
+    patch = discard_uncommitted_cash_commit(previous,
+        expected_revision=previous[FIELD]['revision'], abort_fence_record_key=ref,
+        bot_name='FUTREND', mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope)
+    if canonical(incoming[FIELD]) != canonical(patch[FIELD]) or incoming[ABORT_FIELD] != patch[ABORT_FIELD]:
+        raise ValueError('fenced SQL mirror is not the exact pure reset carrier/ref')
+    # Original high-frequency price marks may piggyback on registry sync; no
+    # execution, basis, intent, ownership or booking field may change here.
+    excluded = {FIELD, ABORT_FIELD, 'highest', 'last_price'}
+    if canonical({k: v for k, v in previous.items() if k not in excluded}, 128 * 1024) != canonical(
+            {k: v for k, v in incoming.items() if k not in excluded}, 128 * 1024):
+        raise ValueError('fenced reset mirror changed another original position field')
+    return True
+
+
+def read_futrend_cash_abort_fence_db(reference, *, runtime_scope, symbol,
+        expected_row, expected_claim_extra):
+    """Retained fence/claim/WAL snapshot for the separately locked State reset.
+
+    A completed read is not a trade ACK. Immutability keeps this fence effective
+    across the later JSON persist and registry mirror transactions.
+    """
+    if type(reference) is dict and reference.get('schema')==2:
+        from core.futrend_cash_publication_sql_v1 import read_native_cash_abort_fence_db
+        return read_native_cash_abort_fence_db(reference,runtime_scope=runtime_scope,symbol=symbol,
+            expected_row=expected_row,expected_claim_extra=expected_claim_extra)
+    from trading.futrend_cash_batch_plan import canonical
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('fence reader refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN')
+        actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope, symbol=symbol,
+            expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        ref = _verify_futrend_cash_abort_fence_reference_db(conn, reference,
+            runtime_scope=runtime_scope, entry_id=actual['carrier']['entry_id'])
+        subject = _futrend_cash_held_fence_subject_db(actual['carrier'])
+        if canonical(subject) != canonical({k: ref[k] for k in subject}):
+            raise ValueError('actual immutable fence does not match exact retained WAL')
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('fence read transaction remains active')
+        return ref
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'actual cash abort fence snapshot')
+        raise
+
+
+def insert_futrend_cash_abort_fence_db(*, runtime_scope, symbol, expected_row,
+        expected_claim_extra, expected_claim_sha256, expected_carrier_sha256,
+        expected_bookings_sha256, expected_events_sha256, expected_wal_sha256):
+    """Fence one actual absent trade/event atomically; never returns an ACK.
+
+    Genuine legacy source-plan persistence is a separate required adapter;
+    this initial actual-plan reader accepts only the genuine private v3 plan.
+    """
+    native_carrier=expected_row.get('futures_physical_close_pending_v1') if type(expected_row) is dict else None
+    native_batch=native_carrier.get('batch') if type(native_carrier) is dict else None
+    if type(native_batch) is dict and native_batch.get('schema')==2:
+        from core.futrend_cash_publication_sql_v1 import insert_native_cash_abort_fence_db
+        return insert_native_cash_abort_fence_db(runtime_scope=runtime_scope,symbol=symbol,expected_row=expected_row,
+            expected_claim_extra=expected_claim_extra,expected_claim_sha256=expected_claim_sha256,
+            expected_carrier_sha256=expected_carrier_sha256,expected_bookings_sha256=expected_bookings_sha256,
+            expected_events_sha256=expected_events_sha256,expected_wal_sha256=expected_wal_sha256)
+    from trading.futrend_cash_batch_plan import canonical, digest, hash_text
+    for value in (expected_claim_sha256, expected_carrier_sha256, expected_bookings_sha256,
+            expected_events_sha256, expected_wal_sha256):
+        hash_text(value)
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('fence writer refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN IMMEDIATE')
+        actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope, symbol=symbol,
+            expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        carrier = actual['carrier']
+        if actual['claim_sha256'] != expected_claim_sha256 or digest(carrier) != expected_carrier_sha256:
+            raise ValueError('actual claim/carrier CAS differs')
+        subject = _futrend_cash_held_fence_subject_db(carrier)
+        ready = carrier['batch']['commit_ready']
+        if digest(ready) != expected_wal_sha256:
+            raise ValueError('held WAL CAS differs')
+        descriptor, plan = _read_futrend_cash_descriptor_plan_db(conn, carrier['batch']['batch_sha256'])
+        if canonical(dict(carrier['batch'], commit_ready=None)) != canonical(descriptor):
+            raise ValueError('actual held batch differs from persisted original descriptor')
+        prefixes = _read_futrend_batch_prefixes_db(conn, plan['header'])
+        if (prefixes['bookings_sha256'] != expected_bookings_sha256
+                or prefixes['events_sha256'] != expected_events_sha256):
+            raise ValueError('actual both-prefix CAS differs')
+        _validate_futrend_batch_actual_prefix_db(conn, plan, prefixes, batch=descriptor)
+        payload = ready['payload']
+        if ready['kind'] == 'trade':
+            matches = [r for r in prefixes['bookings'] if r['exchange_order_id'] == payload['exchange_order_id']]
+            if matches:
+                if len(matches) != 1 or canonical({k: matches[0][k] for k in payload}) != canonical(payload):
+                    raise ValueError('actual conflicting SQL trade exists; keep WAL pending')
+                raise ValueError('actual matching SQL trade already exists; only original ACK recovery is allowed')
+        else:
+            matches = [r for r in prefixes['events'] if r['event_id'] == payload['event_id']]
+            if matches:
+                if len(matches) != 1 or canonical({k: matches[0][k] for k in payload}) != canonical(payload):
+                    raise ValueError('actual conflicting SQL event exists; keep WAL pending')
+                raise ValueError('actual matching SQL event already exists; only original ACK recovery is allowed')
+        if (ready['bookings_sha256'] != prefixes['bookings_sha256']
+                or ready['events_sha256'] != prefixes['events_sha256']):
+            raise ValueError('held WAL prefix is not the exact actual absent-record prefix')
+        conn.execute('''INSERT OR IGNORE INTO futrend_cash_abort_fences_v1
+            (scope_sha256,entry_id,plan_sha256,consumer_id,payload_sha256) VALUES (?,?,?,?,?)''',
+            tuple(subject.values()))
+        rows = conn.execute('''SELECT fence_id FROM futrend_cash_abort_fences_v1
+            WHERE scope_sha256=? AND entry_id=? AND plan_sha256=? AND consumer_id=?
+            AND payload_sha256=? LIMIT 2''', tuple(subject.values())).fetchall()
+        if len(rows) != 1 or type(rows[0][0]) is not int or rows[0][0] <= 0:
+            raise ValueError('actual immutable fence insert/readback failed')
+        ref = dict(fence_id=rows[0][0], **subject)
+        ref['fence_record_sha256'] = digest(ref)
+        _verify_futrend_cash_abort_fence_reference_db(conn, ref,
+            runtime_scope=runtime_scope, entry_id=carrier['entry_id'])
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('fence write transaction remains active')
+        return ref
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'actual immutable cash abort fence insert')
+        raise
+
+"""B-only core.database excerpt: original normalized cash SQL writer candidate.
+
+No new PnL algebra: all 37 trade operands pass the single original normalizer;
+source-bound production of those operands remains mandatory. Optional research
+receipt capture never changes the original economic SQLite success contract.
+"""
+
+
+class CashRecordAbsent(ValueError):
+    """Actual complete claim/WAL/prefix read found no target SQL record."""
+
+
+class CashRecordFenced(ValueError):
+    """Actual absent target is fenced; state reset must reverify this SQL row."""
+
+    def __init__(self, reference):
+        from copy import deepcopy
+        super().__init__('actual held cash WAL has an immutable abort fence')
+        self.abort_fence_record_key = deepcopy(reference)
+
+
+class CashWriteSlotStale(ValueError):
+    """Actual unchanged WAL no longer occupies its original new-write slot."""
+
+
+def _futrend_cash_commit_context_db(conn, *, runtime_scope, symbol, expected_row,
+        expected_claim_extra, expected_claim_sha256, expected_carrier_sha256,
+        expected_bookings_sha256, expected_events_sha256, expected_wal_sha256):
+    from trading.futrend_cash_batch_plan import canonical, digest, hash_text
+    for value in (expected_claim_sha256, expected_carrier_sha256, expected_bookings_sha256,
+            expected_events_sha256, expected_wal_sha256):
+        hash_text(value)
+    actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope,
+        symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+    carrier = actual['carrier']
+    if actual['claim_sha256'] != expected_claim_sha256 or digest(carrier) != expected_carrier_sha256:
+        raise ValueError('actual claim/carrier write CAS differs')
+    subject = _futrend_cash_held_fence_subject_db(carrier)
+    ready = carrier['batch']['commit_ready']
+    if digest(ready) != expected_wal_sha256:
+        raise ValueError('actual held WAL write CAS differs')
+    descriptor, plan = _read_futrend_cash_descriptor_plan_db(conn, carrier['batch']['batch_sha256'])
+    if canonical(dict(carrier['batch'], commit_ready=None)) != canonical(descriptor):
+        raise ValueError('held WAL descriptor differs from actual original stored plan')
+    prefixes = _read_futrend_batch_prefixes_db(conn, plan['header'])
+    if (prefixes['bookings_sha256'] != expected_bookings_sha256
+            or prefixes['events_sha256'] != expected_events_sha256):
+        raise ValueError('actual both-prefix write CAS differs')
+    _validate_futrend_batch_actual_prefix_db(conn, plan, prefixes, batch=descriptor)
+    return dict(actual=actual, carrier=carrier, ready=ready, descriptor=descriptor,
+        plan=plan, prefixes=prefixes, fence_subject=subject)
+
+
+def _futrend_cash_event_payload_db(plan, descriptor, payment):
+    from trading.futrend_cash_batch_plan import digest
+    from trading.futrend_cash_event_schema import validate_event_payload
+    h, window = plan['header'], plan['header']['source_windows']
+    return validate_event_payload(dict(scope_sha256=digest(h['scope']), venue=h['scope']['venue'],
+        position_id=h['position_id'], event_id=payment['event_id'], entry_id=h['entry_id'],
+        symbol=h['symbol'], position_type=h['position_type'], settle_time_ms=payment['settle_time_ms'],
+        signed_cost_decimal=payment['signed_cost_decimal'], native_payment_sha256=payment['native_payment_sha256'],
+        policy_id=h['policy_id'], disposition=payment['disposition'],
+        allocation_consumer_id=payment['allocation_consumer_id'], batch_sha256=descriptor['batch_sha256'],
+        source_facts_sha256=h['funding_facts_sha256'], activity_facts_sha256=h['activity_facts_sha256'],
+        observation_lower_ms=window['observation_lower_ms'], observation_upper_ms=window['observation_upper_ms']))
+
+
+def _assert_futrend_cash_new_write_slot_db(conn, context):
+    """Check new-write CAS grammar, never infer an actual ACK from row counts.
+
+    Retained-record recovery intentionally never calls this predicate: a real
+    SQL commit may exist while the original PREPARED revision still waits.
+    """
+    from trading.futrend_cash_batch_plan import digest, TRADE_FIELDS
+    plan, carrier, ready = context['plan'], context['carrier'], context['ready']
+    from core.futrend_cash_orphan_sql import assert_new_open_write_db
+    assert_new_open_write_db(conn, context)
+    fragments = {f['order_id']: f for f in plan['fragments']}
+    physical = {f['consumer_id']: f for f in carrier['fragments']}
+    completed = 0
+    for trade in context['prefixes']['bookings']:
+        fragment = fragments[trade['exchange_order_id']]
+        held = physical[fragment['consumer_id']]
+        if held['cash_state'] != 'BOOKED' or held['trade_key'] != dict(trade_id=trade['id'],
+                payload_sha256=digest({k: trade[k] for k in TRADE_FIELDS})):
+            raise ValueError('new write requires matching earlier physical booked DATA')
+        if not fragment['committed_at_plan_start']:
+            completed += 1
+    payments = {p['event_id']: p for p in plan['payments']}
+    completed += sum(event['disposition'] == 'settlement_adjustment'
+        and not payments[event['event_id']]['committed_at_plan_start']
+        for event in context['prefixes']['events'])
+    expected = plan['header']['base_carrier_revision'] + 2 * completed + 1
+    if ready['prepared_revision'] != expected or carrier['revision'] != expected:
+        raise CashWriteSlotStale('new write cannot reuse an aborted/stale cash selection slot')
+
+
+def _insert_futrend_cash_event_db(conn, payload, trade_id):
+    from trading.futrend_cash_batch_plan import digest
+    from trading.futrend_cash_event_schema import validate_event_payload, validate_event_record
+    if not conn.in_transaction:
+        raise ValueError('original cash event write transaction required')
+    payload = validate_event_payload(payload)
+    row = dict(payload, trade_id=trade_id, canonical_payload_sha256=digest(payload))
+    columns = tuple(row)
+    cursor = conn.execute('INSERT INTO futrend_position_cash_events_v1 (' + ','.join(columns)
+        + ') VALUES (' + ','.join('?' for _ in columns) + ')', tuple(row[c] for c in columns))
+    record_id = cursor.lastrowid
+    cursor.close()
+    return validate_event_record(dict(row, committed_record_id=record_id))
+
+
+def commit_futrend_cash_record_db(*, runtime_scope, symbol, expected_row,
+        expected_claim_extra, expected_claim_sha256, expected_carrier_sha256,
+        expected_bookings_sha256, expected_events_sha256, expected_wal_sha256):
+    """Commit one actual held WAL and its payment reservations atomically.
+
+    The actual maintenance caller may confirm economic BOOKED state from this
+    genuine commit and exact retained records/allocations. Serialized keys alone
+    grant no authority. Qualified labels/PIT availability independently require
+    genuine receipt/witness records; missing research capture cannot strand cash.
+    """
+    native_carrier=expected_row.get('futures_physical_close_pending_v1') if type(expected_row) is dict else None
+    native_batch=native_carrier.get('batch') if type(native_carrier) is dict else None
+    if type(native_batch) is dict and native_batch.get('schema')==2:
+        from core.futrend_cash_publication_sql_v1 import commit_native_cash_trade_db
+        return commit_native_cash_trade_db(runtime_scope=runtime_scope,symbol=symbol,expected_row=expected_row,
+            expected_claim_extra=expected_claim_extra,expected_claim_sha256=expected_claim_sha256,
+            expected_carrier_sha256=expected_carrier_sha256,expected_bookings_sha256=expected_bookings_sha256,
+            expected_events_sha256=expected_events_sha256,expected_wal_sha256=expected_wal_sha256)
+    from datetime import datetime, timezone
+    from trading.futrend_cash_batch_plan import canonical, digest, physical_set_sha256, TRADE_FIELDS, decimal_text
+    from trading.position_cash_evidence import bind_position_cash_batch_evidence
+    from trading.funding_evidence import decode_funding_evidence
+    prepare_futrend_cash_trade_commit = prepare_cash_event_commits = None
+    acknowledge_futrend_cash_trade_commit = acknowledge_cash_event_commit = None
+    try:
+        from trading.original_persistence_receipts import (prepare_futrend_cash_trade_commit,
+            prepare_cash_event_commits, acknowledge_futrend_cash_trade_commit, acknowledge_cash_event_commit)
+    except Exception:
+        # As in the original save_trade_db path, missing optional capture does
+        # not invent availability and cannot stop otherwise valid accounting.
+        pass
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('original cash writer refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN IMMEDIATE')
+        context = _futrend_cash_commit_context_db(conn, runtime_scope=runtime_scope, symbol=symbol,
+            expected_row=expected_row, expected_claim_extra=expected_claim_extra,
+            expected_claim_sha256=expected_claim_sha256, expected_carrier_sha256=expected_carrier_sha256,
+            expected_bookings_sha256=expected_bookings_sha256, expected_events_sha256=expected_events_sha256,
+            expected_wal_sha256=expected_wal_sha256)
+        carrier, ready, plan = context['carrier'], context['ready'], context['plan']
+        prefixes, descriptor = context['prefixes'], context['descriptor']
+        # Fence and financial drift are checked under the same writer lock.
+        _assert_futrend_cash_payload_not_fenced_db(conn, carrier=carrier)
+        if (carrier['physical_revision'] != plan['header']['physical_revision']
+                or physical_set_sha256(carrier) != plan['header']['physical_set_sha256']):
+            raise ValueError('new physical facts require WAL resolution; old plan cannot write')
+        if (ready['bookings_sha256'] != prefixes['bookings_sha256']
+                or ready['events_sha256'] != prefixes['events_sha256']):
+            raise ValueError('held WAL actual prefix changed; use exact recovery or remain pending')
+        for fragment in plan['fragments']:
+            if utc_to_local_date_str(fragment['trade_operands']['sell_time']) != fragment['economic_day']:
+                raise ValueError('actual original trade-day policy changed since plan preparation')
+        for payment in plan['payments']:
+            payment_time = datetime.fromtimestamp(payment['settle_time_ms'] / 1000, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+            if utc_to_local_date_str(payment_time) != payment['economic_day']:
+                raise ValueError('actual original settlement-day policy changed since plan preparation')
+        _assert_futrend_cash_new_write_slot_db(conn, context)
+        trade_id, trade_receipt, event_rows = None, None, []
+        trade_intent = None
+        if ready['kind'] == 'trade':
+            payload = validate_futrend_normalized_trade_payload(ready['payload'])
+            if any(r['exchange_order_id'] == payload['exchange_order_id'] for r in prefixes['bookings']):
+                raise ValueError('trade already retained; no new insert ACK may be manufactured')
+            matches = [f for f in plan['fragments'] if f['consumer_id'] == ready['consumer_id']]
+            if len(matches) != 1 or matches[0]['committed_at_plan_start']:
+                raise ValueError('actual unbooked planned physical consumer required')
+            fragment = matches[0]
+            if canonical({k: payload[k] for k in fragment['trade_operands']}) != canonical(fragment['trade_operands']):
+                raise ValueError('held original normalized operands differ from the durable plan')
+            from trading.futrend_cash_trade_operands import build_futrend_fragment_trade_arguments
+            original_arguments = build_futrend_fragment_trade_arguments(context['actual']['row'],
+                consumer_id=ready['consumer_id'], funding_cost_decimal=fragment['funding_cost_decimal'],
+                bot_name='FUTREND', mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope)
+            original_operands = normalize_futrend_trade_arguments(original_arguments)
+            if canonical(original_operands) != canonical(fragment['trade_operands']):
+                raise ValueError('planned money/reporting operands differ from the original physical producer')
+            evidence = decode_funding_evidence(payload['funding_evidence_json'])
+            bind_position_cash_batch_evidence(evidence, plan=plan, batch_sha256=descriptor['batch_sha256'],
+                actual_bookings=prefixes['bookings'], actual_events=prefixes['events'])
+            assigned = [p for p in plan['payments'] if p['allocation_consumer_id'] == ready['consumer_id']]
+            if any(p['committed_at_plan_start'] for p in assigned):
+                raise ValueError('new trade cannot consume already committed payments')
+            cursor = conn.execute('INSERT INTO trades (' + ','.join(TRADE_FIELDS) + ') VALUES ('
+                + ','.join('?' for _ in TRADE_FIELDS) + ')', tuple(payload[k] for k in TRADE_FIELDS))
+            trade_id = cursor.lastrowid
+            cursor.close()
+            # Preserve original daily trade behavior: economic sell-day, net PnL,
+            # and exactly one trade count. No new PnL calculation occurs here.
+            trade_date = utc_to_local_date_str(payload['sell_time']) or payload['sell_time'][:10]
+            conn.execute('''INSERT INTO daily_pnl (bot_name,trade_date,total_profit,trade_count)
+                VALUES (?,?,?,1) ON CONFLICT(bot_name,trade_date) DO UPDATE SET
+                total_profit=total_profit+excluded.total_profit,trade_count=trade_count+1''',
+                ('FUTREND', trade_date, payload['profit_usdt']))
+            for payment in assigned:
+                event_rows.append(_insert_futrend_cash_event_db(conn,
+                    _futrend_cash_event_payload_db(plan, descriptor, payment), trade_id))
+            if prepare_futrend_cash_trade_commit is not None:
+                try:
+                    trade_receipt = prepare_futrend_cash_trade_commit(conn, trade_id)
+                except Exception:
+                    trade_receipt = None
+        elif ready['kind'] == 'cash_event':
+            payload = ready['payload']
+            matches = [p for p in plan['payments'] if p['event_id'] == payload['event_id']]
+            if (len(matches) != 1 or matches[0]['committed_at_plan_start']
+                    or matches[0]['disposition'] != 'settlement_adjustment'
+                    or canonical(_futrend_cash_event_payload_db(plan, descriptor, matches[0])) != canonical(payload)):
+                raise ValueError('held adjustment differs from its exact immutable payment')
+            if any(r['event_id'] == payload['event_id'] for r in prefixes['events']):
+                raise ValueError('event already retained; no new insert ACK may be manufactured')
+            event_rows.append(_insert_futrend_cash_event_db(conn, payload, None))
+            stamp = datetime.fromtimestamp(payload['settle_time_ms'] / 1000, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+            settlement_day = utc_to_local_date_str(stamp) or stamp[:10]
+            if settlement_day != matches[0]['economic_day']:
+                raise ValueError('actual local settlement-day policy differs')
+            # Positive native cost reduces cash. This row creates no trade.
+            conn.execute('''INSERT INTO daily_pnl (bot_name,trade_date,total_profit,trade_count)
+                VALUES (?,?,?,0) ON CONFLICT(bot_name,trade_date) DO UPDATE SET
+                total_profit=total_profit+excluded.total_profit''',
+                ('FUTREND', settlement_day, -float(decimal_text(payload['signed_cost_decimal']))))
+        else:
+            raise ValueError('unsupported original cash WAL kind')
+        event_receipts = ()
+        if event_rows and prepare_cash_event_commits is not None:
+            try:
+                observed = prepare_cash_event_commits(conn, [row['committed_record_id'] for row in event_rows])
+                if type(observed) is tuple and len(observed) == len(event_rows):
+                    event_receipts = observed
+            except Exception:
+                pass
+        actual_after = _read_futrend_batch_prefixes_db(conn, plan['header'])
+        _validate_futrend_batch_actual_prefix_db(conn, plan, actual_after, batch=descriptor)
+        if trade_id is not None:
+            try:
+                from core.futrend_trade_receipt_sql_v1 import prepare_actual_trade_intent, retain_actual_trade_intent
+                trade_intent = prepare_actual_trade_intent(conn, trade_id, runtime_scope)
+                retain_actual_trade_intent(conn, trade_intent)
+            except Exception:
+                # A missing availability witness never changes financial truth.
+                trade_intent = None
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('cash transaction remains active after COMMIT')
+        if trade_intent is not None:
+            try:
+                from core.futrend_trade_receipt_sql_v1 import acknowledge_actual_trade_commit
+                acknowledge_actual_trade_commit(trade_intent)
+            except Exception:
+                pass  # COMMIT succeeded; unknown availability cannot undo it.
+        receipt_ids = []
+        if trade_receipt is not None:
+            try:
+                acknowledge_futrend_cash_trade_commit(trade_receipt)
+                receipt_ids.append(trade_receipt.record_id)
+            except Exception:
+                pass
+        for prepared in event_receipts:
+            try:
+                acknowledge_cash_event_commit(prepared)
+                receipt_ids.append(prepared.token.record_id)
+            except Exception:
+                pass
+        return dict(status='committed', trade_id=trade_id,
+            trade_key=(dict(trade_id=trade_id, payload_sha256=ready['payload_sha256'])
+                if trade_id is not None else None), event_records=event_rows,
+            receipt_record_ids=receipt_ids,
+            receipt_status='lookup_required' if receipt_ids else 'not_captured', **actual_after)
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'original FUTREND cash record write')
+        raise
+
+
+def read_futrend_committed_cash_record_db(*, runtime_scope, symbol, expected_row,
+        expected_claim_extra, expected_claim_sha256, expected_carrier_sha256,
+        expected_bookings_sha256, expected_events_sha256, expected_wal_sha256):
+    """Read an exactly committed held WAL even after later physical progress.
+
+    Actual source-bound record/allocations confirm economic bookkeeping without
+    reconstructing the old ACK. Qualified maturity still needs a genuine later
+    recovery receipt/witness; its availability is never backdated to the insert.
+    """
+    native_carrier=expected_row.get('futures_physical_close_pending_v1') if type(expected_row) is dict else None
+    native_batch=native_carrier.get('batch') if type(native_carrier) is dict else None
+    if type(native_batch) is dict and native_batch.get('schema')==2:
+        from core.futrend_cash_publication_sql_v1 import read_native_cash_trade_record_db
+        return read_native_cash_trade_record_db(runtime_scope=runtime_scope,symbol=symbol,expected_row=expected_row,
+            expected_claim_extra=expected_claim_extra,expected_claim_sha256=expected_claim_sha256,
+            expected_carrier_sha256=expected_carrier_sha256,expected_bookings_sha256=expected_bookings_sha256,
+            expected_events_sha256=expected_events_sha256,expected_wal_sha256=expected_wal_sha256)
+    from trading.futrend_cash_batch_plan import canonical, digest
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('actual cash recovery reader refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN')
+        context = _futrend_cash_commit_context_db(conn, runtime_scope=runtime_scope, symbol=symbol,
+            expected_row=expected_row, expected_claim_extra=expected_claim_extra,
+            expected_claim_sha256=expected_claim_sha256, expected_carrier_sha256=expected_carrier_sha256,
+            expected_bookings_sha256=expected_bookings_sha256, expected_events_sha256=expected_events_sha256,
+            expected_wal_sha256=expected_wal_sha256)
+        ready, prefixes = context['ready'], context['prefixes']
+        payload = ready['payload']
+        # A correctly inserted abort fence and an actual committed payload are
+        # mutually exclusive under the original same-transaction writer rule.
+        actual_fence = _read_futrend_held_cash_fence_reference_db(conn, carrier=context['carrier'])
+        trade, event = None, None
+        if ready['kind'] == 'trade':
+            matches = [row for row in prefixes['bookings'] if row['exchange_order_id'] == payload['exchange_order_id']]
+            if actual_fence is not None:
+                if matches:
+                    raise ValueError('actual trade and abort fence conflict')
+                raise CashRecordFenced(actual_fence)
+            if not matches:
+                raise CashRecordAbsent('actual original committed trade absent')
+            if len(matches) != 1 or canonical({k: matches[0][k] for k in payload}) != canonical(payload):
+                raise ValueError('actual original committed trade conflicts with held WAL')
+            trade = matches[0]
+            associated = [row for row in prefixes['events'] if row['trade_id'] == trade['id']]
+        else:
+            matches = [row for row in prefixes['events'] if row['event_id'] == payload['event_id']]
+            if actual_fence is not None:
+                if matches:
+                    raise ValueError('actual event and abort fence conflict')
+                raise CashRecordFenced(actual_fence)
+            if not matches:
+                raise CashRecordAbsent('actual original committed event absent')
+            if len(matches) != 1 or canonical({k: matches[0][k] for k in payload}) != canonical(payload):
+                raise ValueError('actual original committed event conflicts with held WAL')
+            event = matches[0]
+            associated = [event]
+        recovery_trade_intent = None
+        if trade is not None:
+            try:
+                from core.futrend_trade_receipt_sql_v1 import prepare_actual_trade_recovery
+                recovery_trade_intent = prepare_actual_trade_recovery(conn, runtime_scope)
+            except Exception:
+                pass  # Retained economic truth remains valid without a receipt.
+        prepared_reads = ()
+        acknowledge_futrend_cash_recovery_read = None
+        try:
+            from trading.original_persistence_receipts import (
+                prepare_futrend_cash_recovery_reads, acknowledge_futrend_cash_recovery_read)
+            observed_reads = prepare_futrend_cash_recovery_reads(conn)
+            if type(observed_reads) is tuple:
+                prepared_reads = observed_reads
+        except Exception:
+            # Optional later observation must not undo genuine retained SQL truth.
+            pass
+        result = dict(status='retained_record_confirmed', receipt_status='not_captured', receipt_record_ids=[],
+            trade=trade, event=event, associated_events=associated,
+            trade_key=(dict(trade_id=trade['id'], payload_sha256=ready['payload_sha256'])
+                if trade is not None else None),
+            event_key=(dict(committed_record_id=event['committed_record_id'],
+                payload_sha256=event['canonical_payload_sha256']) if event is not None else None),
+            wal_sha256=digest(ready), **prefixes)
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('cash recovery snapshot remains active')
+        if recovery_trade_intent is not None:
+            try:
+                from core.futrend_trade_receipt_sql_v1 import acknowledge_actual_trade_recovery
+                acknowledge_actual_trade_recovery(recovery_trade_intent)
+            except Exception:
+                pass  # A missing read receipt never invents an earlier ACK.
+        for prepared in prepared_reads:
+            try:
+                acknowledge_futrend_cash_recovery_read(prepared)
+                result['receipt_record_ids'].append(prepared.token.record_id)
+            except Exception:
+                pass
+        if result['receipt_record_ids']:
+            result['receipt_status'] = 'lookup_required'
+        return result
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'actual retained cash WAL record read')
+        raise
+
+"""B-only actual completed-batch proof, never original ACK availability."""
+
+
+def _futrend_completed_batch_reference_db(conn, *, runtime_scope, symbol, actual):
+    from trading.futrend_cash_batch_plan import canonical, digest, TRADE_FIELDS, batch_descriptor, physical_set_sha256
+    from trading.original_position_identity import normalize_entry_position_identity
+    if not conn.in_transaction:
+        raise ValueError('batch completion requires one actual SQL snapshot')
+    carrier = actual['carrier']
+    held = carrier['batch']
+    if held is None or held['commit_ready'] is not None:
+        raise ValueError('completed batch requires an adopted plan without held WAL')
+    descriptor, plan = _read_futrend_cash_descriptor_plan_db(conn, held['batch_sha256'])
+    if canonical(held) != canonical(descriptor) or canonical(held) != canonical(batch_descriptor(plan)):
+        raise ValueError('completed batch differs from its actual immutable descriptor')
+    header = plan['header']
+    if (canonical(runtime_scope) != canonical(header['scope'])
+            or carrier['entry_id'] != header['entry_id'] or symbol != header['symbol']
+            or carrier['buy_time'] != header['buy_time']
+            or carrier['physical_revision'] < header['physical_revision']):
+        raise ValueError('completed batch leaves the actual physical generation')
+    identity = normalize_entry_position_identity(actual['row'].get('entry_position_identity_v1'),
+        entry_id=carrier['entry_id'], symbol=carrier['symbol'], contract_size=carrier['contract_size'])
+    if (identity['identity_sha256'] != header['entry_identity_sha256']
+            or identity['position_id'] != header['position_id']
+            or canonical(carrier['original_contracts']) != canonical(header['original_contracts'])
+            or canonical(carrier['contract_size']) != canonical(header['contract_size'])
+            or carrier['physical_revision'] == header['physical_revision']
+            and physical_set_sha256(carrier) != header['physical_set_sha256']):
+        raise ValueError('completed batch actual original identity/physical basis differs')
+    _select_futrend_cash_batch_plan_db(conn, plan, inserting=False)
+    prefixes = _read_futrend_batch_prefixes_db(conn, header)
+    _validate_futrend_batch_actual_prefix_db(conn, plan, prefixes, batch=descriptor)
+    if ({row['exchange_order_id'] for row in prefixes['bookings']}
+            != {fragment['order_id'] for fragment in plan['fragments']}
+            or {row['event_id'] for row in prefixes['events']}
+            != {payment['event_id'] for payment in plan['payments']}):
+        raise ValueError('batch still lacks an actual planned trade or cash event')
+    physical = {fragment['consumer_id']: fragment for fragment in carrier['fragments']}
+    planned = {fragment['consumer_id'] for fragment in plan['fragments']}
+    if any(fragment['cash_state'] != 'UNKNOWN' for consumer, fragment in physical.items()
+            if consumer not in planned):
+        raise ValueError('later physical fragments cannot borrow completed batch money')
+    trades = {row['exchange_order_id']: row for row in prefixes['bookings']}
+    for fragment in plan['fragments']:
+        actual_fragment = physical.get(fragment['consumer_id'])
+        if actual_fragment is None or actual_fragment['cash_state'] != 'BOOKED':
+            raise ValueError('planned physical fragment lacks economic BOOKED confirmation')
+        for key in ('kind', 'client_id', 'order_id', 'requested_contracts', 'cumulative_filled_contracts',
+                'closed_contracts', 'observed_remaining_contracts', 'reporting_snapshot', 'reporting_origin',
+                'native_fill_ms', 'execution_price', 'execution_fee_usdt', 'execution_evidence_sha256',
+                'accounting_basis'):
+            if canonical(actual_fragment[key]) != canonical(fragment[key]):
+                raise ValueError('completed original physical fragment changed')
+        trade = trades[fragment['order_id']]
+        key = dict(trade_id=trade['id'], payload_sha256=digest({k: trade[k] for k in TRADE_FIELDS}))
+        if (canonical(actual_fragment['trade_key']) != canonical(key)
+                or actual_fragment['cash_cost'] != fragment['funding_cost_decimal']
+                or actual_fragment['cash_policy'] != header['policy_id']
+                or actual_fragment['observed_close_time'] != trade['sell_time']):
+            raise ValueError('completed BOOKED data differs from actual retained SQL record')
+    reference = dict(schema=1, scope=runtime_scope, entry_id=carrier['entry_id'],
+        batch_sha256=descriptor['batch_sha256'], plan_sha256=descriptor['durable_ref']['plan_sha256'],
+        prior_carrier_revision=carrier['revision'], actual_bookings_sha256=prefixes['bookings_sha256'],
+        actual_events_sha256=prefixes['events_sha256'], held_carrier_sha256=digest(carrier))
+    canonical(reference, 4096)
+    return reference
+
+
+def read_futrend_completed_batch_db(*, runtime_scope, symbol, expected_row, expected_claim_extra):
+    """Read complete actual economics before State retires this immutable batch.
+
+    It proves complete retained records and their physical BOOKED keys, not an
+    original insert ACK, receipt delivery, source qualification or availability.
+    """
+    native_carrier=expected_row.get('futures_physical_close_pending_v1') if type(expected_row) is dict else None
+    native_batch=native_carrier.get('batch') if type(native_carrier) is dict else None
+    if type(native_batch) is dict and native_batch.get('schema')==2:
+        from core.futrend_cash_publication_sql_v1 import read_native_completed_batch_db
+        return read_native_completed_batch_db(runtime_scope=runtime_scope,symbol=symbol,
+            expected_row=expected_row,expected_claim_extra=expected_claim_extra)
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('completed-batch reader refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN')
+        actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        fence = actual['row'].get('futrend_cash_abort_fence_v1')
+        if fence is not None:
+            _verify_futrend_cash_abort_fence_reference_db(conn, fence,
+                runtime_scope=runtime_scope, entry_id=actual['carrier']['entry_id'])
+        result = _futrend_completed_batch_reference_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, actual=actual)
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('completed-batch snapshot remains active after commit')
+        return result
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'actual completed FUTREND cash batch read')
+        raise
+
+
+def _is_futrend_completed_batch_mirror_db(conn, previous, incoming, *, runtime_scope, symbol):
+    """Verify a retire postimage against actual held SQL claim and full economics."""
+    native_marker=incoming.get('futrend_cash_retired_batch_v1')
+    if type(native_marker) is dict and native_marker.get('schema')==2:
+        if native_marker==previous.get('futrend_cash_retired_batch_v1'):return False
+        from core.futrend_cash_publication_sql_v1 import is_native_marker_mirror_db
+        return is_native_marker_mirror_db(conn,previous,incoming,runtime_scope=runtime_scope,symbol=symbol,kind='completion2')
+    from trading.futures_physical_close_pending import FIELD, RETIRED_FIELD, retire_completed_cash_batch
+    from trading.futrend_cash_batch_plan import canonical
+    if not conn.in_transaction:
+        raise ValueError('completed-batch mirror requires actual claim write transaction')
+    checkpoint = incoming.get(RETIRED_FIELD)
+    if checkpoint is None or canonical(checkpoint) == canonical(previous.get(RETIRED_FIELD)):
+        return False
+    if FIELD not in previous or FIELD not in incoming:
+        raise ValueError('retired-batch DATA cannot recreate an absent original claim')
+    actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope, symbol=symbol)
+    if canonical(actual['row']) != canonical(previous):
+        raise ValueError('completed-batch mirror preimage is not the actual SQL claim')
+    proven = _futrend_completed_batch_reference_db(conn, runtime_scope=runtime_scope,
+        symbol=symbol, actual=actual)
+    if canonical(checkpoint) != canonical(proven):
+        raise ValueError('retire checkpoint differs from actual complete financial prefix')
+    patch = retire_completed_cash_batch(previous,
+        expected_revision=previous[FIELD]['revision'], completion_checkpoint=proven,
+        bot_name='FUTREND', mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope)
+    if any(canonical(incoming.get(key)) != canonical(value) for key, value in patch.items()):
+        raise ValueError('retired-batch SQL mirror differs from exact pure postimage')
+    excluded = set(patch) | {'highest', 'last_price'}
+    if canonical({k: v for k, v in previous.items() if k not in excluded}, 128 * 1024) != canonical(
+            {k: v for k, v in incoming.items() if k not in excluded}, 128 * 1024):
+        raise ValueError('retire mirror changed another original position field')
+    return True
+
+"""B-only immutable private-PID closed generation and atomic claim finalizer.
+
+Economic SQL facts never imply optional receipt delivery or historical label
+availability. This table is not an OPEN-claim snapshot or a replacement source.
+"""
+
+_FUTREND_ANCHOR_FIELDS = frozenset(('schema', 'scope_sha256', 'venue', 'entry_id',
+    'position_id', 'symbol', 'position_type', 'entry_identity', 'entry_identity_sha256',
+    'source_policy_sha256', 'physical_set_sha256', 'terminal_physical_revision',
+    'final_close_time', 'final_native_fill_ms', 'final_observation_interval_ms',
+    'bookings_sha256', 'cash_events_sha256_at_cleanup', 'carrier_sha256_at_cleanup',
+    'closing_plan_sha256', 'closing_batch_sha256', 'anchor_payload_sha256'))
+
+
+def _validate_futrend_closed_cash_anchor_payload_db(value):
+    from copy import deepcopy
+    from trading.futrend_cash_batch_plan import shape, canonical, digest, integer, hash_text, token, stamp
+    from trading.original_position_identity import normalize_entry_position_identity
+    shape(value, _FUTREND_ANCHOR_FIELDS)
+    canonical(value, 32768)
+    integer(value['schema'], 1, 1)
+    if value['venue'] != 'mexc' or value['position_type'] != 'LONG':
+        raise ValueError('original private FUTREND closed position scope required')
+    token(value['entry_id'], 64); token(value['position_id'], 128); token(value['symbol'], 24)
+    if _base_symbol(value['symbol']) != value['symbol']:
+        raise ValueError('canonical closed anchor base symbol required')
+    for key in ('scope_sha256', 'entry_identity_sha256', 'source_policy_sha256',
+            'physical_set_sha256', 'bookings_sha256', 'cash_events_sha256_at_cleanup',
+            'carrier_sha256_at_cleanup', 'closing_plan_sha256', 'closing_batch_sha256', 'anchor_payload_sha256'):
+        hash_text(value[key])
+    integer(value['terminal_physical_revision'], 1)
+    integer(value['final_native_fill_ms'], 1)
+    stamp(value['final_close_time'])
+    interval = value['final_observation_interval_ms']
+    if type(interval) is not list or len(interval) != 2:
+        raise ValueError('actual final observation interval required')
+    integer(interval[0], 1); integer(interval[1], interval[0])
+    if value['final_native_fill_ms'] > interval[1]:
+        raise ValueError('native final fill exceeds actual observation upper bound')
+    identity = value['entry_identity']
+    if type(identity) is not dict:
+        raise ValueError('complete original private identity required')
+    normalized = normalize_entry_position_identity(identity, entry_id=value['entry_id'],
+        symbol=value['symbol'] + '/USDT:USDT', contract_size=identity.get('contract_size'))
+    if (canonical(normalized) != canonical(identity)
+            or identity['identity_sha256'] != value['entry_identity_sha256']
+            or identity['position_id'] != value['position_id']):
+        raise ValueError('closed anchor original identity differs')
+    if digest({k: v for k, v in value.items() if k != 'anchor_payload_sha256'}) != value['anchor_payload_sha256']:
+        raise ValueError('closed anchor immutable payload hash differs')
+    return deepcopy(value)
+
+
+def _create_futrend_closed_cash_anchor_schema_db(conn):
+    if not conn.in_transaction:
+        raise ValueError('original schema transaction required')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_closed_cash_anchors_v1 (
+        anchor_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_sha256 TEXT NOT NULL CHECK(length(scope_sha256)=64),
+        entry_id TEXT NOT NULL, position_id TEXT NOT NULL, symbol TEXT NOT NULL,
+        anchor_payload_sha256 TEXT NOT NULL UNIQUE CHECK(length(anchor_payload_sha256)=64),
+        anchor_payload_json TEXT NOT NULL CHECK(length(CAST(anchor_payload_json AS BLOB))<=32768),
+        UNIQUE(scope_sha256,entry_id))''')
+    for operation in ('UPDATE', 'DELETE'):
+        conn.execute(f'''CREATE TRIGGER IF NOT EXISTS futrend_closed_cash_anchors_v1_no_{operation.lower()}
+            BEFORE {operation} ON futrend_closed_cash_anchors_v1
+            BEGIN SELECT RAISE(ABORT,'immutable closed FUTREND cash anchor'); END''')
+
+
+def _read_futrend_closed_cash_anchor_row_db(conn, *, runtime_scope, symbol, entry_id):
+    from trading.futrend_cash_batch_plan import digest, integer, canonical
+    if not conn.in_transaction:
+        raise ValueError('actual closed anchor snapshot required')
+    rows = conn.execute('''SELECT anchor_id,scope_sha256,entry_id,position_id,symbol,
+        anchor_payload_sha256,CASE WHEN length(CAST(anchor_payload_json AS BLOB))<=32768
+        THEN anchor_payload_json END FROM futrend_closed_cash_anchors_v1
+        WHERE scope_sha256=? AND entry_id=? LIMIT 2''', (digest(runtime_scope), entry_id)).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError('ambiguous actual closed anchor generation')
+    row = tuple(rows[0])
+    body = _validate_futrend_closed_cash_anchor_payload_db(_batch_plan_json_db(row[6], 32768))
+    if (tuple(body[key] for key in ('scope_sha256', 'entry_id', 'position_id', 'symbol', 'anchor_payload_sha256'))
+            != row[1:6] or body['symbol'] != symbol or body['scope_sha256'] != digest(runtime_scope)
+            or runtime_scope.get('bot') != 'FUTREND' or runtime_scope.get('mode') != 'LIVE'
+            or body['venue'] != runtime_scope.get('venue')):
+        raise ValueError('actual closed anchor index/context differs from immutable body')
+    integer(row[0], 1)
+    canonical(body, 32768)
+    return dict(body, anchor_id=row[0])
+
+
+def _verify_futrend_anchor_closing_records_db(conn, anchor, *, runtime_scope):
+    from trading.futrend_cash_batch_plan import digest, canonical
+    descriptor, plan = _read_futrend_cash_descriptor_plan_db(conn, anchor['closing_batch_sha256'])
+    header = plan['header']
+    if (digest(plan) != anchor['closing_plan_sha256']
+            or canonical(header['scope']) != canonical(runtime_scope)
+            or any(header[k] != anchor[k] for k in ('entry_id', 'position_id', 'symbol',
+                'position_type', 'entry_identity_sha256', 'physical_set_sha256', 'source_policy_sha256'))
+            or header['physical_revision'] != anchor['terminal_physical_revision']
+            or canonical(plan['source_facts']['entry_identity']) != canonical(anchor['entry_identity'])):
+        raise ValueError('actual closing plan differs from immutable anchor')
+    _select_futrend_cash_batch_plan_db(conn, plan, inserting=False)
+    prefixes = _read_futrend_batch_prefixes_db(conn, header)
+    ids = {payment['event_id'] for payment in plan['payments']}
+    closing_events = [event for event in prefixes['events'] if event['event_id'] in ids]
+    closing = dict(bookings=prefixes['bookings'], events=closing_events,
+        bookings_sha256=digest(prefixes['bookings']), events_sha256=digest(closing_events))
+    if (closing['bookings_sha256'] != anchor['bookings_sha256']
+            or closing['events_sha256'] != anchor['cash_events_sha256_at_cleanup']
+            or {event['event_id'] for event in closing_events} != ids
+            or {trade['exchange_order_id'] for trade in closing['bookings']}
+                != {fragment['order_id'] for fragment in plan['fragments']}):
+        raise ValueError('actual original closing financial prefix differs')
+    _validate_futrend_batch_actual_prefix_db(conn, plan, closing, batch=descriptor)
+    return plan, prefixes
+
+
+def finalize_futrend_closed_cash_anchor_db(*, runtime_scope, symbol, expected_row,
+        expected_claim_extra, expected_claim_sha256, expected_carrier_sha256,
+        expected_bookings_sha256, expected_events_sha256):
+    """Atomic actual anchor INSERT, original reservation release and claim DELETE."""
+    from trading.futrend_cash_batch_plan import digest, canonical, hash_text, physical_set_sha256
+    from trading.original_position_identity import normalize_entry_position_identity
+    for value in (expected_claim_sha256, expected_carrier_sha256, expected_bookings_sha256, expected_events_sha256):
+        hash_text(value)
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed anchor finalizer refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN IMMEDIATE')
+        actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope, symbol=symbol,
+            expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        row, carrier = actual['row'], actual['carrier']
+        if actual['claim_sha256'] != expected_claim_sha256 or digest(carrier) != expected_carrier_sha256:
+            raise ValueError('actual terminal claim/carrier CAS differs')
+        if row.get('futrend_cash_abort_fence_v1') is not None:
+            _verify_futrend_cash_abort_fence_reference_db(conn, row['futrend_cash_abort_fence_v1'],
+                runtime_scope=runtime_scope, entry_id=carrier['entry_id'])
+        if (carrier['remaining_contracts'] != 0 or not carrier['fragments']
+                or row.get('verified_flat_pending_accounting') is not True
+                or any(fragment['cash_state'] != 'BOOKED' for fragment in carrier['fragments'])
+                or any(row.get(key) is not None for key in ('futrend_exit_reporting_v1',
+                    'partial_exit_client_order_id', 'full_exit_client_order_id'))
+                or row.get('accounting_pending_partials')):
+            raise ValueError('terminal generation still has physical/financial/intent work')
+        completed = _futrend_completed_batch_reference_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, actual=actual)
+        if (completed['actual_bookings_sha256'] != expected_bookings_sha256
+                or completed['actual_events_sha256'] != expected_events_sha256):
+            raise ValueError('actual terminal trade/event prefix CAS differs')
+        descriptor, plan = _read_futrend_cash_descriptor_plan_db(conn, completed['batch_sha256'])
+        if (plan['header']['physical_revision'] != carrier['physical_revision']
+                or plan['header']['physical_set_sha256'] != physical_set_sha256(carrier)
+                or len(plan['fragments']) != len(carrier['fragments'])):
+            raise ValueError('terminal anchor needs the complete final physical plan')
+        identity = normalize_entry_position_identity(row.get('entry_position_identity_v1'),
+            entry_id=carrier['entry_id'], symbol=carrier['symbol'], contract_size=carrier['contract_size'])
+        last = carrier['fragments'][-1]
+        anchor = dict(schema=1, scope_sha256=digest(runtime_scope), venue=runtime_scope['venue'],
+            entry_id=carrier['entry_id'], position_id=identity['position_id'], symbol=symbol,
+            position_type=carrier['position_type'], entry_identity=identity,
+            entry_identity_sha256=identity['identity_sha256'], source_policy_sha256=plan['header']['source_policy_sha256'],
+            physical_set_sha256=physical_set_sha256(carrier), terminal_physical_revision=carrier['physical_revision'],
+            final_close_time=last['observed_close_time'], final_native_fill_ms=last['native_fill_ms'],
+            final_observation_interval_ms=last['execution_observed_interval_ms'],
+            bookings_sha256=completed['actual_bookings_sha256'], cash_events_sha256_at_cleanup=completed['actual_events_sha256'],
+            carrier_sha256_at_cleanup=digest(carrier), closing_plan_sha256=completed['plan_sha256'],
+            closing_batch_sha256=completed['batch_sha256'])
+        anchor['anchor_payload_sha256'] = digest(anchor)
+        anchor = _validate_futrend_closed_cash_anchor_payload_db(anchor)
+        if _read_futrend_closed_cash_anchor_row_db(conn, runtime_scope=runtime_scope,
+                symbol=symbol, entry_id=carrier['entry_id']) is not None:
+            raise ValueError('closed anchor conflicts with a recreated active generation')
+        if conn.execute('SELECT anchor_id FROM main.futrend_native_terminal_anchors_v1 WHERE scope_sha256=? AND entry_id=?',
+                (anchor['scope_sha256'],anchor['entry_id'])).fetchone() is not None:
+            raise ValueError('native terminal anchor already owns this actual generation')
+        conn.execute('''INSERT INTO futrend_closed_cash_anchors_v1
+            (scope_sha256,entry_id,position_id,symbol,anchor_payload_sha256,anchor_payload_json)
+            VALUES (?,?,?,?,?,?)''', (anchor['scope_sha256'], anchor['entry_id'], anchor['position_id'], symbol,
+                anchor['anchor_payload_sha256'], canonical(anchor, 32768).decode('utf8')))
+        persisted = _read_futrend_closed_cash_anchor_row_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, entry_id=carrier['entry_id'])
+        _verify_futrend_anchor_closing_records_db(conn, persisted, runtime_scope=runtime_scope)
+        if not _release_active_reservation_for_claim_db(conn, bot_name='FUTREND', symbol=symbol, entry_id=carrier['entry_id']):
+            raise ValueError('original matching reservation release failed')
+        removed = conn.execute("DELETE FROM bot_open_positions WHERE bot_name='FUTREND' AND symbol=? AND state='OPEN'", (symbol,))
+        if removed.rowcount != 1:
+            raise ValueError('actual matching terminal claim deletion failed')
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed anchor finalizer transaction remains active')
+        return persisted
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'original closed FUTREND cash anchor finalizer')
+        raise
+
+
+
+def _assert_native_terminal_guard_indexes_db(conn):
+    """Exact small metadata only inside existing guards; no runtime DDL."""
+    expected=(
+        ('idx_futrend_native_terminal_anchor_entry_v1','futrend_native_terminal_anchors_v1',
+         'CREATE INDEX idx_futrend_native_terminal_anchor_entry_v1 ON futrend_native_terminal_anchors_v1(entry_id,anchor_id)'),
+        ('idx_futrend_native_terminal_anchor_symbol_v1','futrend_native_terminal_anchors_v1',
+         'CREATE INDEX idx_futrend_native_terminal_anchor_symbol_v1 ON futrend_native_terminal_anchors_v1(symbol,anchor_id)'),
+        ('idx_futrend_native_anchor_trade_order_v1','trades',
+         'CREATE INDEX idx_futrend_native_anchor_trade_order_v1 ON trades(exchange_order_id,bot_name,COALESCE(is_sim,0),COALESCE(is_futures,0),entry_id,id)'))
+    if not conn.in_transaction:raise ValueError('actual terminal guard transaction required')
+    for name,table,ddl in expected:
+        row=conn.execute("SELECT type,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=1024 THEN sql END "
+            'FROM main.sqlite_master WHERE name=?',(name,)).fetchone()
+        if row is None or tuple(row)!=('index',table,ddl):
+            raise ValueError('actual native terminal guard index differs')
+
+
+def _assert_no_native_terminal_generation_db(conn,*,symbol,entry_id=None,exchange_order_id=None):
+    _assert_native_terminal_guard_indexes_db(conn)
+    query=('SELECT anchor_id FROM main.futrend_native_terminal_anchors_v1 '
+        'INDEXED BY idx_futrend_native_terminal_anchor_entry_v1 WHERE entry_id=? LIMIT 1')
+    if not entry_id:
+        found=conn.execute('SELECT anchor_id FROM main.futrend_native_terminal_anchors_v1 '
+            'INDEXED BY idx_futrend_native_terminal_anchor_symbol_v1 WHERE symbol=? LIMIT 1',(_base_symbol(symbol),)).fetchone()
+    else:found=conn.execute(query,(entry_id,)).fetchone()
+    if found is not None:raise ValueError('native terminal generation requires its original late-settlement path')
+    if exchange_order_id is not None:
+        rows=conn.execute('SELECT CASE WHEN length(CAST(entry_id AS BLOB))<=256 THEN entry_id END '
+            'FROM main.trades INDEXED BY idx_futrend_native_anchor_trade_order_v1 '
+            "WHERE exchange_order_id=? AND bot_name='FUTREND' AND COALESCE(is_sim,0)=0 "
+            'AND COALESCE(is_futures,0)=1 ORDER BY entry_id,id LIMIT 129',(exchange_order_id,)).fetchall()
+        if len(rows)>128:raise ValueError('actual native order generation inventory exceeds physical bound')
+        for row in rows:
+            if type(row[0]) is not str:raise ValueError('actual bounded native order entry required')
+            if conn.execute(query,(row[0],)).fetchone() is not None:
+                raise ValueError('actual native terminal order belongs to a finalized generation')
+
+
+def finalize_futrend_native_terminal_anchor_db(*,runtime_scope,symbol,expected_row,expected_claim_extra,
+        expected_claim_sha256,expected_carrier_sha256,expected_bookings_sha256,expected_events_sha256):
+    from core.futrend_native_terminal_v1 import finalize_actual_native_terminal_anchor_db
+    return finalize_actual_native_terminal_anchor_db(runtime_scope=runtime_scope,symbol=symbol,
+        expected_row=expected_row,expected_claim_extra=expected_claim_extra,expected_claim_sha256=expected_claim_sha256,
+        expected_carrier_sha256=expected_carrier_sha256,expected_bookings_sha256=expected_bookings_sha256,
+        expected_events_sha256=expected_events_sha256)
+
+
+def read_futrend_native_closed_cash_source_snapshot_db(*,runtime_scope,symbol,entry_id,expected_anchor_sha256):
+    from core.futrend_native_terminal_v1 import read_actual_native_closed_cash_source_snapshot_db
+    return read_actual_native_closed_cash_source_snapshot_db(runtime_scope=runtime_scope,symbol=symbol,
+        entry_id=entry_id,expected_anchor_sha256=expected_anchor_sha256)
+
+
+def read_next_futrend_native_terminal_anchor_db(*,runtime_scope,after_anchor_id=0):
+    from core import futrend_cash_publication_sql_v1 as publication
+    from core import futrend_native_terminal_v1 as terminal
+    from trading.native_training_qualification import _origin
+    specs=(('core.futrend_cash_publication_sql_v1','verify_schema23'),
+        ('core.futrend_native_terminal_v1','read_next_actual_native_terminal_anchor_db'),
+        ('core.futrend_native_terminal_v1','read_actual_native_terminal_anchor_db'),
+        ('core.futrend_native_terminal_v1','validate_native_terminal_anchor_data'),
+        ('core.futrend_cash_publication_sql_v1','_read_transaction'),
+        ('core.database','_retire_failed_native_publication_connection_db'),
+        ('core.database','_close_failed_connection_init'))
+    proofs=tuple(_origin(module,name) for module,name in specs)
+    conn=get_connection();primary=None
+    try:
+        def read():
+            if publication.verify_schema23(conn) is not True:raise ValueError('actual native terminal schema unavailable')
+            return terminal.read_next_actual_native_terminal_anchor_db(conn,runtime_scope=runtime_scope,after_anchor_id=after_anchor_id)
+        return publication._read_transaction(conn,read)
+    except BaseException as error:primary=error;raise
+    finally:
+        try:
+            if not publication._native_source_post_cleanup_clear(conn):raise RuntimeError('native selector cleanup unconfirmed')
+            if any(not proof.matches(fn) for fn,proof in proofs):raise ValueError('actual native terminal selector source changed')
+        except BaseException as cleanup:
+            if primary is None:raise
+            try:BaseException.add_note(primary,'Native terminal selector POST: '+type(cleanup).__name__)
+            except BaseException:pass
+
+
+def _read_finalized_native_cash_anchor_db(*,runtime_scope,symbol,expected_row,carrier):
+    from core import futrend_cash_publication_sql_v1 as publication
+    from core import futrend_native_terminal_v1 as terminal
+    from trading.futrend_cash_batch_plan import digest
+    from trading.futures_physical_close_pending import validate_retired_batch_checkpoint
+    from trading.native_training_qualification import _origin
+    marker=expected_row.get('futrend_cash_retired_batch_v1')
+    if type(marker) is not dict or marker.get('schema')!=2:return None
+    validate_retired_batch_checkpoint(marker,row=expected_row,runtime_scope=runtime_scope)
+    specs=(('core.futrend_cash_publication_sql_v1','verify_schema23'),
+        ('core.futrend_native_terminal_v1','read_actual_native_terminal_anchor_db'),
+        ('core.futrend_native_terminal_v1','validate_native_terminal_anchor_data'),
+        ('core.futrend_cash_publication_sql_v1','_read_transaction'),
+        ('core.database','_retire_failed_native_publication_connection_db'),
+        ('core.database','_close_failed_connection_init'))
+    proofs=tuple(_origin(module,name) for module,name in specs)
+    conn=get_connection();primary=None
+    try:
+        def read():
+            if publication.verify_schema23(conn) is not True:raise ValueError('actual native finalized schema unavailable')
+            anchor=terminal.read_actual_native_terminal_anchor_db(conn,runtime_scope=runtime_scope,symbol=symbol,entry_id=carrier['entry_id'])
+            if anchor is None:return None
+            if (carrier['remaining_contracts']!=0 or carrier['batch'] is not None
+                    or digest(carrier)!=anchor['carrier_sha256'] or marker['publication_sha256']!=anchor['publication_sha256']
+                    or digest(marker)!=anchor['checkpoint_sha256']):
+                raise ValueError('actual native finalized carrier/completion differs')
+            legacy=conn.execute('SELECT anchor_id FROM main.futrend_closed_cash_anchors_v1 '
+                'WHERE scope_sha256=? AND entry_id=? LIMIT 1',(digest(runtime_scope),carrier['entry_id'])).fetchone()
+            if legacy is not None:raise ValueError('native and legacy terminal generation conflict')
+            rows=_select_futrend_owned_claim_rows_db(conn,symbol=symbol)
+            if len(rows)>1:raise ValueError('ambiguous claim after native finalization')
+            for row in rows:
+                extra=_strict_claim_extra_object(row['extra_json'])
+                if extra is None or extra.get('entry_id')==carrier['entry_id']:
+                    raise ValueError('native finalized generation was not actually released')
+            return anchor
+        return publication._read_transaction(conn,read)
+    except BaseException as error:primary=error;raise
+    finally:
+        try:
+            if not publication._native_source_post_cleanup_clear(conn):raise RuntimeError('native finalized read cleanup unconfirmed')
+            if any(not proof.matches(fn) for fn,proof in proofs):raise ValueError('actual native finalized reader source changed')
+        except BaseException as cleanup:
+            if primary is None:raise
+            try:BaseException.add_note(primary,'Native finalized reader POST: '+type(cleanup).__name__)
+            except BaseException:pass
+
+def _assert_no_closed_futrend_generic_trade_db(conn, *, symbol, entry_id, exchange_order_id):
+    """Closed generations stay protected after their active claim is deleted."""
+    if not conn.in_transaction:
+        raise ValueError('closed generation guard requires actual write transaction')
+    _assert_no_native_terminal_generation_db(conn,symbol=symbol,entry_id=entry_id,exchange_order_id=exchange_order_id)
+    base = _base_symbol(symbol)
+    if not entry_id:
+        found = conn.execute('''SELECT anchor_id FROM futrend_closed_cash_anchors_v1
+            WHERE symbol=? LIMIT 1''', (base,)).fetchone()
+    else:
+        found = conn.execute('''SELECT anchor_id FROM futrend_closed_cash_anchors_v1
+            WHERE entry_id=? OR (? IS NOT NULL AND entry_id IN
+                (SELECT entry_id FROM trades WHERE bot_name='FUTREND'
+                 AND exchange_order_id=? AND COALESCE(is_sim,0)=0 AND COALESCE(is_futures,0)=1))
+            LIMIT 1''', (entry_id, exchange_order_id, exchange_order_id)).fetchone()
+    if found is not None:
+        raise ValueError('closed FUTREND generation requires the original typed late-settlement writer')
+
+
+def _assert_no_closed_futrend_claim_recreation_db(conn, *, bot_name, symbol, incoming_row):
+    if bot_name != 'FUTREND' or incoming_row.get('entry_id') is None:
+        return
+    if not conn.in_transaction:
+        raise ValueError('closed generation claim guard requires actual write transaction')
+    _assert_no_native_terminal_generation_db(conn,symbol=symbol,entry_id=incoming_row['entry_id'])
+    found = conn.execute('''SELECT anchor_id FROM futrend_closed_cash_anchors_v1
+        WHERE entry_id=? LIMIT 1''', (incoming_row['entry_id'],)).fetchone()
+    if found is not None:
+        raise ValueError('finalized original cash generation cannot recreate an active claim')
+
+
+def read_futrend_finalized_cash_anchor_db(*, runtime_scope, symbol, expected_row):
+    """Actual finalized generation lookup for exact JSON cleanup and restart.
+
+    A missing anchor returns None; a conflicting anchor/claim/body raises. This
+    is explicitly a closed-generation proof, never an invented OPEN snapshot.
+    """
+    from trading.futrend_cash_batch_plan import digest
+    from trading.futures_physical_close_pending import FIELD, validate_physical_pending
+    carrier = validate_physical_pending(expected_row[FIELD], row=expected_row, bot_name='FUTREND',
+        mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope)
+    native=_read_finalized_native_cash_anchor_db(runtime_scope=runtime_scope,symbol=symbol,expected_row=expected_row,carrier=carrier)
+    if native is not None:return native
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('finalized anchor reader refuses borrowed transaction')
+    started = False
+    try:
+        started = True
+        conn.execute('BEGIN')
+        anchor = _read_futrend_closed_cash_anchor_row_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, entry_id=carrier['entry_id'])
+        if anchor is not None:
+            if carrier['remaining_contracts'] != 0 or digest(carrier) != anchor['carrier_sha256_at_cleanup']:
+                raise ValueError('stale JSON is not the exact finalized physical carrier')
+            _verify_futrend_anchor_closing_records_db(conn, anchor, runtime_scope=runtime_scope)
+            rows = conn.execute('''SELECT CASE WHEN length(CAST(extra_json AS BLOB))<=65536
+                THEN extra_json ELSE '' END FROM bot_open_positions WHERE bot_name='FUTREND'
+                AND (UPPER(TRIM(symbol))=? OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!'
+                    OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!') LIMIT 2''',
+                _literal_symbol_match_params(_base_symbol(symbol))).fetchall()
+            if len(rows) > 1:
+                raise ValueError('ambiguous claim after actual anchor finalization')
+            for record in rows:
+                extra = _strict_claim_extra_object(record[0])
+                if extra is None or extra.get('entry_id') == carrier['entry_id']:
+                    raise ValueError('finalized generation was not actually released')
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('finalized anchor snapshot remains active')
+        return anchor
+    except BaseException as exc:
+        if started:
+            _rollback_transaction_preserving(conn, exc, 'actual finalized FUTREND anchor read')
+        raise
+
+"""Actual immutable ClosedAnchor plans and atomic late settlement; B-only.
+
+Closed generations deliberately do not acquire an OPEN claim, carrier revision,
+invented WAL, trade or historical availability. Source capture is independent.
+"""
+
+
+def _create_futrend_closed_cash_plan_schema_db(conn):
+    if not conn.in_transaction:
+        raise ValueError('original schema transaction required')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_closed_cash_plans_v1 (
+        plan_sha256 TEXT PRIMARY KEY CHECK(length(plan_sha256)=64),
+        anchor_id INTEGER NOT NULL REFERENCES futrend_closed_cash_anchors_v1(anchor_id),
+        anchor_payload_sha256 TEXT NOT NULL CHECK(length(anchor_payload_sha256)=64),
+        initial_events_sha256 TEXT NOT NULL CHECK(length(initial_events_sha256)=64),
+        batch_sha256 TEXT NOT NULL UNIQUE CHECK(length(batch_sha256)=64),
+        plan_json TEXT NOT NULL CHECK(length(CAST(plan_json AS BLOB))<=8388608),
+        descriptor_json TEXT NOT NULL CHECK(length(CAST(descriptor_json AS BLOB))<=16384),
+        UNIQUE(anchor_id,initial_events_sha256))''')
+    for operation in ('UPDATE', 'DELETE'):
+        conn.execute(f'''CREATE TRIGGER IF NOT EXISTS futrend_closed_cash_plans_v1_no_{operation.lower()}
+            BEFORE {operation} ON futrend_closed_cash_plans_v1
+            BEGIN SELECT RAISE(ABORT,'immutable closed FUTREND payment plan'); END''')
+
+
+def _read_futrend_closed_cash_plan_rows_db(conn, *, anchor, initial_events_sha256=None, batch_sha256=None):
+    from trading.futrend_cash_batch_plan import digest, canonical, hash_text
+    from trading.futrend_closed_cash_plan import closed_cash_batch_descriptor
+    if not conn.in_transaction or (initial_events_sha256 is None) == (batch_sha256 is None):
+        raise ValueError('one actual closed plan selection key required')
+    field, key = ('initial_events_sha256', initial_events_sha256) if batch_sha256 is None else ('batch_sha256', batch_sha256)
+    hash_text(key)
+    rows = conn.execute(f'''SELECT plan_sha256,anchor_payload_sha256,initial_events_sha256,batch_sha256,
+        CASE WHEN length(CAST(plan_json AS BLOB))<=8388608 THEN plan_json END,
+        CASE WHEN length(CAST(descriptor_json AS BLOB))<=16384 THEN descriptor_json END
+        FROM futrend_closed_cash_plans_v1 WHERE anchor_id=? AND {field}=? LIMIT 2''',
+        (anchor['anchor_id'], key)).fetchall()
+    from core.futrend_cash_orphan_sql import resolve_closed_rows
+    rows = resolve_closed_rows(conn, anchor=anchor, initial_events_sha256=initial_events_sha256,
+        batch_sha256=batch_sha256, original_rows=rows)
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError('ambiguous actual closed plan selection')
+    row = tuple(rows[0])
+    plan = _batch_plan_json_db(row[4], 8388608)
+    descriptor = _batch_plan_json_db(row[5], 16384)
+    expected = closed_cash_batch_descriptor(plan)
+    if (digest(plan) != row[0] or plan['header']['anchor_payload_sha256'] != row[1]
+            or row[1] != anchor['anchor_payload_sha256']
+            or plan['header']['initial_events_sha256'] != row[2]
+            or expected['batch_sha256'] != row[3] or canonical(expected) != canonical(descriptor)):
+        raise ValueError('actual closed plan index/body/descriptor differs')
+    return dict(plan=plan, descriptor=descriptor)
+
+
+def _read_futrend_closed_cash_context_db(conn, *, runtime_scope, symbol, entry_id):
+    from trading.futrend_cash_batch_plan import canonical
+    from trading.original_position_identity import normalize_entry_position_identity
+    anchor = _read_futrend_closed_cash_anchor_row_db(conn, runtime_scope=runtime_scope,
+        symbol=_base_symbol(symbol), entry_id=entry_id)
+    if anchor is None:
+        raise ValueError('actual finalized anchor required for late settlement')
+    # A newer generation may coexist, but cannot be treated as this old PID.
+    claims = conn.execute('''SELECT CASE WHEN length(CAST(position_type AS BLOB))<=5 THEN position_type END,
+        CASE WHEN length(CAST(extra_json AS BLOB))<=65536
+        THEN extra_json ELSE '' END FROM bot_open_positions WHERE bot_name='FUTREND'
+        AND (UPPER(TRIM(symbol))=? OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!'
+        OR UPPER(TRIM(symbol)) LIKE ? ESCAPE '!') LIMIT 2''',
+        _literal_symbol_match_params(_base_symbol(symbol))).fetchall()
+    if len(claims) > 1:
+        raise ValueError('ambiguous current symbol claims during closed settlement')
+    for row in claims:
+        side, extra = row[0], _strict_claim_extra_object(row[1])
+        if side not in ('LONG', 'SHORT'):
+            raise ValueError('actual current claim position side is invalid')
+        if extra is None or extra.get('entry_id') == anchor['entry_id']:
+            raise ValueError('closed generation has an invalid or recreated active claim')
+        identity_expected = dict(entry_id=extra.get('entry_id'),
+            symbol=anchor['symbol'] + '/USDT:USDT', position_side=side)
+        if 'entry_contract_size' in extra:
+            identity_expected['contract_size'] = extra['entry_contract_size']
+        elif 'contract_size' in extra:
+            identity_expected['contract_size'] = extra['contract_size']
+        identity = normalize_entry_position_identity(extra.get('entry_position_identity_v1'), **identity_expected)
+        if 'entry_contract_size' in extra and 'contract_size' in extra:
+            normalize_entry_position_identity(identity, contract_size=extra['contract_size'])
+        if canonical(identity) != canonical(extra.get('entry_position_identity_v1')):
+            raise ValueError('current claim private identity is not its original normalized generation')
+        if identity['position_id'] == anchor['position_id']:
+            raise ValueError('current claim reuses the finalized private PID')
+    return _verify_futrend_closed_cash_history_db(conn, anchor, runtime_scope=runtime_scope)
+
+
+def _verify_futrend_closed_cash_history_db(conn, anchor, *, runtime_scope):
+    """Prove immutable recorded economics independently of a newer live claim."""
+    from trading.futrend_cash_batch_plan import canonical, digest
+    from trading.futrend_closed_cash_plan import validate_closed_cash_plan
+    closing_plan, prefixes = _verify_futrend_anchor_closing_records_db(conn, anchor, runtime_scope=runtime_scope)
+    original_ids = {p['event_id'] for p in closing_plan['payments']}
+    initial = [r for r in prefixes['events'] if r['event_id'] in original_ids]
+    if prefixes['events'][:len(initial)] != initial:
+        raise ValueError('actual closing event prefix is no longer an ordered prefix')
+    retained = {p['event_id']: p for p in closing_plan['payments']}
+    cursor = len(initial)
+    seen_batches = set()
+    while cursor < len(prefixes['events']):
+        first = prefixes['events'][cursor]
+        batch_key = first['batch_sha256']
+        if batch_key in seen_batches:
+            raise ValueError('closed atomic settlement batch was interleaved')
+        seen_batches.add(batch_key)
+        stored = _read_futrend_closed_cash_plan_rows_db(conn, anchor=anchor, batch_sha256=batch_key)
+        if stored is None:
+            raise ValueError('actual late event has no immutable closed source plan')
+        plan, descriptor = stored['plan'], stored['descriptor']
+        validate_closed_cash_plan(plan, anchor=anchor, closing_plan=closing_plan,
+            actual_bookings=prefixes['bookings'], actual_events=initial, retained_payments=retained)
+        fresh = [p for p in plan['payments'] if not p['committed_at_plan_start']]
+        if not fresh:
+            raise ValueError('actual closed batch cannot manufacture an empty commit')
+        expected = [_futrend_cash_event_payload_db(plan, descriptor, p) for p in fresh]
+        actual = prefixes['events'][cursor:cursor + len(expected)]
+        if len(actual) != len(expected):
+            raise ValueError('actual closed settlement batch is incomplete')
+        for payload, record in zip(expected, actual):
+            if (record['trade_id'] is not None or record['batch_sha256'] != batch_key
+                    or record['canonical_payload_sha256'] != digest(payload)
+                    or canonical({key: record[key] for key in payload}) != canonical(payload)):
+                raise ValueError('actual closed settlement differs from immutable source plan')
+        initial.extend(actual)
+        retained = {p['event_id']: p for p in plan['payments']}
+        cursor += len(actual)
+    return dict(anchor=anchor, closing_plan=closing_plan, prefixes=prefixes, retained_payments=retained)
+
+
+def _futrend_closed_snapshot_data_db(context, runtime_scope):
+    from copy import deepcopy
+    return deepcopy(dict(schema=1, kind='actual_futrend_closed_cash_source_snapshot_v1',
+        scope=runtime_scope, anchor=context['anchor'], entry_identity=context['anchor']['entry_identity'],
+        closing_plan=context['closing_plan'], retained_payments=context['retained_payments'], **context['prefixes']))
+
+
+def read_futrend_closed_cash_source_snapshot_db(*, runtime_scope, symbol, entry_id):
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed source snapshot refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN')
+        context = _read_futrend_closed_cash_context_db(conn, runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id)
+        result = _futrend_closed_snapshot_data_db(context, runtime_scope)
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed source snapshot remains active')
+        return result
+    except BaseException as exc:
+        _rollback_transaction_preserving(conn, exc, 'actual closed FUTREND source snapshot')
+        raise
+
+
+def read_next_futrend_closed_cash_anchor_db(*, runtime_scope, after_anchor_id=0):
+    """One actual scoped generation for fair polling, including after JSON removal.
+
+    This bounded inventory read is not the subsequent complete source snapshot.
+    The caller keeps its cursor; wraparound never fabricates an active claim.
+    """
+    from trading.futrend_cash_batch_plan import digest, integer, shape, hash_text
+    integer(after_anchor_id, 0)
+    shape(runtime_scope, ('bot', 'mode', 'venue', 'account_scope'))
+    hash_text(runtime_scope['account_scope'])
+    if any(runtime_scope[k] != value for k, value in (('bot', 'FUTREND'), ('mode', 'LIVE'), ('venue', 'mexc'))):
+        raise ValueError('actual original closed FUTREND runtime scope required')
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed anchor inventory refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN')
+        query = '''SELECT anchor_id,
+            CASE WHEN length(CAST(entry_id AS BLOB))<=64 THEN entry_id END,
+            CASE WHEN length(CAST(symbol AS BLOB))<=24 THEN symbol END
+            FROM futrend_closed_cash_anchors_v1 WHERE scope_sha256=? AND anchor_id>?
+            ORDER BY anchor_id LIMIT 1'''
+        row = conn.execute(query, (digest(runtime_scope), after_anchor_id)).fetchone()
+        if row is None and after_anchor_id:
+            row = conn.execute(query, (digest(runtime_scope), 0)).fetchone()
+        anchor = None
+        if row is not None:
+            integer(row[0], 1)
+            if type(row[1]) is not str or type(row[2]) is not str:
+                raise ValueError('actual closed anchor inventory exceeds scalar bounds')
+            anchor = _read_futrend_closed_cash_anchor_row_db(conn, runtime_scope=runtime_scope,
+                symbol=row[2], entry_id=row[1])
+            if anchor is None or anchor['anchor_id'] != row[0]:
+                raise ValueError('actual closed anchor inventory index changed')
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed inventory snapshot remains active')
+        return anchor
+    except BaseException as exc:
+        _rollback_transaction_preserving(conn, exc, 'actual closed FUTREND anchor inventory')
+        raise
+
+
+def read_selected_futrend_closed_cash_plan_db(*, runtime_scope, symbol, entry_id,
+        expected_anchor_sha256, expected_events_sha256):
+    from trading.futrend_closed_cash_plan import validate_closed_cash_plan
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed selection reader refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN')
+        context = _read_futrend_closed_cash_context_db(conn, runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id)
+        if (context['anchor']['anchor_payload_sha256'] != expected_anchor_sha256
+                or context['prefixes']['events_sha256'] != expected_events_sha256):
+            raise ValueError('actual closed selection context changed')
+        selected = _read_futrend_closed_cash_plan_rows_db(conn, anchor=context['anchor'],
+            initial_events_sha256=context['prefixes']['events_sha256'])
+        if selected is not None:
+            validate_closed_cash_plan(selected['plan'], anchor=context['anchor'], closing_plan=context['closing_plan'],
+                actual_bookings=context['prefixes']['bookings'], actual_events=context['prefixes']['events'],
+                retained_payments=context['retained_payments'])
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed selection snapshot remains active')
+        return selected
+    except BaseException as exc:
+        _rollback_transaction_preserving(conn, exc, 'actual closed FUTREND selection read')
+        raise
+
+
+def insert_futrend_closed_cash_plan_db(plan, *, runtime_scope, symbol, entry_id,
+        expected_anchor_sha256, expected_events_sha256):
+    from trading.futrend_cash_batch_plan import digest, canonical
+    from trading.futrend_closed_cash_plan import validate_closed_cash_plan, closed_cash_batch_descriptor
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed plan writer refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        context = _read_futrend_closed_cash_context_db(conn, runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id)
+        anchor, prefixes = context['anchor'], context['prefixes']
+        if (anchor['anchor_payload_sha256'] != expected_anchor_sha256
+                or prefixes['events_sha256'] != expected_events_sha256):
+            raise ValueError('actual closed plan insertion context changed')
+        plan = validate_closed_cash_plan(plan, anchor=anchor, closing_plan=context['closing_plan'],
+            actual_bookings=prefixes['bookings'], actual_events=prefixes['events'],
+            retained_payments=context['retained_payments'])
+        if plan['header']['schema'] != 2:
+            raise ValueError('new closed immutable plan insertion requires ActivityV2')
+        if all(p['committed_at_plan_start'] for p in plan['payments']):
+            raise ValueError('no new cash; do not occupy the next actual closed selection slot')
+        descriptor = closed_cash_batch_descriptor(plan)
+        selected = _read_futrend_closed_cash_plan_rows_db(conn, anchor=anchor, initial_events_sha256=expected_events_sha256)
+        if selected is None:
+            conn.execute('''INSERT INTO futrend_closed_cash_plans_v1
+                (plan_sha256,anchor_id,anchor_payload_sha256,initial_events_sha256,batch_sha256,plan_json,descriptor_json)
+                VALUES (?,?,?,?,?,?,?)''', (digest(plan), anchor['anchor_id'], expected_anchor_sha256,
+                expected_events_sha256, descriptor['batch_sha256'], canonical(plan).decode('utf8'),
+                canonical(descriptor).decode('utf8')))
+            selected = _read_futrend_closed_cash_plan_rows_db(conn, anchor=anchor, initial_events_sha256=expected_events_sha256)
+        if selected is None or canonical(selected['plan']) != canonical(plan):
+            raise ValueError('immutable closed selection already holds another actual source plan')
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed plan transaction remains active')
+        return selected
+    except BaseException as exc:
+        _rollback_transaction_preserving(conn, exc, 'actual closed FUTREND plan insertion')
+        raise
+
+
+def commit_futrend_closed_cash_events_db(*, runtime_scope, symbol, entry_id,
+        expected_anchor_sha256, plan_sha256, batch_sha256):
+    """Commit the complete selected late batch; recovery never remints an ACK."""
+    from datetime import datetime, timezone
+    import math
+    from trading.futrend_cash_batch_plan import digest, decimal_text
+    from trading.futrend_closed_cash_plan import validate_closed_cash_plan
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed settlement writer refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        context = _read_futrend_closed_cash_context_db(conn, runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id)
+        anchor, prefixes = context['anchor'], context['prefixes']
+        if anchor['anchor_payload_sha256'] != expected_anchor_sha256:
+            raise ValueError('actual closed settlement anchor changed')
+        selected = _read_futrend_closed_cash_plan_rows_db(conn, anchor=anchor, batch_sha256=batch_sha256)
+        if selected is None or digest(selected['plan']) != plan_sha256:
+            raise ValueError('actual selected immutable closed payment plan required')
+        plan, descriptor = selected['plan'], selected['descriptor']
+        existing = [r for r in prefixes['events'] if r['batch_sha256'] == batch_sha256]
+        if existing:
+            # The actual context has already proved complete atomic batches and
+            # every retained payload against its original source/initial prefix.
+            status, records = 'retained', existing
+        else:
+            from core.futrend_cash_orphan_sql import assert_new_closed_write_db
+            assert_new_closed_write_db(conn, plan=plan, anchor=anchor, prefixes=prefixes)
+            validate_closed_cash_plan(plan, anchor=anchor, closing_plan=context['closing_plan'],
+                actual_bookings=prefixes['bookings'], actual_events=prefixes['events'],
+                retained_payments=context['retained_payments'])
+            fresh = [p for p in plan['payments'] if not p['committed_at_plan_start']]
+            if not fresh:
+                raise ValueError('new closed settlement requires an actual native payment')
+            records = []
+            for payment in fresh:
+                stamp = datetime.fromtimestamp(payment['settle_time_ms'] / 1000, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+                day = utc_to_local_date_str(stamp)
+                if not day or day != payment['economic_day']:
+                    raise ValueError('actual original settlement economic day differs')
+                exact_cost = decimal_text(payment['signed_cost_decimal'])
+                sql_cost = float(exact_cost)
+                if not math.isfinite(sql_cost) or (exact_cost != 0 and sql_cost == 0):
+                    raise ValueError('native signed cost is not representable in original daily REAL')
+                payload = _futrend_cash_event_payload_db(plan, descriptor, payment)
+                records.append(_insert_futrend_cash_event_db(conn, payload, None))
+                conn.execute('''INSERT INTO daily_pnl (bot_name,trade_date,total_profit,trade_count)
+                    VALUES (?,?,?,0) ON CONFLICT(bot_name,trade_date) DO UPDATE SET
+                    total_profit=total_profit+excluded.total_profit''', ('FUTREND', day, -sql_cost))
+            status = 'committed'
+            context = _read_futrend_closed_cash_context_db(conn, runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id)
+        prepared_events = ()
+        acknowledge_futrend_closed_cash_event_observation = None
+        if status == 'committed':
+            try:
+                from trading.original_persistence_receipts import (
+                    prepare_futrend_closed_cash_event_observations, acknowledge_futrend_closed_cash_event_observation)
+                observed = prepare_futrend_closed_cash_event_observations(conn, recovery_read=False)
+                if type(observed) is tuple:
+                    prepared_events = observed
+            except Exception:
+                pass
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed settlement transaction remains active')
+        receipt_ids = []
+        for prepared in prepared_events:
+            try:
+                acknowledge_futrend_closed_cash_event_observation(prepared)
+                receipt_ids.append(prepared.token.record_id)
+            except Exception:
+                pass
+        return dict(status=status, event_records=records,
+            receipt_status='lookup_required' if receipt_ids else 'not_captured',
+            receipt_record_ids=receipt_ids, **context['prefixes'])
+    except BaseException as exc:
+        _rollback_transaction_preserving(conn, exc, 'actual closed FUTREND settlement write')
+        raise
+
+
+def read_futrend_committed_closed_cash_events_db(*, runtime_scope, symbol, entry_id,
+        expected_anchor_sha256, plan_sha256, batch_sha256):
+    """Genuine later complete batch read; never certifies its former insert ACK."""
+    from trading.futrend_cash_batch_plan import digest
+    from trading.futrend_closed_cash_plan import validate_closed_cash_plan
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed retained reader refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN')
+        context = _read_futrend_closed_cash_history_context_db(conn, runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id)
+        anchor = context['anchor']
+        if anchor['anchor_payload_sha256'] != expected_anchor_sha256:
+            raise ValueError('actual closed retained anchor differs')
+        selected = _read_futrend_closed_cash_plan_rows_db(conn, anchor=anchor, batch_sha256=batch_sha256)
+        if selected is None or digest(selected['plan']) != plan_sha256:
+            raise ValueError('actual closed retained selection differs')
+        records = [event for event in context['prefixes']['events'] if event['batch_sha256'] == batch_sha256]
+        if not records:
+            validate_closed_cash_plan(selected['plan'], anchor=anchor, closing_plan=context['closing_plan'],
+                actual_bookings=context['prefixes']['bookings'], actual_events=context['prefixes']['events'],
+                retained_payments=context['retained_payments'])
+            if all(payment['committed_at_plan_start'] for payment in selected['plan']['payments']):
+                raise ValueError('actual closed selection has no new payment operation')
+            raise CashRecordAbsent('actual selected closed event batch absent')
+        # The complete context proved each batch's full actual record set and
+        # exact immutable source payload, including its real initial prefix.
+        prepared_events = ()
+        acknowledge_futrend_closed_cash_event_observation = None
+        try:
+            from trading.original_persistence_receipts import (
+                prepare_futrend_closed_cash_event_observations, acknowledge_futrend_closed_cash_event_observation)
+            observed = prepare_futrend_closed_cash_event_observations(conn, recovery_read=True)
+            if type(observed) is tuple:
+                prepared_events = observed
+        except Exception:
+            pass
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed retained read transaction remains active')
+        receipt_ids = []
+        for prepared in prepared_events:
+            try:
+                acknowledge_futrend_closed_cash_event_observation(prepared)
+                receipt_ids.append(prepared.token.record_id)
+            except Exception:
+                pass
+        return dict(status='retained_record_confirmed', event_records=records,
+            receipt_status='lookup_required' if receipt_ids else 'not_captured',
+            receipt_record_ids=receipt_ids, **context['prefixes'])
+    except BaseException as exc:
+        _rollback_transaction_preserving(conn, exc, 'actual closed FUTREND retained batch read')
+        raise
+
+"""Bounded standalone settlement projection inside the caller's actual snapshot.
+
+No synthetic trades, availability or account authority. Missing schema/source is
+unavailable, never an empty successful financial history.
+"""
+
+
+def read_futrend_settlement_cash_rows_db(conn, *, after_record_id=0, since_ms=None,
+        until_ms=None, limit=500):
+    from copy import deepcopy
+    import sqlite3
+    from trading.futrend_cash_batch_plan import canonical, digest, integer
+    from trading.futrend_cash_event_schema import RECORD_FIELDS, validate_event_record
+    if type(conn) is not sqlite3.Connection or not conn.in_transaction:
+        raise ValueError('settlement projection requires the caller actual shared read snapshot')
+    integer(after_record_id, 0); integer(limit, 1, 500)
+    for value in (since_ms, until_ms):
+        if value is not None:
+            integer(value, 1)
+    if since_ms is not None and until_ms is not None and since_ms > until_ms:
+        raise ValueError('settlement native time window is reversed')
+    # SELECT errors intentionally propagate: an old/missing schema is not zero.
+    columns = tuple(sorted(RECORD_FIELDS))
+    lengths = '+'.join(f'COALESCE(length(CAST({key} AS BLOB)),0)' for key in columns)
+    projected = ','.join(f'CASE WHEN ({lengths})<=4096 THEN {key} END' for key in columns)
+    where = ["disposition='settlement_adjustment'", 'committed_record_id>?']
+    args = [after_record_id]
+    if since_ms is not None:
+        where.append('settle_time_ms>=?'); args.append(since_ms)
+    if until_ms is not None:
+        where.append('settle_time_ms<=?'); args.append(until_ms)
+    args.append(limit + 1)
+    raw = conn.execute('SELECT ' + projected + ' FROM futrend_position_cash_events_v1 WHERE '
+        + ' AND '.join(where) + ' ORDER BY committed_record_id LIMIT ?', args).fetchall()
+    records = [validate_event_record(dict(zip(columns, tuple(row)))) for row in raw]
+    has_more = len(records) > limit
+    records = records[:limit]
+    requested = {}
+    for record in records:
+        requested.setdefault(record['batch_sha256'], set()).add(record['event_id'])
+    result, ordinary, closed = [], {}, {}
+    for event in records:
+        if event['disposition'] != 'settlement_adjustment' or event['trade_id'] is not None:
+            raise ValueError('standalone settlement cannot also be a trade allocation')
+        batch_key = event['batch_sha256']
+        if batch_key not in ordinary and batch_key not in closed:
+            old = conn.execute('SELECT plan_sha256 FROM futrend_cash_batch_descriptors_v1 '
+                'WHERE batch_sha256=? LIMIT 2', (batch_key,)).fetchall()
+            newer = conn.execute('''SELECT a.anchor_id,
+                CASE WHEN length(CAST(a.anchor_payload_json AS BLOB))<=32768 THEN a.anchor_payload_json END
+                FROM futrend_closed_cash_plans_v1 p JOIN futrend_closed_cash_anchors_v1 a ON p.anchor_id=a.anchor_id
+                WHERE p.batch_sha256=? LIMIT 2''', (batch_key,)).fetchall()
+            if len(old) + len(newer) != 1:
+                raise ValueError('actual settlement source batch absent or ambiguous')
+            if old:
+                descriptor, plan = _read_futrend_cash_descriptor_plan_db(conn, batch_key)
+                ordinary[batch_key] = (deepcopy(plan['header']['scope']), {
+                    p['event_id']: (p['economic_day'], _futrend_cash_event_payload_db(plan, descriptor, p))
+                    for p in plan['payments'] if p['disposition'] == 'settlement_adjustment'
+                    and p['event_id'] in requested[batch_key]})
+            else:
+                anchor_id, raw_anchor = tuple(newer[0])
+                anchor = _validate_futrend_closed_cash_anchor_payload_db(_batch_plan_json_db(raw_anchor, 32768))
+                descriptor, closing_plan = _read_futrend_cash_descriptor_plan_db(conn, anchor['closing_batch_sha256'])
+                scope = closing_plan['header']['scope']
+                actual_anchor = _read_futrend_closed_cash_anchor_row_db(conn, runtime_scope=scope,
+                    symbol=anchor['symbol'], entry_id=anchor['entry_id'])
+                if actual_anchor is None or actual_anchor['anchor_id'] != anchor_id:
+                    raise ValueError('actual closed settlement anchor index differs')
+                history = _verify_futrend_closed_cash_history_db(conn, actual_anchor, runtime_scope=scope)
+                # Cache only this page's batch, not all full source plans.
+                closed[batch_key] = (deepcopy(scope), {r['committed_record_id']:
+                    (history['retained_payments'][r['event_id']]['economic_day'], r)
+                    for r in history['prefixes']['events'] if r['batch_sha256'] == batch_key
+                    and r['event_id'] in requested[batch_key]})
+        if batch_key in ordinary:
+            scope, payments = ordinary[batch_key]
+            found = payments.get(event['event_id'])
+            if found is None:
+                raise ValueError('actual settlement is not in its immutable original payment plan')
+            day, payload = found
+            if (event['canonical_payload_sha256'] != digest(payload)
+                    or canonical({key: event[key] for key in payload}) != canonical(payload)):
+                raise ValueError('actual settlement payload differs from its original source')
+        else:
+            scope, retained = closed[batch_key]
+            found = retained.get(event['committed_record_id'])
+            if found is None or canonical(found[1]) != canonical(event):
+                raise ValueError('actual closed settlement projection differs from retained original rows')
+            day = found[0]
+        if (scope['bot'] != 'FUTREND' or scope['mode'] != 'LIVE' or scope['venue'] != 'mexc'
+                or digest(scope) != event['scope_sha256']):
+            raise ValueError('actual settlement source scope differs')
+        result.append(dict(event=deepcopy(event), scope=deepcopy(scope), economic_day=day))
+    if not conn.in_transaction:
+        raise ValueError('settlement projection lost the caller shared snapshot')
+    return dict(schema=1, kind='actual_futrend_settlement_cash_page_v1', rows=result,
+        has_more=has_more, next_record_id=(records[-1]['committed_record_id'] if has_more else None))
+
+"""Bounded actual committed ClosedAnchor batch selection for later read witnesses."""
+
+
+def read_next_futrend_committed_closed_cash_batch_db(*, runtime_scope, symbol,
+        entry_id, expected_anchor_sha256, expected_events_sha256, after_event_record_id=0):
+    """Read a real closed batch reference; no insert ACK or availability is implied."""
+    from trading.futrend_cash_batch_plan import integer, hash_text
+    integer(after_event_record_id, 0, 2**63 - 1)
+    hash_text(expected_anchor_sha256)
+    hash_text(expected_events_sha256)
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed witness cursor refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN')
+        context = _read_futrend_closed_cash_history_context_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, entry_id=entry_id)
+        anchor, prefixes = context['anchor'], context['prefixes']
+        if (anchor['anchor_payload_sha256'] != expected_anchor_sha256
+                or prefixes['events_sha256'] != expected_events_sha256):
+            raise ValueError('actual closed witness anchor/event prefix changed')
+        # The context has proved each complete immutable source plan and record
+        # inventory. All payments already present at physical finalization,
+        # potentially from several OPEN batches, remain another receipt domain.
+        closing_ids = {payment['event_id'] for payment in context['closing_plan']['payments']}
+        candidates = [event for event in prefixes['events']
+            if event['event_id'] not in closing_ids
+            and event['committed_record_id'] > after_event_record_id]
+        result = None
+        if candidates:
+            first = min(candidates, key=lambda event: event['committed_record_id'])
+            batch = first['batch_sha256']
+            selected = _read_futrend_closed_cash_plan_rows_db(conn, anchor=anchor, batch_sha256=batch)
+            if selected is None:
+                raise ValueError('actual closed witness batch has no immutable plan')
+            records = [event for event in prefixes['events'] if event['batch_sha256'] == batch]
+            result = dict(plan_sha256=selected['descriptor']['plan_sha256'], batch_sha256=batch,
+                last_event_record_id=max(event['committed_record_id'] for event in records))
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed witness cursor transaction remains active')
+        return result
+    except BaseException as exc:
+        _rollback_transaction_preserving(conn, exc, 'actual closed witness cursor read')
+        raise
+
+
+"""Actual immutable ClosedAnchor reads, independent of a newer live PID."""
+
+
+def _read_futrend_closed_cash_history_context_db(conn, *, runtime_scope, symbol, entry_id):
+    """Verify recorded history only; this never authorizes a new native query/write."""
+    if not conn.in_transaction:
+        raise ValueError('actual immutable closed history snapshot required')
+    anchor = _read_futrend_closed_cash_anchor_row_db(conn, runtime_scope=runtime_scope,
+        symbol=_base_symbol(symbol), entry_id=entry_id)
+    if anchor is None:
+        raise ValueError('actual immutable closed anchor required')
+    return _verify_futrend_closed_cash_history_db(conn, anchor, runtime_scope=runtime_scope)
+
+
+def read_futrend_closed_cash_witness_snapshot_db(*, runtime_scope, symbol, entry_id):
+    """Typed read subject for actual stored records, with no OPEN/SDK authority."""
+    from copy import deepcopy
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed witness snapshot refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN')
+        context = _read_futrend_closed_cash_history_context_db(conn,
+            runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id)
+        result = deepcopy(dict(schema=1, kind='actual_futrend_closed_cash_witness_snapshot_v1',
+            scope=runtime_scope, anchor=context['anchor'], events_sha256=context['prefixes']['events_sha256']))
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed witness snapshot transaction remains active')
+        return result
+    except BaseException as error:
+        _rollback_transaction_preserving(conn, error, 'actual immutable closed witness snapshot')
+        raise
+
+
+"""Bounded durable scheduling only; no receipt, maturity or money authority."""
+
+
+def _create_futrend_cash_schema_tables_db(conn):
+    from trading.futrend_cash_event_schema import create_cash_event_schema
+    _create_futrend_cash_batch_plan_schema_db(conn)
+    create_cash_event_schema(conn)
+    _create_futrend_cash_abort_fence_schema_db(conn)
+    _create_futrend_closed_cash_anchor_schema_db(conn)
+    _create_futrend_closed_cash_plan_schema_db(conn)
+    _create_futrend_closed_cash_witness_schedule_db(conn)
+
+
+def _futrend_cash_schema_objects_db(conn, tables, *, max_objects=128, max_sql_bytes=65536, verified_prefix_epoch=False):
+    if (type(max_objects) is not int or not 1 <= max_objects <= 128
+            or type(max_sql_bytes) is not int or not 1 <= max_sql_bytes <= 65536):
+        raise ValueError('bounded original schema metadata limits required')
+    if type(verified_prefix_epoch) is not bool:
+        raise ValueError('closed epoch schema comparison mode required')
+    excluded=()
+    if not verified_prefix_epoch and conn.in_transaction:
+        version_table=conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='schema_versions' LIMIT 1").fetchone()
+        if version_table is not None:
+            rows=conn.execute('SELECT version FROM schema_versions WHERE version=20 LIMIT 2').fetchall()
+            if len(rows)>1:raise ValueError('actual schema20 version is ambiguous')
+            verified_prefix_epoch=bool(rows)
+    if verified_prefix_epoch:
+        from core import futrend_allocation_prefix_epoch_v1 as epoch
+        from trading.native_training_qualification import _origin
+        checked=[]
+        for name in ('_validate_prefix_epoch_constants','_subject_expression','_bump_subject_sql','_bump_event_subject_sql',
+                '_replace_old_subject_query','_bump_replaced_old_subjects_sql','_create_reference_trade_unique_index',
+                '_read_prefix_unique_indexes','_verify_actual_prefix_unique_indexes','_create_prefix_epoch_schema',
+                '_read_actual_prefix_owner_table_ddl','_read_prefix_epoch_trigger_schema','_verify_actual_prefix_epoch_schema_db'):
+            fn,proof=_origin('core.futrend_allocation_prefix_epoch_v1',name)
+            if vars(epoch).get(name) is not fn or not proof.matches(fn):
+                raise ValueError('actual original prefix epoch verifier changed')
+            checked.append((fn,proof))
+        if (not conn.in_transaction or conn.execute('SELECT COUNT(*) FROM schema_versions WHERE version=20').fetchone()[0]!=1
+                or epoch._verify_actual_prefix_epoch_schema_db(conn) is not True
+                or any(not proof.matches(fn) for fn,proof in checked)):
+            raise ValueError('actual recorded prefix epoch schema required')
+        excluded=epoch.PREFIX_TRIGGER_NAMES
+        if type(excluded) is not tuple or len(excluded)!=29 or any(type(x) is not str for x in excluded):
+            raise ValueError('closed actual prefix trigger names required')
+    extensions=();extension_owner=None;extension_proof=None
+    if conn.in_transaction and 'futrend_position_cash_events_v1' in tables:
+        # The separate Money owner may add exactly these two fully verified
+        # objects to the original cash table. A name/prefix alone never grants
+        # an exemption from the legacy owner's exact DDL comparison.
+        from core import funding_settlement_cash_sql_v2 as settlement
+        from trading.native_training_qualification import _origin
+        extension_owner,extension_proof=_origin('core.funding_settlement_cash_sql_v2','verified_legacy_schema_extensions_db')
+        if (vars(settlement).get('verified_legacy_schema_extensions_db') is not extension_owner
+                or not extension_proof.matches(extension_owner)):
+            raise ValueError('actual complete Money extension schema reader required')
+        extensions=extension_owner(conn)
+        expected_extensions=(('trigger','futrend_settlement_legacy_event_epoch_v3','futrend_position_cash_events_v1'),
+            ('index','idx_futrend_settlement_legacy_identity_v3','futrend_position_cash_events_v1'))
+        if (type(extensions) is not tuple or extensions and (len(extensions)!=2
+                or any(type(row) is not tuple or len(row)!=4 or type(row[3]) is not str for row in extensions)
+                or tuple(row[:3] for row in extensions)!=expected_extensions)
+                or vars(settlement).get('verified_legacy_schema_extensions_db') is not extension_owner
+                or not extension_proof.matches(extension_owner)):
+            raise ValueError('actual exact verified Money extension identities required')
+    publication_extension_owner=None;publication_extension_proof=None
+    if conn.in_transaction and 'futrend_position_cash_events_v1' in tables:
+        from core import futrend_cash_publication_sql_v1 as publication
+        publication_extension_owner,publication_extension_proof=_origin(
+            'core.futrend_cash_publication_sql_v1','verified_legacy_publication_schema_extension_db')
+        if (publication.verified_legacy_publication_schema_extension_db is not publication_extension_owner
+                or not publication_extension_proof.matches(publication_extension_owner)):
+            raise ValueError('actual publication legacy extension owner differs')
+        publication_extensions=publication_extension_owner(conn)
+        if (type(publication_extensions) is not tuple or publication_extensions and
+                (len(publication_extensions)!=1 or type(publication_extensions[0]) is not tuple
+                 or len(publication_extensions[0])!=4 or publication_extensions[0][:3]!=
+                    ('index','idx_futrend_cash_event_scope_pid_record_v4','futrend_position_cash_events_v1')
+                 or type(publication_extensions[0][3]) is not str)):
+            raise ValueError('actual exact publication extension identity differs')
+        if not publication_extension_proof.matches(publication_extension_owner):
+            raise ValueError('actual publication extension owner changed during read')
+        extensions+=publication_extensions
+    terminal_extension_owner=terminal_extension_proof=None
+    if conn.in_transaction and any(table in tables for table in ('futrend_cash_batch_selection_v1','trades')):
+        from core import futrend_native_terminal_v1 as terminal
+        from trading.native_training_qualification import _origin
+        terminal_extension_owner,terminal_extension_proof=_origin('core.futrend_native_terminal_v1','verified_legacy_schema_extensions_db')
+        if terminal.verified_legacy_schema_extensions_db is not terminal_extension_owner or not terminal_extension_proof.matches(terminal_extension_owner):
+            raise ValueError('actual native terminal extension owner differs')
+        terminal_extensions=terminal_extension_owner(conn)
+        expected=(('index','idx_futrend_cash_selection_subject_plan_terminal_v1','futrend_cash_batch_selection_v1'),
+            ('index','idx_futrend_native_anchor_trade_order_v1','trades'))
+        if (type(terminal_extensions) is not tuple or terminal_extensions and
+                (len(terminal_extensions)!=2 or any(type(row) is not tuple or len(row)!=4 or type(row[3]) is not str for row in terminal_extensions)
+                 or tuple(row[:3] for row in terminal_extensions)!=expected)):
+            raise ValueError('actual complete native terminal extension identities differ')
+        extensions+=tuple(row for row in terminal_extensions if row[2] in tables)
+        if not terminal_extension_proof.matches(terminal_extension_owner):raise ValueError('actual native extension source changed')
+    day_functions=();day_cookies=None
+    day_tables=tuple(table for table in ('trades','futrend_position_cash_events_v1') if table in tables)
+    if conn.in_transaction and day_tables:
+        from core import futrend_cash_day_v4 as day
+        from trading.native_training_qualification import _origin
+        day_functions=tuple((name,*_origin('core.futrend_cash_day_v4',name)) for name in
+            ('verified_day_schema_extensions_db','day_coverage_schema_records_v1'))
+        if any(getattr(day,name,None) is not fn or not proof.matches(fn) for name,fn,proof in day_functions):
+            raise ValueError('actual legacy DAY extension owner differs')
+        day_cookies=(conn.execute('PRAGMA main.schema_version').fetchone()[0],
+            conn.execute('PRAGMA temp.schema_version').fetchone()[0])
+        first=day_functions[0][1](conn,day_tables[0])
+        day_extensions=() if not first else tuple(row for row in day_functions[1][1]() if row[2] in day_tables)
+        expected={('trigger','futrend_day_dirty_'+table+'_'+operation+'_v1',table)
+            for table in day_tables for operation in ('insert','update','delete')}
+        if (type(first) is not tuple or day_extensions and
+                (len(day_extensions)!=3*len(day_tables)
+                 or any(type(row) is not tuple or len(row)!=4 or type(row[3]) is not str for row in day_extensions)
+                 or {row[:3] for row in day_extensions}!=expected
+                 or tuple(row for row in day_extensions if row[2]==day_tables[0])!=first)):
+            raise ValueError('actual exact legacy DAY sideobjects differ')
+        extensions+=day_extensions
+    placeholders = ','.join('?' for _ in tables)
+    exclusion=(" AND NOT (type='trigger' AND name IN ("+','.join('?' for _ in excluded)+'))') if excluded else ''
+    exclusion_params=excluded
+    if extensions:
+        exclusion+=' AND NOT ('+' OR '.join('(type=? AND name=? AND tbl_name=? AND sql=?)' for row in extensions)+')'
+        exclusion_params+=tuple(value for row in extensions for value in row)
+    rows = conn.execute(f'''SELECT
+        CASE WHEN length(CAST(type AS BLOB))<=? THEN type END,
+        CASE WHEN length(CAST(name AS BLOB))<=? THEN name END,
+        CASE WHEN length(CAST(tbl_name AS BLOB))<=? THEN tbl_name END,
+        CASE WHEN sql IS NULL OR length(CAST(sql AS BLOB))<=? THEN sql END,
+        length(CAST(sql AS BLOB)) FROM main.sqlite_master
+        WHERE (tbl_name IN ({placeholders}) OR name IN ({placeholders})){exclusion} LIMIT ?''',
+        (max_sql_bytes,) * 4 + tuple(tables) + tuple(tables) + exclusion_params + (max_objects + 1,)
+    ).fetchmany(max_objects + 1)
+    if len(rows) > max_objects:
+        raise RuntimeError('AB5 schema object count exceeds the complete original definitions')
+    result = []
+    for row in rows:
+        kind, name, table, sql, byte_count = tuple(row)
+        if (any(type(value) is not str for value in (kind, name, table))
+                or byte_count is not None and (byte_count > max_sql_bytes or type(sql) is not str)):
+            raise RuntimeError('AB5 schema DDL exceeds the bounded original definitions')
+        result.append((kind, name, table, sql))
+    if extension_owner is not None and (vars(settlement).get('verified_legacy_schema_extensions_db') is not extension_owner
+            or not extension_proof.matches(extension_owner)):
+        raise ValueError('actual complete Money extension schema reader changed')
+    if publication_extension_owner is not None and (
+            publication.verified_legacy_publication_schema_extension_db is not publication_extension_owner
+            or not publication_extension_proof.matches(publication_extension_owner)):
+        raise ValueError('actual verified publication extension owner changed')
+    if terminal_extension_owner is not None and (terminal.verified_legacy_schema_extensions_db is not terminal_extension_owner
+            or not terminal_extension_proof.matches(terminal_extension_owner)):
+        raise ValueError('actual native terminal extension source changed')
+    if day_functions and (day_cookies!=(conn.execute('PRAGMA main.schema_version').fetchone()[0],
+            conn.execute('PRAGMA temp.schema_version').fetchone()[0])
+            or any(getattr(day,name,None) is not fn or not proof.matches(fn) for name,fn,proof in day_functions)):
+        raise ValueError('actual legacy DAY sideowner changed')
+    return sorted(result, key=lambda row: (row[0], row[1]))
+
+
+def _migrate_futrend_cash_schema_db(conn):
+    """Create a fresh complete AB5 schema, or require exact compatibility.
+
+    Existing partial/incompatible schemas require an explicit migration. No
+    old table, index, trigger or financial row is silently repaired or removed.
+    COMMIT belongs to the original migration; init_db owns failure rollback.
+    """
+    from sqlite_safety import open_sqlite_schema_reference
+    reference = open_sqlite_schema_reference()
+    try:
+        reference.execute('BEGIN')
+        _create_futrend_cash_schema_tables_db(reference)
+        base_tables = tuple(row[0] for row in reference.execute(
+            "SELECT name FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"))
+        if not base_tables:
+            raise RuntimeError('original AB5 reference schema is empty')
+        reference.execute('SAVEPOINT ab5_v15')
+        _create_futrend_open_source_body_schema_db(reference)
+        v16_tables = base_tables + ('futrend_open_source_bodies_v1',)
+        reference.execute('SAVEPOINT ab5_v16')
+        _create_futrend_economic_retention_schema_db(reference)
+        tables = v16_tables + ('futrend_open_source_pins_v1', 'futrend_open_source_retention_control_v1')
+        expected = _futrend_cash_schema_objects_db(reference, tables)
+        if not conn.in_transaction:
+            conn.execute('BEGIN IMMEDIATE')
+        maximum_ddl = max(len(row[3].encode('utf-8')) for row in expected if row[3] is not None)
+        version20=conn.execute('SELECT COUNT(*) FROM schema_versions WHERE version=20').fetchone()[0]
+        if type(version20) is not int or version20 not in (0,1):
+            raise RuntimeError('actual schema20 version is ambiguous')
+        limits = dict(max_objects=len(expected), max_sql_bytes=maximum_ddl, verified_prefix_epoch=bool(version20))
+        present = _futrend_cash_schema_objects_db(conn, tables, **limits)
+        if present == expected:
+            return
+        if not present:
+            _create_futrend_cash_schema_tables_db(conn)
+            _create_futrend_open_source_body_schema_db(conn)
+            _create_futrend_economic_retention_schema_db(conn)
+        else:
+            # Reconstruct exact predecessors only when the stored DDL differs.
+            reference.execute('ROLLBACK TO ab5_v16')
+            if present != _futrend_cash_schema_objects_db(reference, v16_tables):
+                reference.execute('ROLLBACK TO ab5_v15')
+                if present != _futrend_cash_schema_objects_db(reference, base_tables):
+                    raise RuntimeError('incompatible AB5 schema; explicit supported migration required')
+                _create_futrend_open_source_body_schema_db(conn)
+            _create_futrend_economic_retention_schema_db(conn)
+        if _futrend_cash_schema_objects_db(conn, tables, **limits) != expected:
+            raise RuntimeError('actual AB5 schema differs from the complete original definitions')
+    finally:
+        reference.close()
+
+
+def _create_futrend_closed_cash_witness_schedule_db(conn):
+    if not conn.in_transaction:
+        raise ValueError('original schema transaction required')
+    conn.execute('''CREATE TABLE IF NOT EXISTS futrend_closed_cash_witness_schedule_v1 (
+        anchor_id INTEGER PRIMARY KEY REFERENCES futrend_closed_cash_anchors_v1(anchor_id),
+        revision INTEGER NOT NULL CHECK(revision>=1),
+        after_event_record_id INTEGER NOT NULL CHECK(after_event_record_id>=0))''')
+
+
+def _futrend_closed_witness_context_db(conn, *, runtime_scope, symbol, entry_id,
+        expected_anchor_sha256, expected_events_sha256):
+    from trading.futrend_cash_batch_plan import hash_text
+    hash_text(expected_anchor_sha256)
+    hash_text(expected_events_sha256)
+    context = _read_futrend_closed_cash_history_context_db(conn, runtime_scope=runtime_scope,
+        symbol=symbol, entry_id=entry_id)
+    if (context['anchor']['anchor_payload_sha256'] != expected_anchor_sha256
+            or context['prefixes']['events_sha256'] != expected_events_sha256):
+        raise ValueError('actual closed witness scheduling context changed')
+    closing = {payment['event_id'] for payment in context['closing_plan']['payments']}
+    batches = {}
+    for event in context['prefixes']['events']:
+        if event['event_id'] not in closing:
+            batches.setdefault(event['batch_sha256'], []).append(event['committed_record_id'])
+    boundaries = sorted(max(records) for records in batches.values())
+    row = conn.execute('''SELECT revision,after_event_record_id
+        FROM futrend_closed_cash_witness_schedule_v1 WHERE anchor_id=?''',
+        (context['anchor']['anchor_id'],)).fetchone()
+    if row is None:
+        schedule = dict(revision=0, after_event_record_id=0)
+    else:
+        from trading.futrend_cash_batch_plan import integer
+        revision, after = tuple(row)
+        integer(revision, 1, 2**63 - 1)
+        integer(after, 0, 2**63 - 1)
+        if after != 0 and after not in boundaries:
+            raise ValueError('stored witness cursor is not an actual closed batch boundary')
+        schedule = dict(revision=revision, after_event_record_id=after)
+    return context['anchor']['anchor_id'], boundaries, schedule
+
+
+def read_futrend_closed_cash_witness_schedule_db(*, runtime_scope, symbol, entry_id,
+        expected_anchor_sha256, expected_events_sha256):
+    """One real cursor row; absence schedules from zero, not financial zero."""
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed witness scheduling reader refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN')
+        _, _, schedule = _futrend_closed_witness_context_db(conn,
+            runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id,
+            expected_anchor_sha256=expected_anchor_sha256,
+            expected_events_sha256=expected_events_sha256)
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed witness scheduling read remains active')
+        return schedule
+    except BaseException as error:
+        _rollback_transaction_preserving(conn, error, 'closed witness schedule read')
+        raise
+
+
+def advance_futrend_closed_cash_witness_schedule_db(*, runtime_scope, symbol, entry_id,
+        expected_anchor_sha256, expected_events_sha256, expected_schedule,
+        next_after_event_record_id):
+    """CAS to the next actual complete batch, or wrap after actual exhaustion.
+
+    This records where to attempt a later observation. It does not certify that
+    an ACK or witness was captured; failures never gate economic settlement.
+    """
+    from trading.futrend_cash_batch_plan import shape, integer
+    shape(expected_schedule, ('revision', 'after_event_record_id'))
+    integer(expected_schedule['revision'], 0, 2**63 - 2)
+    integer(expected_schedule['after_event_record_id'], 0, 2**63 - 1)
+    integer(next_after_event_record_id, 0, 2**63 - 1)
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('closed witness scheduling writer refuses borrowed transaction')
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        anchor_id, boundaries, actual = _futrend_closed_witness_context_db(conn,
+            runtime_scope=runtime_scope, symbol=symbol, entry_id=entry_id,
+            expected_anchor_sha256=expected_anchor_sha256,
+            expected_events_sha256=expected_events_sha256)
+        if actual != expected_schedule:
+            raise ValueError('actual closed witness scheduling preimage changed')
+        following = [boundary for boundary in boundaries if boundary > actual['after_event_record_id']]
+        allowed_next = following[0] if following else 0
+        if next_after_event_record_id != allowed_next:
+            raise ValueError('witness schedule may not skip an actual complete closed batch')
+        revision = actual['revision'] + 1
+        if actual['revision'] == 0:
+            cursor = conn.execute('''INSERT INTO futrend_closed_cash_witness_schedule_v1
+                (anchor_id,revision,after_event_record_id) VALUES (?,?,?)''',
+                (anchor_id, revision, allowed_next))
+        else:
+            cursor = conn.execute('''UPDATE futrend_closed_cash_witness_schedule_v1
+                SET revision=?,after_event_record_id=?
+                WHERE anchor_id=? AND revision=? AND after_event_record_id=?''',
+                (revision, allowed_next, anchor_id, actual['revision'], actual['after_event_record_id']))
+        if cursor.rowcount != 1:
+            raise ValueError('closed witness scheduling CAS affected another row count')
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('closed witness scheduling write remains active')
+        return dict(revision=revision, after_event_record_id=allowed_next)
+    except BaseException as error:
+        _rollback_transaction_preserving(conn, error, 'closed witness schedule CAS')
+        raise
+
+def _open_funding_claim_digest(claim):
+    from copy import deepcopy
+    from trading.futrend_cash_batch_plan import digest
+    stable = deepcopy(claim)
+    for key in ('highest', 'last_price'):
+        stable['extra_json'].pop(key, None)
+    return digest(stable)
+
+
+def _read_futrend_open_funding_claim_db(conn, *, runtime_scope, symbol, expected_row=None, expected_claim_extra=None):
+    """Actual claim plus exact original TradeState registry projection CAS."""
+    from trading.futrend_cash_batch_plan import canonical, digest, FIELD
+    if not conn.in_transaction:
+        raise ValueError('one actual claim transaction required')
+    expected_present = expected_row is not None or expected_claim_extra is not None
+    if not expected_present:
+        raise ValueError('expected state and registry projection required')
+    if expected_present:
+        if type(expected_row) is not dict or type(expected_claim_extra) is not dict:
+            raise ValueError('both exact original expected claim projections required')
+        canonical(expected_row, 128 * 1024); canonical(expected_claim_extra, 65536)
+    owned = _read_futrend_owned_claim_row_db(conn, runtime_scope=runtime_scope, symbol=symbol)
+    claim, extra = owned['claim'], owned['claim']['extra_json']
+    if expected_present:
+        # These two original quote marks intentionally piggyback on later
+        # registry updates. They do not prove money, intent or generation.
+        quote_marks = {'highest', 'last_price'}
+        expected_extra = {k: v for k, v in expected_claim_extra.items() if k not in quote_marks}
+        # Before this feature, the due deadline was durable only in State JSON.
+        # Permit that one original missing SQL key until the first guarded CAS.
+        if ('funding_next_check_at' not in extra and 'futrend_open_funding_revision' not in extra
+                and 'futrend_open_funding_revision' not in expected_extra):
+            expected_extra.pop('funding_next_check_at', None)
+        if (canonical({k: v for k, v in extra.items() if k not in quote_marks}, 65536)
+                != canonical(expected_extra, 65536)
+                or extra.get('entry_id') != expected_row.get('entry_id')):
+            raise ValueError('actual complete registry projection CAS differs')
+        expected_values = dict(buy_price=expected_row.get('buy_price')
+            if expected_row.get('buy_price') is not None else expected_row.get('buy'),
+            buy_time=expected_row.get('buy_time'), amount=expected_row.get('amount'),
+            invested_usdt=expected_row.get('invested_usdt'), leverage=expected_row.get('leverage'),
+            position_type=expected_row.get('position_type'))
+        if any(claim[k] != value for k, value in expected_values.items()):
+            raise ValueError('actual SQL scalar preimage differs from locked position')
+    row = dict(extra, buy=claim['buy_price'], buy_price=claim['buy_price'],
+        buy_time=claim['buy_time'], amount=claim['amount'], invested_usdt=claim['invested_usdt'],
+        leverage=claim['leverage'], position_type=claim['position_type'])
+    if FIELD in row or FIELD in expected_row:
+        raise ValueError('OPEN funding reader refuses physical carrier')
+    guarded_fields = ('full_exit_client_order_id', 'partial_exit_client_order_id',
+        'emergency_exit_client_order_id', 'launcher_exit_client_order_id',
+        'full_exit_outcome_uncertain', 'partial_exit_outcome_uncertain',
+        'emergency_exit_outcome_uncertain', 'launcher_exit_outcome_uncertain',
+        'accounting_pending', 'accounting_pending_partials', 'unpriced_external_partials',
+        'pending_close_filled_amount', 'verified_flat_pending_accounting')
+    list_fields = {'accounting_pending_partials', 'unpriced_external_partials'}
+    def active_recovery(item, key):
+        value = item.get(key)
+        if key in list_fields and type(value) is list and not value:
+            return False
+        return value not in (None, False, '', 0)
+    if any(active_recovery(item, key) for item in (row, expected_row) for key in guarded_fields):
+        raise ValueError('OPEN funding reader refuses active exit/accounting recovery')
+    if any(key in row or key in expected_row for key in (
+            'futrend_cash_abort_fence_v1', 'futrend_exit_reporting_v1',
+            'futrend_zero_terminal_checkpoint_v1', 'futrend_cash_retired_batch_v1',
+            'futrend_locally_unsent_full_checkpoint_v1')):
+        raise ValueError('cash recovery state requires dedicated maintenance')
+    claim['extra_json'] = extra
+    return dict(claim=claim, row=row, claim_sha256=_open_funding_claim_digest(claim))
+
+
+
+def read_futrend_open_funding_claim_snapshot_db(*, runtime_scope, symbol, expected_row, expected_claim_extra):
+    """Read an actual bounded no-carrier OPEN claim; no transaction crosses SDK I/O.
+
+    Runtime scope is supplied by the live caller. This local SQL snapshot is not
+    exchange or funding authority. A state/SQL compare-and-swap is still required.
+    """
+    from copy import deepcopy
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('open funding reader refuses borrowed transaction')
+    started = False
+    try:
+        conn.execute('BEGIN')
+        started = True
+        actual = _read_futrend_open_funding_claim_db(
+            conn, runtime_scope=runtime_scope, symbol=symbol,
+            expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        result = dict(schema=1, kind='original_futrend_open_funding_claim_snapshot_v1',
+                      scope=deepcopy(runtime_scope), **actual)
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('open funding read transaction remains active')
+        return result
+    except BaseException as error:
+        if started:
+            _rollback_transaction_preserving(conn, error, 'open funding claim snapshot')
+        raise
+
+
+def compare_and_set_futrend_open_funding_claim_db(*, runtime_scope, symbol,
+        expected_row, expected_claim_extra, expected_claim_sha256,
+        funding_paid, next_check_at, next_revision, observation, source_ref=None, legacy_source_absent=False):
+    """Atomic SQL compare/update for a caller's durable, recoverable State intent.
+
+    This is not a source proof, nor a replacement for the still-required
+    State/JSON intent and guarded restart/retry protocol.
+    """
+    import math
+    from copy import deepcopy
+    from trading.futrend_cash_batch_plan import canonical, digest
+    from trading.futrend_open_funding_observation import FIELD as OBSERVATION_FIELD, validate_observation
+    if type(expected_row.get('entry_id')) is not str or not expected_row['entry_id']:
+        raise ValueError('original OPEN funding entry id required')
+    target_funding = expected_row.get('funding_paid') if funding_paid is None else funding_paid
+    observation = validate_observation(observation, funding_paid=target_funding,
+                                       entry_id=expected_row.get('entry_id'), symbol=symbol + '/USDT:USDT')
+    if (funding_paid is not None and (type(funding_paid) not in (int, float) or not math.isfinite(funding_paid))
+            or type(next_check_at) not in (int, float) or not math.isfinite(next_check_at)
+            or next_check_at <= 0 or type(next_revision) is not int
+            or not 1 <= next_revision < 2**63
+            or type(expected_claim_sha256) is not str or len(expected_claim_sha256) != 64):
+        raise ValueError('bounded explicit funding mutation required')
+    if type(legacy_source_absent) is not bool or legacy_source_absent and source_ref is not None:
+        raise ValueError('invalid original OPEN source legacy replay')
+    old_revision = expected_row.get('futrend_open_funding_revision', 0)
+    if type(old_revision) is not int or next_revision != old_revision + 1:
+        raise ValueError('OPEN funding revision must advance exactly once')
+    conn = get_connection()
+    if conn.in_transaction:
+        raise ValueError('OPEN funding writer refuses borrowed transaction')
+    started = False
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        started = True
+        next_row = deepcopy(expected_row)
+        next_row.update(funding_next_check_at=next_check_at, futrend_open_funding_revision=next_revision)
+        target_extra = deepcopy(expected_claim_extra)
+        target_extra.update(funding_next_check_at=next_check_at, futrend_open_funding_revision=next_revision)
+        if funding_paid is not None:
+            next_row['funding_paid'] = funding_paid
+            target_extra['funding_paid'] = funding_paid
+        next_row[OBSERVATION_FIELD] = deepcopy(observation)
+        target_extra[OBSERVATION_FIELD] = deepcopy(observation)
+        next_row['futrend_open_source_body_ref_v1'] = deepcopy(source_ref)
+        target_extra['futrend_open_source_body_ref_v1'] = deepcopy(source_ref)
+        missing_ref = None
+        if source_ref is not None:
+            body = _read_original_open_source_body_db(conn, source_ref, scope=runtime_scope, symbol=symbol, row=next_row)
+            if body is None:
+                # Actual SQL absence under the same writer transaction; preserve
+                # the economic mutation, but do not claim retained source data.
+                missing_ref, source_ref = source_ref, None
+                next_row['futrend_open_source_body_ref_v1'] = None
+                target_extra['futrend_open_source_body_ref_v1'] = None
+            elif body['claim_before_sha256'] != expected_claim_sha256:
+                raise ValueError('actual OPEN source body has another preimage')
+        # Only actual retained new source DATA in this same SQL snapshot may
+        # clear the conservative recovery flag. A read alone never heals it.
+        healed_source = (source_ref is not None and observation['status'] in ('observed', 'estimated'))
+        if healed_source:
+            next_row.pop('futrend_open_source_recovery_unverified_v1', None)
+            target_extra.pop('futrend_open_source_recovery_unverified_v1', None)
+        # Pins are additive and committed with the exact claim CAS. Old pins
+        # are retained until durable State postimage and every external root are
+        # independently accounted for; this helper does not grant release.
+        for retained_ref in (expected_row.get('futrend_open_source_body_ref_v1'),
+                             expected_claim_extra.get('futrend_open_source_body_ref_v1'), source_ref):
+            if retained_ref is None:
+                continue
+            if (type(retained_ref) is not dict or canonical(retained_ref.get('scope')) != canonical(runtime_scope)
+                    or retained_ref.get('symbol') != symbol
+                    or retained_ref.get('entry_id') != expected_row.get('entry_id')):
+                raise ValueError('OPEN claim retention reference differs from actual generation')
+            _pin_futrend_open_body_db(conn, reference=retained_ref, kind='claim')
+        try:
+            actual = _read_futrend_open_funding_claim_db(conn, runtime_scope=runtime_scope,
+                symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        except ValueError:
+            # A crash after SQL commit may replay only the exact original intent.
+            needs_detach = False
+            try:
+                post = _read_futrend_open_funding_claim_db(conn, runtime_scope=runtime_scope,
+                    symbol=symbol, expected_row=next_row, expected_claim_extra=target_extra)
+            except ValueError:
+                if missing_ref is None and not legacy_source_absent:
+                    raise
+                old_post_row = deepcopy(next_row)
+                old_post_extra = deepcopy(target_extra)
+                if legacy_source_absent:
+                    old_post_row.pop('futrend_open_source_body_ref_v1', None)
+                    old_post_extra.pop('futrend_open_source_body_ref_v1', None)
+                else:
+                    old_post_row['futrend_open_source_body_ref_v1'] = missing_ref
+                    old_post_extra['futrend_open_source_body_ref_v1'] = missing_ref
+                post = _read_futrend_open_funding_claim_db(conn, runtime_scope=runtime_scope,
+                    symbol=symbol, expected_row=old_post_row, expected_claim_extra=old_post_extra)
+                needs_detach = True
+            restored = deepcopy(post['claim'])
+            for key in ('funding_paid', 'funding_next_check_at', 'futrend_open_funding_revision', OBSERVATION_FIELD, 'futrend_open_source_body_ref_v1', 'futrend_open_source_recovery_unverified_v1'):
+                if key in expected_claim_extra:
+                    restored['extra_json'][key] = deepcopy(expected_claim_extra[key])
+                else:
+                    restored['extra_json'].pop(key, None)
+            if _open_funding_claim_digest(restored) != expected_claim_sha256:
+                raise ValueError('already applied OPEN funding claim has a foreign preimage')
+            if needs_detach:
+                actual_extra = deepcopy(post['claim']['extra_json'])
+                actual_extra['futrend_open_source_body_ref_v1'] = None
+                encoded = canonical(actual_extra, 65536).decode('utf8')
+                cursor = conn.execute('''UPDATE bot_open_positions SET extra_json=?
+                    WHERE bot_name=? AND symbol=? AND state='OPEN' ''',
+                    (encoded, 'FUTREND', symbol))
+                if cursor.rowcount != 1:
+                    raise ValueError('OPEN missing source detach affected another claim')
+                post = _read_futrend_open_funding_claim_db(conn, runtime_scope=runtime_scope,
+                    symbol=symbol, expected_row=next_row, expected_claim_extra=target_extra)
+            result = dict(schema=1, kind='original_futrend_open_funding_claim_cas_v1',
+                          scope=deepcopy(runtime_scope), claim_sha256=post['claim_sha256'],
+                          source_ref=deepcopy(source_ref), healed_source=healed_source)
+            conn.commit()
+            return result
+        if actual['claim_sha256'] != expected_claim_sha256:
+            raise ValueError('actual OPEN funding claim preimage changed')
+        extra = deepcopy(actual['claim']['extra_json'])
+        extra.update(funding_next_check_at=next_check_at, futrend_open_funding_revision=next_revision)
+        if funding_paid is not None:
+            extra['funding_paid'] = funding_paid
+        extra[OBSERVATION_FIELD] = deepcopy(observation)
+        extra['futrend_open_source_body_ref_v1'] = deepcopy(source_ref)
+        if healed_source:
+            extra.pop('futrend_open_source_recovery_unverified_v1', None)
+        encoded = canonical(extra, 65536).decode('utf8')
+        cursor = conn.execute('''UPDATE bot_open_positions SET extra_json=?
+            WHERE bot_name=? AND symbol=? AND state='OPEN' ''',
+            (encoded, 'FUTREND', symbol))
+        if cursor.rowcount != 1:
+            raise ValueError('OPEN funding claim mutation did not affect exactly one row')
+        post = _read_futrend_open_funding_claim_db(conn, runtime_scope=runtime_scope,
+            symbol=symbol, expected_row=next_row, expected_claim_extra=extra)
+        if canonical(post['claim']['extra_json'], 65536) != canonical(extra, 65536):
+            raise ValueError('OPEN funding actual postimage differs')
+        result = dict(schema=1, kind='original_futrend_open_funding_claim_cas_v1',
+                      scope=deepcopy(runtime_scope), claim_sha256=_open_funding_claim_digest(post['claim']),
+                      source_ref=deepcopy(source_ref), healed_source=healed_source)
+        conn.commit()
+        if conn.in_transaction:
+            raise ValueError('OPEN funding writer transaction remains active')
+        return result
+    except BaseException as error:
+        if started:
+            _rollback_transaction_preserving(conn, error, 'OPEN funding claim CAS')
+        raise
+
+
+"""Candidate economic OPEN funding body store: separate from optional capture.
+
+Requires a separately reviewed immutable-table migration and worker/CAS
+integration. Nothing in this excerpt is an account, finance or PIT grant.
+"""
+import hashlib
+import inspect
+from copy import deepcopy
+
+_TABLE = 'futrend_open_source_bodies_v1'
+_MAX_BODY = 8 * 1024 * 1024
+
+
+def stage_original_open_source_body(host, symbol, current, observation):
+    """Stage actual collector DATA before JSON intent; orphan rows are inert.
+
+    This private integration point must be called directly by the original
+    advance-row function immediately after its second actual claim read.
+    """
+    from trading.futrend_open_funding_maintenance import _advance_futrend_open_funding_row
+    from trading.futrend_open_funding_observation import build_observation
+    from trading.position_funding import _raw
+    from bot_utils.trade_state import TradeState, _CLAIM_EXTRA_FIELDS
+    from trading.futures_reduce_fill_ledger import runtime_scope
+    from trading.native_training_qualification import _origin
+    worker, worker_binding = _origin('trading.futrend_open_funding_maintenance', '_advance_futrend_open_funding_row')
+    reader, reader_binding = _origin('core.database', '_read_futrend_open_funding_claim_db')
+    snapshot_reader, snapshot_binding = _origin('core.database', 'read_futrend_open_funding_claim_snapshot_db')
+    frame = inspect.currentframe().f_back
+    try:
+        local = frame.f_locals
+        if (worker is not _advance_futrend_open_funding_row or not worker_binding.matches(worker)
+                or frame.f_code is not worker.__code__ or frame.f_globals is not worker.__globals__
+                or local.get('read_futrend_open_funding_claim_snapshot_db') is not snapshot_reader
+                or not snapshot_binding.matches(snapshot_reader)
+                or reader is not _read_futrend_open_funding_claim_db or not reader_binding.matches(reader)
+                or local.get('host') is not host or local.get('symbol') != symbol
+                or local.get('current') is not current
+                or local.get('observation') is not observation
+                or type(host.state) is not TradeState or type(current) is not dict
+                or type(observation) is not dict):
+            raise ValueError('actual original OPEN worker and collector return required')
+        before, after = local.get('before'), local.get('after')
+        from trading.futrend_open_funding_economic_evidence import consume_original_collector
+        collector, collector_binding = consume_original_collector(host, symbol, local.get('row'), before, observation)
+        if (type(before) is not dict or type(after) is not dict
+                or before.get('claim_sha256') != after.get('claim_sha256')
+                or observation.get('claim_sha256') != before.get('claim_sha256')):
+            raise ValueError('actual source claim snapshots disagree')
+        scope = runtime_scope(host)
+        row_entry = current.get('entry_id')
+        if type(row_entry) is not str or not row_entry or len(row_entry.encode('utf8')) > 256:
+            raise ValueError('original OPEN entry required')
+        revision = current.get('futrend_open_funding_revision', 0)
+        if type(revision) is not int or not 0 <= revision < 2**63 - 1:
+            raise ValueError('original OPEN revision required')
+        meta = build_observation(current, observation, symbol=symbol)
+        payload = dict(schema=1, scope=scope, symbol=symbol, entry_id=row_entry,
+            revision=revision + 1, claim_before_sha256=before['claim_sha256'],
+            observation=meta, source_body=observation)
+        raw = _raw(payload, _MAX_BODY)
+        fingerprint = hashlib.sha256(raw).hexdigest()
+        extra = {k: deepcopy(current[k]) for k in _CLAIM_EXTRA_FIELDS if k in current}
+        conn = get_connection()
+        if conn.in_transaction:
+            raise ValueError('source body staging refuses borrowed transaction')
+        started = False
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            started = True
+            actual = _read_futrend_open_funding_claim_db(conn, runtime_scope=scope,
+                symbol=symbol, expected_row=current, expected_claim_extra=extra)
+            if actual['claim_sha256'] != before['claim_sha256']:
+                raise ValueError('actual claim changed before source body staging')
+            existing = conn.execute(f'''SELECT
+                CASE WHEN typeof(body)='blob' AND length(body)<=? THEN body END,
+                CASE WHEN typeof(body_bytes)='integer' THEN body_bytes END
+                FROM {_TABLE} WHERE body_sha256=?''', (_MAX_BODY, fingerprint)).fetchone()
+            if existing is None:
+                conn.execute(f'INSERT INTO {_TABLE}(body_sha256,body,body_bytes) VALUES(?,?,?)',
+                             (fingerprint, raw, len(raw)))
+            elif tuple(existing) != (raw, len(raw)):
+                raise ValueError('immutable OPEN source body conflicts')
+            staged_ref = dict(schema=1, body_sha256=fingerprint, scope=deepcopy(scope),
+                              symbol=symbol, entry_id=row_entry, revision=revision + 1)
+            if not _pin_futrend_open_body_db(conn, reference=staged_ref, kind='stage'):
+                raise ValueError('actual staged body pin missing')
+            conn.commit()
+            started = False
+            fresh_worker, fresh_worker_binding = _origin('trading.futrend_open_funding_maintenance', '_advance_futrend_open_funding_row')
+            fresh_reader, fresh_reader_binding = _origin('core.database', '_read_futrend_open_funding_claim_db')
+            fresh_snapshot, fresh_snapshot_binding = _origin('core.database', 'read_futrend_open_funding_claim_snapshot_db')
+            collector_name = 'collect_open_private_funding' if observation['kind'] == 'open_private_funding_observation_v1' else 'collect_open_legacy_funding'
+            collector_module = 'trading.futrend_open_funding_source' if collector_name == 'collect_open_private_funding' else 'trading.futrend_open_funding_legacy'
+            fresh_collector, fresh_collector_binding = _origin(collector_module, collector_name)
+            if (fresh_worker is not worker or fresh_reader is not reader
+                    or fresh_snapshot is not snapshot_reader or fresh_collector is not collector
+                    or not worker_binding.matches(worker) or not fresh_worker_binding.matches(worker)
+                    or not reader_binding.matches(reader) or not fresh_reader_binding.matches(reader)
+                    or not snapshot_binding.matches(snapshot_reader) or not fresh_snapshot_binding.matches(snapshot_reader)
+                    or not collector_binding.matches(collector) or not fresh_collector_binding.matches(collector)):
+                raise ValueError('OPEN worker, collector or reader changed during source staging')
+            return dict(schema=1, body_sha256=fingerprint, scope=deepcopy(scope),
+                        symbol=symbol, entry_id=row_entry, revision=revision + 1)
+        except BaseException as error:
+            if started:
+                _rollback_transaction_preserving(conn, error, 'OPEN source body staging')
+            raise
+    finally:
+        del frame
+
+
+def _read_original_open_source_body_db(conn, reference, *, scope, symbol, row):
+    """Read exactly one retained body in the caller's actual SQL snapshot."""
+    import json
+    import sqlite3
+    from trading.position_funding import _raw
+    from trading.futrend_cash_batch_plan import canonical
+    from trading.futrend_open_funding_observation import validate_observation
+    if (type(conn) is not sqlite3.Connection or not conn.in_transaction
+            or type(reference) is not dict or set(reference) != {
+                'schema', 'body_sha256', 'scope', 'symbol', 'entry_id', 'revision'}
+            or type(reference['schema']) is not int or reference['schema'] != 1
+            or type(reference['body_sha256']) is not str or len(reference['body_sha256']) != 64
+            or any(c not in '0123456789abcdef' for c in reference['body_sha256'])
+            or canonical(reference['scope']) != canonical(scope)
+            or reference['symbol'] != symbol or reference['entry_id'] != row.get('entry_id')
+            or type(reference['revision']) is not int
+            or reference['revision'] != row.get('futrend_open_funding_revision')):
+        raise ValueError('invalid actual OPEN source reference')
+    found = conn.execute(f'''SELECT
+        CASE WHEN typeof(body)='blob' AND length(body)<=? THEN body END,
+        CASE WHEN typeof(body_bytes)='integer' THEN body_bytes END
+        FROM {_TABLE} WHERE body_sha256=?''', (_MAX_BODY, reference['body_sha256'])).fetchone()
+    if found is None:
+        return None
+    raw, size = found
+    if (type(raw) is not bytes or size != len(raw)
+            or hashlib.sha256(raw).hexdigest() != reference['body_sha256']):
+        raise ValueError('corrupt retained OPEN source body')
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate OPEN source body field')
+            result[key] = value
+        return result
+    body = json.loads(raw, object_pairs_hook=unique)
+    if (type(body) is not dict or set(body) != {'schema', 'scope', 'symbol', 'entry_id',
+            'revision', 'claim_before_sha256', 'observation', 'source_body'}
+            or type(body['schema']) is not int or body['schema'] != 1
+            or _raw(body, _MAX_BODY) != raw
+            or canonical(body['scope']) != canonical(scope) or body['symbol'] != symbol
+            or body['entry_id'] != reference['entry_id'] or body['revision'] != reference['revision']):
+        raise ValueError('retained OPEN source body generation mismatch')
+    observation = body['observation']
+    meta = validate_observation(observation,
+        funding_paid=observation.get('value_usdt') if type(observation) is dict else None,
+        entry_id=row.get('entry_id'), symbol=symbol + '/USDT:USDT')
+    if (meta['status'] not in ('observed', 'estimated')
+            or canonical(meta['value_usdt']) != canonical(row.get('funding_paid'))
+            or canonical(meta) != canonical(row.get('futrend_open_funding_observation_v1'))
+            or canonical(meta['observed_contracts']) != canonical(row.get('amount'))):
+        from trading.futrend_economic_restore_data import RetainedEconomicBodyStale
+        raise RetainedEconomicBodyStale('retained OPEN source body no longer matches actual row')
+    return body
+
+
+def _create_futrend_open_source_body_schema_db(conn):
+    """Migration component; only the surrounding schema migration may call it."""
+    conn.execute('''CREATE TABLE futrend_open_source_bodies_v1 (
+        body_sha256 TEXT PRIMARY KEY NOT NULL CHECK(length(body_sha256)=64),
+        body BLOB NOT NULL CHECK(typeof(body)='blob' AND length(body)<=8388608),
+        body_bytes INTEGER NOT NULL CHECK(typeof(body_bytes)='integer'
+            AND body_bytes=length(body)))''')
+    conn.execute('''CREATE TRIGGER futrend_open_source_bodies_no_update_v1
+        BEFORE UPDATE ON futrend_open_source_bodies_v1
+        BEGIN SELECT RAISE(ABORT, 'immutable OPEN source body'); END''')
+    conn.execute('''CREATE TRIGGER futrend_open_source_bodies_no_delete_v1
+        BEFORE DELETE ON futrend_open_source_bodies_v1
+        BEGIN SELECT RAISE(ABORT, 'immutable OPEN source body'); END''')
+
+
+def read_open_source_postimage_db(state, symbol):
+    """Read real local State and its matching claim/body in one SQL snapshot."""
+    from bot_utils.trade_state import TradeState, _CLAIM_EXTRA_FIELDS
+    if (type(state) is not TradeState or state._bot_name != 'FUTREND'
+            or state._is_futures is not True or state._carrier_context_mode_is_sim is not False):
+        raise ValueError('actual FUTREND LIVE state required')
+    with state._registry_lock:
+        with state._lock:
+            row = deepcopy(state._trades.get(symbol))
+            if (type(row) is not dict or 'futrend_open_funding_checkpoint_v1' in row
+                    or any(row.get(k) for k in ('claim_registry_pending', 'claim_conflict',
+                                                'claim_release_pending'))
+                    or state._registry_order_inflight.get(symbol, 0)
+                    or symbol in state._fenced_cash_reset_inflight
+                    or symbol in state._anchor_cleanup_pending
+                    or symbol in state._registry_conflict_deferred):
+                raise ValueError('OPEN source postimage is not stable')
+            recovery_flag = 'futrend_open_source_recovery_unverified_v1'
+            if recovery_flag in row:
+                if row[recovery_flag] is not True:
+                    raise ValueError('invalid OPEN source recovery status')
+                # Body availability is DATA; only the genuine body CAS may
+                # heal this conservative status. This read cannot relabel it.
+                return None
+            reference = row.get('futrend_open_source_body_ref_v1')
+            if reference is None:
+                return None
+            extra = {k: deepcopy(row[k]) for k in _CLAIM_EXTRA_FIELDS if k in row}
+            conn = get_connection()
+            if conn.in_transaction:
+                raise ValueError('OPEN source read refuses borrowed transaction')
+            started = False
+            try:
+                conn.execute('BEGIN')
+                started = True
+                scope = deepcopy(state._carrier_runtime_scope)
+                actual = _read_futrend_open_funding_claim_db(conn, runtime_scope=scope,
+                    symbol=symbol, expected_row=row, expected_claim_extra=extra)
+                body = _read_original_open_source_body_db(conn, reference,
+                    scope=scope, symbol=symbol, row=row)
+                conn.commit()
+                return None if body is None else dict(scope=scope, symbol=symbol,
+                    row=row, claim_sha256=actual['claim_sha256'], body=body)
+            except BaseException as error:
+                if started:
+                    _rollback_transaction_preserving(conn, error, 'OPEN source postimage')
+                raise
+
+
+"""Conservative economic-body retention, DATA lifecycle only.
+
+Inventory sealing and cross-lifecycle roots are deliberately unsupported;
+GC reports an unsealed alarm and does not delete until a future reviewed
+migration supplies complete original recovery/PIT/backup ownership proof.
+"""
+from copy import deepcopy
+
+_RETENTION_PINS = 'futrend_open_source_pins_v1'
+
+
+def _create_futrend_economic_retention_schema_db(conn):
+    if not conn.in_transaction:
+        raise ValueError('retention schema requires the original migration transaction')
+    conn.execute('''CREATE TABLE futrend_open_source_pins_v1 (
+        pin_sha256 TEXT PRIMARY KEY NOT NULL CHECK(length(pin_sha256)=64),
+        body_sha256 TEXT NOT NULL REFERENCES futrend_open_source_bodies_v1(body_sha256),
+        scope_sha256 TEXT NOT NULL CHECK(length(scope_sha256)=64),
+        entry_id TEXT NOT NULL, symbol TEXT NOT NULL, revision INTEGER NOT NULL,
+        pin_kind TEXT NOT NULL CHECK(pin_kind IN ('stage','intent_old','intent_new','claim','state','external')),
+        CHECK(typeof(revision)='integer' AND revision>=1))''')
+    conn.execute('CREATE INDEX futrend_open_source_pins_body_v1 ON futrend_open_source_pins_v1(body_sha256)')
+    # Until source owners and all State/PIT/backup roots can be inventoried,
+    # a real seal cannot be minted by a caller-provided flag or token.
+    conn.execute('''CREATE TABLE futrend_open_source_retention_control_v1 (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        inventory_sealed INTEGER NOT NULL CHECK(inventory_sealed=0))''')
+    conn.execute('INSERT INTO futrend_open_source_retention_control_v1 VALUES(1,0)')
+    conn.execute('''CREATE TRIGGER futrend_open_source_retention_control_no_update_v1
+        BEFORE UPDATE ON futrend_open_source_retention_control_v1
+        BEGIN SELECT RAISE(ABORT, 'economic source inventory is not sealable'); END''')
+    conn.execute('''CREATE TRIGGER futrend_open_source_retention_control_no_delete_v1
+        BEFORE DELETE ON futrend_open_source_retention_control_v1
+        BEGIN SELECT RAISE(ABORT, 'economic source inventory is not sealable'); END''')
+    # Replace only the known v16 unconditional delete trigger during the
+    # schema-checked migration. Unsealed inventory or any pin blocks delete.
+    conn.execute('DROP TRIGGER futrend_open_source_bodies_no_delete_v1')
+    conn.execute('''CREATE TRIGGER futrend_open_source_bodies_no_delete_v1
+        BEFORE DELETE ON futrend_open_source_bodies_v1
+        WHEN COALESCE((SELECT inventory_sealed FROM futrend_open_source_retention_control_v1
+                       WHERE singleton=1),0) != 1
+          OR EXISTS (SELECT 1 FROM futrend_open_source_pins_v1 p WHERE p.body_sha256=OLD.body_sha256)
+        BEGIN SELECT RAISE(ABORT, 'economic source body is retained'); END''')
+
+
+def _pin_futrend_open_body_db(conn, *, reference, kind):
+    from trading.futrend_cash_batch_plan import canonical, digest
+    if not conn.in_transaction or conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
+        raise ValueError('retention pins require an actual FK-enforced transaction')
+    if reference is None:
+        return False
+    if (type(reference) is not dict or set(reference) != {'schema','body_sha256','scope','symbol','entry_id','revision'}
+            or type(reference['schema']) is not int or reference['schema'] != 1
+            or type(reference['body_sha256']) is not str or len(reference['body_sha256']) != 64
+            or any(c not in '0123456789abcdef' for c in reference['body_sha256'])
+            or type(reference['scope']) is not dict
+            or set(reference['scope']) != {'bot','mode','venue','account_scope'}
+            or reference['scope']['bot'] != 'FUTREND' or reference['scope']['mode'] != 'LIVE'
+            or reference['scope']['venue'] != 'mexc'
+            or type(reference['scope']['account_scope']) is not str
+            or type(reference['entry_id']) is not str or not reference['entry_id']
+            or len(reference['entry_id'].encode('utf8')) > 256
+            or type(reference['symbol']) is not str or not reference['symbol'] or len(reference['symbol']) > 128
+            or type(reference['revision']) is not int or not 1 <= reference['revision'] < 2**63
+            or kind not in ('stage','intent_old','intent_new','claim','state','external')):
+        raise ValueError('invalid bounded original economic body pin')
+    if conn.execute('SELECT 1 FROM futrend_open_source_bodies_v1 WHERE body_sha256=?',
+                    (reference['body_sha256'],)).fetchone() is None:
+        return False  # missing-body CAS recovery remains possible, no fake pin
+    scope_hash = digest(reference['scope'])
+    identity = dict(schema=1, kind=kind, scope=deepcopy(reference['scope']),
+        symbol=reference['symbol'], entry_id=reference['entry_id'],
+        revision=reference['revision'], body_sha256=reference['body_sha256'])
+    pin = digest(identity)
+    conn.execute('''INSERT OR IGNORE INTO futrend_open_source_pins_v1
+        (pin_sha256,body_sha256,scope_sha256,entry_id,symbol,revision,pin_kind)
+        VALUES(?,?,?,?,?,?,?)''', (pin,reference['body_sha256'],scope_hash,
+            reference['entry_id'],reference['symbol'],reference['revision'],kind))
+    row=conn.execute('''SELECT body_sha256,scope_sha256,entry_id,symbol,revision,pin_kind
+        FROM futrend_open_source_pins_v1 WHERE pin_sha256=?''',(pin,)).fetchone()
+    if tuple(row) != (reference['body_sha256'],scope_hash,reference['entry_id'],
+                      reference['symbol'],reference['revision'],kind):
+        raise ValueError('retention pin identity conflict')
+    return True
+
+
+def collect_futrend_economic_orphans_db(*, limit=32):
+    """Bounded GC, same SQLite writer fence; unsealed inventory returns alarm.
+
+    The seal is schema-forced false. Orphan ownership and State/claim/PIT/
+    backup inventories are not yet supported; no caller can opt in to GC.
+    """
+    if type(limit) is not int or not 1 <= limit <= 128:
+        raise ValueError('bounded retention GC limit required')
+    conn=get_connection()
+    if conn.in_transaction:
+        raise ValueError('retention GC refuses borrowed transaction')
+    started=False
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        started=True
+        if conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
+            raise ValueError('retention GC requires actual FK enforcement')
+        control=conn.execute('SELECT inventory_sealed FROM futrend_open_source_retention_control_v1 WHERE singleton=1').fetchone()
+        if control is None or control[0] != 1:
+            conn.commit()
+            return {'status':'unsealed_inventory_alarm','deleted':0}
+        rows=conn.execute('''SELECT b.body_sha256 FROM futrend_open_source_bodies_v1 b
+            WHERE NOT EXISTS (SELECT 1 FROM futrend_open_source_pins_v1 p
+                WHERE p.body_sha256=b.body_sha256)
+            ORDER BY b.body_sha256 LIMIT ?''',(limit,)).fetchall()
+        # A seal alone is not enough: owner/generation fencing is not yet
+        # integrated. Never turn candidate rows into deletions here.
+        conn.commit()
+        return {'status':'owner_fence_unavailable','deleted':0,'candidates':len(rows)}
+    except BaseException as error:
+        if started:
+            _rollback_transaction_preserving(conn,error,'economic retention GC')
+        raise
+
+
+def pin_futrend_open_funding_intent_db(*, runtime_scope, symbol, expected_row,
+                                       expected_claim_sha256, source_ref):
+    """Pin actual preimage and intended bodies before JSON intent is persisted.
+
+    This runs outside the State lock. The original checkpoint operation must
+    subsequently reacquire that lock and repeat its complete preimage check.
+    """
+    from bot_utils.trade_state import _CLAIM_EXTRA_FIELDS
+    from trading.futrend_cash_batch_plan import canonical
+    if type(expected_row) is not dict:
+        raise ValueError('actual OPEN preimage required for retention')
+    expected_extra = {k:deepcopy(expected_row[k]) for k in _CLAIM_EXTRA_FIELDS if k in expected_row}
+    conn=get_connection()
+    if conn.in_transaction:
+        raise ValueError('retention pinning refuses borrowed transaction')
+    started=False
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        started=True
+        actual=_read_futrend_open_funding_claim_db(conn,runtime_scope=runtime_scope,
+            symbol=symbol,expected_row=expected_row,expected_claim_extra=expected_extra)
+        if actual['claim_sha256'] != expected_claim_sha256:
+            raise ValueError('OPEN retention actual preimage changed')
+        refs=(('intent_old', expected_row.get('futrend_open_source_body_ref_v1')),
+              ('intent_old', actual['claim']['extra_json'].get('futrend_open_source_body_ref_v1')),
+              ('intent_new', source_ref),
+              ('state', expected_row.get('futrend_open_source_body_ref_v1')) ,
+              ('state', source_ref))
+        for kind,ref in refs:
+            if ref is None:
+                continue
+            if (type(ref) is not dict or canonical(ref.get('scope')) != canonical(runtime_scope)
+                    or ref.get('symbol') != symbol or ref.get('entry_id') != expected_row.get('entry_id')):
+                raise ValueError('OPEN retention reference conflicts with actual generation')
+            _pin_futrend_open_body_db(conn,reference=ref,kind=kind)
+        conn.commit()
+        return True
+    except BaseException as error:
+        if started:
+            _rollback_transaction_preserving(conn,error,'OPEN intent retention pin')
+        raise
+
+
+def _release_redundant_futrend_open_pins_db(*, state, runtime_scope, symbol, expected_row):
+    """Drop only duplicate current-body pins; both permanent roots stay pinned.
+
+    Caller must finish durable State JSON while holding the existing mutation
+    barrier. No obsolete-body, foreign, recovery, PIT or backup pin is freed.
+    """
+    import inspect
+    from bot_utils.trade_state import TradeState, _CLAIM_EXTRA_FIELDS
+    from trading.futrend_cash_batch_plan import canonical, digest
+    from trading.native_training_qualification import _origin
+    retry, binding = _origin('trading.futrend_open_funding_state', 'retry_open_funding')
+    caller = inspect.currentframe().f_back
+    try:
+        if (type(state) is not TradeState or caller.f_code is not retry.__code__
+                or caller.f_globals is not retry.__globals__ or not binding.matches(retry)
+                or caller.f_locals.get('state') is not state or caller.f_locals.get('symbol') != symbol
+                or caller.f_locals.get('release_row') is not expected_row
+                or caller.f_locals.get('durable_release') is not True):
+            raise ValueError('original durable OPEN State postimage required for release')
+    finally:
+        del caller
+    ref=expected_row.get('futrend_open_source_body_ref_v1') if type(expected_row) is dict else None
+    if ref is None:
+        return 0
+    if (type(ref) is not dict or canonical(ref.get('scope')) != canonical(runtime_scope)
+            or ref.get('symbol') != symbol or ref.get('entry_id') != expected_row.get('entry_id')
+            or ref.get('revision') != expected_row.get('futrend_open_funding_revision')):
+        raise ValueError('actual State retention postimage differs')
+    extra={k:deepcopy(expected_row[k]) for k in _CLAIM_EXTRA_FIELDS if k in expected_row}
+    conn=get_connection()
+    if conn.in_transaction:
+        raise ValueError('pin release refuses borrowed transaction')
+    started=False
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        started=True
+        actual=_read_futrend_open_funding_claim_db(conn,runtime_scope=runtime_scope,
+            symbol=symbol,expected_row=expected_row,expected_claim_extra=extra)
+        if canonical(actual['claim']['extra_json'].get('futrend_open_source_body_ref_v1')) != canonical(ref):
+            raise ValueError('actual claim differs from retained State body')
+        if (not _pin_futrend_open_body_db(conn,reference=ref,kind='claim')
+                or not _pin_futrend_open_body_db(conn,reference=ref,kind='state')):
+            raise ValueError('actual current body is unavailable')
+        cursor=conn.execute('''DELETE FROM futrend_open_source_pins_v1
+            WHERE body_sha256=? AND scope_sha256=? AND entry_id=? AND symbol=? AND revision=?
+            AND pin_kind IN ('stage','intent_old','intent_new')
+            AND EXISTS(SELECT 1 FROM futrend_open_source_pins_v1 p WHERE p.body_sha256=?
+                AND p.scope_sha256=? AND p.entry_id=? AND p.symbol=? AND p.revision=? AND p.pin_kind='claim')
+            AND EXISTS(SELECT 1 FROM futrend_open_source_pins_v1 p WHERE p.body_sha256=?
+                AND p.scope_sha256=? AND p.entry_id=? AND p.symbol=? AND p.revision=? AND p.pin_kind='state')''',
+            (ref['body_sha256'],digest(runtime_scope),ref['entry_id'],symbol,ref['revision'],
+             ref['body_sha256'],digest(runtime_scope),ref['entry_id'],symbol,ref['revision'],
+             ref['body_sha256'],digest(runtime_scope),ref['entry_id'],symbol,ref['revision']))
+        result=cursor.rowcount
+        conn.commit()
+        return result
+    except BaseException as error:
+        if started:
+            _rollback_transaction_preserving(conn,error,'redundant economic pin release')
+        raise
+
+
+def _observe_no_send_db(phase, conn, operand):
+    """Optional invocation observer; never abort or reinterpret an original writer."""
+    import sys
+    from types import ModuleType
+    from _contextvars import ContextVar
+    module=sys.modules.get('core.futrend_episode_intent_v1')
+    if type(module) is not ModuleType:
+        return None
+    namespace=vars(module)
+    context=namespace.get('_NO_SEND_ACTIVE')
+    if type(context) is not ContextVar:
+        return None
+    data=None
+    try:
+        token=context.get(None)
+        if token is None or (phase!='begin' and operand is None):
+            return None
+        states=namespace.get('_NO_SEND_STATES')
+        if type(states) is not dict:
+            return None
+        # Identity lookup never invokes an unqualified ContextVar value's
+        # __hash__/__eq__; the original registry normally has one live owner.
+        for identity,value in states.items():
+            if identity is token:
+                if type(value) is not dict:
+                    return None
+                data=value
+                break
+        if data is None:
+            return None
+        if data.get('context') is not context or type(namespace.get('_NO_SEND_TICKETS')) is not dict:
+            raise ValueError('actual no-send retained context/registry differs')
+        pins=data.get('pins')
+        if type(pins) is not tuple:
+            raise ValueError('actual no-send retained source pins differ')
+        name='observe_no_send_'+phase+'_db'
+        function=None
+        # PRE retained identities only: no origin/source read or replaceable
+        # observer/helper dispatch while the original writer owns its locks.
+        for pin in pins:
+            if type(pin) is not tuple or len(pin)!=4:
+                raise ValueError('actual no-send retained source pin shape differs')
+            module_name,path,held,proof=pin
+            if type(module_name) is not str or type(path) is not str:
+                raise ValueError('actual no-send source path differs')
+            owner=sys.modules.get(module_name)
+            if type(owner) is not ModuleType:
+                raise ValueError('actual no-send observer module differs')
+            for part in path.split('.'):
+                if type(owner) not in (ModuleType,type):
+                    raise ValueError('actual no-send observer namespace differs')
+                owner=vars(owner).get(part)
+                if type(owner) is staticmethod:
+                    owner=owner.__func__
+            if owner is not held or not proof.matches(held):
+                raise ValueError('actual no-send observer closure changed before dispatch')
+            if module_name=='core.futrend_episode_intent_v1' and path==name:
+                function=held
+        if function is None:
+            raise ValueError('actual no-send observer PRE binding absent')
+        return function(conn,operand)
+    except BaseException:
+        # Only an already inspected native data container is invalidated.
+        # Do not re-enter an exchanged context/registry while handling failure.
+        try:
+            if type(data) is dict:
+                data['valid']=False
+                data['guarded']=None
+        except BaseException:
+            pass
+        return None

@@ -61,11 +61,12 @@ from bot_utils.runtime_threads import (wait_for_runtime_shutdown,
                                        start_threads_or_shutdown,
                                        thread_definitely_never_started)
 from bot_utils.silent_log import silent_log
+from bot_utils.spot_exits import EMERGENCY_CLOSE_LOCK_TIMEOUT_SEC
 from bot_utils.trade_state import state_rows_exposure_count
 
 # Mixins: split across files to keep this module focused on lifecycle.
 from core.spot_bot_exits import ExitsMixin
-from core.spot_bot_scan import ScanMixin
+from core.spot_bot_scan import ScanMixin, _retry_spot_unsubmitted_checkpoints
 from core.spot_bot_reconcile import ReconcileMixin
 
 
@@ -143,6 +144,8 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         self._position_integrity_health_lock = threading.Lock()
         self._spot_entry_recovery_generation = 0
         self._spot_entry_recovery_blocked = False
+        self._spot_unsubmitted_checkpoints = {}
+        self._spot_checkpoint_cleanup_gate = threading.Lock()
         # populated in run()
         self.ex = None
         # Spot uses batched ticker fetches instead of FuturesBot's TickerCache.
@@ -1061,6 +1064,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         from core.logger import (log_event, log_separator, log_struct,
                                   set_structured_log_dir, load_j)
         from core.database import init_db, set_metrics_sim_mode
+        from core.version import APP_VERSION
         from core.runtime_status import get_build_info, write_runtime_status
         from trading.risk_manager import validate_config_or_die
 
@@ -1086,7 +1090,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
 
         log_separator("", color=self.BOT_COLOR)
         log_event(
-            f"{self.BOT_NAME}-Bot v2 started (multi-thread architecture)",
+            f"{self.BOT_NAME}-Bot v{APP_VERSION} started",
             "START"
         )
         log_event(
@@ -1273,7 +1277,9 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         )
         self._markout_started_monotonic = time.monotonic()
         try:
-            start_threads_or_shutdown(
+            from trading.original_trend_worker_capture import start_original_trend_capture_workers
+            start_original_trend_capture_workers(
+                self, start_threads_or_shutdown,
                 (
                     self._monitor_thread,
                     self._scan_thread,
@@ -1354,6 +1360,9 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
                         pass
             finally:
                 resource_closers = shared_runtime_resource_closers()
+                if getattr(self,'_dev_trend_worker_capture',None) is not None:
+                    from trading.original_trend_worker_capture import original_trend_capture_resources_closed
+                    resource_closers['native_trend_capture']=lambda:original_trend_capture_resources_closed(self)
                 ws_feed = getattr(self, "_ws_feed", None)
                 if ws_feed is not None:
                     resource_closers["price_feed_resources"] = (
@@ -1622,6 +1631,9 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
 
     def _shutdown_handler(self, signum=None, frame=None):
         """Publish one close request and drain it when this caller owns it."""
+        private = getattr(self, '_research_private_stop_marker', None)
+        if private is not None and signum is not private:
+            self._research_external_stop_seen = True
         requested = getattr(self, "_shutdown_close_requested", None)
         if requested is None:  # compatibility for lightweight test hosts
             requested = threading.Event()
@@ -1848,11 +1860,18 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
                 return False
             self._emergency_in_progress = True
 
-        # FAST-PATH: nothing to close  no emergency close
-        try:
-            open_count = self.state.count()
-        except Exception:
-            open_count = -1  # unknown  fall through to safe path
+        # A scan holding this gate may still publish its checkpoint.
+        checkpoint_gate = getattr(self, "_spot_checkpoint_cleanup_gate", None)
+        gate_idle = checkpoint_gate is None or checkpoint_gate.acquire(blocking=False)
+        open_count = -1
+        if gate_idle:
+            try:
+                open_count = self.state.count()
+            except Exception:
+                pass  # Unknown: fall through to the emergency runner.
+            finally:
+                if checkpoint_gate is not None:
+                    checkpoint_gate.release()
 
         if open_count == 0:
             log_event(
@@ -1887,11 +1906,14 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             "start_raised": False,
             "result": result,
             "request_generation": close_request_generation,
+            "checkpoint_lock_deadline": time.monotonic() + self.SHUTDOWN_DEADLINE_SEC,
         }
 
         def _close_runner():
             try:
-                res = self._emergency_close_all(reason=f"Shutdown signal {signum}")
+                from trading.original_trend_worker_capture import invoke_original_trend_worker_emergency
+                res = invoke_original_trend_worker_emergency(
+                    self,self._emergency_close_all,reason=f"Shutdown signal {signum}")
                 if not isinstance(res, dict):
                     raise RuntimeError("Invalid emergency close result: expected dict")
                 failed_count = res.get("failed_count")
@@ -1963,7 +1985,8 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         with self._shutdown_lock:
             self._emergency_close_generation = generation
         try:
-            runner.start()
+            from trading.original_trend_worker_capture import start_original_trend_emergency_worker
+            start_original_trend_emergency_worker(self,runner,generation)
         except BaseException as exc:
             generation["start_raised"] = True
             if (
@@ -2023,7 +2046,30 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         from core.database import save_trade_db
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
         from core.symbol_locks import close_lock, release_lock
-        return emergency_close_all_spot(
+        checkpoint_gate = getattr(self, "_spot_checkpoint_cleanup_gate", None)
+        checkpoint_ready = (
+            checkpoint_gate is None or checkpoint_gate.acquire(timeout=self.SHUTDOWN_DEADLINE_SEC)
+        )
+        completed = ()
+        if checkpoint_ready:
+            if checkpoint_gate is not None:
+                checkpoint_gate.release()
+            generation = getattr(self, "_emergency_close_generation", None)
+            lock_deadline = None
+            if generation is not None and generation.get("runner") is threading.current_thread():
+                lock_deadline = generation.get("checkpoint_lock_deadline")
+            if lock_deadline is not None:
+                # A periodic retry can be releasing the lock after the state
+                # count resumes. Give the exact local proof the ordinary
+                # emergency lock window before falling back to venue checks.
+                lock_deadline = min(
+                    lock_deadline,
+                    time.monotonic() + EMERGENCY_CLOSE_LOCK_TIMEOUT_SEC,
+                )
+            completed = _retry_spot_unsubmitted_checkpoints(
+                self, during_shutdown=True, lock_deadline=lock_deadline,
+            )
+        result = emergency_close_all_spot(
             ex=self.ex,
             state=self.state,
             bot_name=self.BOT_NAME,
@@ -2041,6 +2087,12 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             close_lock_factory=close_lock,
             release_lock=release_lock,
         )
+        for sym, proof in completed:
+            proof.note_lifecycle(self, sym, cleanup=True)
+        if not checkpoint_ready:
+            result["failed_count"] += 1
+            result["failed"].append("entry checkpoint cleanup still running")
+        return result
 
     #  Abstract: must be set by subclass 
 

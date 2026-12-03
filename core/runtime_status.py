@@ -16,6 +16,7 @@ from typing import Any, Mapping
 from bot_utils.atomic_publish import atomic_create_bytes, atomic_write_bytes
 from bot_utils.atomic_publish import _sync_directory as _sync_status_directory
 from core.paths import PROJECT_ROOT
+from research_runtime import research_runtime_paths
 
 
 _STATUS_REPLACE_RETRIES = 20
@@ -287,7 +288,9 @@ def get_build_info() -> dict:
 def _contained_runtime_status_directory(
     log_dir: str | os.PathLike[str],
 ) -> Path:
-    root = Path(PROJECT_ROOT).resolve(strict=False)
+    source_root = Path(PROJECT_ROOT).resolve(strict=False)
+    research = research_runtime_paths(source_root)
+    root = research.runtime_root if research is not None else source_root
     candidate = Path(log_dir)
     if not candidate.is_absolute():
         candidate = root / candidate

@@ -17,7 +17,7 @@ import sqlite3
 import sys
 import time
 
-from sqlite_safety import harden_sqlite_connection
+from sqlite_safety import harden_sqlite_connection, open_sqlite_rw
 
 
 MAX_CANDIDATES = 10_000
@@ -27,6 +27,8 @@ _TRAINING_SOURCE_FILES = (
     "tools/funding_forward_corpus.py", "trading/expectancy_training.py",
     "trading/expectancy_runtime.py", "trading/expectancy_telemetry.py", "requirements.lock.txt",
     "tools/simulation_workspace.py", "trading/experiment_registry_contract.py",
+    "trading/file_paths.py",
+    "trading/experiment_registry.py",
     "trading/profit_research_runner.py", "sqlite_safety.py",
 )
 _REQUIRED_TABLES = frozenset({
@@ -110,10 +112,11 @@ def _connect(database, *, writable=False):
     database = _plain(database, "forward corpus database")
     if not database.is_file():
         raise ValueError("forward corpus database must already exist")
-    connection = harden_sqlite_connection(sqlite3.connect(
-        database.as_uri() + ("?mode=rw" if writable else "?mode=ro"),
-        uri=True, timeout=1.0,
-    ))
+    if writable:
+        connection = open_sqlite_rw(database.as_uri() + '?mode=rw', uri=True, timeout=1.0)
+    else:
+        connection = harden_sqlite_connection(sqlite3.connect(
+            database.as_uri() + '?mode=ro', uri=True, timeout=1.0))
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=1000")

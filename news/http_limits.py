@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 MAX_RSS_RESPONSE_BYTES = 2 * 1024 * 1024
 _STREAM_CHUNK_BYTES = 64 * 1024
@@ -47,12 +47,15 @@ def read_bounded_response(
     response,
     *,
     max_bytes: int = MAX_RSS_RESPONSE_BYTES,
+    check_deadline: Callable[[], None] | None = None,
 ) -> bytes:
-    """Read a streamed response with a hard decompressed-size ceiling."""
+    """Bound decompressed size and optionally check a deadline between reads."""
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("response byte limit must be a positive integer")
     closer = getattr(response, "close", None)
     try:
+        if check_deadline is not None:
+            check_deadline()
         headers = getattr(response, "headers", None)
         if isinstance(headers, Mapping):
             raw_length = headers.get("Content-Length")
@@ -71,15 +74,27 @@ def read_bounded_response(
         if callable(iterator):
             chunks: list[bytes] = []
             total = 0
-            for chunk in iterator(chunk_size=_STREAM_CHUNK_BYTES):
-                if type(chunk) not in (bytes, bytearray):
-                    raise ValueError("response chunk must be bytes")
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError("response exceeds byte limit")
-                chunks.append(bytes(chunk))
+            stream = iter(iterator(chunk_size=_STREAM_CHUNK_BYTES))
+            try:
+                while True:
+                    if check_deadline is not None:
+                        check_deadline()
+                    try:
+                        chunk = next(stream)
+                    except StopIteration:
+                        break
+                    if check_deadline is not None:
+                        check_deadline()
+                    if type(chunk) not in (bytes, bytearray):
+                        raise ValueError("response chunk must be bytes")
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("response exceeds byte limit")
+                    chunks.append(bytes(chunk))
+            finally:
+                del stream
             return b"".join(chunks)
 
         content = getattr(response, "content", None)
@@ -100,18 +115,25 @@ def read_bounded_json_response(
     response,
     *,
     max_bytes: int = MAX_RSS_RESPONSE_BYTES,
+    check_deadline: Callable[[], None] | None = None,
 ):
     """Decode bounded JSON; tiny test doubles may expose only ``json()``."""
     if callable(getattr(response, "iter_content", None)) or isinstance(
         getattr(response, "content", None), (bytes, bytearray)
     ):
-        payload = read_bounded_response(response, max_bytes=max_bytes)
+        if check_deadline is None:
+            payload = read_bounded_response(response, max_bytes=max_bytes)
+        else:
+            payload = read_bounded_response(response, max_bytes=max_bytes, check_deadline=check_deadline)
+            check_deadline()
         return json.loads(
             payload,
             object_pairs_hook=_unique_external_json_object,
             parse_constant=_reject_external_json_constant,
         )
     try:
+        if check_deadline is not None:
+            check_deadline()
         decoder = getattr(response, "json", None)
         if not callable(decoder):
             raise ValueError("response does not expose JSON content")

@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from trading.file_paths import checked_path, io_path, is_linklike, logical_path, sqlite_file_uri
+
 
 DATASET_SCHEMA_VERSION = 1
 RUN_SCHEMA_VERSION = 4
@@ -63,24 +65,8 @@ def validate_trial_registry_options(registry_root, trial_id) -> None:
         raise ValueError("trial-id must be a bounded canonical evaluation identity")
 
 
-def register_planned_trial(
-    registry_root, trial_id, *, experiment_name, sources, dataset,
-    controls, baseline, split_policy, existing="veto",
-):
-    """Commit an immutable plan before evaluation, without a holdout/PIT grant.
-
-    Callers freeze sources/data before this call and recheck them before
-    publishing. Failed evaluations remain PLANNED; reading a report never
-    registers a new trial. Duplicate ids deliberately use the existing veto.
-    """
-    validate_trial_registry_options(registry_root, trial_id)
-    if type(existing) is not str or existing not in {"veto", "resume", "required"}:
-        raise ValueError("unsupported planned evaluation reuse policy")
-    if registry_root is None:
-        return None
-    from trading.experiment_registry_contract import encode_experiment_params, normalize_experiment_metadata
-    from trading.profit_research_runner import register_experiment_trial
-    _identity, experiment_name, _status = normalize_experiment_metadata(trial_id, experiment_name, "PLANNED")
+def _encode_planned_trial(sources, dataset, controls, baseline, split_policy):
+    from trading.experiment_registry_contract import encode_experiment_params
 
     fields = {"sources": sources, "dataset": dataset, "controls": controls,
               "baseline": baseline, "split_policy": split_policy}
@@ -101,49 +87,108 @@ def register_planned_trial(
     encoded = encode_experiment_params(plan)
     if len(encoded.encode("utf-8")) > 128 * 1024:
         raise ValueError("planned evaluation exceeds its byte budget")
-    # Freeze mutable caller dictionaries before handing the plan to the writer.
-    frozen = json.loads(encoded)
-    receipt = None
-    if existing != "veto":
-        # Only callers whose immutable run manifest already binds this exact
-        # registry plan may resume. Completed checkpoints require an existing
-        # receipt; registering a historical result now would be a false claim.
-        import sqlite3
-        from sqlite_safety import harden_sqlite_connection
-        from trading.capture_replay_validation import _finish_read_transaction
-        project = _absolute_without_links(registry_root, label="explicit trial registry")
-        path = _absolute_without_links(project / "data/trading_bot.db", label="trial registry database")
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        conn = harden_sqlite_connection(sqlite3.connect(
-            path.as_uri() + "?mode=ro", uri=True, timeout=1))
-        primary = None
-        try:
-            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 256 * 1024)
+    return encoded
+
+
+def _read_planned_trial_receipts(registry_root, experiment_name, plans, *, required):
+    import sqlite3
+    from sqlite_safety import harden_sqlite_connection
+    from trading.capture_replay_validation import _finish_read_transaction
+
+    project = _absolute_without_links(registry_root, label="explicit trial registry")
+    path = _absolute_without_links(project / "data/trading_bot.db", label="trial registry database")
+    if not io_path(path).is_file():
+        raise FileNotFoundError(path)
+    conn = harden_sqlite_connection(sqlite3.connect(
+        sqlite_file_uri(path, mode="ro"), uri=True, timeout=1))
+    primary = None
+    try:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 256 * 1024)
+        conn.execute("BEGIN")
+        receipts = []
+        for trial_id, encoded in plans:
             row = conn.execute("""SELECT experiment_name,status,
                 CASE WHEN length(CAST(params_json AS BLOB))<=131072 THEN params_json END
                 FROM experiment_registry WHERE trial_id=?""", (trial_id,)).fetchone()
-            if row is not None:
-                if row != (experiment_name, "PLANNED", encoded):
-                    raise ValueError("existing planned evaluation does not match immutable inputs")
-                receipt = {"trial_id": trial_id, "experiment_name": experiment_name,
-                           "status": "PLANNED", "trading_changed": False}
-            elif existing == "required":
-                raise ValueError("completed evaluation has no original registry receipt")
-        except BaseException as exc:
-            primary = exc
-            raise
-        finally:
-            _finish_read_transaction(conn, primary)
-    reused = receipt is not None
-    if receipt is None:
-        receipt = register_experiment_trial(registry_root, trial_id=trial_id,
-            experiment_name=experiment_name, params=frozen, status="PLANNED")
-    return {**receipt, "planned_params_sha256": _sha256_bytes(_canonical_bytes(frozen)),
+            if row is None:
+                if required:
+                    raise ValueError("evaluation resume has no original registry receipt")
+                receipts.append(None)
+                continue
+            if row != (experiment_name, "PLANNED", encoded):
+                raise ValueError("existing planned evaluation does not match immutable inputs")
+            receipts.append({"trial_id": trial_id, "experiment_name": experiment_name,
+                             "status": "PLANNED", "trading_changed": False})
+        return receipts
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        _finish_read_transaction(conn, primary)
+
+
+def _planned_trial_receipt(receipt, encoded, *, reused):
+    return {**receipt, "planned_params_sha256": _sha256_bytes(_canonical_bytes(json.loads(encoded))),
             "registration_reused": reused,
             "registered_before_evaluation": True,
             "historical_preregistration_verified": False,
             "independent_trial_count_verified": False}
+
+
+def register_planned_trial(
+    registry_root, trial_id, *, experiment_name, sources, dataset,
+    controls, baseline, split_policy, existing="veto",
+):
+    """Commit an immutable plan before evaluation, without a holdout/PIT grant.
+
+    Callers freeze sources/data before this call and recheck them before
+    publishing. Failed evaluations remain PLANNED. Duplicate ids use veto.
+    """
+    validate_trial_registry_options(registry_root, trial_id)
+    if type(existing) is not str or existing not in {"veto", "resume", "required"}:
+        raise ValueError("unsupported planned evaluation reuse policy")
+    if registry_root is None:
+        return None
+    from trading.experiment_registry_contract import normalize_experiment_metadata
+    from trading.experiment_registry import register_experiment_trial
+
+    _, experiment_name, _ = normalize_experiment_metadata(trial_id, experiment_name, "PLANNED")
+    encoded = _encode_planned_trial(sources, dataset, controls, baseline, split_policy)
+    receipt = None
+    if existing != "veto":
+        receipt, = _read_planned_trial_receipts(registry_root, experiment_name,
+            [(trial_id, encoded)], required=existing == "required")
+    reused = receipt is not None
+    if receipt is None:
+        receipt = register_experiment_trial(registry_root, trial_id=trial_id,
+            experiment_name=experiment_name, params=json.loads(encoded), status="PLANNED")
+    return _planned_trial_receipt(receipt, encoded, reused=reused)
+
+
+def register_planned_trial_family(
+    registry_root, *, experiment_name, sources, dataset, plans, baseline, split_policy, resume,
+):
+    """Commit a fresh family atomically or verify the complete original family."""
+    from trading.experiment_registry import register_experiment_trial_family
+    from trading.experiment_registry_contract import normalize_experiment_metadata
+
+    encoded_plans = {}
+    for trial_id, controls in plans:
+        validate_trial_registry_options(registry_root, trial_id)
+        _, name, _ = normalize_experiment_metadata(trial_id, experiment_name, "PLANNED")
+        if trial_id in encoded_plans:
+            raise ValueError("experiment trial family ids are immutable and unique")
+        encoded_plans[trial_id] = _encode_planned_trial(
+            sources, dataset, controls, baseline, split_policy)
+    if not encoded_plans:
+        raise ValueError("experiment trial family must contain at least one plan")
+    if resume:
+        receipts = _read_planned_trial_receipts(registry_root, name, encoded_plans.items(), required=True)
+    else:
+        receipts = register_experiment_trial_family(registry_root, experiment_name=name,
+            plans=((trial_id, json.loads(encoded)) for trial_id, encoded in encoded_plans.items()))
+    return [_planned_trial_receipt(receipt, encoded, reused=bool(resume))
+            for receipt, encoded in zip(receipts, encoded_plans.values(), strict=True)]
 
 
 def _jsonable(value: Any) -> Any:
@@ -191,22 +236,15 @@ def canonical_evidence_sha256(value: Any) -> str:
 
 
 def _is_linklike(path: Path) -> bool:
-    return path.is_symlink() or (
-        hasattr(path, "is_junction") and path.is_junction()
-    )
-
+    return is_linklike(path)
 
 def _absolute_without_links(path: str | os.PathLike, *, label: str) -> Path:
-    requested = Path(path).expanduser().absolute()
-    if any(_is_linklike(component) for component in (requested, *requested.parents)):
-        raise ValueError(f"{label} must not contain links")
-    return requested
-
+    return checked_path(path, label=label)
 
 def _sha256_file(path: Path, *, maximum_bytes: int | None = None) -> str:
     digest = hashlib.sha256()
     total = 0
-    with path.open("rb") as handle:
+    with io_path(path).open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             total += len(chunk)
             if maximum_bytes is not None and total > maximum_bytes:
@@ -241,7 +279,7 @@ def _stable_file_fingerprint(
     """Hash one regular, link-free file and reject concurrent replacement/write."""
     try:
         verified_path = _absolute_without_links(path, label=label)
-        with verified_path.open("rb") as identity_handle:
+        with io_path(verified_path).open("rb") as identity_handle:
             before = os.fstat(identity_handle.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError(f"{label} must be a regular file")
@@ -264,7 +302,7 @@ def _stable_file_fingerprint(
                 confirmed_digest.update(chunk)
             after = os.fstat(identity_handle.fileno())
         current_path = _absolute_without_links(verified_path, label=label)
-        current = current_path.stat()
+        current = io_path(current_path).stat()
     except (OSError, ValueError) as exc:
         if isinstance(exc, ValueError) and "exceeds" in str(exc):
             raise
@@ -318,9 +356,9 @@ def _read_json(path: Path) -> dict:
         path = _absolute_without_links(path, label="JSON manifest")
     except ValueError as exc:
         raise ValueError("JSON manifest must be a real file") from exc
-    if not path.is_file():
+    if not io_path(path).is_file():
         raise ValueError("JSON manifest must be a real file")
-    with path.open("rb") as handle:
+    with io_path(path).open("rb") as handle:
         raw = handle.read(MANIFEST_MAX_BYTES + 1)
     if len(raw) > MANIFEST_MAX_BYTES:
         raise ValueError(f"manifest exceeds {MANIFEST_MAX_BYTES} bytes")
@@ -356,7 +394,7 @@ def _read_json(path: Path) -> dict:
 def _fsync_directory(path: Path) -> None:
     try:
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        directory_fd = os.open(str(path), flags)
+        directory_fd = os.open(str(io_path(path)), flags)
     except AttributeError:
         return
     except OSError as exc:
@@ -366,7 +404,7 @@ def _fsync_directory(path: Path) -> None:
             if (
                 isinstance(exc, FileNotFoundError)
                 and path == Path(path.anchor)
-                and path.is_dir()
+                and io_path(path).is_dir()
             ):
                 return
         raise
@@ -392,7 +430,7 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _mkdir_with_parent_fsync(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
+    io_path(path).mkdir(parents=True, exist_ok=True)
     parent = path.parent
     while True:
         _fsync_directory(parent)
@@ -401,7 +439,10 @@ def _mkdir_with_parent_fsync(path: Path) -> None:
         parent = parent.parent
 
 
-def _atomic_write(path: Path, raw: bytes) -> None:
+def _atomic_write(path: Path, raw: bytes, *, existing: str = "match") -> None:
+    """Publish immutable bytes; veto mode also rejects an identical race winner."""
+    if type(existing) is not str or existing not in {"match", "veto"}:
+        raise ValueError("unsupported immutable evidence reuse policy")
     if len(raw) > MANIFEST_MAX_BYTES:
         raise ValueError(f"manifest exceeds {MANIFEST_MAX_BYTES} bytes")
     path = _absolute_without_links(path, label="immutable evidence path")
@@ -411,18 +452,18 @@ def _atomic_write(path: Path, raw: bytes) -> None:
         raise ValueError("immutable evidence conflict")
 
     def existing_matches() -> bool:
-        if path.is_symlink() or not path.is_file():
+        if _is_linklike(path) or not io_path(path).is_file():
             return False
         try:
-            if path.stat().st_size != len(raw):
+            if io_path(path).stat().st_size != len(raw):
                 return False
-            with path.open("rb") as handle:
+            with io_path(path).open("rb") as handle:
                 return handle.read(len(raw) + 1) == raw
         except OSError:
             return False
 
-    if path.exists():
-        if existing_matches():
+    if io_path(path).exists():
+        if existing == "match" and existing_matches():
             _fsync_directory(path.parent)
             return
         raise ValueError("immutable evidence conflict")
@@ -436,7 +477,7 @@ def _atomic_write(path: Path, raw: bytes) -> None:
                 f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
             )
             try:
-                handle = candidate.open("xb")
+                handle = io_path(candidate).open("xb")
             except FileExistsError:
                 if attempt == 2:
                     raise
@@ -468,14 +509,14 @@ def _atomic_write(path: Path, raw: bytes) -> None:
                 except BaseException:
                     pass
         try:
-            os.link(temp, path)
+            os.link(io_path(temp), io_path(path))
         except FileExistsError as exc:
-            if existing_matches():
+            if existing == "match" and existing_matches():
                 pass
             else:
                 raise ValueError("immutable evidence conflict") from exc
         try:
-            temp.unlink()
+            io_path(temp).unlink()
         except FileNotFoundError:
             pass
         else:
@@ -488,7 +529,7 @@ def _atomic_write(path: Path, raw: bytes) -> None:
     finally:
         if temporary_owned and temp is not None:
             try:
-                temp.unlink()
+                io_path(temp).unlink()
             except FileNotFoundError:
                 pass
             except BaseException as cleanup_error:
@@ -687,7 +728,7 @@ def freeze_history_dataset(
     _mkdir_with_parent_fsync(datasets)
     datasets = _absolute_without_links(datasets, label="dataset workspace")
     staging = datasets / f".staging-{os.getpid()}-{uuid.uuid4().hex}"
-    staging.mkdir()
+    io_path(staging).mkdir()
     primary_error: BaseException | None = None
     result: Path | None = None
     try:
@@ -699,8 +740,8 @@ def freeze_history_dataset(
             relative = _series_filename(symbol)
             raw = _canonical_bytes(rows)
             target = staging / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as handle:
+            io_path(target.parent).mkdir(parents=True, exist_ok=True)
+            with io_path(target).open("xb") as handle:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -731,18 +772,18 @@ def freeze_history_dataset(
         }
         _atomic_write(staging / "dataset_manifest.json", _canonical_bytes(manifest))
         final = datasets / fingerprint
-        if final.exists():
+        if io_path(final).exists():
             verify_history_dataset(final)
             result = final
         else:
             _fsync_directory(staging / "series")
             _fsync_directory(staging)
             try:
-                os.rename(staging, final)
+                os.rename(io_path(staging), io_path(final))
             except OSError:
                 # Another local worker may have published the identical immutable
                 # dataset between the existence check and the atomic rename.
-                if final.is_dir():
+                if io_path(final).is_dir():
                     verify_history_dataset(final)
                     result = final
                 else:
@@ -752,10 +793,10 @@ def freeze_history_dataset(
         if result is None:
             raise RuntimeError("history dataset publish did not select a result")
         _fsync_directory(datasets)
-        for path in result.rglob("*"):
-            if path.is_file():
+        for path in io_path(result).rglob("*"):
+            if io_path(path).is_file():
                 try:
-                    path.chmod(stat.S_IREAD)
+                    io_path(path).chmod(stat.S_IREAD)
                 except OSError:
                     pass
     except BaseException as exc:
@@ -764,7 +805,9 @@ def freeze_history_dataset(
     finally:
         staging_removed = False
         try:
-            shutil.rmtree(staging)
+            staging = _absolute_without_links(staging, label="owned dataset staging cleanup")
+            staging.relative_to(datasets)
+            shutil.rmtree(io_path(staging))
         except FileNotFoundError:
             pass
         except BaseException as cleanup_error:
@@ -800,7 +843,7 @@ def verify_history_dataset(dataset_root: str | os.PathLike) -> dict:
         root = _absolute_without_links(dataset_root, label="dataset root")
     except ValueError as exc:
         raise ValueError("dataset root must be a real directory") from exc
-    if not root.is_dir():
+    if not io_path(root).is_dir():
         raise ValueError("dataset root must be a real directory")
     manifest = _read_json(root / "dataset_manifest.json")
     payload = manifest.get("fingerprint_payload")
@@ -837,9 +880,9 @@ def verify_history_dataset(dataset_root: str | os.PathLike) -> dict:
             path.relative_to(root)
         except ValueError as exc:
             raise ValueError("dataset series path escapes root") from exc
-        if not path.is_file():
+        if not io_path(path).is_file():
             raise ValueError(f"dataset series is missing or linked: {relative}")
-        if path.stat().st_size != item.get("bytes") or _sha256_file(path) != item.get("sha256"):
+        if io_path(path).stat().st_size != item.get("bytes") or _sha256_file(path) != item.get("sha256"):
             raise ValueError(f"dataset series fingerprint mismatch: {relative}")
         rows = _read_series(path)
         normalized = _validated_history_rows(rows, cutoff_ms)
@@ -851,13 +894,14 @@ def verify_history_dataset(dataset_root: str | os.PathLike) -> dict:
         ):
             raise ValueError(f"dataset series metadata mismatch: {relative}")
         expected.add(relative.replace("\\", "/"))
-    discovered = list(root.rglob("*"))
+    discovered = [logical_path(path, label="dataset entry")
+                  for path in io_path(root).rglob("*")]
     if any(_is_linklike(path) for path in discovered):
         raise ValueError("dataset contains linked paths")
     actual = {
         path.relative_to(root).as_posix()
         for path in discovered
-        if path.is_file()
+        if io_path(path).is_file()
     }
     if actual != expected:
         raise ValueError("dataset contains missing or unmanifested files")
@@ -883,7 +927,7 @@ def load_history_dataset(dataset_root: str | os.PathLike) -> tuple[dict, dict]:
 
 
 def _read_series(path: Path) -> list:
-    with path.open("rb") as handle:
+    with io_path(path).open("rb") as handle:
         raw = handle.read()
     try:
         rows = json.loads(raw.decode("utf-8"))
@@ -934,6 +978,7 @@ class ReproducibleRun:
         dependency_lock_file: str | os.PathLike | None = None,
         resume: bool = False,
         dataset_verifier=None,
+        reserve_optimizer_split: bool = False,
     ) -> None:
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise ValueError("seed must be an integer")
@@ -948,7 +993,7 @@ class ReproducibleRun:
             )
         except ValueError as exc:
             raise ValueError("dataset root must be a real directory") from exc
-        if not verified_dataset_root.is_dir():
+        if not io_path(verified_dataset_root).is_dir():
             raise ValueError("dataset root must be a real directory")
         dataset = verifier(verified_dataset_root)
         if (
@@ -979,7 +1024,7 @@ class ReproducibleRun:
                 raise ValueError(
                     f"code fingerprint file is missing: {raw_path}"
                 ) from exc
-            if not path.is_file():
+            if not io_path(path).is_file():
                 raise ValueError(f"code fingerprint file is missing: {path}")
             resolved_code_files.append(path)
         if not resolved_code_files:
@@ -994,7 +1039,7 @@ class ReproducibleRun:
                 )
             except ValueError as exc:
                 raise ValueError("dependency lock file is missing") from exc
-            if not resolved_dependency_lock.is_file():
+            if not io_path(resolved_dependency_lock).is_file():
                 raise ValueError(
                     f"dependency lock file is missing: {resolved_dependency_lock}"
                 )
@@ -1080,7 +1125,8 @@ class ReproducibleRun:
             "run_id": run_id,
             "run_spec": spec,
         }
-        if self.root.exists():
+        existing_run = io_path(self.root).exists()
+        if existing_run:
             existing = _read_json(manifest_path)
             if (
                 existing.get("run_id") != run_id
@@ -1091,23 +1137,25 @@ class ReproducibleRun:
             if not resume:
                 raise FileExistsError("run already exists; pass resume=True to continue")
             _fsync_directory(runs_root)
-        else:
-            if resume:
-                raise FileNotFoundError("resume requested but reproducible run does not exist")
+        elif resume:
+            raise FileNotFoundError("resume requested but reproducible run does not exist")
+        if reserve_optimizer_split:
+            self._reserve_optimizer_split()
+        if not existing_run:
             _mkdir_with_parent_fsync(runs_root)
             staging = runs_root / f".staging-{os.getpid()}-{uuid.uuid4().hex}"
             try:
-                staging.mkdir()
+                io_path(staging).mkdir()
                 _atomic_write(
                     staging / "run_manifest.json", _canonical_bytes(manifest)
                 )
-                (staging / "checkpoints").mkdir()
+                (io_path(staging / "checkpoints")).mkdir()
                 _fsync_directory(staging / "checkpoints")
                 _fsync_directory(staging)
                 try:
-                    os.rename(staging, self.root)
+                    os.rename(io_path(staging), io_path(self.root))
                 except OSError as exc:
-                    if self.root.is_dir():
+                    if io_path(self.root).is_dir():
                         existing = _read_json(manifest_path)
                         if (
                             existing.get("run_id") != run_id
@@ -1123,9 +1171,11 @@ class ReproducibleRun:
                     raise
                 _fsync_directory(runs_root)
             finally:
-                if staging.exists():
-                    shutil.rmtree(staging, ignore_errors=True)
-        (self.root / "checkpoints").mkdir(exist_ok=True)
+                if io_path(staging).exists():
+                    staging = _absolute_without_links(staging, label="owned run staging cleanup")
+                    staging.relative_to(runs_root)
+                    shutil.rmtree(io_path(staging), ignore_errors=True)
+        (io_path(self.root / "checkpoints")).mkdir(exist_ok=True)
 
     @staticmethod
     def _params_hash(params: dict) -> str:
@@ -1140,7 +1190,7 @@ class ReproducibleRun:
                     verified_path = _absolute_without_links(
                         path, label=observation["label"]
                     )
-                    current = verified_path.stat()
+                    current = io_path(verified_path).stat()
                     if (
                         stat.S_ISREG(current.st_mode)
                         and _stat_identity(current) == observation["identity"]
@@ -1175,7 +1225,7 @@ class ReproducibleRun:
     def baseline(self, expected_params: dict | None = None) -> dict | None:
         self._revalidate_sources()
         path = self.root / "baseline.json"
-        if not path.exists():
+        if not io_path(path).exists():
             return None
         value = self._verify_evidence(_read_json(path), label="baseline")
         if value.get("run_id") != self.run_id:
@@ -1207,7 +1257,7 @@ class ReproducibleRun:
         path = self.root / "baseline.json"
         with self._lock:
             self._revalidate_sources()
-            if path.exists():
+            if io_path(path).exists():
                 existing = _read_json(path)
                 if _canonical_bytes(existing) != _canonical_bytes(value):
                     raise ValueError("baseline evidence conflicts with existing run")
@@ -1215,12 +1265,138 @@ class ReproducibleRun:
             _atomic_write(path, _canonical_bytes(value))
         return value
 
+    def record_evaluation_plan(self, stage: str, controls: dict) -> None:
+        """Seal an adaptive evaluation before the first call in that stage."""
+        if stage not in {"deep_validation", "sensitivity"} or not isinstance(controls, dict):
+            raise ValueError("unsupported optimizer evaluation plan")
+        self._revalidate_sources()
+        directory = self.root / "evaluation_plans"
+        plan_path = directory / (stage + ".json")
+        if not io_path(plan_path).exists():
+            downstream = [self.root / "optimizer_promotion_artifact.json"]
+            if stage == "deep_validation":
+                downstream.append(directory / "sensitivity.json")
+                holdout = self._final_holdout_directory(self.spec["config"]["strategy"])
+                for name in ("plan.json", "result.json"):
+                    path = holdout / name
+                    if io_path(path).exists() and _read_json(path).get("run_id") == self.run_id:
+                        downstream.append(path)
+            if any(io_path(path).exists() for path in downstream):
+                raise ValueError("completed optimizer evidence lacks its original evaluation plan")
+        body = self._seal_evidence({
+            "kind": "optimizer_evaluation_plan_v1",
+            "status": "PLANNED",
+            "run_id": self.run_id,
+            "stage": stage,
+            "controls": controls,
+        })
+        _atomic_write(plan_path, _canonical_bytes(body))
+
+    def _final_holdout_directory(self, strategy: str) -> Path:
+        scope = canonical_evidence_sha256({
+            "strategy": strategy, "dataset_fingerprint": self.spec["dataset_fingerprint"],
+        })
+        return self.root.parent.parent / "final_holdouts" / scope
+
+    def _reserve_optimizer_split(self) -> None:
+        """Bind the tuning and final holdout split before any optimizer evaluates it."""
+        strategy = self.spec["config"].get("strategy")
+        if not isinstance(strategy, str) or not strategy:
+            raise ValueError("optimizer split requires a strategy")
+        split_keys = ("train_validation", "final_holdout")
+        split = {key: self.spec["splits"][key] for key in split_keys}
+        directory = self._final_holdout_directory(strategy)
+        policy_path = directory / "split_policy.json"
+        if not io_path(policy_path).exists():
+            # Pre-policy runs may already have evaluated any times their
+            # manifests assigned to tuning, even without a saved result.
+            runs_root = _absolute_without_links(self.root.parent, label="optimizer run history")
+            compatible_runs = set()
+            if io_path(runs_root).exists():
+                for child in io_path(runs_root).iterdir():
+                    name = child.name.lower()
+                    if len(name) != 64 or any(c not in "0123456789abcdef" for c in name):
+                        continue
+                    prior = _read_json(runs_root / child.name / "run_manifest.json")
+                    spec = prior.get("run_spec")
+                    if (not isinstance(spec, dict) or prior.get("run_id") != name
+                            or _sha256_bytes(_canonical_bytes(spec)) != name):
+                        raise ValueError("optimizer run history contains an invalid manifest")
+                    if (spec["dataset_fingerprint"] != self.spec["dataset_fingerprint"]
+                            or spec["config"].get("strategy") != strategy):
+                        continue
+                    prior_split = spec.get("splits", {})
+                    if (not isinstance(prior_split, dict) or any(key not in prior_split for key in split_keys)
+                            or any(prior_split[key] != split[key] for key in split_keys)):
+                        raise ValueError("optimizer split conflicts with workspace history")
+                    compatible_runs.add(name)
+            plan_path = directory / "plan.json"
+            result_path = directory / "result.json"
+            if io_path(plan_path).exists():
+                plan = self._verify_evidence(_read_json(plan_path), label="final holdout plan")
+                if split["final_holdout"] is None or plan.get("run_id") not in compatible_runs:
+                    raise ValueError("final holdout plan lacks a compatible optimizer run")
+            elif io_path(result_path).exists():
+                raise ValueError("final holdout result exists without its original plan")
+
+        policy = self._seal_evidence({
+            "kind": "optimizer_dataset_split_policy_v1",
+            "strategy": strategy,
+            "dataset_fingerprint": self.spec["dataset_fingerprint"],
+            "splits": split,
+        })
+        try:
+            _atomic_write(policy_path, _canonical_bytes(policy))
+        except ValueError as exc:
+            raise ValueError("optimizer split conflicts with workspace history") from exc
+
+    def evaluate_final_holdout(self, strategy: str, params: dict, evaluator) -> dict:
+        """Consume the dataset's final holdout once per strategy in this workspace."""
+        if (
+            not isinstance(strategy, str) or not strategy
+            or self.spec["config"].get("strategy") != strategy
+            or not isinstance(params, dict)
+        ):
+            raise ValueError("final holdout requires the strategy of the run and a candidate")
+        params = _jsonable(params)
+        self._revalidate_sources()
+        directory = self._final_holdout_directory(strategy)
+        subject = {
+            "run_id": self.run_id,
+            "params_hash": self._params_hash(params),
+        }
+        plan_path = directory / "plan.json"
+        result_path = directory / "result.json"
+        if io_path(plan_path).exists():
+            plan = self._verify_evidence(_read_json(plan_path), label="final holdout plan")
+            if plan != subject:
+                raise ValueError("final holdout was reserved for a different run or candidate")
+            if not io_path(result_path).exists():
+                raise RuntimeError("final holdout evaluation was started without a durable result")
+            outcome = self._verify_evidence(_read_json(result_path), label="final holdout result")
+            result = outcome.pop("result", None)
+            if outcome != subject or not isinstance(result, dict):
+                raise ValueError("final holdout result differs from its plan")
+            _fsync_directory(directory)
+            return result
+
+        if io_path(result_path).exists():
+            raise ValueError("final holdout result exists without its original plan")
+        _atomic_write(plan_path, _canonical_bytes(self._seal_evidence(subject)), existing="veto")
+        result = evaluator(params)
+        if not isinstance(result, dict):
+            raise ValueError("final holdout evaluator must return an object")
+        self._revalidate_sources()
+        outcome = self._seal_evidence({**subject, "result": _jsonable(result)})
+        _atomic_write(result_path, _canonical_bytes(outcome), existing="veto")
+        return outcome["result"]
+
     def checkpoint(self, index: int, params: dict) -> dict | None:
         if not isinstance(params, dict):
             raise ValueError("checkpoint params must be an object")
         self._revalidate_sources()
         path = self._checkpoint_path(index)
-        if not path.exists():
+        if not io_path(path).exists():
             return None
         value = self._verify_evidence(
             _read_json(path), label=f"checkpoint {index}"
@@ -1251,7 +1427,7 @@ class ReproducibleRun:
         path = self._checkpoint_path(index)
         with self._lock:
             self._revalidate_sources()
-            if path.exists():
+            if io_path(path).exists():
                 existing = _read_json(path)
                 if _canonical_bytes(existing) != raw:
                     raise ValueError(

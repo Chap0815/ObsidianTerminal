@@ -210,26 +210,17 @@ def _metrics_bot_keys(bot: str, mode_is_sim: bool | None = None) -> tuple[str, .
     )
 
 
-def _empty_bot_stats() -> dict:
-    return {
-        "pnl": 0.0,
-        "total": 0,
-        "wr": 0.0,
-        "today_pnl": 0.0,
-        "today_cnt": 0,
-        "avg_win": 0.0,
-        "avg_loss": 0.0,
-        "payoff": 0.0,
-    }
-
-
-def _open_metrics_snapshot() -> sqlite3.Connection | None:
+def _open_metrics_snapshot(*, read_subject=None) -> sqlite3.Connection | None:
     """Open one explicit, read-only SQLite snapshot for launcher metrics."""
-    if not os.path.exists(DB_PATH):
+    db_path = DB_PATH
+    if read_subject is not None:
+        from launcher.core.process_manager import runtime_read_subject_paths
+        _, db_path = runtime_read_subject_paths(read_subject)
+    if not os.path.exists(db_path):
         return None
     conn = None
     try:
-        uri_path = Path(DB_PATH).resolve().as_uri()
+        uri_path = Path(db_path).resolve().as_uri()
         conn = harden_sqlite_connection(sqlite3.connect(
             f"{uri_path}?mode=ro",
             uri=True,
@@ -239,6 +230,8 @@ def _open_metrics_snapshot() -> sqlite3.Connection | None:
         conn.execute("PRAGMA busy_timeout=20000")
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
+        if read_subject is not None:
+            runtime_read_subject_paths(read_subject)
         return conn
     except Exception as exc:
         converted = MetricsDbReadError(str(exc))
@@ -355,7 +348,7 @@ def _read_trade_metrics(
     }
     conn = _open_metrics_snapshot()
     if conn is None:
-        return {bot: _empty_bot_stats() for bot in resolved}, 0
+        raise MetricsDbReadError("metrics database is not available")
     primary_error: BaseException | None = None
     try:
         from core.database import _complete_trade_positions_from_snapshot
@@ -398,6 +391,12 @@ def _read_trade_metrics(
                 start_utc=start_utc,
                 end_utc=end_utc,
             )
+            if bot == "FUTREND" and bot_key == "FUTREND":
+                # Raw legacy trade totals omit late Closed25 settlement.
+                # The running process supplies only a selector; the original
+                # DAY owner must independently qualify a witnessed amount.
+                result[bot].update(pnl=None, total=None, wr=None, avg_win=None, avg_loss=None, payoff=None,
+                    today_pnl=None, today_cnt=None, today_available_by_ms=None, today_source_epoch=None)
         trades_total = 0
         if include_global_total:
             bot_name_rows = conn.execute(
@@ -422,6 +421,86 @@ def _read_trade_metrics(
         raise converted from exc
     except BaseException as exc:
         primary_error = exc
+        raise
+    finally:
+        _close_metrics_snapshot(conn, primary_error)
+
+
+def get_futrend_day_ui_snapshot(scope_selector: str, *, read_subject=None) -> dict | None:
+    """One bounded actual DAY read, independent of full trade reconstruction."""
+    conn = (_open_metrics_snapshot() if read_subject is None else
+            _open_metrics_snapshot(read_subject=read_subject))
+    if conn is None:
+        return None
+    primary_error: BaseException | None = None
+    try:
+        from trading.futrend_closed_consumer_adapter_v1 import (
+            read_selected_futrend_ui_day_v2, validate_futrend_observed_ui_day_v1,
+        )
+        from trading.native_training_qualification import _origin
+        reader, proof = _origin('trading.futrend_closed_consumer_adapter_v1',
+            'read_selected_futrend_ui_day_v2')
+        codec, codec_proof = _origin('trading.futrend_closed_consumer_adapter_v1',
+            'validate_futrend_observed_ui_day_v1')
+        if (reader is not read_selected_futrend_ui_day_v2 or not proof.matches(reader)
+                or codec is not validate_futrend_observed_ui_day_v1 or not codec_proof.matches(codec)):
+            raise ValueError('actual FUTREND DAY UI reader differs')
+        today, _, _ = _metrics_day_bounds()
+        result = reader(conn, scope_selector=scope_selector, day=today)
+        if (type(result) is not dict or set(result) != {'schema','kind','today_pnl','today_cnt','qualified',
+                'positions_qualified','available_by_ms','source_epoch','observed_day'}
+                or type(result['schema']) is not int or result['schema'] != 2
+                or result['kind'] != 'actual_selected_futrend_ui_day_v2'):
+            raise ValueError('actual FUTREND DAY UI result profile differs')
+        if result['observed_day'] is not None:
+            codec(result['observed_day'], day=today)
+        if not proof.matches(reader) or not codec_proof.matches(codec):
+            raise ValueError('actual FUTREND DAY UI reader changed')
+        # Private metrics DTO: bind the exact economic-day argument consumed
+        # by the original reader, rather than relabeling after the read.
+        if read_subject is not None:
+            from launcher.core.process_manager import runtime_read_subject_paths
+            runtime_read_subject_paths(read_subject)
+        return dict(result, schema=3, kind='actual_futrend_day_ui_metrics_v3', economic_day=today)
+    except Exception as error:
+        primary_error = error
+        return None
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        _close_metrics_snapshot(conn, primary_error)
+
+
+def get_futrend_day_current_epoch(*, read_subject=None) -> int | None:
+    """Fresh scalar DAY invalidation read for a just-read UI snapshot."""
+    conn = (_open_metrics_snapshot() if read_subject is None else
+            _open_metrics_snapshot(read_subject=read_subject))
+    if conn is None:
+        return None
+    primary_error: BaseException | None = None
+    try:
+        from core import futrend_cash_day_v4 as day_owner
+        from trading.native_training_qualification import _origin
+        verify, verify_proof = _origin(day_owner.__name__, 'verify_day_coverage_schema_db')
+        reader, reader_proof = _origin(day_owner.__name__, 'read_day_source_epoch_db')
+        if (verify is not day_owner.verify_day_coverage_schema_db or reader is not day_owner.read_day_source_epoch_db
+                or not verify_proof.matches(verify) or not reader_proof.matches(reader)):
+            raise ValueError('actual FUTREND DAY epoch owners differ')
+        verify(conn)
+        epoch = reader(conn)
+        if (day_owner.verify_day_coverage_schema_db is not verify or day_owner.read_day_source_epoch_db is not reader
+                or not verify_proof.matches(verify) or not reader_proof.matches(reader)):
+            raise ValueError('actual FUTREND DAY epoch owners changed')
+        if read_subject is not None:
+            from launcher.core.process_manager import runtime_read_subject_paths
+            runtime_read_subject_paths(read_subject)
+        return epoch
+    except Exception as error:
+        primary_error = error
+        return None
+    except BaseException as error:
+        primary_error = error
         raise
     finally:
         _close_metrics_snapshot(conn, primary_error)
@@ -838,7 +917,8 @@ def get_llm_info() -> dict:
     """
     configured = _read_configured_model()
     try:
-        r = _req.get(f"{OLLAMA_URL}/api/ps", timeout=1.5, stream=True)
+        from config.native_http_policy import get
+        r = get(f"{OLLAMA_URL}/api/ps", profile='ollama', timeout=1.5, stream=True)
         loaded_names = read_ollama_model_names(r)
         if loaded_names is not None:
             if loaded_names:
@@ -861,7 +941,7 @@ def get_llm_info() -> dict:
                 return {"online": True, "model": loaded_names[0],
                           "loaded": True}
 
-        r = _req.get(f"{OLLAMA_URL}/api/tags", timeout=1.5, stream=True)
+        r = get(f"{OLLAMA_URL}/api/tags", profile='ollama', timeout=1.5, stream=True)
         installed_names = read_ollama_model_names(r)
         if installed_names is not None:
             if installed_names:

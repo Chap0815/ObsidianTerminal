@@ -75,6 +75,9 @@ _PUBLIC_CREDENTIAL_OPTION_KEYS = frozenset({
     "twofa",
     "uid",
     "walletaddress",
+    "cookie",
+    "cookies",
+    "setcookie",
 })
 
 
@@ -309,6 +312,17 @@ async def close_public_async_exchange(
 class _MexcSubscriptionRefresh(Exception):
     """A removed public subscription requires a fresh MEXC transport owner."""
 
+    def __init__(self, *, previous_count, desired_count, removed_count, added_count):
+        super().__init__("public watch roster retirement")
+        # Freeze the triggering loop's requested roster, not a later universe
+        # snapshot or a claim that the server acknowledged these subscriptions.
+        self.roster_counts = {
+            "previous_requested_count": previous_count,
+            "desired_requested_count": desired_count,
+            "removed_requested_count": removed_count,
+            "added_requested_count": added_count,
+        }
+
 
 class _MexcSnapshotBudgetStall(Exception):
     """Every stale stream is waiting for local snapshot budget, not HTTP."""
@@ -406,7 +420,10 @@ def _copy_public_options(
                     for char in str.casefold(key)
                     if char.isalnum()
                 )
-                if normalized_key in _PUBLIC_CREDENTIAL_OPTION_KEYS:
+                if (normalized_key in _PUBLIC_CREDENTIAL_OPTION_KEYS
+                        or any(part in normalized_key for part in
+                               ('apikey', 'apisecret', 'privatekey', 'authorization'))
+                        or normalized_key.endswith(('accesstoken', 'refreshtoken', 'signature'))):
                     continue
                 if type(key) is not str:
                     continue
@@ -478,7 +495,7 @@ def _copy_public_proxy_setting(value):
     return copied or None
 
 
-def build_public_async_config(exchange, *, new_updates: bool = False) -> dict:
+def build_public_network_config(exchange, *, new_updates: bool = False) -> dict:
     """Copy public-market and network settings without copying credentials."""
     if type(new_updates) is not bool:
         raise ValueError("new_updates must be boolean")
@@ -530,6 +547,12 @@ def build_public_async_config(exchange, *, new_updates: bool = False) -> dict:
         if copied_value is not None:
             config[key] = copied_value
     return config
+
+
+def build_public_async_config(exchange, *, new_updates: bool = False) -> dict:
+    config = build_public_network_config(exchange, new_updates=new_updates)
+    from config.native_async_tls_policy import public_async_tls_config
+    return public_async_tls_config(exchange, config)
 
 
 def _finite_positive(value, label: str) -> float:
@@ -786,6 +809,7 @@ class L2ShadowCollector:
         self._stop_event = threading.Event()
         self._async_clients_lock = threading.Lock()
         self._async_clients: list[object] = []
+        self._async_setup_candidate = None
         self._snapshot_owners: dict[int, _MexcSnapshotOwner] = {}
         self._persist_work_lock = threading.Lock()
         self._persist_work_states: dict[object, dict] = {}
@@ -1714,23 +1738,38 @@ class L2ShadowCollector:
             self._health_trade_watcher_symbols.discard(symbol)
 
     def _make_async_exchange(self, *, new_updates: bool = False):
+        if self._async_setup_candidate is not None:
+            raise RuntimeError('unconfirmed async setup owner requires cleanup')
         config = build_public_async_config(
             self.exchange,
             new_updates=new_updates,
         )
+        from config.native_async_tls_policy import install_native_async_tls
+        from ccxt.async_support.base.exchange import Exchange
         if self._async_exchange_factory is not None:
-            return self._async_exchange_factory(config)
+            exchange = self._async_exchange_factory(config)
+            self._retain_async_client(exchange)
+            # Explicit protocol-only fixtures remain available; actual SDK
+            # clients from injected factories get the same native admission.
+            return install_native_async_tls(exchange) if isinstance(exchange, Exchange) else exchange
         import ccxt.pro as ccxt_pro
 
         exchange_class = getattr(ccxt_pro, self.exchange_id, None)
         if exchange_class is None:
             raise RuntimeError(f"ccxt.pro has no adapter for {self.exchange_id}")
-        return exchange_class(config)
+        exchange = exchange_class(config)
+        self._retain_async_client(exchange)
+        return install_native_async_tls(exchange)
 
-    def _register_async_client(self, exchange) -> None:
+    def _retain_async_client(self, exchange) -> None:
         with self._async_clients_lock:
+            self._async_setup_candidate = exchange
             if not any(exchange is client for client in self._async_clients):
                 self._async_clients.append(exchange)
+            self._async_setup_candidate = None
+
+    def _register_async_client(self, exchange) -> None:
+        self._retain_async_client(exchange)
         if self.exchange_id == "mexc" and exchange is not self.exchange:
             from ccxt.async_support.base.exchange import Exchange
 
@@ -1756,6 +1795,8 @@ class L2ShadowCollector:
             self._async_clients = [
                 client for client in self._async_clients if client is not exchange
             ]
+            if self._async_setup_candidate is exchange:
+                self._async_setup_candidate = None
         self._snapshot_owners.pop(id(exchange), None)
 
     def _persist_registry(self) -> tuple[threading.Lock, dict[object, dict]]:
@@ -2161,7 +2202,12 @@ class L2ShadowCollector:
                     if subscribed_symbols - desired:
                         # Cancelling a watch leaves the remote subscription alive.
                         # Remember watchers that already returned on retirement.
-                        raise _MexcSubscriptionRefresh()
+                        raise _MexcSubscriptionRefresh(
+                            previous_count=len(subscribed_symbols),
+                            desired_count=len(desired),
+                            removed_count=len(subscribed_symbols - desired),
+                            added_count=len(desired - subscribed_symbols),
+                        )
                     subscribed_symbols.update(desired)
                 retired = []
                 for key in set(tasks):
@@ -2496,9 +2542,21 @@ class L2ShadowCollector:
                 await self._watch_session(l2_exchange, trade_exchange)
             except asyncio.CancelledError:
                 break
-            except _MexcSubscriptionRefresh:
+            except _MexcSubscriptionRefresh as exc:
                 refresh_requested = True
                 self._log("capture subscription set changed; refreshing public transports", "INFO")
+                try:
+                    from core.logger import log_struct
+                    log_struct(
+                        "l2_subscription_refresh_requested",
+                        exchange=self.exchange_id,
+                        level="INFO",
+                        reason="requested_roster_retirement",
+                        connection_epoch=self._connection_epoch,
+                        **exc.roster_counts,
+                    )
+                except Exception:
+                    pass
             except _MexcSnapshotBudgetStall:
                 budget_stalled = True
                 with self._health_lock:
@@ -2573,7 +2631,9 @@ class L2ShadowCollector:
                         reconnect_attempts=reconnect_attempts,
                     )
                 exchanges = []
-                for exchange in (trade_exchange, l2_exchange):
+                with self._async_clients_lock:
+                    pending_setup = [*self._async_clients, self._async_setup_candidate]
+                for exchange in (trade_exchange, l2_exchange, *pending_setup):
                     if exchange is not None and all(
                         exchange is not existing for existing in exchanges
                     ):
@@ -2732,7 +2792,7 @@ class L2ShadowCollector:
             except Exception:
                 return False
             with self._async_clients_lock:
-                if self._async_clients:
+                if self._async_clients or self._async_setup_candidate is not None:
                     return False
             if not self._wait_for_persist_work(deadline=deadline):
                 return False

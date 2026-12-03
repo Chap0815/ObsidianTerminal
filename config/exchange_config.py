@@ -7,6 +7,7 @@ an SSL-shutdown workaround. Also provides the safe_* order/precision helpers
 and a global clock-skew self-heal that wraps ex.fetch2().
 """
 
+from trading.original_close_capture import _CLOSE, invoke_native_close_leaf, observe_native_close_call
 import math
 import os
 import tempfile
@@ -23,8 +24,10 @@ from bot_utils.api_budget import (
     try_consume_api_call,
 )
 from bot_utils.order_utils import explicit_trade_symbol_matches
-from core.paths import ENV_FILE
-load_dotenv(str(ENV_FILE))
+from core.paths import ENV_FILE, PROJECT_ROOT
+from research_runtime import research_runtime_paths
+if research_runtime_paths(PROJECT_ROOT) is None:
+    load_dotenv(str(ENV_FILE))
 
 
 #  Exception types 
@@ -235,110 +238,29 @@ def _build_base_config(market_type: str = "spot") -> tuple:
     return exchange_name, config
 
 
-# Single shared SSL context  built once at first apply, reused across all
-# adapters (rather than a fresh ctx per init_poolmanager / pool).
+# The pinned context is immutable through its supported API and revalidated
+# before reuse. Its trust profile does not include default/OS roots.
 _SHARED_SSL_CTX = None
 _SHARED_SSL_CTX_LOCK = threading.Lock()
 
 
 def _get_shared_ssl_context():
-    """Build (or return cached) SSL context tolerating OP_IGNORE_UNEXPECTED_EOF."""
+    from config.native_tls_policy import create_context, validate_context
     global _SHARED_SSL_CTX
     with _SHARED_SSL_CTX_LOCK:
-        if _SHARED_SSL_CTX is not None:
-            return _SHARED_SSL_CTX
-        try:
-            import ssl as _ssl
-            ctx = _ssl.create_default_context()
-            if hasattr(_ssl, "OP_IGNORE_UNEXPECTED_EOF"):
-                ctx.options |= _ssl.OP_IGNORE_UNEXPECTED_EOF
-            _SHARED_SSL_CTX = ctx
-            return ctx
-        except Exception as e:
-            _silent("create_shared_ssl_context", e)
-            return None
+        if _SHARED_SSL_CTX is None:
+            _SHARED_SSL_CTX = create_context()
+        return validate_context(_SHARED_SSL_CTX)
 
 
 def _apply_ssl_workaround(exchange):
-    """Patch CCXT's requests.Session to tolerate Bitget's non-standard
-    TLS shutdown (SSLEOFError on Python 3.10+).
-
-    Defensively creates a Session if none exists, logs loudly on every step,
-    and reports success/failure on the exchange object via the
-    `_ssl_patch_applied` attribute (callers can check). The SSL context is
-    shared, not re-created per pool init.
-    """
-    exchange._ssl_patch_applied = False
+    """Install pinned synchronous trust, or leave this exchange blocked."""
+    from config.native_tls_policy import install_native_tls, block_native_tls
     try:
-        ctx = _get_shared_ssl_context()
-        if ctx is None:
-            _log_event(
-                "[exchange] SSL patch skipped: could not build SSL "
-                "context  relying on default SSL behavior",
-                "WARN"
-            )
-            return exchange
-
-        from requests.adapters import HTTPAdapter as _HA
-        try:
-            import requests as _rq
-        except Exception as e:
-            _log_event(
-                f"[exchange] SSL patch skipped: requests not importable: {e}",
-                "WARN"
-            )
-            return exchange
-
-        class _SSLAdapter(_HA):
-            def init_poolmanager(self, *args, **kwargs):
-                # Reuse shared ctx  no fresh allocation per init
-                kwargs["ssl_context"] = ctx
-                super().init_poolmanager(*args, **kwargs)
-
-        # Defensive session creation. In modern CCXT the session is set in
-        # __init__, but if for any reason it's None (custom subclass, older
-        # version, monkey-patched class), we create one explicitly so the
-        # patch always has somewhere to mount.
-        session = getattr(exchange, "session", None)
-        if session is None:
-            try:
-                session = _rq.Session()
-                exchange.session = session
-                _log_event(
-                    "[exchange] created missing requests.Session for "
-                    "SSL patch (CCXT was likely lazy-init)",
-                    "INFO"
-                )
-            except Exception as e:
-                _log_event(
-                    f"[exchange] SSL patch FAILED: could not create "
-                    f"session: {type(e).__name__}: {e}",
-                    "WARN"
-                )
-                _silent("create_ccxt_session", e)
-                return exchange
-
-        try:
-            adapter = _SSLAdapter(max_retries=0)
-            session.mount("https://", adapter)
-            session.mount("http://",  adapter)
-            exchange._ssl_patch_applied = True
-        except Exception as e:
-            _log_event(
-                f"[exchange] SSL adapter mount FAILED: "
-                f"{type(e).__name__}: {e}",
-                "WARN"
-            )
-            _silent("mount_ssl_adapter", e)
-    except Exception as e:
-        # don't swallow silently  log it
-        _log_event(
-            f"[exchange] SSL workaround unexpected error: "
-            f"{type(e).__name__}: {e}",
-            "WARN"
-        )
-        _silent("apply_ssl_workaround", e)
-    return exchange
+        return install_native_tls(exchange, _get_shared_ssl_context())
+    except Exception:
+        block_native_tls(exchange)
+        raise
 
 
 #  Clock-skew self-heal (atomic, global, region-independent) 
@@ -428,16 +350,18 @@ def _publish_clock_offset_ms(offset_ms: float) -> None:
 def is_clock_skew_error(exc: BaseException) -> bool:
     """True if the error is a signing-timestamp / recvWindow problem a
     server-time resync can fix  independent of region or OS clock."""
+    try:
+        # Pinned CCXT makes this explicit exchange rejection a NetworkError
+        # subtype. Classify it before generic transport errors.
+        if isinstance(exc, ccxt.InvalidNonce):
+            return True
+    except Exception:
+        pass
     # Transport errors can contain the signed request URL, including
     # recvWindow. They do not prove the exchange rejected the request: retrying
     # a POST here could duplicate an already accepted order.
     if isinstance(exc, ccxt.NetworkError):
         return False
-    try:
-        if isinstance(exc, ccxt.InvalidNonce):
-            return True
-    except Exception:
-        pass
     s = str(exc).lower()
     return ("700003" in s
             or "recvwindow" in s
@@ -469,7 +393,11 @@ def resync_time_difference(ex) -> bool:
                     options, dict
                 ):
                     raise ValueError("invalid cached exchange clock offset")
-                options["timeDifference"] = -cached_offset
+                # CCXT signs the nonce as text. An integral millisecond
+                # offset must keep it an integer, as after a native time read.
+                options["timeDifference"] = (
+                    -int(cached_offset) if cached_offset.is_integer() else -cached_offset
+                )
                 _publish_clock_offset_ms(cached_offset)
                 return True
             except (TypeError, ValueError, OverflowError):
@@ -575,6 +503,19 @@ def refresh_exchange_clock(ex) -> None:
         _silent("periodic_clock_refresh_check", exc)
 
 
+def enable_single_rpc_source_mode(ex):
+    """Opt an isolated source client into one pre-budgeted RPC per fetch2.
+
+    The original installed wrapper must already expose this mode. This helper
+    performs no network call; explicit clock maintenance remains independent.
+    """
+    if (getattr(ex, "_nonce_selfheal_installed", False) is not True
+            or type(getattr(ex, "_nonce_selfheal_single_rpc", None)) is not bool):
+        raise ValueError("original single-RPC-capable nonce wrapper required")
+    ex._nonce_selfheal_single_rpc = True
+    return ex
+
+
 def _install_nonce_selfheal(ex):
     """Wrap ex.fetch2  the single path every signed request goes through  so a
     clock-skew rejection auto-resyncs and retries ONCE. Idempotent."""
@@ -585,6 +526,13 @@ def _install_nonce_selfheal(ex):
         return ex
 
     def _fetch2_selfheal(*args, **kwargs):
+        # A dedicated, already budgeted worker leaf must issue exactly its
+        # own RPC. Explicit budgeted clock maintenance remains a separate call.
+        single_rpc = getattr(ex, "_nonce_selfheal_single_rpc", False)
+        if type(single_rpc) is not bool:
+            raise ValueError("native single-RPC mode must be boolean")
+        if single_rpc:
+            return orig_fetch2(*args, **kwargs)
         _maybe_refresh_exchange_clock(ex)
         try:
             return orig_fetch2(*args, **kwargs)
@@ -621,6 +569,7 @@ def _install_nonce_selfheal(ex):
                         raise
             raise
 
+    ex._nonce_selfheal_single_rpc = False
     ex.fetch2 = _fetch2_selfheal
     ex._nonce_selfheal_installed = True
     return ex
@@ -682,6 +631,9 @@ def _finalize_connection(ex):
     every exchange instance (spot + futures), and anchors the bot's wall clock
     to the exchange server time."""
     ex = _apply_ssl_workaround(ex)
+    if type(getattr(ex, '_native_tls_profile', None)) is dict and ex._native_tls_profile.get('kind') == 'research_loopback_lab_tls_v1':
+        from research_serving import bind_exchange
+        ex = bind_exchange(ex)
     ex._clock_periodic_refresh_enabled = False
     ex = _install_nonce_selfheal(ex)
     try:
@@ -917,16 +869,133 @@ def _parse_admin_min_gap(value) -> float:
 _ADMIN_MIN_GAP = _parse_admin_min_gap(
     os.getenv("ADMIN_CALL_MIN_GAP_SEC", "0.5")
 )
-_ADMIN_THROTTLE_FILE = os.path.join(tempfile.gettempdir(),
-                                    "tradingbot_admin_throttle.lock")
+_ADMIN_THROTTLE_RUNTIME = research_runtime_paths(PROJECT_ROOT)
+_ADMIN_THROTTLE_FILE = os.path.join(
+    str(_ADMIN_THROTTLE_RUNTIME.runtime_root)
+    if _ADMIN_THROTTLE_RUNTIME is not None else tempfile.gettempdir(),
+    "tradingbot_admin_throttle.lock",
+)
 
 
-def _throttle_admin() -> None:
+
+_ADMIN_BUDGET_WAIT_SECONDS = 12.0
+_ADMIN_WAIT_POLL_SECONDS = 0.05
+
+
+def _admin_budget_endpoint(ex, symbol, endpoint):
+    if getattr(ex, 'id', None) != 'mexc':
+        return endpoint
+    markets = getattr(ex, 'markets', None)
+    market = markets.get(symbol) if type(markets) is dict else None
+    if (type(market) is not dict or market.get('symbol') != symbol
+            or market.get('swap') is not True or market.get('contract') is not True
+            or market.get('spot') is not False):
+        raise ValueError('known MEXC swap market required before admin request')
+    return {'futures_set_leverage': 'mexc_contract_set_leverage',
+        'futures_set_margin_mode': 'mexc_contract_set_margin_mode'}[endpoint]
+
+
+def _admin_pause(shutdown_event, deadline, delay):
+    started = time.monotonic()
+    if type(started) not in (int, float) or not math.isfinite(started):
+        raise RuntimeError('admin wait clock unavailable')
+    if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
+        raise ValueError('finite admin deadline required')
+    end = started + max(0., delay)
+    while True:
+        if shutdown_event is not None and shutdown_event.is_set():
+            raise RuntimeError('shutdown before admin request')
+        now = time.monotonic()
+        if type(now) not in (int, float) or not math.isfinite(now) or now < started:
+            raise RuntimeError('admin wait clock unavailable')
+        if deadline is not None and now >= deadline:
+            raise TimeoutError('admin wait deadline exceeded')
+        if now >= end:
+            return
+        pause = min(_ADMIN_WAIT_POLL_SECONDS, end - now)
+        if deadline is not None:
+            pause = min(pause, deadline - now)
+        if shutdown_event is not None:
+            shutdown_event.wait(pause)
+        else:
+            time.sleep(pause)
+
+
+def _throttle_admin_bounded(shutdown_event, deadline):
+    if deadline is None:
+        deadline = time.monotonic() + _ADMIN_BUDGET_WAIT_SECONDS
+    _admin_pause(shutdown_event, deadline, 0.)
+    try:
+        import portalocker
+    except ImportError:
+        portalocker = None
+    if portalocker is not None:
+        while True:
+            _admin_pause(shutdown_event, deadline, 0.)
+            try:
+                with portalocker.Lock(_ADMIN_THROTTLE_FILE, mode='a+', timeout=0) as fh:
+                    fh.seek(0)
+                    try:
+                        raw = fh.read(_ADMIN_THROTTLE_MAX_BYTES + 1)
+                        if len(raw) > _ADMIN_THROTTLE_MAX_BYTES:
+                            raise ValueError('admin throttle state exceeds size limit')
+                        last = float((raw or '0').strip() or 0)
+                        now = time.time()
+                        if not math.isfinite(last) or last < 0. or last > now:
+                            raise ValueError('admin throttle timestamp invalid')
+                    except (TypeError, ValueError, OverflowError):
+                        last = 0.; now = time.time()
+                    _admin_pause(shutdown_event, deadline, max(0., _ADMIN_MIN_GAP-(now-last)))
+                    fh.seek(0); fh.truncate(); fh.write(str(time.time())); fh.flush()
+                return
+            except portalocker.exceptions.LockException:
+                _admin_pause(shutdown_event, deadline, _ADMIN_WAIT_POLL_SECONDS)
+            except OSError:
+                break  # Original file-unavailable fallback; SQL quota remains shared.
+    while not _ADMIN_LOCK.acquire(blocking=False):
+        _admin_pause(shutdown_event, deadline, _ADMIN_WAIT_POLL_SECONDS)
+    try:
+        _admin_pause(shutdown_event, deadline, max(0., _ADMIN_MIN_GAP-(time.monotonic()-_ADMIN_LAST[0])))
+        _ADMIN_LAST[0] = time.monotonic()
+    finally:
+        _ADMIN_LOCK.release()
+
+
+def _reserve_admin_call(ex, symbol, endpoint, *, shutdown_event=None, deadline=None):
+    scoped = _admin_budget_endpoint(ex, symbol, endpoint)
+    mexc = scoped != endpoint
+    if (mexc or shutdown_event is not None) and deadline is None:
+        deadline = time.monotonic() + _ADMIN_BUDGET_WAIT_SECONDS
+    while True:
+        _admin_pause(shutdown_event, deadline, 0.)
+        if mexc:
+            # Pace BEFORE reserving, so a waited slot is not held across the
+            # account throttle. Both original setters share the SQL10/10scope.
+            _throttle_admin(shutdown_event=shutdown_event, deadline=deadline)
+        reservation = try_consume_api_call(scoped, return_reservation=True)
+        if reservation:
+            _admin_pause(shutdown_event, deadline, 0.)
+            if not mexc:
+                if shutdown_event is None and deadline is None:
+                    _throttle_admin()
+                else:
+                    _throttle_admin(shutdown_event=shutdown_event, deadline=deadline)
+                _admin_pause(shutdown_event, deadline, 0.)
+            return reservation
+        if not mexc or type(reservation) is not ApiCallReservation:
+            return reservation
+        # Genuine denied SQL/fallback reservations consume no request slot.
+        # Recheck until this bounded window expires or shutdown interrupts.
+        _admin_pause(shutdown_event, deadline, _ADMIN_WAIT_POLL_SECONDS)
+
+def _throttle_admin(*, shutdown_event=None, deadline=None) -> None:
     """Account-wide min-spacing for setLeverage/setMarginMode. MEXC code 510
     rate-limits these per ACCOUNT, so all bot subprocesses must share one
     throttle  a cross-process file lock (portalocker) carrying the last-call
     wall-clock time. Falls back to a per-process lock if portalocker/file is
     unavailable."""
+    if shutdown_event is not None or deadline is not None:
+        return _throttle_admin_bounded(shutdown_event, deadline)
     import time as _t
     try:
         import portalocker
@@ -961,7 +1030,7 @@ def _throttle_admin() -> None:
 
 
 def try_set_leverage(ex, leverage, symbol=None, direction=None,
-                     margin_mode="isolated"
+                     margin_mode="isolated", *, shutdown_event=None
                        ) -> Tuple[bool, Optional[BaseException]]:
     """Attempt to set leverage. Returns (success, last_exception).
 
@@ -1036,6 +1105,12 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
         {},
     ]
     import time as _time
+    try:
+        scoped_admin_endpoint = _admin_budget_endpoint(ex, symbol, 'futures_set_leverage')
+    except Exception as error:
+        return False, error
+    admin_deadline = (_time.monotonic()+_ADMIN_BUDGET_WAIT_SECONDS
+        if scoped_admin_endpoint != 'futures_set_leverage' or shutdown_event is not None else None)
     authentication_failed = False
     for params in attempts:
         # MEXC code 510 rate-limits bursty set_leverage during a multi-leg
@@ -1046,22 +1121,20 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
             request_issued = False
             try:
                 try:
-                    leverage_reservation = try_consume_api_call(
-                        "futures_set_leverage",
-                        return_reservation=True,
-                    )
+                    leverage_reservation = _reserve_admin_call(ex, symbol,
+                        "futures_set_leverage", shutdown_event=shutdown_event,
+                        deadline=admin_deadline)
                 except Exception as budget_exc:
                     return False, budget_exc
                 if not leverage_reservation:
                     return False, RuntimeError(
                         "futures set_leverage API budget exhausted"
                     )
-                _throttle_admin()
                 request_issued = True
                 if params:
-                    ex.set_leverage(leverage, symbol, params=params)
+                    invoke_native_close_leaf('exchange.set_leverage', ex.set_leverage, (leverage, symbol), {'params': params})
                 else:
-                    ex.set_leverage(leverage, symbol)
+                    invoke_native_close_leaf('exchange.set_leverage', ex.set_leverage, (leverage, symbol))
                 return True, None
             except Exception as e:
                 last_err = e
@@ -1085,7 +1158,13 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
                     authentication_failed = True
                     break
                 if _is_rate_limited(es) and _retry < 3:
-                    _time.sleep(1.0 * (2 ** _retry))
+                    if admin_deadline is None and shutdown_event is None:
+                        _time.sleep(1.0 * (2 ** _retry))
+                    else:
+                        try:
+                            _admin_pause(shutdown_event, admin_deadline, 1.0 * (2 ** _retry))
+                        except Exception as stopped:
+                            return False, stopped
                     continue
                 break
         if authentication_failed:
@@ -1111,21 +1190,23 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
 
 
 def safe_set_leverage(ex, leverage, symbol=None, direction=None,
-                      margin_mode="isolated") -> bool:
+                      margin_mode="isolated", *, shutdown_event=None) -> bool:
     """Backwards-compat wrapper around try_set_leverage."""
-    ok, _ = try_set_leverage(ex, leverage, symbol, direction, margin_mode)
+    ok, _ = try_set_leverage(ex, leverage, symbol, direction, margin_mode,
+        shutdown_event=shutdown_event)
     return ok
 
 
 def must_set_leverage(ex, leverage, symbol=None, direction=None,
-                      margin_mode="isolated") -> None:
+                      margin_mode="isolated", *, shutdown_event=None) -> None:
     """Raise LeverageNotSetError with the underlying cause attached.
 
     The raised exception includes the real exchange-side exception via the
     `cause` attribute (and in the message text), so debugging "why did
     leverage fail?" doesn't require log mining.
     """
-    ok, cause = try_set_leverage(ex, leverage, symbol, direction, margin_mode)
+    ok, cause = try_set_leverage(ex, leverage, symbol, direction, margin_mode,
+        shutdown_event=shutdown_event)
     if not ok:
         cause_text = (f"{type(cause).__name__}: {cause}"
                        if cause is not None else "no exchange response")
@@ -1138,7 +1219,7 @@ def must_set_leverage(ex, leverage, symbol=None, direction=None,
 
 
 def safe_set_margin_mode(ex, mode: str = "isolated", symbol=None,
-                         leverage=None, direction=None) -> bool:
+                         leverage=None, direction=None, *, shutdown_event=None) -> bool:
     if type(leverage) not in (int, float, str):
         return False
     if type(leverage) is str:
@@ -1209,16 +1290,13 @@ def safe_set_margin_mode(ex, mode: str = "isolated", symbol=None,
                     "openType": 1 if mode == "isolated" else 2,
                     "positionType": 2 if direction == "SHORT" else 1,
                 }
-        margin_reservation = try_consume_api_call(
-            "futures_set_margin_mode",
-            return_reservation=True,
-        )
+        margin_reservation = _reserve_admin_call(ex, symbol,
+            "futures_set_margin_mode", shutdown_event=shutdown_event)
         if not margin_reservation:
             return False
-        _throttle_admin()
         request_issued = True
         if native_request is not None:
-            response = native_setter(native_request)
+            response = invoke_native_close_leaf('exchange.contractPrivatePostPositionChangeLeverage', native_setter, (native_request,))
             code = response.get("code") if type(response) is dict else None
             if (
                 type(response) is not dict
@@ -1230,7 +1308,7 @@ def safe_set_margin_mode(ex, mode: str = "isolated", symbol=None,
             ):
                 raise RuntimeError("MEXC margin setting not acknowledged")
         else:
-            ex.set_margin_mode(mode, symbol, params=params)
+            invoke_native_close_leaf('exchange.set_margin_mode', ex.set_margin_mode, (mode, symbol), {'params': params})
         return True
     except Exception as e:
         msg = str(e).lower()
@@ -1270,14 +1348,38 @@ def safe_set_margin_mode(ex, mode: str = "isolated", symbol=None,
 
 #  safe_fetch_* family: log failures via silent_log 
 
-def _safe_fetch_reservation(endpoint: str, *, critical: bool):
+class FuturesScanFundingDeadlineExpired(TimeoutError):
+    """Candidate public funding/OI data arrived too late for the FUTURES scan."""
+
+
+def _check_candidate_funding_deadline(deadline_monotonic):
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise FuturesScanFundingDeadlineExpired("candidate funding/OI scan deadline expired")
+
+
+def _safe_fetch_reservation(endpoint: str, *, critical: bool, _open_worker_binding=None,
+                            _monitor_position_session=None, deadline_monotonic=None):
     try:
+        if _open_worker_binding is not None:
+            from bot_utils.futures_funding import _guard_open_funding_worker
+            _guard_open_funding_worker(_open_worker_binding)
+            return observe_native_close_call('service.try_consume_api_call', try_consume_api_call,
+                (endpoint,), {'critical': critical, 'return_reservation': True})
+        if _monitor_position_session is not None:
+            return observe_native_close_call('service.try_consume_api_call', try_consume_api_call,
+                (endpoint,), {'critical': critical, 'return_reservation': True})
+        if deadline_monotonic is not None:
+            return try_consume_api_call(
+                endpoint, critical=critical, return_reservation=True,
+                deadline_monotonic=deadline_monotonic,
+            )
         return try_consume_api_call(
             endpoint,
             critical=critical,
             return_reservation=True,
         )
     except Exception as exc:
+        _check_candidate_funding_deadline(deadline_monotonic)
         _silent(f"{endpoint} API budget", exc)
         return None
 
@@ -1307,22 +1409,165 @@ def _valid_exchange_symbol(value) -> bool:
     )
 
 
+def binance_um_oi_history_applicable(ex) -> bool:
+    """Only the pinned native UM class changes its strategy data route."""
+    try:
+        from bot_utils.funding_schedule import _native_receiver
+        receiver, _local, _generation = _native_receiver(ex)
+        return type(receiver) is ccxt.binanceusdm and ccxt.__version__ == '4.5.64'
+    except Exception:
+        return False
+
+
+def safe_fetch_binance_oi_quote_history(ex, symbol: str, *, deadline_monotonic=None):
+    """One history SDK invocation; reserve its two possible selfheal attempts.
+
+    The 35s budget includes validation/admission. Native Requests timeout is
+    retained; late returns fail policy, without claiming wire preemption.
+    The returned selection is public strategy DATA, never native authority.
+    """
+    from core.clock import availability_time_interval_ms
+    from bot_utils.funding_schedule import _native_receiver
+    from trading.native_training_qualification import _origin
+    from trading.oi_history_policy import (
+        OI_HISTORY_ENDPOINT, OI_HISTORY_LIMIT, OI_HISTORY_WINDOW_MS,
+        OI_HISTORY_DEADLINE_SECONDS, select_binance_oi_history,
+    )
+    from types import MethodType
+    started = time.monotonic()
+    deadline = started + OI_HISTORY_DEADLINE_SECONDS
+    reservation = None
+    retry_reservation = None
+    try:
+        _check_candidate_funding_deadline(deadline_monotonic)
+        if not _valid_exchange_symbol(symbol) or not binance_um_oi_history_applicable(ex):
+            return None
+        receiver, local, generation = _native_receiver(ex)
+        markets = vars(receiver).get('markets')
+        market = markets.get(symbol) if type(markets) is dict else None
+        if (type(market) is not dict or market.get('symbol') != symbol
+                or market.get('swap') is not True or market.get('linear') is not True
+                or market.get('quote') != 'USDT' or market.get('settle') != 'USDT'
+                or not _valid_exchange_symbol(market.get('id'))):
+            return None
+        if not supports(receiver, 'fetchOpenInterestHistory'):
+            return None
+        timeout = vars(receiver).get('timeout')
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 30_000:
+            return None
+        before = availability_time_interval_ms()
+        if (type(before) is not tuple or len(before) != 2
+                or any(type(x) is not int for x in before)
+                or not 0 < before[0] <= before[1]):
+            return None
+        # This is an existing-source check, not a substitute for actual raw
+        # parser/transport/receipt provenance in the Native Raw6 consumer.
+        compiled = {}
+        original, _binding = _origin('ccxt.binance', 'binance.fetch_open_interest_history', compiled)
+        actual = getattr(receiver, 'fetch_open_interest_history', None)
+        if type(actual) is not MethodType or actual.__self__ is not receiver or actual.__func__ is not original:
+            return None
+        if time.monotonic() >= deadline:
+            return None
+        _check_candidate_funding_deadline(deadline_monotonic)
+        reservation = (_safe_fetch_reservation(OI_HISTORY_ENDPOINT, critical=False)
+                       if deadline_monotonic is None else
+                       _safe_fetch_reservation(OI_HISTORY_ENDPOINT, critical=False,
+                                               deadline_monotonic=deadline_monotonic))
+        # SQL-outage process-local fallback is deliberately insufficient for
+        # this endpoint's separate shared IP quota.
+        if (type(reservation) is not ApiCallReservation or reservation.allowed is not True
+                or type(reservation.row_id) is not int or reservation.row_id <= 0
+                or reservation.ledger_endpoint != OI_HISTORY_ENDPOINT):
+            return None
+        # The existing nonce-selfheal may retry this public endpoint once.
+        # Reserve both possible history attempts before I/O, even when only
+        # one is used. Clock resync keeps its existing separate reservations.
+        _check_candidate_funding_deadline(deadline_monotonic)
+        retry_reservation = (_safe_fetch_reservation(OI_HISTORY_ENDPOINT, critical=False)
+                             if deadline_monotonic is None else
+                             _safe_fetch_reservation(OI_HISTORY_ENDPOINT, critical=False,
+                                                     deadline_monotonic=deadline_monotonic))
+        if (type(retry_reservation) is not ApiCallReservation or retry_reservation.allowed is not True
+                or type(retry_reservation.row_id) is not int or retry_reservation.row_id <= 0
+                or retry_reservation.row_id == reservation.row_id
+                or retry_reservation.ledger_endpoint != OI_HISTORY_ENDPOINT):
+            return None
+        if time.monotonic() >= deadline:
+            raise TimeoutError('OI history admission deadline')
+        _check_candidate_funding_deadline(deadline_monotonic)
+        read_started = time.monotonic()
+        if deadline_monotonic is not None and read_started >= deadline_monotonic:
+            raise FuturesScanFundingDeadlineExpired("candidate funding/OI scan deadline expired")
+        rows = actual(symbol, '5m', since=before[0] - OI_HISTORY_WINDOW_MS,
+            limit=OI_HISTORY_LIMIT, params={'endTime': before[0],
+                                          'paginate': False,
+                                          'maxRetriesOnFailure': 0})
+        finished = time.monotonic()
+        _check_candidate_funding_deadline(deadline_monotonic)
+        after = availability_time_interval_ms()
+        if not started <= finished < deadline:
+            raise TimeoutError('OI history completion deadline')
+        post_receiver, post_local, post_generation = _native_receiver(ex)
+        current = getattr(receiver, 'fetch_open_interest_history', None)
+        post_original, _post_binding = _origin('ccxt.binance', 'binance.fetch_open_interest_history', {})
+        if (post_receiver is not receiver or post_local is not local
+                or post_generation != generation or type(current) is not MethodType
+                or current.__self__ is not receiver or current.__func__ is not original
+                or post_original is not original
+                or vars(receiver).get('markets') is not markets
+                or markets.get(symbol) is not market):
+            raise ValueError('OI history receiver/source changed')
+        selection = select_binance_oi_history(rows, symbol=symbol,
+            market_id=market['id'], before_utc=before, after_utc=after)
+        if time.monotonic() >= deadline:
+            raise TimeoutError('OI history validation deadline')
+        _check_candidate_funding_deadline(deadline_monotonic)
+        # Preserve the actual native/unified objects for a later genuine
+        # source join. No first-availability timestamp is invented here.
+        return {'rows': rows, 'selection': selection,
+                'budget_started_monotonic': started,
+                'read_started_monotonic': read_started,
+                'read_finished_monotonic': finished,
+                'history_SDK_invocations': 1, 'history_admission_slots': 2,
+                'physical_http_hops_verified': False,
+                'first_COMMIT_qualified': False, 'native_qualified': False}
+    except FuturesScanFundingDeadlineExpired:
+        raise
+    except Exception as exc:
+        for admitted in (reservation, retry_reservation):
+            if type(admitted) is ApiCallReservation and admitted.row_id is not None:
+                try:
+                    record_api_error(OI_HISTORY_ENDPOINT, admitted)
+                except Exception:
+                    pass
+        _silent('safe_fetch_binance_oi_quote_history', exc)
+        return None
+
+
 def safe_fetch_open_interest(
     ex,
     symbol: str,
     *,
     endpoint: str = "safe_fetch_open_interest",
     critical: bool = False,
+    deadline_monotonic=None,
 ):
     if not _valid_exchange_symbol(symbol):
         return None
     if not supports(ex, "fetchOpenInterest"):
         return None
-    reservation = _safe_fetch_reservation(endpoint, critical=critical)
+    _check_candidate_funding_deadline(deadline_monotonic)
+    reservation = (_safe_fetch_reservation(endpoint, critical=critical)
+                   if deadline_monotonic is None else
+                   _safe_fetch_reservation(endpoint, critical=critical,
+                                           deadline_monotonic=deadline_monotonic))
     if not reservation:
         return None
     try:
-        open_interest = ex.fetch_open_interest(symbol)
+        fetch_open_interest = ex.fetch_open_interest
+        _check_candidate_funding_deadline(deadline_monotonic)
+        open_interest = fetch_open_interest(symbol)
         if type(open_interest) is not dict:
             raise TypeError("fetch_open_interest returned no data object")
         if not explicit_trade_symbol_matches(open_interest, symbol):
@@ -1334,7 +1579,10 @@ def safe_fetch_open_interest(
         parsed_value = _finite_api_number(raw_value)
         if parsed_value is None or parsed_value < 0:
             raise ValueError("fetch_open_interest returned no valid USDT value")
+        _check_candidate_funding_deadline(deadline_monotonic)
         return open_interest
+    except FuturesScanFundingDeadlineExpired:
+        raise
     except Exception as e:
         if isinstance(reservation, ApiCallReservation):
             try:
@@ -1351,31 +1599,114 @@ def safe_fetch_funding_rate(
     *,
     endpoint: str = "safe_fetch_funding_rate",
     critical: bool = False,
+    require_schedule: bool = False,
+    schedule_deadline_seconds: float = 15.0,
+    _open_worker_binding=None,
+    deadline_monotonic=None,
 ):
+    if type(require_schedule) is not bool:
+        return None
     if not _valid_exchange_symbol(symbol):
         return None
     if not supports(ex, "fetchFundingRate"):
         return None
-    reservation = _safe_fetch_reservation(endpoint, critical=critical)
+    if _open_worker_binding is not None:
+        from bot_utils.futures_funding import _guard_open_funding_worker
+        _guard_open_funding_worker(_open_worker_binding)
+        if (ex is not _open_worker_binding[1].client or endpoint != 'estimate_funding_rate'
+                or critical is not False or require_schedule is not True):
+            raise ValueError('actual OPEN funding rate helper operands differ')
+    if deadline_monotonic is not None and (require_schedule or _open_worker_binding is not None):
+        raise ValueError('outer scan deadline applies only to candidate funding reads')
+    schedule_state = None
+    if require_schedule:
+        try:
+            from bot_utils.funding_schedule import (
+                begin_public_funding_schedule, public_funding_rate_bindings,
+            )
+            before, deadline = begin_public_funding_schedule(schedule_deadline_seconds)
+            bindings = (public_funding_rate_bindings(ex)
+                        if getattr(ex, 'id', None) in ('binance', 'binanceusdm', 'bitget') else {})
+            schedule_state = (before, deadline, bindings)
+        except Exception:
+            return None
+    _check_candidate_funding_deadline(deadline_monotonic)
+    if deadline_monotonic is not None:
+        reservation = _safe_fetch_reservation(endpoint, critical=critical,
+                                              deadline_monotonic=deadline_monotonic)
+    elif _open_worker_binding is None:
+        reservation = _safe_fetch_reservation(endpoint, critical=critical)
+    else:
+        reservation = _safe_fetch_reservation(endpoint, critical=critical,
+            _open_worker_binding=_open_worker_binding)
     if not reservation:
         return None
     try:
-        funding_rate = ex.fetch_funding_rate(symbol)
+        rate_function = (schedule_state[2]['targets']['rate'][1]
+                         if schedule_state is not None and schedule_state[2] else ex.fetch_funding_rate)
+        if schedule_state is not None and schedule_state[2].get('provider') == 'bitget_classic_current_funding_v1':
+            from bot_utils.funding_schedule import read_bitget_public_funding_rate
+            funding_rate = read_bitget_public_funding_rate(ex, symbol,
+                rate_bindings=schedule_state[2], before=schedule_state[0], deadline=schedule_state[1],
+                rate_admission=reservation, rate_endpoint=endpoint)
+        else:
+            if _open_worker_binding is not None:
+                _guard_open_funding_worker(_open_worker_binding)
+            if _open_worker_binding is not None:
+                from trading.futrend_open_funding_native_origin import before_native_open_funding, after_native_open_funding
+                native = before_native_open_funding(_open_worker_binding[0], _open_worker_binding[1], 'fetch_funding_rate', rate_function)
+            if deadline_monotonic is None:
+                funding_rate = invoke_native_close_leaf('exchange.fetch_funding_rate', rate_function, (symbol, ))
+            else:
+                def check_dispatch():
+                    _check_candidate_funding_deadline(deadline_monotonic)
+                funding_rate = invoke_native_close_leaf(
+                    'exchange.fetch_funding_rate', rate_function, (symbol, ), before_native=check_dispatch,
+                )
+            if _open_worker_binding is not None:
+                after_native_open_funding(_open_worker_binding[0], _open_worker_binding[1], 'fetch_funding_rate', rate_function, native)
+            if _open_worker_binding is not None:
+                _guard_open_funding_worker(_open_worker_binding)
         if type(funding_rate) is not dict:
             raise TypeError("fetch_funding_rate returned no data object")
         if not explicit_trade_symbol_matches(funding_rate, symbol):
             raise ValueError("fetch_funding_rate returned a symbol mismatch")
         if _finite_api_number(funding_rate.get("fundingRate")) is None:
             raise ValueError("fetch_funding_rate returned no valid rate")
-        return funding_rate
+        _check_candidate_funding_deadline(deadline_monotonic)
+    except FuturesScanFundingDeadlineExpired:
+        raise
     except Exception as e:
+        if schedule_state is not None and schedule_state[2].get('provider') == 'bitget_classic_current_funding_v1':
+            from bot_utils.funding_schedule import PublicFundingScheduleUnavailable
+            if isinstance(e, PublicFundingScheduleUnavailable):
+                _silent(f"public Bitget schedule({symbol})", e)
+                return None
         if isinstance(reservation, ApiCallReservation):
             try:
-                record_api_error(endpoint, reservation)
+                if _open_worker_binding is None:
+                    record_api_error(endpoint, reservation)
+                else:
+                    observe_native_close_call('service.record_api_error', record_api_error,
+                        (endpoint, reservation), {})
             except Exception:
                 pass
         _silent(f"safe_fetch_funding_rate({symbol})", e)
         return None
+    if schedule_state is not None and schedule_state[2].get('provider') != 'bitget_classic_current_funding_v1':
+        try:
+            from bot_utils.funding_schedule import complete_public_funding_schedule
+            before, deadline, bindings = schedule_state
+            funding_rate = complete_public_funding_schedule(
+                ex, symbol, funding_rate, before=before, deadline=deadline,
+                rate_bindings=bindings,
+            )
+        except Exception as e:
+            # The rate request succeeded. Only the supplemental reservation
+            # owns its later error; never mark the original rate row failed.
+            _silent(f"public funding schedule({symbol})", e)
+            return None
+    return funding_rate
 
 
 def safe_fetch_positions(
@@ -1414,6 +1745,13 @@ def safe_fetch_positions(
 
     if not supports(ex, "fetchPositions"):
         return None
+    monitor_session = None
+    if _CLOSE.get() is not None:
+        from trading.original_runtime_capture import monitor_row_session
+        monitor_session = monitor_row_session()
+        if monitor_session is not None and not monitor_session.replay_mode:
+            if monitor_session.invocation.monitor_row_frame.roles['service.try_consume_api_call'] is None:
+                monitor_session = None
     # Only idempotent position reads may opt into one extra transport attempt.
     # Each attempt consumes its own budget; rejected auth/schema/rate-limit
     # outcomes are never turned into a retry or an authoritative empty list.
@@ -1422,16 +1760,21 @@ def safe_fetch_positions(
             if raise_on_error:
                 raise RuntimeError("position snapshot cancelled by shutdown")
             return None
-        reservation = _safe_fetch_reservation(endpoint, critical=critical)
+        if monitor_session is None:
+            reservation = _safe_fetch_reservation(endpoint, critical=critical)
+        else:
+            reservation = _safe_fetch_reservation(
+                endpoint, critical=critical, _monitor_position_session=monitor_session,
+            )
         if not reservation:
             if raise_on_budget_denied:
                 raise SafeFetchBudgetUnavailable(endpoint)
             return None
         try:
             if expected_symbols is not None:
-                positions = ex.fetch_positions(list(expected_symbols))
+                positions = invoke_native_close_leaf('exchange.fetch_positions', ex.fetch_positions, (list(expected_symbols), ))
             else:
-                positions = ex.fetch_positions()
+                positions = invoke_native_close_leaf('exchange.fetch_positions', ex.fetch_positions, ())
             if type(positions) not in (list, tuple):
                 raise TypeError("fetch_positions returned no position list")
             if any(type(position) is not dict for position in positions):
@@ -1450,7 +1793,12 @@ def safe_fetch_positions(
         except Exception as exc:
             if isinstance(reservation, ApiCallReservation):
                 try:
-                    record_api_error(endpoint, reservation)
+                    if monitor_session is None:
+                        record_api_error(endpoint, reservation)
+                    else:
+                        observe_native_close_call(
+                            'service.record_api_error', record_api_error, (endpoint, reservation),
+                        )
                 except Exception:
                     pass
             if is_authentication_error(exc):
@@ -1472,6 +1820,132 @@ def safe_fetch_positions(
                 owner = "UNKNOWN"
             _silent(f"{owner} {endpoint}({scope})", exc)
             return None
+
+
+
+def safe_fetch_mexc_liquidation_mark(ex, symbol: str) -> tuple[float, float] | None:
+    """Read the MEXC swap fair price and its monotonic protection deadline."""
+    from bot_utils.funding_schedule import _native_receiver
+    from core.clock import now_ms
+    from core.constants import TICKER_STALE_MAX_SEC
+    from trading.position_funding import _integer
+
+    if not _valid_exchange_symbol(symbol):
+        return None
+    monitor_session = None
+    if _CLOSE.get() is not None:
+        from trading.original_runtime_capture import monitor_row_session
+        monitor_session = monitor_row_session()
+        if monitor_session is not None:
+            if monitor_session.replay_mode and getattr(monitor_session, 'protective_monitor_replay', False) is not True:
+                raise ValueError("Fair-Price monitor read requires its native continuation")
+            if (not monitor_session.replay_mode
+                    and 'scope_version' not in monitor_session.invocation.recorder.scope):
+                monitor_session = None
+    try:
+        receiver, local, generation = _native_receiver(ex)
+        if local is None or type(receiver) is not ccxt.mexc or ccxt.__version__ != "4.5.64":
+            return None
+        market = receiver.market(symbol)
+        native_symbol = market.get("id")
+        if (market.get("symbol") != symbol or market.get("swap") is not True
+                or not _valid_exchange_symbol(native_symbol)
+                or not native_symbol.replace("_", "").isalnum()):
+            return None
+        started = time.monotonic() if monitor_session is None else (
+            observe_native_close_call('clock.monotonic_ns', time.monotonic_ns, ()) / 1_000_000_000
+        )
+        deadline = started + TICKER_STALE_MAX_SEC
+        endpoint = "unpriced_liquidation_fair_price"
+        budget_options = dict(critical=True, return_reservation=True, deadline_monotonic=deadline)
+        reservation = (try_consume_api_call(endpoint, **budget_options) if monitor_session is None
+            else observe_native_close_call('service.try_consume_api_call', try_consume_api_call,
+                                           (endpoint,), budget_options))
+        if not reservation:
+            return None
+    except Exception:
+        return None
+
+    try:
+        # The dedicated route is unsigned. Use the SDK fetch without the
+        # signed nonce-recovery wrapper so this reservation funds one request.
+        current, current_local, current_generation = _native_receiver(ex)
+        if current is not receiver or current_local is not local or current_generation != generation:
+            raise ValueError("MEXC fair-price receiver changed before request")
+        timeout = receiver.timeout
+        reader_args = (
+            "fair_price/{symbol}", ["contract", "public"], "GET",
+            {"symbol": native_symbol, "maxRetriesOnFailure": 0},
+        )
+        reader_options = {"config": {"cost": 2}}
+
+        def bound_timeout():
+            if monitor_session is not None:
+                actual, actual_local, actual_generation = _native_receiver(ex)
+                if actual is not receiver or actual_local is not local or actual_generation != generation:
+                    raise ValueError("MEXC fair-price receiver changed before dispatch")
+            sampled_at = (monitor_session.fair_dispatch_clock()
+                          if monitor_session is not None and monitor_session.replay_mode
+                          else time.monotonic())
+            remaining_ms = int((deadline - sampled_at) * 1_000)
+            if remaining_ms <= 0:
+                expiry = TimeoutError("MEXC fair-price request budget expired")
+                expiry._fair_dispatch_sample = (sampled_at, deadline, timeout, None)
+                raise expiry
+            receiver.timeout = min(timeout, remaining_ms)
+            return sampled_at, deadline, timeout, receiver.timeout
+
+        try:
+            if monitor_session is None:
+                bound_timeout()
+                reply = ccxt.mexc.fetch2(receiver, *reader_args, **reader_options)
+            else:
+                reader = ccxt.mexc.fetch2.__get__(receiver, type(receiver))
+                reply = invoke_native_close_leaf(
+                    'exchange.fetch_mexc_fair_price', reader, reader_args, reader_options,
+                    before_native=bound_timeout,
+                )
+        finally:
+            receiver.timeout = timeout
+        if monitor_session is None:
+            received_at = time.monotonic()
+            received_ms = now_ms()
+        else:
+            received_at = observe_native_close_call(
+                'clock.monotonic_ns', time.monotonic_ns, (),
+            ) / 1_000_000_000
+            received_ms = observe_native_close_call('clock.mexc_fair_price_now_ms', now_ms, ())
+        current, current_local, current_generation = _native_receiver(ex)
+        checked_at = time.monotonic() if monitor_session is None else observe_native_close_call(
+            'clock.mexc_fair_price_final_monotonic', time.monotonic, (),
+        )
+        if (checked_at >= deadline or current is not receiver
+                or current_local is not local or current_generation != generation):
+            raise ValueError("MEXC fair-price request expired or changed receiver")
+        data = reply.get("data") if type(reply) is dict else None
+        if (type(data) is not dict or reply.get("success") is not True
+                or _integer(reply.get("code")) != 0
+                or type(data.get("symbol")) is not str or data["symbol"] != native_symbol):
+            raise ValueError("MEXC fair-price response has the wrong status or market")
+        timestamp = _integer(data.get("timestamp"), positive=True)
+        mark = _finite_api_number(data.get("fairPrice"))
+        age_seconds = (received_ms - timestamp) / 1_000
+        if not 0 <= age_seconds < TICKER_STALE_MAX_SEC or mark is None or mark <= 0:
+            raise ValueError("MEXC fair-price response is stale or invalid")
+        valid_until = min(deadline, received_at + TICKER_STALE_MAX_SEC - age_seconds)
+        return mark, valid_until
+    except Exception as exc:
+        if isinstance(reservation, ApiCallReservation):
+            try:
+                if monitor_session is None:
+                    record_api_error(endpoint, reservation)
+                else:
+                    observe_native_close_call('service.record_api_error', record_api_error,
+                                              (endpoint, reservation))
+            except Exception:
+                pass
+        _silent(endpoint, exc)
+        return None
 
 
 def _normalise_client_order_id(value) -> str | None:
@@ -1767,7 +2241,7 @@ def safe_amount_to_precision(ex, symbol: str, amount: float) -> float:
 
     # Step 1: native CCXT
     try:
-        native = ex.amount_to_precision(symbol, amount)
+        native = invoke_native_close_leaf('exchange.amount_to_precision', ex.amount_to_precision, (symbol, amount, ))
         if type(native) not in (int, float, str, Decimal):
             raise ValueError("native amount precision returned invalid type")
         native_dec = Decimal(str(native))
@@ -1821,3 +2295,34 @@ def get_spot_exchange_connection():
 # Kept as a safety net for external scripts; new code uses
 # get_spot_exchange_connection.
 get_bitget_connection = get_spot_exchange_connection
+
+
+def get_futrend_policy_setup_scope():
+    """Configured credential-domain DATA; connected host must independently match.
+
+    Reads the same selected venue/key as the original futures factory, without
+    constructing a client, making a request or claiming native account identity.
+    """
+    import hashlib
+    venue = _get('EXCHANGE', default='bitget')
+    key = _get('API_KEY', 'BITGET_API_KEY')
+    if type(venue) is not str or not 0 < len(venue) <= 32:
+        raise ValueError('configured venue unavailable')
+    selected = venue.lower()
+    if selected not in _FUTURES_TYPE_MAP:
+        raise ValueError('configured futures venue unsupported')
+    # Original selector canonicalizes aliases (gateio -> gate). In pinned CCXT,
+    # the class name equals describe()['id']; class.id itself is 'Exchange'.
+    # Read only native class metadata, never instantiate or execute describe.
+    exchange_class = _ccxt_exchange_class(selected)
+    if type(exchange_class) is not type:
+        raise ValueError('original futures class metadata required')
+    venue, module = exchange_class.__name__, exchange_class.__module__
+    if (type(venue) is not str or not 0 < len(venue) <= 32
+            or venue != venue.strip() or any(ord(c) < 32 or ord(c) == 127 for c in venue)
+            or type(module) is not str or module != 'ccxt.' + venue
+            or type(key) is not str or not 0 < len(key) <= 4096
+            or key != key.strip() or any(ord(c) < 32 or ord(c) == 127 for c in key)):
+        raise ValueError('configured credential domain unavailable')
+    return dict(bot='FUTREND', mode='LIVE', venue=venue,
+        account_scope=hashlib.sha256((venue+'\0'+key).encode('utf8')).hexdigest())

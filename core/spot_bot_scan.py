@@ -20,6 +20,9 @@ Flow per tick:
 from __future__ import annotations
 
 import math
+import time
+from contextlib import nullcontext
+from dataclasses import dataclass
 
 from bot_utils import (
     safe_fetch_balance_usdt,
@@ -62,8 +65,128 @@ class SpotBuyOutcomeUnknown(RetryForbiddenError):
         )
 
 
+@dataclass
+class _UnsubmittedSpotCheckpoint:
+    state: object
+    entry_id: str
+    cid: str
+    unknown_reported: bool = False
+    removal_confirmed: bool = False
+
+    def note_lifecycle(self, bot, sym, *, cleanup):
+        with bot._position_integrity_health_lock:
+            if cleanup:
+                if self.removal_confirmed:
+                    return
+                self.removal_confirmed = True
+            else:
+                if self.unknown_reported:
+                    return
+                self.unknown_reported = True
+            if not (self.unknown_reported and self.removal_confirmed):
+                return
+        from trading.entry_lifecycle import emit_entry_lifecycle
+
+        emit_entry_lifecycle(
+            self.entry_id, bot=bot.BOT_NAME, symbol=sym, stage="aborted",
+            mode="LIVE", reason="unsubmitted_checkpoint_cleanup_confirmed",
+        )
+
+
+class _SpotBuyUnsubmittedCleanupPending(SpotBuyOutcomeUnknown):
+    """No new submit was attempted, but the durable checkpoint still needs recovery."""
+
+    def __init__(self, client_order_id, *, checkpoint=None):
+        super().__init__(client_order_id)
+        self.checkpoint = checkpoint
+
+
+def _note_spot_order_unknown(bot, sym, error):
+    if type(error) is _SpotBuyUnsubmittedCleanupPending and error.checkpoint is not None:
+        error.checkpoint.note_lifecycle(bot, sym, cleanup=False)
+
+
+def _remove_unsubmitted_spot_checkpoint(state, sym, entry_id, cid, *, snapshot=None):
+    return state.remove(
+        sym,
+        {"entry_aborted": True, "entry_abort_reason": "runtime_veto_before_submit"},
+        expected_row={"entry_id": entry_id} if snapshot is None else snapshot,
+        expected_fields={
+            "provisional": True,
+            "entry_price_unverified": True,
+            "spot_entry_client_order_id": cid,
+            "spot_entry_observed_amount": 0.0,
+        },
+        **({"require_unchanged_row": True} if snapshot is not None else {}),
+    )
+
+
+def _retry_spot_unsubmitted_checkpoints(bot, *, during_shutdown=False, lock_deadline=None):
+    pending = getattr(bot, "_spot_unsubmitted_checkpoints", None)
+    if not pending or bot.simulation is not False:
+        return ()
+    from bot_utils.spot_exits import has_pending_spot_exit_for_other_leg
+    from core.symbol_locks import close_lock
+
+    entries_lock = bot._position_integrity_health_lock
+    with entries_lock:
+        entries = tuple(pending.items())
+    completed = []
+    for sym, proof in entries:
+        state, entry_id, cid = proof.state, proof.entry_id, proof.cid
+        try:
+            lock_timeout = 0.1
+            if lock_deadline is not None:
+                lock_timeout = lock_deadline - time.monotonic()
+                if lock_timeout <= 0:
+                    break
+            with close_lock(sym, timeout=lock_timeout, bot_name=bot.BOT_NAME) as acquired:
+                if acquired is not True or (not during_shutdown and bot._shutdown_event.is_set()):
+                    continue
+                if lock_deadline is not None and time.monotonic() >= lock_deadline:
+                    break
+                with entries_lock:
+                    if pending.get(sym) is not proof:
+                        continue
+                    if bot.state is not state:
+                        pending.pop(sym)
+                        continue
+                current = state.get(sym)
+                if (not isinstance(current, dict) or current.get("entry_id") != entry_id
+                        or current.get("spot_entry_client_order_id") != cid):
+                    with entries_lock:
+                        if pending.get(sym) is proof:
+                            pending.pop(sym)
+                    continue
+                observed = current.get("spot_entry_observed_amount")
+                if (current.get("provisional") is not True
+                        or current.get("entry_price_unverified") is not True
+                        or type(observed) not in (float, int) or observed != 0
+                        or current.get("spot_entry_order_id") is not None
+                        or has_pending_spot_exit_for_other_leg(current, "")
+                        or any(current.get(key) for key in (
+                            "accounting_pending", "accounting_already_booked", "accounting_pending_partials",
+                            "entry_basis_pending_closes", "verified_flat_pending_accounting",
+                        ))):
+                    with entries_lock:
+                        if pending.get(sym) is proof:
+                            pending.pop(sym)
+                    continue
+                if lock_deadline is not None and time.monotonic() >= lock_deadline:
+                    break
+                if _remove_unsubmitted_spot_checkpoint(state, sym, entry_id, cid, snapshot=current) is True:
+                    with entries_lock:
+                        if pending.get(sym) is proof:
+                            pending.pop(sym)
+                    completed.append((sym, proof))
+        except Exception as exc:
+            silent_log("retry SPOT unsubmitted checkpoint cleanup", exc)
+    return completed
+
+
 def _create_market_buy_budgeted(ex, symbol_pair: str, amount: float,
-                                *, params=None, before_submit=None):
+                                *, params=None, before_submit=None, after_checkpoint=None,
+                                checkpoint_gate=None):
     valid_symbol = (
         isinstance(symbol_pair, str)
         and symbol_pair.count("/") == 1
@@ -94,8 +217,11 @@ def _create_market_buy_budgeted(ex, symbol_pair: str, amount: float,
         raise _SpotBuyBudgetUnavailable(
             "API budget exhausted before SPOT market buy"
         )
-    if before_submit is not None:
-        before_submit()
+    with checkpoint_gate if checkpoint_gate is not None else nullcontext():
+        if before_submit is not None:
+            before_submit()
+        if after_checkpoint is not None:
+            after_checkpoint()
     try:
         if params is None:
             return ex.create_market_buy_order(symbol_pair, amount)
@@ -201,7 +327,7 @@ class ScanMixin:
         return True
 
     def _entry_pre_submit_allowed(self) -> bool:
-        """Revalidate runtime safety gates immediately before a LIVE buy."""
+        """Revalidate runtime safety gates immediately before a buy."""
         shutdown_event = getattr(self, "_shutdown_event", None)
         if shutdown_event is None or shutdown_event.is_set() is not False:
             return False
@@ -281,12 +407,16 @@ class ScanMixin:
                 cache = {}
                 setattr(self, "_spot_entry_quality_history", cache)
             cache[str(sym).upper()] = dict(hist or {})
+            from trading.spot_upstream_capture import record_original_spot_history_use
+            record_original_spot_history_use(self,sym,hist)
         except Exception:
             pass
 
     def _score_spot_entry_quality(self, sym: str, r: dict, regime: dict,
                                   confidence: str, entry_id: str = ""):
         from trading.entry_quality import EntryQuality, score_spot_entry
+        from trading.spot_upstream_capture import begin_spot_computation,finish_spot_computation
+        upstream_quality=begin_spot_computation(self,'quality')
 
         try:
             hist = getattr(self, "_spot_entry_quality_history", {}).get(
@@ -327,6 +457,7 @@ class ScanMixin:
             log_struct("spot_entry_quality", **fields)
         except Exception:
             pass
+        finish_spot_computation(upstream_quality,self,quality)
         return quality
 
     @staticmethod
@@ -535,7 +666,11 @@ class ScanMixin:
     def _assess_spot_entry_signal(self, r, regime: dict):
         from trading.mechanical_entry_signal import assess_spot_entry_signal
 
-        return assess_spot_entry_signal(r)
+        from trading.spot_upstream_capture import begin_spot_computation,finish_spot_computation
+        pending=begin_spot_computation(self,'confidence')
+        _confidence_result=assess_spot_entry_signal(r)
+        finish_spot_computation(pending,self,_confidence_result)
+        return _confidence_result
 
     #  Scan-thread body
 
@@ -624,217 +759,224 @@ class ScanMixin:
                 pass
 
     def _scan_tick(self) -> None:
-        from core.logger import log_event
-        from trading.market_filters import can_buy_now, get_market_regime
-        from trading.risk_manager import is_bot_paused, is_bad_hour
-        from trading.screener import get_top_momentum_coins
+        from trading.spot_upstream_capture import original_spot_scan_data
+        with original_spot_scan_data(self):
+            from core.logger import log_event
+            from trading.market_filters import can_buy_now, get_market_regime
+            from trading.risk_manager import is_bot_paused, is_bad_hour
+            from trading.screener import get_top_momentum_coins
 
-        # A LIVE buy-side scan is unsafe until State/Claim/Exchange recovery
-        # has produced a complete, fresh money-integrity snapshot.  Startup
-        # balance failures and stalled periodic reconciliation must therefore
-        # block new entries while the monitor remains free to manage exits.
-        if not ScanMixin._entry_integrity_allowed(self):
-            return
+            # A LIVE buy-side scan is unsafe until State/Claim/Exchange recovery
+            # has produced a complete, fresh money-integrity snapshot.  Startup
+            # balance failures and stalled periodic reconciliation must therefore
+            # block new entries while the monitor remains free to manage exits.
+            if not ScanMixin._entry_integrity_allowed(self):
+                return
 
-        # API budget check  shared rate guard across all 3 bots so one bot
-        # can't burn the quota and earn a 429 IP-ban for all.
-        if budget_exhausted():
-            log_event("API budget exhausted  skipping scan cycle", "WAIT")
-            return
+            # API budget check  shared rate guard across all 3 bots so one bot
+            # can't burn the quota and earn a 429 IP-ban for all.
+            if budget_exhausted():
+                log_event("API budget exhausted  skipping scan cycle", "WAIT")
+                return
 
-        # SAFE_MODE check (daily-loss killswitch tripped)  skip buys but
-        # don't return error. Monitor still runs and closes existing
-        # positions normally.
-        if self.safe_mode is not None and self.safe_mode.is_active():
-            log_event(
-                f" SAFE_MODE active ({self.safe_mode.reason()})  "
-                f"no new entries this cycle",
-                "WAIT"
-            )
-            return
-
-        max_trades = int(self.C("MAX_OPEN_TRADES"))
-        min_pump = float(self.C("MIN_PUMP"))
-
-        # Dynamic min_pump adjustment for quiet markets: in NEUTRAL regime with
-        # sideways/mildly-trending BTC (3%), few coins reach the configured
-        # pump threshold, so lower the bar by 0.5% to surface legitimate setups
-        # for the LLM to assess.
-        _is_quiet = False
-        try:
-            from trading.market_filters import get_market_regime as _gmr
-            _early_regime = _gmr(self.ex)
-            _btc24 = float(_early_regime.get("btc_24h", 0.0))
-            _is_quiet = (_early_regime.get("regime") == "NEUTRAL"
-                          and -3.0 <= _btc24 <= 3.0)
-            if _is_quiet and min_pump >= 1.5:
-                adj_min_pump = max(1.0, min_pump - 0.5)
-                if adj_min_pump < min_pump:
-                    log_event(
-                        f"Quiet market (NEUTRAL, BTC 24h {_btc24:+.1f}%)  "
-                        f"min_pump adjusted {min_pump}% -> {adj_min_pump}% "
-                        f"to find more candidates", "INFO"
-                    )
-                    min_pump = adj_min_pump
-        except Exception:
-            pass
-
-        # Balance check (live only)
-        if self.simulation:
-            balance = 1000.0
-        else:
-            balance = safe_fetch_balance_usdt(
-                self.ex, error_logger=self._log_error
-            )
-            if balance is None:
+            # SAFE_MODE check (daily-loss killswitch tripped)  skip buys but
+            # don't return error. Monitor still runs and closes existing
+            # positions normally.
+            if self.safe_mode is not None and self.safe_mode.is_active():
                 log_event(
-                    "Balance unavailable  skipping buy-side this cycle",
+                    f" SAFE_MODE active ({self.safe_mode.reason()})  "
+                    f"no new entries this cycle",
                     "WAIT"
                 )
                 return
 
-        # Risk gates
-        paused, pause_reason = is_bot_paused(
-            self.BOT_NAME, exchange=self.ex, simulation=self.simulation)
-        if paused:
-            log_event(f"[{self.BOT_NAME}] Pausiert: {pause_reason}", "WAIT")
-            return
-        if self.state.count() >= max_trades:
-            log_event(f"Max. Trades erreicht ({max_trades})", "WAIT")
-            return
-        if is_bad_hour(self.BOT_NAME):
-            from trading.risk_manager import _get_local_hour
-            import os as _os
-            hour = _get_local_hour()
-            tz = _os.getenv("BOT_TIMEZONE", "UTC")
-            log_event(
-                f"[{self.BOT_NAME}] Bad hour ({hour}:xx {tz})", "WAIT"
-            )
-            return
+            max_trades = int(self.C("MAX_OPEN_TRADES"))
+            min_pump = float(self.C("MIN_PUMP"))
 
-        open_syms = self.state.keys()
-        allowed, reason = can_buy_now(
-            self.ex, bot_name=self.BOT_NAME, open_symbols=open_syms
-        )
-        if not allowed:
-            log_event(f"[{self.BOT_NAME}] Markt-Filter: {reason}", "WAIT")
-            return
+            # Dynamic min_pump adjustment for quiet markets: in NEUTRAL regime with
+            # sideways/mildly-trending BTC (3%), few coins reach the configured
+            # pump threshold, so lower the bar by 0.5% to surface legitimate setups
+            # for the LLM to assess.
+            _is_quiet = False
+            try:
+                from trading.market_filters import get_market_regime as _gmr
+                _early_regime = _gmr(self.ex)
+                _btc24 = float(_early_regime.get("btc_24h", 0.0))
+                _is_quiet = (_early_regime.get("regime") == "NEUTRAL"
+                              and -3.0 <= _btc24 <= 3.0)
+                if _is_quiet and min_pump >= 1.5:
+                    adj_min_pump = max(1.0, min_pump - 0.5)
+                    if adj_min_pump < min_pump:
+                        log_event(
+                            f"Quiet market (NEUTRAL, BTC 24h {_btc24:+.1f}%)  "
+                            f"min_pump adjusted {min_pump}% -> {adj_min_pump}% "
+                            f"to find more candidates", "INFO"
+                        )
+                        min_pump = adj_min_pump
+            except Exception:
+                pass
 
-        # Regime + screener
-        regime = get_market_regime(self.ex)
-        log_event(
-            f"Scanning | Pump {min_pump}% | "
-            f"Phase: {regime['regime']} | F&G: {regime['fear_greed']}",
-            "SCAN"
-        )
-        try:
-            cand = get_top_momentum_coins(
-                exchange=self.ex,
-                min_pump=min_pump,
-                limit=min(12, max(6, max_trades)),
-                bot_name=self.BOT_NAME,
-                quiet_market=_is_quiet,
-            )
-        except Exception as e:
-            log_event(f"Screener error: {e}", "WARN")
-            return
+            # Balance check (live only)
+            if self.simulation:
+                balance = 1000.0
+            else:
+                balance = safe_fetch_balance_usdt(
+                    self.ex, error_logger=self._log_error
+                )
+                if balance is None:
+                    log_event(
+                        "Balance unavailable  skipping buy-side this cycle",
+                        "WAIT"
+                    )
+                    return
 
-        if cand is None or cand.empty:
-            return
-
-        from trading.risk_manager import get_rsi_max, check_blacklist
-        rsi_max = get_rsi_max(self.BOT_NAME)
-
-        for _, r in cand.iterrows():
-            if self._shutdown_event.is_set():
+            # Risk gates
+            paused, pause_reason = is_bot_paused(
+                self.BOT_NAME, exchange=self.ex, simulation=self.simulation)
+            if paused:
+                log_event(f"[{self.BOT_NAME}] Pausiert: {pause_reason}", "WAIT")
                 return
             if self.state.count() >= max_trades:
-                break
-            # M-3: re-check the daily-loss / kill-switch per candidate, not just
-            # once per scan. An earlier fill THIS cycle can push realized PnL
-            # past the cap; without this the remaining candidates would still
-            # fire (overshoot). Cheap DB read  no exchange arg, so the
-            # per-cycle BTC-crash API call (pre-loop gate above) isn't repeated.
-            _paused, _pr = is_bot_paused(
-                self.BOT_NAME, simulation=self.simulation)
-            if _paused:
-                log_event(f"[{self.BOT_NAME}] Kill-switch mid-scan ({_pr})  "
-                          f"stopping further entries this cycle", "WAIT")
-                break
-            sym = r["symbol"].split("/")[0]
-
-            # Quick pre-checks
-            if self._is_in_cooldown(sym):
-                continue
-            if check_blacklist(sym, self.BOT_NAME):
-                log_event(f"{sym} auf Blacklist", "WAIT")
-                continue
-            # COEXISTENCE: skip a coin another bot on this account already holds.
-            try:
-                from core.database import is_claimed_by_other
-                if is_claimed_by_other(sym, self.BOT_NAME, is_futures=False):
-                    log_event(f"{sym} held by another bot  skipping (coexistence)", "WAIT")
-                    continue
-            except Exception as exc:
+                log_event(f"Max. Trades erreicht ({max_trades})", "WAIT")
+                return
+            if is_bad_hour(self.BOT_NAME):
+                from trading.risk_manager import _get_local_hour
+                import os as _os
+                hour = _get_local_hour()
+                tz = _os.getenv("BOT_TIMEZONE", "UTC")
                 log_event(
-                    f"{sym} entry scan aborted: claim registry unavailable "
-                    f"({type(exc).__name__})",
-                    "WARN",
+                    f"[{self.BOT_NAME}] Bad hour ({hour}:xx {tz})", "WAIT"
                 )
                 return
-            if self.state.has(sym):
-                continue
 
-            # Per-candidate correlation + price check
-            try:
-                ok, reason = can_buy_now(
-                    self.ex, bot_name=self.BOT_NAME,
-                    open_symbols=self.state.keys(),
-                    candidate_symbol=f"{sym}/USDT",
-                    known_price=self._positive_float(r.get("price")) or None,
-                )
-                if not ok:
-                    log_event(f"{sym} skipped  {reason}", "WAIT")
-                    continue
-            except Exception as _filt_err:
-                # Normal feed/API failures are handled inside can_buy_now().
-                # Anything escaping that safety boundary means the gate itself
-                # is unavailable, so a new money-bearing entry must not proceed.
-                log_event(f"{sym} filter check error "
-                          f"({type(_filt_err).__name__}: {_filt_err})  "
-                          f"entry skipped fail-closed", "WARN")
-                continue
-
-            # Multi-RSI gate
-            rsi_values = self._rsi_triplet(r)
-            if rsi_values is None:
-                log_event(f"{sym} skipped  invalid RSI payload", "WARN")
-                continue
-            rsi_too_high = sum(1 for v in rsi_values if v > rsi_max)
-            if rsi_too_high >= 2:
-                log_event(
-                    f"{sym} skipped  {rsi_too_high}/3 RSIs > {rsi_max:.0f}",
-                    "WAIT"
-                )
-                continue
-
-            # Try the entry  encapsulates LLM, quality filters, order
-            try:
-                opened_usdt = self._try_open_trade(r, regime, balance)
-                if opened_usdt is not None and not self.simulation and balance is not None:
-                    balance = max(0.0, balance - float(opened_usdt))
-            except SpotBuyOutcomeUnknown as e:
-                self._mark_spot_entry_recovery_pending(e.client_order_id)
-                log_event(
-                    f"{sym}: buy outcome unknown; stopping LIVE admission "
-                    "until complete reconciliation",
-                    "ERROR",
-                )
-                self._log_error(f"_try_open_trade {sym}", e)
+            open_syms = self.state.keys()
+            allowed, reason = can_buy_now(
+                self.ex, bot_name=self.BOT_NAME, open_symbols=open_syms
+            )
+            if not allowed:
+                log_event(f"[{self.BOT_NAME}] Markt-Filter: {reason}", "WAIT")
                 return
+
+            # Regime + screener
+            regime = get_market_regime(self.ex)
+            log_event(
+                f"Scanning | Pump {min_pump}% | "
+                f"Phase: {regime['regime']} | F&G: {regime['fear_greed']}",
+                "SCAN"
+            )
+            try:
+                cand = get_top_momentum_coins(
+                    exchange=self.ex,
+                    min_pump=min_pump,
+                    limit=min(12, max(6, max_trades)),
+                    bot_name=self.BOT_NAME,
+                    quiet_market=_is_quiet,
+                )
             except Exception as e:
-                log_event(f"Open-trade {sym} failed: {e}", "WARN")
-                self._log_error(f"_try_open_trade {sym}", e)
+                log_event(f"Screener error: {e}", "WARN")
+                return
+
+            if cand is None or cand.empty:
+                return
+
+            from trading.risk_manager import get_rsi_max, check_blacklist
+            rsi_max = get_rsi_max(self.BOT_NAME)
+
+            for _, r in cand.iterrows():
+                if self._shutdown_event.is_set():
+                    return
+                if self.state.count() >= max_trades:
+                    break
+                # M-3: re-check the daily-loss / kill-switch per candidate, not just
+                # once per scan. An earlier fill THIS cycle can push realized PnL
+                # past the cap; without this the remaining candidates would still
+                # fire (overshoot). Cheap DB read  no exchange arg, so the
+                # per-cycle BTC-crash API call (pre-loop gate above) isn't repeated.
+                _paused, _pr = is_bot_paused(
+                    self.BOT_NAME, simulation=self.simulation)
+                if _paused:
+                    log_event(f"[{self.BOT_NAME}] Kill-switch mid-scan ({_pr})  "
+                              f"stopping further entries this cycle", "WAIT")
+                    break
+                sym = r["symbol"].split("/")[0]
+
+                # Quick pre-checks
+                if self._is_in_cooldown(sym):
+                    continue
+                if check_blacklist(sym, self.BOT_NAME):
+                    log_event(f"{sym} auf Blacklist", "WAIT")
+                    continue
+                # COEXISTENCE: skip a coin another bot on this account already holds.
+                try:
+                    from core.database import is_claimed_by_other
+                    if is_claimed_by_other(sym, self.BOT_NAME, is_futures=False):
+                        log_event(f"{sym} held by another bot  skipping (coexistence)", "WAIT")
+                        continue
+                except Exception as exc:
+                    log_event(
+                        f"{sym} entry scan aborted: claim registry unavailable "
+                        f"({type(exc).__name__})",
+                        "WARN",
+                    )
+                    return
+                if self.state.has(sym):
+                    continue
+
+                # Per-candidate correlation + price check
+                try:
+                    ok, reason = can_buy_now(
+                        self.ex, bot_name=self.BOT_NAME,
+                        open_symbols=self.state.keys(),
+                        candidate_symbol=f"{sym}/USDT",
+                        known_price=self._positive_float(r.get("price")) or None,
+                    )
+                    if not ok:
+                        log_event(f"{sym} skipped  {reason}", "WAIT")
+                        continue
+                except Exception as _filt_err:
+                    # Normal feed/API failures are handled inside can_buy_now().
+                    # Anything escaping that safety boundary means the gate itself
+                    # is unavailable, so a new money-bearing entry must not proceed.
+                    log_event(f"{sym} filter check error "
+                              f"({type(_filt_err).__name__}: {_filt_err})  "
+                              f"entry skipped fail-closed", "WARN")
+                    continue
+
+                # Multi-RSI gate
+                rsi_values = self._rsi_triplet(r)
+                if rsi_values is None:
+                    log_event(f"{sym} skipped  invalid RSI payload", "WARN")
+                    continue
+                rsi_too_high = sum(1 for v in rsi_values if v > rsi_max)
+                if rsi_too_high >= 2:
+                    log_event(
+                        f"{sym} skipped  {rsi_too_high}/3 RSIs > {rsi_max:.0f}",
+                        "WAIT"
+                    )
+                    continue
+
+                # Try the entry  encapsulates LLM, quality filters, order
+                try:
+                    from trading.spot_upstream_capture import _SCAN,_original_main_scan_root,invoke_original_spot_scan_entry
+                    if _original_main_scan_root(_SCAN.get()):
+                        opened_usdt=invoke_original_spot_scan_entry(self,self._try_open_trade,(r,regime,balance))
+                    else:
+                        from trading.original_trend_worker_capture import invoke_original_spot_worker_entry
+                        opened_usdt=invoke_original_spot_worker_entry(self,self._try_open_trade,(r,regime,balance))
+                    if opened_usdt is not None and not self.simulation and balance is not None:
+                        balance = max(0.0, balance - float(opened_usdt))
+                except SpotBuyOutcomeUnknown as e:
+                    self._mark_spot_entry_recovery_pending(e.client_order_id)
+                    log_event(
+                        f"{sym}: buy outcome unknown; stopping LIVE admission "
+                        "until complete reconciliation",
+                        "ERROR",
+                    )
+                    self._log_error(f"_try_open_trade {sym}", e)
+                    return
+                except Exception as e:
+                    log_event(f"Open-trade {sym} failed: {e}", "WARN")
+                    self._log_error(f"_try_open_trade {sym}", e)
 
     #  Cooldown helpers
 
@@ -917,6 +1059,12 @@ class ScanMixin:
         entry_mode = "SIM" if self.simulation else "LIVE"
         entry_id = new_entry_id(
             bot=self.BOT_NAME, symbol=sym, mode=entry_mode, direction="BUY")
+        from trading.original_spot_runtime_capture import (
+            begin_original_spot_features,finish_original_spot_features,invoke_original_spot_admission,
+        )
+        spot_feature_pending=begin_original_spot_features(self,entry_id=entry_id,symbol=f"{sym}/USDT",
+            raw_features={"confidence":confidence,"change_pct":r.get("change_percent"),
+                "rsi_15m":r.get("rsi_15m"),"rsi_1h":r.get("rsi_1h"),"rsi_4h":r.get("rsi_4h")})
         quality = self._score_spot_entry_quality(
             sym, r, regime, confidence, entry_id)
         from trading.expectancy_telemetry import expectancy_feature_value
@@ -931,6 +1079,8 @@ class ScanMixin:
             "rsi_1h": expectancy_feature_value(r.get("rsi_1h")),
             "rsi_4h": expectancy_feature_value(r.get("rsi_4h")),
         }
+        spot_feature_observation=finish_original_spot_features(self,spot_feature_pending,
+            features=expectancy_features,raw_score=quality.score)
         from trading.expectancy_telemetry import emit_expectancy_candidate
 
         emit_expectancy_candidate(
@@ -1021,21 +1171,32 @@ class ScanMixin:
             expectancy_mode = normalize_gate_mode(
                 self.C("NET_EXPECTANCY_MODE", "shadow")
             )
-            admission = evaluate_entry_admission(
-                exchange=self.ex,
-                intent_id=entry_id,
-                bot_name=self.BOT_NAME,
-                symbol=f"{sym}/USDT",
-                side="LONG",
-                requested_notional=trade_usdt,
-                portfolio_mode=portfolio_mode,
-                expectancy_mode=expectancy_mode,
-                account_type="spot",
-                features=expectancy_features,
-                limits=portfolio_limits_from_config(
-                    self.C, max_net_default=100.0, max_beta_default=100.0
-                ),
+            from trading.entry_model_pin import (
+                prepare_entry_model_context, entry_model_decision_scope, entry_model_protocol_ready,
             )
+            try:
+                model_context = prepare_entry_model_context(self, entry_id=entry_id,
+                    symbol=f"{sym}/USDT", direction="LONG", execution_mode=entry_mode)
+            except (ValueError, TypeError):
+                emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=sym,
+                    stage="blocked", mode=entry_mode, reason="entry_model_pin_unavailable")
+                return None
+            with entry_model_decision_scope(model_context):
+                admission = invoke_original_spot_admission(self,spot_feature_observation,evaluate_entry_admission,
+                    exchange=self.ex,
+                    intent_id=entry_id,
+                    bot_name=self.BOT_NAME,
+                    symbol=f"{sym}/USDT",
+                    side="LONG",
+                    requested_notional=trade_usdt,
+                    portfolio_mode=portfolio_mode,
+                    expectancy_mode=expectancy_mode,
+                    account_type="spot",
+                    features=expectancy_features,
+                    limits=portfolio_limits_from_config(
+                        self.C, max_net_default=100.0, max_beta_default=100.0
+                    ),
+                )
             log_struct(
                 "entry_admission",
                 bot=self.BOT_NAME,
@@ -1051,6 +1212,10 @@ class ScanMixin:
                 expected_net_bps=admission.expectancy.expected_net_bps,
                 model_version=admission.expectancy.model_version,
             )
+            if not entry_model_protocol_ready(model_context):
+                emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=sym,
+                    stage="blocked", mode=entry_mode, reason="entry_model_pin_unavailable")
+                return None
             if not admission.allowed:
                 emit_entry_lifecycle(
                     entry_id,
@@ -1072,6 +1237,16 @@ class ScanMixin:
         # stop this same symbol meanwhile. Import the claim function first,
         # then keep the final in-memory check directly adjacent to the atomic
         # claim so a newly armed stop cooldown wins the race.
+
+        if self.simulation and getattr(getattr(self,'_entry_model_pin_session',None),'source',None)=='active':
+            # Explicit DEV research only; no simulated trade/risk outcome is replaced.
+            try:
+                from trading.entry_model_pin import evaluate_original_spot_sim_shadow_entry
+                sim_model_context=evaluate_original_spot_sim_shadow_entry(self,entry_id=entry_id,
+                    symbol=f'{sym}/USDT',features=expectancy_features)
+            except Exception as sim_model_error:
+                try:self._log_error('SIM entry model research',sim_model_error)
+                except Exception:pass
         if not self.simulation:
             from core.database import claim_symbol_for_entry
         if self._is_in_cooldown(sym):
@@ -1124,6 +1299,7 @@ class ScanMixin:
                 entry_id, bot=self.BOT_NAME, symbol=sym,
                 stage="order_unknown", mode=entry_mode,
                 reason=type(_buy_exc).__name__)
+            _note_spot_order_unknown(self, sym, _buy_exc)
             raise
         except Exception as _buy_exc:
             emit_entry_lifecycle(
@@ -1186,7 +1362,11 @@ class ScanMixin:
         # provisional write didn't land.
         from trading.market_filters import get_btc_change, get_fear_greed
         from core.logger import _date as _utc_now_str   # UTC timestamps
+        from trading.spot_acquisition_basis import entry_policy_marker,final_entry_acquisition
+        verified = getattr(entry,"basis_verified",True) is True
         position_fields = {
+            "spot_acquisition_entry_v1": entry_policy_marker(entry_id,self.BOT_NAME,self.simulation,finalized=verified),
+            "spot_acquisition_basis_v1": final_entry_acquisition(entry_id,invested_usdt,gross_amount,amount,entry_fee,verified=verified),
             "buy": fill_price,
             "highest": fill_price,
             "lowest": fill_price,
@@ -1218,7 +1398,10 @@ class ScanMixin:
 
         create_fields = dict(position_fields)
         create_fields["buy_time"] = _utc_now_str()
-        state_ok = promote_position_generation(
+        from trading.original_spot_state_capture import invoke_original_spot_state_promotion
+        state_ok = invoke_original_spot_state_promotion(
+            self,
+            promote_position_generation,
             self.state,
             sym,
             position_fields,
@@ -1372,7 +1555,6 @@ class ScanMixin:
         Default implementation matches balanced + aggressive (identical).
         """
         from core.logger import log_event
-
         # 1. Confidence. With USE_LLM=false this is a mechanical signal score,
         # not an AI verdict; do not touch self._news on that path.
         if confidence_override is None:
@@ -1414,6 +1596,8 @@ class ScanMixin:
                           else 2 if chg < 15
                           else 3 if chg < 25
                           else 4)
+            from trading.spot_upstream_capture import begin_original_spot_history_consumer
+            begin_original_spot_history_consumer(self,sym)
             hist = get_historical_winrate_for_setup(
                 self.BOT_NAME, rsi_bucket, chg_bucket, min_sample=8
             )
@@ -1857,6 +2041,12 @@ class ScanMixin:
         the exchange  orphan position).
         """
         from core.logger import log_event
+        from trading.original_spot_entry_capture import (
+            begin_original_spot_entry_order, finish_original_spot_entry_order,
+        )
+        entry_capture_pending = begin_original_spot_entry_order(
+            self, entry_id=entry_id, symbol=sym,
+        )
 
         if pre_submit_guard is None:
             pre_submit_guard = getattr(
@@ -1909,7 +2099,17 @@ class ScanMixin:
             except Exception:
                 _TKR = 0.001
             entry_fee = invested_usdt * _TKR
-            return amount, sim_fill_price, amount, invested_usdt, entry_fee
+            if not _submit_allowed():
+                log_event(
+                    f"Buy {sym}: blocked by runtime safety gate before simulated fill",
+                    "WAIT",
+                )
+                return None
+            entry_result = (amount, sim_fill_price, amount, invested_usdt, entry_fee)
+            finish_original_spot_entry_order(
+                self, entry_capture_pending, result=entry_result, order=None, base_fee=None,
+            )
+            return entry_result
 
         # Pre-trade spread gate: refuse a market buy into a blown-out/vacuum
         # book; repeated abnormal spreads also trip SAFE_MODE.
@@ -2056,9 +2256,42 @@ class ScanMixin:
             quote_first_buy = ex_id in ("mexc", "bitget", "binance", "binanceusdm",
                                           "binancecoinm")
             entry_checkpoint_written = False
+            retry_checkpoint_cleanup = True
+
+            checkpoint_state = None
+            checkpoint_gate = getattr(self, "_spot_checkpoint_cleanup_gate", None)
+
+            def _remember_unsubmitted_checkpoint(state):
+                pending = getattr(self, "_spot_unsubmitted_checkpoints", None)
+                if (pending is not None and self.simulation is False and retry_checkpoint_cleanup
+                        and state is checkpoint_state and self.state is state):
+                    proof = _UnsubmittedSpotCheckpoint(state, entry_id, cid)
+                    with self._position_integrity_health_lock:
+                        pending[sym] = proof
+                    return proof
+                return None
+
+            def _require_current_submit_guard():
+                if (checkpoint_gate is None or not self._shutdown_event.is_set()) and _submit_allowed():
+                    return
+                if entry_checkpoint_written:
+                    try:
+                        state = self.state
+                        removed = _remove_unsubmitted_spot_checkpoint(state, sym, entry_id, cid)
+                        # The first submit has not reached the SDK.
+                        # A fallback after an SDK error keeps its existing path.
+                        if removed is False and retry_checkpoint_cleanup and self.state is state:
+                            removed = _remove_unsubmitted_spot_checkpoint(state, sym, entry_id, cid)
+                    except Exception as exc:
+                        raise _SpotBuyUnsubmittedCleanupPending(cid) from exc
+                    if removed is not True:
+                        proof = _remember_unsubmitted_checkpoint(state) if removed is False else None
+                        raise _SpotBuyUnsubmittedCleanupPending(cid, checkpoint=proof)
+                raise _SpotBuyBudgetUnavailable("runtime safety gate blocked venue submit")
 
             def _checkpoint_entry_before_submit():
-                nonlocal entry_checkpoint_written
+                nonlocal checkpoint_state, entry_checkpoint_written
+                _require_current_submit_guard()
                 if entry_checkpoint_written:
                     return
                 from bot_utils.trade_state import promote_position_generation
@@ -2067,7 +2300,9 @@ class ScanMixin:
                 current = getter(sym) if callable(getter) else None
                 if isinstance(current, dict) and current.get("spot_entry_client_order_id"):
                     raise SpotBuyOutcomeUnknown(cid)
+                from trading.spot_acquisition_basis import entry_policy_marker
                 fields = {
+                    "spot_acquisition_entry_v1": entry_policy_marker(entry_id,self.BOT_NAME,self.simulation),
                     "entry_id": entry_id, "buy_time": _date(),
                     "buy": price, "highest": price, "lowest": price,
                     "amount": amount_coins, "original_amount": amount_coins,
@@ -2080,8 +2315,9 @@ class ScanMixin:
                     "spot_entry_observed_amount": 0.0,
                     "initial_entry_fee": 0.0, "fees_paid": 0.0,
                 }
+                checkpoint_state = self.state
                 if promote_position_generation(
-                    self.state, sym, fields, {"entry_id": entry_id}
+                    checkpoint_state, sym, fields, {"entry_id": entry_id}
                 ) is not True:
                     raise _SpotBuyBudgetUnavailable("entry checkpoint not durable; buy not submitted")
                 entry_checkpoint_written = True
@@ -2112,6 +2348,8 @@ class ScanMixin:
                         f"{sym}/USDT", trade_usdt,
                         params={"clientOrderId": cid, "cost": trade_usdt},
                         before_submit=_checkpoint_entry_before_submit,
+                        after_checkpoint=_require_current_submit_guard,
+                        checkpoint_gate=checkpoint_gate,
                     )
                 else:
                     # Kraken/etc: standard coin-amount semantics
@@ -2120,12 +2358,17 @@ class ScanMixin:
                         f"{sym}/USDT", amount_coins,
                         params={"clientOrderId": cid},
                         before_submit=_checkpoint_entry_before_submit,
+                        after_checkpoint=_require_current_submit_guard,
+                        checkpoint_gate=checkpoint_gate,
                     )
                 direct_submit_ack = True
             except _SpotBuyBudgetUnavailable as _budget_err:
                 log_event(f"Buy {sym}: {_budget_err}", "WAIT")
                 return None
+            except _SpotBuyUnsubmittedCleanupPending:
+                raise
             except Exception as _place_err:
+                retry_checkpoint_cleanup = False
                 # A placement exception does NOT prove the order never reached
                 # the exchange  it may be a lost-response timeout AFTER a fill.
                 # Reconcile by our stable clientOrderId first; only re-fire when
@@ -2155,13 +2398,7 @@ class ScanMixin:
                     # Param rejected  first call never placed an order; safe
                     # to retry once WITHOUT the clientOrderId param.
                     try:
-                        if not _submit_allowed():
-                            log_event(
-                                f"Buy {sym}: blocked by runtime safety gate "
-                                "before parameter fallback submit",
-                                "WAIT",
-                            )
-                            return None
+                        _require_current_submit_guard()
                         if quote_first_buy:
                             order = _create_market_buy_budgeted(
                                 self.ex,
@@ -2169,6 +2406,7 @@ class ScanMixin:
                                 trade_usdt,
                                 params={"cost": trade_usdt},
                                 before_submit=_checkpoint_entry_before_submit,
+                                after_checkpoint=_require_current_submit_guard,
                             )
                         else:
                             order = _create_market_buy_budgeted(
@@ -2176,12 +2414,15 @@ class ScanMixin:
                                 f"{sym}/USDT",
                                 amount_coins,
                                 before_submit=_checkpoint_entry_before_submit,
+                                after_checkpoint=_require_current_submit_guard,
                             )
                         direct_submit_ack = True
                         direct_ack_client_order_id = None
                     except _SpotBuyBudgetUnavailable as _budget_err:
                         log_event(f"Buy {sym}: {_budget_err}", "WAIT")
                         return None
+                    except _SpotBuyUnsubmittedCleanupPending:
+                        raise
                     except Exception as _fallback_err:
                         raise SpotBuyOutcomeUnknown(cid) from _fallback_err
                 else:
@@ -2529,10 +2770,14 @@ class ScanMixin:
             if base_fee > 0:
                 amount = max(0.0, amount - base_fee)
 
-            return _SpotBuyResult(
+            entry_result = _SpotBuyResult(
                 (amount, fill_price, gross_amount, invested_usdt, entry_fee),
                 basis_verified=basis_verified,
             )
+            finish_original_spot_entry_order(
+                self, entry_capture_pending, result=entry_result, order=order, base_fee=base_fee,
+            )
+            return entry_result
 
         except SpotBuyOutcomeUnknown:
             raise

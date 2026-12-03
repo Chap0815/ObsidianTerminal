@@ -1,5 +1,22 @@
 # Release Notes
 
+## 5.1 - Simulation, research and update compatibility
+
+- Markout workers use the recorded venue for eligible futures markouts. When the
+  original venue cannot be established, the worker leaves the task pending.
+- The launcher exposes training, data-readiness and model-approval status alongside
+  the opt-in research controls. The [research guide](manual/Research-and-AI.md)
+  explains what those statuses cover.
+- CROSS's offline event comparison can check captured recovery receipts and the
+  price series used by the original Apply call. Its results describe the checked
+  software behavior and declared inputs.
+- The release manifest verifies the shipped source and excludes local runtime
+  artifacts. See the [update guide](UPDATE_SETUP.md) for existing installations.
+
+The five shipped strategy configurations use SIM. Capture and model training
+remain opt-in. LIVE operation requires a separate review of exchange and account
+settings.
+
 ## 2026-10-11 - Exchange health, capture integrity and MEXC margin acknowledgements
 
 - MEXC margin-mode changes validate the native exchange acknowledgement directly,

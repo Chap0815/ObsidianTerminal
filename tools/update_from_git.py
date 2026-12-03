@@ -34,6 +34,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
+_ISOLATED_NATIVE_IMPORT_SMOKE = (
+    "import os\n"
+    "if os.environ.get('SSLKEYLOGFILE'):\n"
+    "    raise RuntimeError('TLS key logging must be disabled before native imports')\n"
+    "import aiohttp; import ccxt.pro; import portalocker\n"
+)
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -114,6 +120,10 @@ PINNED_KNOWN_HOSTS_SHA256 = (
 )
 REQUIREMENTS_LOCK_MAX_BYTES = 1024 * 1024
 UPDATE_SMOKE_SOURCE_MAX_BYTES = 1024 * 1024
+# The literal research reader catalog retains historical source profiles.
+UPDATE_SMOKE_SOURCE_MAX_BYTES_BY_PATH = {
+    "trading/original_reader_profiles.py": 1280 * 1024,
+}
 SMOKE_FILES = UPDATE_SMOKE_FILES
 BLOCKED_TRACKED_PREFIXES = ("data/", "logs/", "backups/")
 SNAPSHOT_COMPLETE = ".snapshot_complete"
@@ -2020,7 +2030,7 @@ def _install_dependencies_if_present(
     smoke = run_bounded_capture(
         [
             str(dep_python), "-I", "-B", "-c",
-            "import aiohttp; import ccxt.pro; import portalocker",
+            _ISOLATED_NATIVE_IMPORT_SMOKE,
         ],
         cwd=str(ROOT),
         timeout=60,
@@ -2552,6 +2562,35 @@ def _claim_update_marker(*, force: bool) -> _UpdateMarkerClaim:
             original = _read_update_marker_bytes()
         except (OSError, ValueError) as exc:
             raise RuntimeError("Vorhandener Update-Marker ist nicht sicher lesbar.") from exc
+        def unique_marker_fields(pairs):
+            value = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ValueError("ambiguous update marker")
+                value[key] = item
+            return value
+
+        try:
+            marker_text = original.decode("utf-8-sig")
+        except UnicodeError as exc:
+            raise RuntimeError("Vorhandener Update-Marker ist nicht eindeutig lesbar.") from exc
+        # Keep support for the old plain-text marker, but never reinterpret a
+        # damaged JSON barrier or a recognizable storage operation as that form.
+        if "sqlite_offline_storage_operation_v1" in marker_text:
+            raise RuntimeError(
+                "SQLite-Speicher-Recovery ist offen; --force darf diese Barriere nicht uebernehmen."
+            )
+        try:
+            previous_operation = json.loads(marker_text, object_pairs_hook=unique_marker_fields)
+        except ValueError as exc:
+            if marker_text.lstrip().startswith(("{", "[")):
+                raise RuntimeError("Vorhandener JSON-Update-Marker ist nicht eindeutig lesbar.") from exc
+            previous_operation = None
+        if (type(previous_operation) is dict
+                and previous_operation.get("kind") == "sqlite_offline_storage_operation_v1"):
+            raise RuntimeError(
+                "SQLite-Speicher-Recovery ist offen; --force darf diese Barriere nicht uebernehmen."
+            )
         # A previous creator may have failed after file fsync but before the
         # directory barrier. Force recovery must heal that exact uncertainty
         # before it is allowed to mutate the product tree.
@@ -2639,7 +2678,7 @@ def _verify_updated_tree() -> None:
         try:
             raw = _read_bounded_file_bytes(
                 path,
-                UPDATE_SMOKE_SOURCE_MAX_BYTES,
+                UPDATE_SMOKE_SOURCE_MAX_BYTES_BY_PATH.get(rel, UPDATE_SMOKE_SOURCE_MAX_BYTES),
                 f"smoke source {rel}",
             )
             encoding, _lines = tokenize.detect_encoding(io.BytesIO(raw).readline)
@@ -2683,6 +2722,7 @@ def _verify_deploy_manifest_hashes_at(
     root: Path,
     *,
     repair_from_index: bool = False,
+    required_paths: tuple[str, ...] = (),
 ) -> None:
     manifest_path = root / "DEPLOY_MANIFEST.json"
     if not manifest_path.exists():
@@ -2783,10 +2823,19 @@ def _verify_deploy_manifest_hashes_at(
         raise RuntimeError(
             "Update-Manifest-Pruefung fehlgeschlagen: build_id stimmt nicht"
         )
+    missing = [
+        rel for rel in required_paths
+        if manifest_targets.get(_windows_manifest_target_key(rel)) != rel
+    ]
+    if missing:
+        raise RuntimeError(
+            "Update-Manifest-Pruefung fehlgeschlagen: Update-Smoke-Dateien fehlen im Manifest: "
+            + ", ".join(missing[:20])
+        )
 
 
 def _verify_deploy_manifest_hashes() -> None:
-    _verify_deploy_manifest_hashes_at(ROOT, repair_from_index=True)
+    _verify_deploy_manifest_hashes_at(ROOT, repair_from_index=True, required_paths=tuple(SMOKE_FILES))
 
 
 def _verify_update_source_tree(source_root: Path) -> None:
@@ -3570,6 +3619,24 @@ def _discard_self_bootstrap_edit(git: str) -> None:
         _run([git, "checkout", "--", "tools/update_from_git.py"], check=False)
 
 
+def _verify_existing_repo_rollback(git: str, old_head: str) -> None:
+    """Verify the restored commit and installed bytes without repairing the tree."""
+    current = _run([git, "rev-parse", "HEAD"], check=False)
+    if current.returncode != 0 or (current.stdout or "").strip() != old_head:
+        raise RuntimeError("rollback did not restore the previous Git HEAD")
+
+    manifest_name = "DEPLOY_MANIFEST.json"
+    expected = _run([git, "rev-parse", "--verify", f"{old_head}:{manifest_name}"], check=False)
+    blob_id = (expected.stdout or "").strip()
+    if expected.returncode != 0 or not blob_id:
+        raise RuntimeError("rollback lacks the previous commit's verified manifest")
+
+    _verify_deploy_manifest_hashes_at(ROOT)
+    installed = _run([git, "hash-object", "--no-filters", "--", manifest_name], check=False)
+    if installed.returncode != 0 or (installed.stdout or "").strip() != blob_id:
+        raise RuntimeError("rollback manifest differs from the previous Git commit")
+
+
 def _update_existing_repo(
     repo_url: str,
     branch: str,
@@ -3709,6 +3776,11 @@ def _update_existing_repo(
                 _verify_protected_files(protected_hashes)
             except Exception as restore_exc:
                 rollback_errors.append(f"user-file rollback failed: {restore_exc}")
+            if not rollback_errors:
+                try:
+                    _verify_existing_repo_rollback(git, old_head)
+                except Exception as restore_exc:
+                    rollback_errors.append(f"application rollback verification failed: {type(restore_exc).__name__}")
             if rollback_errors:
                 _print("Rollback-Warnung: " + " | ".join(rollback_errors))
             else:
@@ -3818,6 +3890,148 @@ def _bootstrap_from_private_repo(
     _print(f"Update-Repo initialisiert. Lokale User-Dateien gesichert in: {backup}")
 
 
+def _sqlite_storage_selection(selection_path: str) -> list[dict]:
+    """Read an explicit small selection without application/config initialization."""
+    from trading.file_paths import checked_path, io_path
+
+    path = checked_path(selection_path, label="private SQLite selection")
+    info = io_path(path).stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+        raise ValueError("SQLite selection is not one bounded regular file")
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate SQLite selection field")
+            result[key] = value
+        return result
+
+    with io_path(path).open("rb") as source:
+        raw = source.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("SQLite selection exceeds its byte bound")
+    selection = json.loads(raw, object_pairs_hook=unique)
+    if (type(selection) is not dict or set(selection) != {"schema_version", "targets"}
+            or type(selection["schema_version"]) is not int or selection["schema_version"] != 1
+            or type(selection["targets"]) is not list):
+        raise ValueError("unsupported explicit SQLite selection")
+    return selection["targets"]
+
+
+def _plan_sqlite_storage(selection_path: str, *, quiet: bool) -> int:
+    """Prepare only; never claim a marker, update, stop processes or change mode."""
+    from sqlite_offline_migration import inspect_sqlite_targets
+    from trading.file_paths import checked_path, io_path
+
+    try:
+        selection = _sqlite_storage_selection(selection_path)
+        with update_lifecycle_lock(ROOT, fail_when_locked=True):
+            if update_marker_exists(ROOT):
+                raise RuntimeError("an update or storage recovery is still pending")
+            plan = inspect_sqlite_targets(ROOT, selection)
+            directory = checked_path(ROOT / "backups" / "sqlite_storage" / "plans",
+                                     label="private SQLite plans")
+            io_path(directory).mkdir(parents=True, exist_ok=True)
+            checked_path(directory, label="private SQLite plans")
+            target = directory / ("storage-plan-" + uuid.uuid4().hex + ".json")
+            raw = (json.dumps(plan, sort_keys=True, separators=(",", ":"),
+                              ensure_ascii=False, allow_nan=False) + "\n").encode("utf8")
+            # A partial plan is never executable: the pinned decoder rejects it.
+            # CREATE_NEW preserves every previously prepared operator plan.
+            with io_path(target).open("xb") as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(output.fileno())
+            if io_path(target).read_bytes() != raw:
+                raise RuntimeError("private SQLite plan persistence is unconfirmed")
+        if not quiet:
+            _print("SQLite-Speicherplan: " + target.relative_to(ROOT).as_posix())
+            _print("Plan-SHA256: " + plan["plan_sha256"] + "; Ziele: " + str(len(plan["targets"])))
+        return 0
+    except Exception as error:
+        # Do not echo private path/schema/SQL values from a failed inspection.
+        print("FEHLER: SQLite-Planung fehlgeschlagen (" + type(error).__name__ + ").", file=sys.stderr)
+        return 1
+
+
+def _require_sqlite_storage_quiescence(root: str | Path, deadline: float) -> None:
+    """Fresh role scans for a storage engine that already holds the root lock.
+
+    No process is stopped and no bool is interpreted as permission. Native DB
+    ownership, source pins and the durable operation barrier remain separate
+    mandatory gates in the storage engine.
+    """
+    from sqlite_safety import remaining_sqlite_timeout
+    from trading.file_paths import checked_path
+
+    remaining_sqlite_timeout(deadline)
+    if checked_path(root, label="storage operation root") != checked_path(ROOT, label="updater root"):
+        raise RuntimeError("SQLite-Speicheroperation gehoert nicht zu diesem Updaterroot.")
+    for role, scan in (("bots", _running_bots), ("launchers", _running_launchers),
+                       ("tools", _running_tool_processes), ("dashboards", _running_dashboard_processes)):
+        remaining_sqlite_timeout(deadline)
+        observed = scan()
+        remaining_sqlite_timeout(deadline)
+        if type(observed) is not list:
+            raise RuntimeError("SQLite-Prozesssicht ist nicht bestaetigt: " + role)
+        if observed:
+            raise RuntimeError("SQLite-Speicheroperation blockiert durch aktive Rolle: " + role)
+
+
+def _sqlite_storage_plan_bytes(plan_path: str) -> bytes:
+    """Read one bounded private plan; the engine independently checks its pin."""
+    from sqlite_offline_migration import MAX_PLAN_BYTES
+    from trading.file_paths import checked_path, io_path
+
+    path = checked_path(plan_path, label="private SQLite plan")
+    before = io_path(path).stat()
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or not 0 < before.st_size <= MAX_PLAN_BYTES):
+        raise ValueError("SQLite plan is not one bounded regular file")
+    with io_path(path).open("rb") as source:
+        opened = os.fstat(source.fileno())
+        raw = source.read(MAX_PLAN_BYTES + 1)
+        after = os.fstat(source.fileno())
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    if (identity(before) != identity(opened) or identity(opened) != identity(after)
+            or identity(after) != identity(io_path(checked_path(path, label="private SQLite plan")).stat())
+            or len(raw) != after.st_size):
+        raise ValueError("SQLite plan changed during its bounded read")
+    return raw
+
+
+def _execute_sqlite_storage(plan_path: str, *, expected_sha256: str,
+                            operation_id: str | None, quiet: bool) -> int:
+    """Separate offline route: no normal updater marker or Git path is entered."""
+    from sqlite_offline_migration import decode_sqlite_storage_inspection
+    from trading.file_paths import checked_path
+
+    try:
+        raw = _sqlite_storage_plan_bytes(plan_path)
+        plan = decode_sqlite_storage_inspection(raw, expected_sha256=expected_sha256)
+        if checked_path(plan["root"], label="SQLite plan root") != checked_path(ROOT, label="updater root"):
+            raise RuntimeError("SQLite plan belongs to another application root")
+        from sqlite_storage_operation import (
+            execute_sqlite_storage_operation, resume_sqlite_storage_operation,
+        )
+        if operation_id is None:
+            result = execute_sqlite_storage_operation(raw, expected_sha256=expected_sha256,
+                quiescence_check=_require_sqlite_storage_quiescence)
+        else:
+            result = resume_sqlite_storage_operation(raw, expected_sha256=expected_sha256,
+                operation_id=operation_id, quiescence_check=_require_sqlite_storage_quiescence)
+        if not quiet:
+            _print("SQLite-Speicheroperation: " + result["operation_id"] + "; " + result["state"])
+        return 0
+    except Exception as error:
+        # Recovery evidence is owned by the engine and must survive this route.
+        # Private source paths, SQL, process details and values are not echoed.
+        print("FEHLER: SQLite-Speicheroperation fehlgeschlagen (" + type(error).__name__ + ").",
+              file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Update Obsidian from the official Git repository.")
     parser.add_argument(
@@ -3826,7 +4040,42 @@ def main(argv: list[str] | None = None) -> int:
         help="Nur einen verwaisten Update-Marker kontrolliert uebernehmen.",
     )
     parser.add_argument("--quiet", action="store_true", help="Weniger Ausgabe fuer Batch-Aufruf.")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--sqlite-storage-plan", metavar="SELECTION_JSON",
+                         help="Nur einen privaten, lesenden SQLite-Speicherplan vorbereiten; kein Update.")
+    storage.add_argument("--sqlite-storage-apply", metavar="PLAN_JSON",
+                         help="Expliziten lokalen SQLite-Plan offline anwenden; kein Codeupdate oder Neustart.")
+    storage.add_argument("--sqlite-storage-resume", metavar="PLAN_JSON",
+                         help="Genau die angegebene unterbrochene SQLite-Speicheroperation fortsetzen.")
+    parser.add_argument("--sqlite-storage-sha256", metavar="SHA256",
+                        help="Erwarteter Plan-SHA256 fuer explizites Apply/Resume.")
+    parser.add_argument("--sqlite-storage-operation-id", metavar="OPERATION_ID",
+                        help="Urspruengliche Operations-ID fuer explizites Resume.")
     args = parser.parse_args(argv)
+    storage_route = next((value for value in (args.sqlite_storage_plan, args.sqlite_storage_apply,
+                          args.sqlite_storage_resume) if value is not None), None)
+    if storage_route is not None:
+        if not storage_route.strip():
+            parser.error("Eine SQLite-Speicherroute verlangt eine explizite JSON-Datei")
+        if args.force:
+            parser.error("--force ist mit SQLite-Speicheroperationen nicht kombinierbar")
+        if args.sqlite_storage_plan is not None:
+            if args.sqlite_storage_sha256 is not None or args.sqlite_storage_operation_id is not None:
+                parser.error("Ein lesender SQLite-Speicherplan verwendet keine Apply-/Resume-Parameter")
+            return _plan_sqlite_storage(args.sqlite_storage_plan, quiet=args.quiet)
+        if (type(args.sqlite_storage_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", args.sqlite_storage_sha256) is None):
+            parser.error("SQLite-Apply/Resume verlangt einen expliziten --sqlite-storage-sha256")
+        if args.sqlite_storage_resume is not None:
+            if (type(args.sqlite_storage_operation_id) is not str
+                    or re.fullmatch(r"[0-9a-f]{32}", args.sqlite_storage_operation_id) is None):
+                parser.error("SQLite-Resume verlangt die urspruengliche --sqlite-storage-operation-id")
+        elif args.sqlite_storage_operation_id is not None:
+            parser.error("Eine Operations-ID ist nur fuer SQLite-Resume zulaessig")
+        return _execute_sqlite_storage(storage_route, expected_sha256=args.sqlite_storage_sha256,
+            operation_id=args.sqlite_storage_operation_id, quiet=args.quiet)
+    if args.sqlite_storage_sha256 is not None or args.sqlite_storage_operation_id is not None:
+        parser.error("SQLite-Zusatzparameter verlangen eine explizite SQLite-Speicherroute")
     target_remote = ""
     target_branch = ""
 

@@ -124,7 +124,8 @@ def _persist_spot_accounting_replay(
         current = getter(sym)
         if not same_position_generation(current, row) and current != row:
             return False
-        if not update_many_if_current(state, sym, fields, row):
+        from trading.original_spot_state_capture import invoke_original_spot_state_replay_update
+        if not invoke_original_spot_state_replay_update(update_many_if_current, state, sym, fields, row):
             return False
         current = getter(sym)
         if not same_position_generation(current, row) and current != {
@@ -406,9 +407,13 @@ def _spot_consumed_sell_evidence(bot, pair: str, buy_time: str, state_row: dict 
     entry_id = row.get("entry_id")
     if entry_id is not None and order_id_text_or_none(entry_id) != entry_id:
         raise ValueError("invalid reconciliation entry identity")
+    from trading.spot_acquisition_basis import runtime_entry_marker
+    runtime_entry_marker(row,bot_name=bot.BOT_NAME,mode_is_sim=mode)
     db_bot = metrics_bot_name_for_mode(bot.BOT_NAME, mode)
     rows = get_connection().execute(
-        """SELECT exchange_order_id, invested_usdt, buy_price, sell_time
+        """SELECT exchange_order_id, invested_usdt, buy_price, sell_time,sell_price,
+                  CASE WHEN spot_acquisition_record_json IS NULL OR length(CAST(spot_acquisition_record_json AS BLOB))<=65536
+                  THEN spot_acquisition_record_json ELSE char(0) END AS acquisition_json
            FROM trades WHERE bot_name=? AND symbol=? AND buy_time=?
              AND COALESCE(is_futures,0)=0 AND COALESCE(is_partial,0)=1
              AND COALESCE(entry_id,'')=? ORDER BY id LIMIT 1001""",
@@ -451,7 +456,16 @@ def _spot_consumed_sell_evidence(bot, pair: str, buy_time: str, state_row: dict 
         invested = _positive_float_or_none(item["invested_usdt"])
         if basis is None or invested is None:
             raise ValueError("partial accounting basis is unknown")
-        add(item["exchange_order_id"], invested / basis, item["sell_time"])
+        quantity=invested/basis
+        if "spot_acquisition_entry_v1"in row:
+            import json
+            from trading.spot_acquisition_basis import validate_journal_record
+            payload=json.loads(item["acquisition_json"])
+            validate_journal_record(payload,bot_name=db_bot,symbol=pair.split("/",1)[0],
+                entry_id=entry_id,exchange_order_id=item["exchange_order_id"],mode_is_sim=mode,
+                invested_usdt=invested,sell_price=item["sell_price"])
+            quantity=float(payload["allocation"]["actual_sold_base"])
+        add(item["exchange_order_id"], quantity, item["sell_time"])
     pending = row.get("accounting_pending_partials") or []
     if isinstance(pending, dict):
         pending = [pending]
@@ -468,7 +482,15 @@ def _spot_consumed_sell_evidence(bot, pair: str, buy_time: str, state_row: dict 
         invested = _positive_float_or_none(item.get("invested_usdt"))
         if basis is None or invested is None:
             raise ValueError("partial accounting receipt has no quantity basis")
-        add(item.get("exchange_order_id"), invested / basis, item.get("sell_time"))
+        quantity=invested/basis
+        payload=item.get("spot_acquisition_record")
+        if "spot_acquisition_entry_v1"in row:
+            from trading.spot_acquisition_basis import validate_journal_record
+            validate_journal_record(payload,bot_name=db_bot,symbol=pair.split("/",1)[0],
+                entry_id=entry_id,exchange_order_id=item.get("exchange_order_id"),mode_is_sim=mode,
+                invested_usdt=invested,sell_price=item.get("sell_price"))
+            quantity=float(payload["allocation"]["actual_sold_base"])
+        add(item.get("exchange_order_id"), quantity, item.get("sell_time"))
     receipts = row.get("entry_basis_pending_closes") or []
     if not isinstance(receipts, list):
         raise ValueError("entry-basis close receipts are invalid")
@@ -523,7 +545,33 @@ def _aggregate_spot_sell_trades(
             pass
 
     try:
-        trades = bot.ex.fetch_my_trades(pair, limit=50)
+        # The optional observer never opens another request or owns this budget.
+        import sys
+        from contextvars import ContextVar
+        from types import ModuleType
+        capture = sys.modules.get("trading.original_spot_recovery_read_capture")
+        active = None
+        if type(capture) is ModuleType:
+            scope = vars(capture).get("_ACTIVE")
+            if type(scope) is ContextVar:
+                active = scope.get()
+        if active is None:
+            trades = bot.ex.fetch_my_trades(pair, limit=50)
+        else:
+            # Resolve the same original SDK method once before observation.
+            method = bot.ex.fetch_my_trades
+            invoke = None
+            try:
+                from trading.native_training_qualification import _origin
+                candidate, _binding = _origin("trading.original_spot_recovery_read_capture",
+                    "invoke_original_spot_recovery_fetch_my_trades")
+                if vars(capture).get("invoke_original_spot_recovery_fetch_my_trades") is candidate:
+                    invoke = candidate
+            except Exception:
+                pass
+            trades = (method(pair, limit=50) if invoke is None else invoke(
+                bot, method, pair=pair, target_amount=target, buy_time=buy_time,
+                state_row=state_row, reservation=api_reservation))
     except Exception:
         _record_fetch_error()
         return 0.0, 0.0, "unavailable"
@@ -647,6 +695,44 @@ def _aggregate_spot_sell_trades(
     return vwap, fee_usdt, source
 
 
+def _validated_aggregated_spot_replay(bot, sym: str, row: dict) -> bool:
+    """Recognize the old offline WAL that durably staged the full slice."""
+    from bot_utils.trade_state import normalize_pending_accounting_items
+    from trading.spot_acquisition_basis import runtime_terminal_wal_subject
+
+    if row.get("accounting_pending_reason") not in (
+        "Offline close (fetch_my_trades_vwap)",
+        "Offline close (fetch_my_trades_vwap_fee_unknown)",
+    ):
+        return False
+    if any(_finite_float_or_none(row.get(field)) is None for field in (
+        "accounting_pending_profit_usdt", "accounting_pending_profit_pct",
+        "accounting_pending_fees_usdt", "accounting_pending_mfe_pct",
+        "accounting_pending_mae_pct", "accounting_pending_giveback_pct",
+    )):
+        return False
+    try:
+        sell_time = row["accounting_pending_sell_time"]
+        timestamp = datetime.strptime(sell_time, "%Y-%m-%d %H:%M:%S")
+        if timestamp.strftime("%Y-%m-%d %H:%M:%S") != sell_time:
+            return False
+        partials = normalize_pending_accounting_items(row["unpriced_external_partials"])
+        if not partials or any(
+            item.get("symbol") != sym or item.get("buy_time") != row.get("buy_time")
+            or _positive_float_or_none(item.get("sold_amount")) is None
+            or _nonnegative_float_or_none(item.get("invested_usdt")) is None
+            for item in partials
+        ):
+            return False
+        subject = runtime_terminal_wal_subject(
+            row, sym, bot_name=bot.BOT_NAME, mode_is_sim=bot.simulation,
+        )
+        allocation = subject["payload"]["allocation"]
+        return allocation["actual_sold_base"] == allocation["net_base_before"]
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
 def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=False) -> bool:
     """Spot equivalent of FuturesReconcileMixin._record_offline_close.
 
@@ -667,6 +753,22 @@ def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=
     from core.database import save_trade_db
     from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
 
+    from trading.spot_acquisition_basis import (
+        check_runtime_acquisition, has_unfinished_emergency_spot_accounting, runtime_entry_marker,
+    )
+    if has_unfinished_emergency_spot_accounting(state_row):
+        return False
+    try:runtime_entry_marker(state_row,bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation)
+    except ValueError:return False
+    if (
+        not _basis_replay
+        and state_row.get("accounting_pending") is True
+        and "spot_acquisition_entry_v1" in state_row
+        and state_row.get("unpriced_external_partials")
+    ):
+        if not _validated_aggregated_spot_replay(bot, sym, state_row):
+            return False
+        state_row = dict(state_row, unpriced_external_partials=[])
     if not _basis_replay and (state_row.get("entry_price_unverified") or state_row.get("entry_basis_pending_closes")):
         from bot_utils.spot_exits import service_spot_entry_basis
         if not service_spot_entry_basis(bot, sym, state_row):
@@ -687,6 +789,7 @@ def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=
                 "ERROR",
             )
             return False
+        check_runtime_acquisition(state_row,bot_name=bot.BOT_NAME,mode_is_sim=accounting_mode_is_sim)
         buy = _positive_float_or_none(state_row.get("buy"))
         amount = _positive_float_or_none(state_row.get("amount"))
         buy_time = state_row.get("buy_time", "")
@@ -841,6 +944,21 @@ def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=
         accounting_exchange_order_id = state_row.get(
             "accounting_pending_exchange_order_id"
         )
+        from trading.spot_acquisition_basis import allocate_runtime_close,allocation_record,close_journal_record
+        journal_record=state_row.get("accounting_pending_spot_acquisition_record")
+        close_record=state_row.get("spot_close_acquisition_v1")
+        from trading.spot_acquisition_basis import retry_close_journal_record
+        journal_record=retry_close_journal_record(journal_record,close_record,
+            bot_name=bot.BOT_NAME,symbol=sym,mode_is_sim=accounting_mode_is_sim)
+        if not pending_accounting:
+            allocation=allocate_runtime_close(state_row,amount,close_price)
+            if allocation is not None:
+                invested=float(allocation["sold_acquisition_quote"])
+                close_record=allocation_record(state_row["entry_id"],allocation,accounting_exchange_order_id)
+                journal_record=close_journal_record(close_record,bot_name=bot.BOT_NAME,
+                    symbol=sym,mode_is_sim=accounting_mode_is_sim)
+        elif "spot_acquisition_entry_v1"in state_row and journal_record is None:
+            return False  # Marked replay cannot silently become a legacy NULL.
         replay_fields = {
             "accounting_pending": True,
             "accounting_pending_sell_price": close_price,
@@ -848,6 +966,8 @@ def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=
             "accounting_pending_reason": reason,
             "accounting_pending_profit_usdt": net_pnl,
             "accounting_pending_profit_pct": profit_pct,
+            "accounting_pending_spot_acquisition_record": journal_record,
+            "spot_close_acquisition_v1": close_record,
             "accounting_pending_invested_usdt": invested,
             "accounting_pending_fees_usdt": entry_fee + close_fee,
             "accounting_pending_mode_is_sim": accounting_mode_is_sim,
@@ -856,6 +976,11 @@ def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=
             "accounting_pending_mae_pct": mae_pct,
             "accounting_pending_giveback_pct": giveback_pct,
         }
+        if "spot_acquisition_entry_v1"in state_row:
+            replay_fields.update(amount=state_row["amount"],invested_usdt=state_row["invested_usdt"],
+                spot_acquisition_basis_v1=state_row["spot_acquisition_basis_v1"])
+            if state_row.get("unpriced_external_partials") == []:
+                replay_fields["unpriced_external_partials"] = []
         try:
             replay_durable = _persist_spot_accounting_replay(
                 bot.state, sym, state_row, replay_fields
@@ -882,6 +1007,7 @@ def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=
             buy_time=buy_time, sell_time=sell_time,
             profit_pct=profit_pct, profit_usdt=net_pnl,
             invested_usdt=invested,
+            spot_acquisition_record=journal_record,
             reason=reason,
             is_futures=False,
             fees_usdt=entry_fee + close_fee,
@@ -1038,7 +1164,7 @@ def _clear_spot_external_partial_wal(
     return result is None or result is True
 
 
-def _state_from_spot_db_position(pos: dict, exch_amt: float) -> dict | None:
+def _state_from_spot_db_position(pos: dict, exch_amt: float,*,bot_name=None,mode_is_sim=None) -> dict | None:
     from core.database import _strict_claim_extra_object
 
     raw_state = pos.get("state")
@@ -1056,6 +1182,15 @@ def _state_from_spot_db_position(pos: dict, exch_amt: float) -> dict | None:
     extra = _strict_claim_extra_object(pos.get("extra_json"))
     if extra is None:
         return None
+    try:
+        from trading.spot_acquisition_basis import validated_claim_entry_subject_data
+        entry_subject=validated_claim_entry_subject_data(extra,bot_name=bot_name,
+            symbol=pos.get('symbol'),mode_is_sim=mode_is_sim)
+    except (ValueError,KeyError,TypeError,ArithmeticError):return None
+    if entry_subject is not None and pos.get("bot_name")!=bot_name:return None
+    if "spot_acquisition_entry_v1"in extra and(
+            extra.get("accounting_pending")is True or extra.get("accounting_already_booked")is True):
+        return _terminal_spot_claim_recovery_snapshot(pos,extra,bot_name=bot_name,mode_is_sim=mode_is_sim)
     from bot_utils.state_persist import _valid_entry_basis_close_fragments
     if ("entry_basis_pending_closes" in extra
             and not _valid_entry_basis_close_fragments(extra["entry_basis_pending_closes"])):
@@ -1067,7 +1202,8 @@ def _state_from_spot_db_position(pos: dict, exch_amt: float) -> dict | None:
 
     db_amount = _positive_float_or_none(pos.get("amount"))
     basis_pending = (extra.get("entry_price_unverified") is True
-                     or bool(extra.get("entry_basis_pending_closes")))
+                     or bool(extra.get("entry_basis_pending_closes"))
+                     or "spot_acquisition_entry_v1"in extra and extra.get("entry_fee_finalization_pending")is True)
     if "entry_price_unverified" in extra or "entry_basis_pending_closes" in extra:
         from trading.runtime_observability import claim_recovery_metadata
         metadata = next(iter(claim_recovery_metadata([pos]).values()), {})
@@ -1077,7 +1213,7 @@ def _state_from_spot_db_position(pos: dict, exch_amt: float) -> dict | None:
     if basis_pending and exch_amount is None:
         # This is an owned recovery generation, not orphan/flatness adoption.
         exch_amount = db_amount
-    buy_price = _positive_float_or_none(pos.get("buy_price"))
+    buy_price = _positive_float_or_none(entry_subject["buy_price"]if entry_subject is not None else pos.get("buy_price"))
     invested_total = (_nonnegative_float_or_none(pos.get("invested_usdt"))
                       if basis_pending else _positive_float_or_none(pos.get("invested_usdt")))
     if (
@@ -1114,7 +1250,7 @@ def _state_from_spot_db_position(pos: dict, exch_amt: float) -> dict | None:
 
     restored = {
         "buy": buy_price,
-        "buy_time": str(pos.get("buy_time") or ""),
+        "buy_time": entry_subject["buy_time"]if entry_subject is not None else str(pos.get("buy_time") or ""),
         "amount": adopted_amount,
         "invested_usdt": invested_usdt,
         "original_amount": original_amount,
@@ -1138,6 +1274,8 @@ def _state_from_spot_db_position(pos: dict, exch_amt: float) -> dict | None:
         "spot_entry_client_order_id", "spot_entry_order_id", "spot_entry_observed_amount",
         "spot_entry_requested_amount", "spot_entry_quote_budget", "spot_entry_quote_first",
         "spot_entry_initial_invested_usdt",
+        "spot_acquisition_entry_v1", "spot_acquisition_basis_v1", "spot_close_acquisition_v1",
+        "accounting_pending_spot_acquisition_record",
         "entry_fee_finalization_pending",
         "verified_flat_pending_accounting", "verified_flat_reason", "verified_flat_time", "verified_flat_at",
         "accounting_pending", "accounting_already_booked", "accounting_pending_mode_is_sim",
@@ -1163,6 +1301,24 @@ def _state_from_spot_db_position(pos: dict, exch_amt: float) -> dict | None:
                 restored[key] = normalize_pending_accounting_items(extra[key])
             else:
                 restored[key] = extra[key]
+    restore_acquisition=None
+    if "spot_acquisition_entry_v1"in restored:
+        from trading.spot_acquisition_basis import runtime_entry_marker,check_runtime_acquisition,allocate_runtime_close,bind_consumed_remainder,allocation_record
+        original=dict(restored,amount=db_amount,invested_usdt=invested_total)
+        try:
+            if type(bot_name)is not str or type(mode_is_sim)is not bool:return None
+            marker=runtime_entry_marker(original,bot_name=bot_name,mode_is_sim=mode_is_sim)
+            if(marker["state"]=="pending"and original.get("spot_acquisition_basis_v1")is None
+                    and original.get("entry_fee_finalization_pending")is True):
+                pass  # Restore original pending controls; grant no allocation/SELL.
+            else:check_runtime_acquisition(original,allow_pending=True,bot_name=bot_name,mode_is_sim=mode_is_sim)
+            if adopted_amount<db_amount and not basis_pending and marker["state"]=="finalized":
+                restore_acquisition=allocate_runtime_close(original,db_amount-adopted_amount,None)
+                invested_usdt=float(restore_acquisition["residual_acquisition_quote"])
+                restored["invested_usdt"]=invested_usdt
+                restored["spot_acquisition_basis_v1"]=bind_consumed_remainder(restore_acquisition,adopted_amount,invested_usdt)
+                restored["spot_close_acquisition_v1"]=allocation_record(restored["entry_id"],restore_acquisition)
+        except ValueError:return None  # A marked claim is never silently adopted as legacy.
     if adopted_amount < db_amount and not basis_pending:
         from core.clock import now_utc
         from bot_utils.state_persist import is_canonical_position_symbol
@@ -1232,6 +1388,11 @@ def _record_spot_external_partial(bot, sym: str, state_row: dict,
     ratio_sold = min(1.0, sold_amount / local_amt)
     invested_sold = round(invested * ratio_sold, 8)
     invested_remaining = max(0.0, invested - invested_sold)
+    from trading.spot_acquisition_basis import allocate_runtime_close,bind_consumed_remainder,allocation_record,close_journal_record
+    acquisition=allocate_runtime_close(state_row,sold_amount,None)
+    if acquisition is not None:
+        invested_sold=float(acquisition["sold_acquisition_quote"])
+        invested_remaining=float(acquisition["residual_acquisition_quote"])
     partial_sold = _is_true_bool(state_row.get("partial_sold"))
     original_amount = _positive_float_or_none(state_row.get("original_amount"))
     repair_original_amount = original_amount is None
@@ -1257,6 +1418,9 @@ def _record_spot_external_partial(bot, sym: str, state_row: dict,
             "invested_usdt": invested_remaining,
             "partial_sold": True,
         }
+        if acquisition is not None:
+            fields["spot_acquisition_basis_v1"]=bind_consumed_remainder(acquisition,remaining_amount,invested_remaining)
+            fields["spot_close_acquisition_v1"]=allocation_record(state_row["entry_id"],acquisition)
         if repair_original_amount:
             fields["original_amount"] = local_amt
         fields["unpriced_external_partials"] = _append_unpriced_partial(
@@ -1341,6 +1505,14 @@ def _record_spot_external_partial(bot, sym: str, state_row: dict,
         "invested_usdt": invested_remaining,
         "partial_sold": True,
     }
+    if acquisition is not None:
+        # Real fill history supplied close_price above; rebind only valuation.
+        acquisition=allocate_runtime_close(state_row,sold_amount,close_price)
+        record=allocation_record(state_row["entry_id"],acquisition,item["exchange_order_id"])
+        item["spot_acquisition_record"]=close_journal_record(record,bot_name=bot.BOT_NAME,
+            symbol=sym,mode_is_sim=getattr(bot,"simulation",False))
+        fields["spot_acquisition_basis_v1"]=bind_consumed_remainder(acquisition,remaining_amount,invested_remaining)
+        fields["spot_close_acquisition_v1"]=record
     if repair_original_amount:
         fields["original_amount"] = local_amt
     pending = _append_pending_partial(state_row, item)
@@ -1429,6 +1601,15 @@ def _row_with_unpriced_spot_partials(state_row: dict) -> dict:
     if invested > 0:
         row["invested_usdt"] = invested
     row["unpriced_external_partials"] = []
+    if "spot_acquisition_entry_v1"in row:
+        # Restore only the still-unbooked aggregate represented above; no
+        # old source ACK or historical cash knownness is created by this.
+        from trading.spot_acquisition_basis import _validate
+        from trading.spot_acquisition_basis import runtime_entry_marker
+        runtime_entry_marker(row)
+        basis=_validate(row["spot_acquisition_basis_v1"],row.get("entry_id"))
+        row["spot_acquisition_basis_v1"]=dict(basis,remaining_net_base_consumer=str(amount),
+            remaining_quote_acquisition=str(invested))
     return row
 
 
@@ -1634,7 +1815,12 @@ def _gate_missing_for_removal(bot, sym, state_row, strikes, threshold: int = 2) 
             live_row = bot.state.get(sym) or state_row
         except AttributeError:
             live_row = state_row
+        from trading.spot_acquisition_basis import has_unfinished_emergency_spot_accounting
+        if has_unfinished_emergency_spot_accounting(live_row):
+            return False
         if bool(live_row.get("accounting_already_booked")):
+            from trading.spot_acquisition_basis import runtime_residual_record_ready
+            if not runtime_residual_record_ready(bot.state,sym,live_row,bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation):return False
             from bot_utils.trade_state import remove_with_restore_fields
 
             removed = remove_with_restore_fields(
@@ -1672,18 +1858,20 @@ def _gate_missing_for_removal(bot, sym, state_row, strikes, threshold: int = 2) 
                 "WARN")
             return False
         strikes.pop(sym, None)
-        close_row = (
-            _row_with_unpriced_spot_partials(live_row)
-            if live_row.get("unpriced_external_partials")
-            else live_row
+        close_row = live_row
+        pending_versioned_close = (
+            live_row.get("accounting_pending") is True
+            and "spot_acquisition_entry_v1" in live_row
         )
-        if close_row.get("unpriced_external_partials"):
-            log_event(
-                f" Spot reconciliation: {sym} has invalid unpriced partial "
-                f"accounting evidence  state kept for recovery",
-                "ERROR",
-            )
-            return False
+        if live_row.get("unpriced_external_partials") and not pending_versioned_close:
+            close_row = _row_with_unpriced_spot_partials(live_row)
+            if close_row.get("unpriced_external_partials"):
+                log_event(
+                    f" Spot reconciliation: {sym} has invalid unpriced partial "
+                    f"accounting evidence  state kept for recovery",
+                    "ERROR",
+                )
+                return False
         if not _spot_accounting_retry_due(close_row):
             return False
         if not _record_spot_offline_close(bot, sym, close_row):
@@ -1715,6 +1903,8 @@ def _gate_missing_for_removal(bot, sym, state_row, strikes, threshold: int = 2) 
             )
             return False
         try:
+            from trading.spot_acquisition_basis import runtime_residual_record_ready
+            if not runtime_residual_record_ready(bot.state,sym,latest_row,bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation):return False
             from bot_utils.trade_state import remove_with_restore_fields
             removed = remove_with_restore_fields(
                 bot.state,
@@ -2194,10 +2384,12 @@ def startup_reconciliation(bot) -> None:
             if exch_amt is None or exch_amt <= 1e-8:
                 from core.database import _strict_claim_extra_object
                 recovery_extra = _strict_claim_extra_object(pos.get("extra_json")) or {}
+                terminal_snapshot=_terminal_spot_claim_recovery_snapshot(pos,recovery_extra,
+                    bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation)
                 if not (recovery_extra.get("entry_price_unverified") is True
-                        or recovery_extra.get("entry_basis_pending_closes")):
+                        or recovery_extra.get("entry_basis_pending_closes")or terminal_snapshot is not None):
                     continue
-            restored = _state_from_spot_db_position(pos, exch_amt)
+            restored = _state_from_spot_db_position(pos, exch_amt,bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation)
             if restored is None:
                 corrupt_ghost_syms.add(base)
                 log_event(
@@ -2369,6 +2561,9 @@ class ReconcileMixin:
 
             # Exchange drift check
             try:
+                from core.spot_bot_scan import _retry_spot_unsubmitted_checkpoints
+                for sym, proof in _retry_spot_unsubmitted_checkpoints(self):
+                    proof.note_lifecycle(self, sym, cleanup=True)
                 entry_recovery_generation = int(
                     getattr(self, "_spot_entry_recovery_generation", 0)
                 )
@@ -2486,3 +2681,47 @@ class ReconcileMixin:
                         "WARN")
                 else:
                     self._log_error("periodic reconciliation", e)
+
+
+def _terminal_spot_claim_recovery_snapshot(pos,extra,*,bot_name,mode_is_sim):
+    """Recover owned terminal DATA, without asserting fill/flatness or ACK."""
+    try:
+        from bot_utils.state_persist import is_canonical_position_symbol,_valid_entry_basis_close_fragments
+        from bot_utils.trade_state import _CLAIM_EXTRA_FIELDS
+        from trading.spot_acquisition_basis import runtime_terminal_wal_subject
+        if(type(pos)is not dict or type(extra)is not dict or type(bot_name)is not str
+                or type(mode_is_sim)is not bool or pos.get('bot_name')!=bot_name
+                or pos.get('state')!='OPEN' or pos.get('position_type')!='SPOT'
+                or not is_canonical_position_symbol(pos.get('symbol'))
+                or 'spot_acquisition_entry_v1'not in extra
+                or extra.get('claim_release_pending')is True
+                or extra.get('adopted')is True or extra.get('provisional')is True
+                or extra.get('entry_price_unverified')is True
+                or extra.get('entry_fee_finalization_pending')is True
+                or not(extra.get('accounting_pending')is True or extra.get('accounting_already_booked')is True)):
+            return None
+        for key in('accounting_pending','accounting_already_booked','entry_price_unverified',
+                'entry_fee_finalization_pending','provisional','adopted','claim_release_pending',
+                'verified_flat_pending_accounting'):
+            if key in extra and type(extra[key])is not bool:return None
+        if('entry_basis_pending_closes'in extra
+                and not _valid_entry_basis_close_fragments(extra['entry_basis_pending_closes'])):return None
+        import copy
+        snapshot={k:copy.deepcopy(v)for k,v in extra.items()if k in _CLAIM_EXTRA_FIELDS}
+        from trading.spot_acquisition_basis import validated_claim_entry_subject_data
+        subject=validated_claim_entry_subject_data(extra,bot_name=bot_name,
+            symbol=pos['symbol'],mode_is_sim=mode_is_sim)
+        if subject is None:return None
+        snapshot.update(buy=subject['buy_price'],buy_time=subject['buy_time'],
+            amount=pos['amount'],invested_usdt=pos['invested_usdt'])
+        if any(_positive_float_or_none(snapshot[k])is None for k in('buy','amount','invested_usdt')):
+            return None
+        from datetime import datetime
+        for key in('buy_time','accounting_pending_sell_time'):
+            value=snapshot[key]
+            if(type(value)is not str or len(value)!=19
+                    or datetime.strptime(value,'%Y-%m-%d %H:%M:%S').strftime('%Y-%m-%d %H:%M:%S')!=value):return None
+        subject=runtime_terminal_wal_subject(snapshot,pos['symbol'],bot_name=bot_name,mode_is_sim=mode_is_sim)
+        if subject is None:return None
+        return snapshot
+    except Exception:return None

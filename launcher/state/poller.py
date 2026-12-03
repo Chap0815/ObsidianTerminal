@@ -28,6 +28,7 @@ from launcher.core.runtime_status_values import (
     strict_bool_or_none,
 )
 from launcher.core.metrics_service import (
+    _metrics_day_bounds,
     MetricsDbReadError,
     MetricsMarketDataError,
     get_exchange_status,  # noqa: F401 - legacy monkeypatch surface
@@ -38,6 +39,8 @@ from launcher.core.metrics_service import (
     get_market_info,  # noqa: F401 - legacy monkeypatch surface
     get_open_trades,
     get_pnl_sparklines,
+    get_futrend_day_ui_snapshot,
+    get_futrend_day_current_epoch,
     get_trade_metrics_signature,
     get_trade_metrics_snapshot,
     get_unrealized_pnl_futures,  # noqa: F401 - legacy monkeypatch surface
@@ -456,7 +459,14 @@ class _ErrorLogCounter:
 class DataPoller:
     """Background-thread cache for everything the UI shows."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, futrend_identity=None, futrend_subject=None) -> None:
+        self._futrend_identity = futrend_identity
+        self._futrend_subject_provider = futrend_subject
+        self._published_futrend_subject = None
+        self._last_futrend_binding = None
+        self._last_futrend_subject = None
+        self._published_futrend_binding = None
+        self._runtime_futrend_binding = None
         self.cache: dict = {
             "market":   None,
             "exchange": {"active": False, "label": ""},
@@ -468,7 +478,9 @@ class DataPoller:
                 "gpu": None,
                 "vram_pct": None,
             },
-            "stats":    {bot: {"pnl": 0, "total": 0, "wr": 0, "today_pnl": 0, "today_cnt": 0}
+            "stats":    {bot: {"pnl": None, "total": None, "wr": None,
+                               "today_pnl": None, "today_cnt": None,
+                               "avg_win": None, "avg_loss": None, "payoff": None}
                          for bot in BOT_ORDER},
             "open":     {bot: 0 for bot in BOT_ORDER},
             "unrealized": {bot: 0.0 for bot in BOT_ORDER},
@@ -681,6 +693,148 @@ class DataPoller:
             ),
         )
 
+    def _futrend_read_subject(self):
+        provider = getattr(self, '_futrend_subject_provider', None)
+        if provider is None:
+            return None  # Existing non-owner DATA/default callers stay unchanged.
+        try:
+            from launcher.core.process_manager import read_runtime_subject_provider
+            return read_runtime_subject_provider(provider)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _futrend_subject_status_current(subject, before, after):
+        if subject is None:
+            return True
+        try:
+            from launcher.core.process_manager import runtime_read_subject_identity
+            identity = runtime_read_subject_identity(subject)
+            for value in (before, after):
+                if (type(value) is not dict or any(type(key) is not str for key in value)
+                        or type(value.get('pid')) is not int or type(value.get('run_id')) is not str
+                        or (value['pid'], value['run_id']) != identity
+                        or type(value.get('publish_seq')) is not int or value['publish_seq'] <= 0
+                        or type(value.get('monotonic_ts')) not in (int, float)
+                        or not math.isfinite(value['monotonic_ts'])):
+                    return False
+            return (after['publish_seq'] >= before['publish_seq']
+                    and after['monotonic_ts'] >= before['monotonic_ts'])
+        except Exception:
+            return False
+
+    @staticmethod
+    def _futrend_read_status(subject):
+        from core.runtime_status import read_runtime_status
+        if subject is None:
+            return read_runtime_status(BOT_META['FUTREND']['log_dir'])
+        from launcher.core.process_manager import runtime_read_subject_paths
+        log_dir, _ = runtime_read_subject_paths(subject)
+        status = read_runtime_status(log_dir)
+        runtime_read_subject_paths(subject)
+        return status
+
+    def _futrend_process_identity(self):
+        try:
+            if not callable(self._futrend_identity):
+                return None
+            identity = self._futrend_identity()
+            if identity is None:
+                return None
+            if identity is False:
+                return False
+            if (type(identity) is not tuple or len(identity) != 2
+                    or type(identity[0]) is not int or identity[0] <= 0
+                    or type(identity[1]) is not str or not identity[1]):
+                return False
+            return identity
+        except Exception:
+            return False
+
+    def _futrend_status_identity(self, status, read_subject=None):
+        try:
+            if not self._futrend_subject_status_current(read_subject, status, status):
+                return None
+            identity = self._futrend_process_identity()
+            if (type(identity) is not tuple or not isinstance(status, dict)
+                    or status.get('bot') != 'FUTREND' or type(status.get('simulation')) is not bool
+                    or type(status.get('pid')) is not int
+                    or status.get('pid') != identity[0] or status.get('run_id') != identity[1]
+                    or not _runtime_status_is_fresh(status)):
+                return None
+            monotonic_stamp = finite_float_or_none(status.get('monotonic_ts'))
+            if monotonic_stamp is None or monotonic_stamp <= 0:
+                return None
+            age = time.monotonic() - monotonic_stamp
+            if age < -5.0 or age > 15.0:
+                return None
+            return identity
+        except Exception:
+            return None
+
+    def _futrend_runtime_binding(self, status, read_subject=None):
+        """Only a fresh heartbeat for our currently owned live child selects DAY."""
+        try:
+            identity = self._futrend_status_identity(status, read_subject)
+            if identity is None or status.get('simulation') is not False:
+                return None
+            selector = status.get('futrend_day_scope_sha256')
+            if (type(selector) is not str or len(selector) != 64
+                    or any(ch not in '0123456789abcdef' for ch in selector)):
+                return None
+            return identity[0], identity[1], selector
+        except Exception:
+            return None
+
+    @staticmethod
+    def _unknown_futrend_stats(stats):
+        """Clear only the potentially stale FUTREND financial projection."""
+        result = dict(stats) if isinstance(stats, dict) else {}
+        row = dict(result.get('FUTREND', {}))
+        row.update(pnl=None, total=None, today_pnl=None, today_cnt=None,
+            today_available_by_ms=None, today_source_epoch=None, today_day=None, wr=None,
+            avg_win=None, avg_loss=None, payoff=None, observed_day=None)
+        result['FUTREND'] = row
+        return result
+
+    @staticmethod
+    def _futrend_today_is_current(value):
+        """The read's economic date must still match the supported local day."""
+        try:
+            return type(value) is str and value == _metrics_day_bounds()[0]
+        except Exception:
+            return False
+
+    @staticmethod
+    def _validated_futrend_observed_day(value):
+        """Codec/date checks only; actual runtime scope is checked separately."""
+        if value is None:
+            return None
+        try:
+            from trading.futrend_closed_consumer_adapter_v1 import validate_futrend_observed_ui_day_v1
+            return validate_futrend_observed_ui_day_v1(value, day=_metrics_day_bounds()[0])
+        except Exception:
+            return None
+
+    def _cached_futrend_sim_safe(self, data):
+        """Preserve SIM only with its own live identity or labelled config."""
+        try:
+            modes = data.get('mode_is_sim', {})
+            if not isinstance(modes, dict) or modes.get('FUTREND') is not True:
+                return False
+            subject = self._futrend_read_subject()
+            identity = (False if subject is False else self._futrend_process_identity())
+            if identity is None:
+                return data.get('futrend_mode_source') == 'historical_config'
+            if type(identity) is not tuple or data.get('futrend_mode_source') != 'owned_runtime':
+                return False
+            statuses = data.get('runtime_status', {})
+            status = statuses.get('FUTREND') if isinstance(statuses, dict) else None
+            return (self._futrend_status_identity(status, subject) == identity
+                and status.get('simulation') is True)
+        except Exception:
+            return False
+
     def _get_cached_exchange(self, attr: str, factory):
         """Return one owned client, closing a late creation during shutdown."""
         with self._exchange_lock:
@@ -742,30 +896,55 @@ class DataPoller:
                     cfg_snapshot = None
                 from core.runtime_status import read_runtime_status
 
+                futrend_subject = self._futrend_read_subject()
                 runtime_status = {}
                 for bot in BOT_ORDER:
                     try:
-                        value = read_runtime_status(BOT_META[bot]["log_dir"])
+                        value = (self._futrend_read_status(futrend_subject) if bot == 'FUTREND'
+                                 else read_runtime_status(BOT_META[bot]["log_dir"]))
                     except Exception:
                         value = {}
                     runtime_status[bot] = value if isinstance(value, dict) else {}
-                new_data["runtime_status"] = runtime_status
+                futrend_identity = (False if futrend_subject is False else self._futrend_process_identity())
+                futrend_status_identity = self._futrend_status_identity(runtime_status.get('FUTREND'), futrend_subject)
+                futrend_owned_mismatch = (futrend_subject is False or
+                    futrend_identity is not None and futrend_status_identity != futrend_identity)
+                futrend_binding = (None if futrend_owned_mismatch else
+                    self._futrend_runtime_binding(runtime_status.get('FUTREND'), futrend_subject))
+                # Keep only the genuine binding privately. Public status below
+                # intentionally carries no selector, so cannot prove that join.
+                self._runtime_futrend_binding = futrend_binding
+                # Do not pass the opaque scope selector into the UI cache.
+                public_status = {bot: dict(value) for bot, value in runtime_status.items()}
+                public_status.get('FUTREND', {}).pop('futrend_day_scope_sha256', None)
+                new_data["runtime_status"] = public_status
                 (new_data["exchange"], new_data["runtime_summary"]) = (
                     _runtime_connection_status(runtime_status, new_data["exchange"])
                 )
                 mode_is_sim = {
-                    bot: _runtime_or_config_sim(
-                        bot,
-                        cfg_snapshot,
-                        runtime_status=runtime_status.get(bot),
-                    )
+                    bot: (runtime_status[bot]['simulation']
+                        if bot == 'FUTREND' and futrend_status_identity is not None
+                        else _runtime_or_config_sim(
+                            bot, cfg_snapshot,
+                            runtime_status=runtime_status.get(bot) if bot != 'FUTREND' else {},
+                        ))
                     for bot in BOT_ORDER
                 }
+                if futrend_owned_mismatch:
+                    mode_is_sim['FUTREND'] = None
+                new_data['futrend_mode_source'] = ('unknown' if futrend_owned_mismatch else
+                    'owned_runtime' if futrend_status_identity is not None else 'historical_config')
                 new_data["mode_is_sim"] = dict(mode_is_sim)
 
                 try:
                     cadence_now = time.monotonic()
-                    if cadence_now >= self._metrics_next:
+                    refresh_futrend_day = (futrend_binding is not None
+                        and mode_is_sim.get('FUTREND') is False
+                        and not self._futrend_today_is_current(
+                            self.cache.get('stats', {}).get('FUTREND', {}).get('today_day')))
+                    if (cadence_now >= self._metrics_next or futrend_binding != self._last_futrend_binding
+                            or futrend_subject is not getattr(self, '_last_futrend_subject', None)
+                            or futrend_owned_mismatch or refresh_futrend_day):
                         # Full position reconstruction scales with the entire
                         # trade history. Keep card freshness high without doing
                         # that historical scan on every 1.5-second poll tick.
@@ -776,6 +955,50 @@ class DataPoller:
                             stats, trades_total = self._get_trade_metrics_cached(
                                 mode_is_sim
                             )
+                            if futrend_binding is not None and mode_is_sim.get('FUTREND') is False:
+                                try:
+                                    day_value = (get_futrend_day_ui_snapshot(futrend_binding[2]) if futrend_subject is None
+                                        else get_futrend_day_ui_snapshot(futrend_binding[2], read_subject=futrend_subject))
+                                    day_epoch = ((get_futrend_day_current_epoch() if futrend_subject is None
+                                        else get_futrend_day_current_epoch(read_subject=futrend_subject))
+                                        if day_value is not None and (day_value.get('qualified') is True
+                                            or day_value.get('positions_qualified') is True) else None)
+                                except Exception:
+                                    day_value, day_epoch = None, None
+                                try:
+                                    fresh = self._futrend_read_status(futrend_subject)
+                                except Exception:
+                                    fresh = {}
+                                fresh_binding = (self._futrend_runtime_binding(fresh, futrend_subject)
+                                    if self._futrend_subject_status_current(futrend_subject, runtime_status.get('FUTREND'), fresh) else None)
+                                stats = dict(stats)
+                                row = dict(stats.get('FUTREND', {}))
+                                scope_ok = (fresh_binding == futrend_binding and type(day_value) is dict
+                                    and set(day_value) == {'schema','kind','today_pnl','today_cnt','qualified',
+                                        'positions_qualified','available_by_ms','source_epoch','observed_day','economic_day'}
+                                    and type(day_value['schema']) is int and day_value['schema'] == 3
+                                    and day_value['kind'] == 'actual_futrend_day_ui_metrics_v3')
+                                read_day = day_value['economic_day'] if scope_ok else None
+                                day_current = self._futrend_today_is_current(read_day)
+                                if (scope_ok and day_current
+                                        and (day_value.get('qualified') is True
+                                            or day_value.get('positions_qualified') is True)
+                                        and type(day_epoch) is int and day_epoch == day_value.get('source_epoch')):
+                                    row.update(today_pnl=day_value['today_pnl'],
+                                        today_cnt=day_value['today_cnt'],
+                                        today_available_by_ms=day_value['available_by_ms'],
+                                        today_source_epoch=day_value['source_epoch'], today_day=read_day)
+                                else:
+                                    row.update(pnl=None, total=None, today_pnl=None, today_cnt=None,
+                                        today_available_by_ms=None, today_source_epoch=None, today_day=read_day, wr=None, avg_win=None,
+                                        avg_loss=None, payoff=None)
+                                    if fresh_binding != futrend_binding:
+                                        futrend_binding = None
+                                row['observed_day'] = (self._validated_futrend_observed_day(day_value.get('observed_day'))
+                                    if scope_ok else None)
+                                stats['FUTREND'] = row
+                            self._last_futrend_binding = futrend_binding
+                            self._last_futrend_subject = futrend_subject
                             self._trade_metrics_error = ""
                         except Exception as exc:
                             self._trade_metrics_error = _safe_error_text(
@@ -785,6 +1008,14 @@ class DataPoller:
                     else:
                         stats = self.cache.get("stats", {})
                         trades_total = self.cache.get("trades_total", 0)
+                    latest_identity = (False if futrend_subject is False else self._futrend_process_identity())
+                    if latest_identity is False or latest_identity != futrend_identity:
+                        futrend_owned_mismatch = True
+                    if futrend_owned_mismatch:
+                        mode_is_sim['FUTREND'] = None
+                        new_data['mode_is_sim'] = dict(mode_is_sim)
+                        new_data['futrend_mode_source'] = 'unknown'
+                        stats = self._unknown_futrend_stats(stats)
                     opens: dict = {}
                     futures_modes = {
                         bot: mode_is_sim[bot]
@@ -823,7 +1054,10 @@ class DataPoller:
                     self._log_diag(
                         f"{failure_scope}: {_safe_error_text(exc)}"
                     )
-                    new_data["stats"] = self.cache.get("stats", {})
+                    cached_stats = self.cache.get("stats", {})
+                    new_data["stats"] = (cached_stats if not futrend_owned_mismatch
+                        and mode_is_sim.get('FUTREND') is True and self._cached_futrend_sim_safe(self.cache)
+                        else self._unknown_futrend_stats(cached_stats))
                     new_data["open"] = self.cache.get("open", {})
                     new_data["futures_positions"] = self.cache.get(
                         "futures_positions", 0)
@@ -1032,14 +1266,23 @@ class DataPoller:
                         # 1. Virtual Capital (paper)  ONLY SIM bots count.
                         # Read each bot's SIMULATION flag and include only those
                         # in paper mode (SIM and LIVE are separate worlds).
-                        stats = new_data.get("stats", self.cache["stats"])
-                        _sim_bots = {
-                            _vb for _vb in BOT_ORDER
-                            if mode_is_sim.get(_vb, True)
-                        }
-                        paper_pnl = sum(s["pnl"] for _b, s in stats.items()
-                                        if _b in _sim_bots)
-                        new_data["balance_paper"] = f"{1000.0 + paper_pnl:.2f} USDT"
+                        try:
+                            stats = new_data.get("stats", self.cache["stats"])
+                            if (new_data.get("metrics_error")
+                                    and new_data.get("metrics_error_scope") != "bot"):
+                                raise ValueError("paper PnL source is unavailable")
+                            modes = [mode_is_sim.get(bot) for bot in BOT_ORDER]
+                            if any(type(mode) is not bool for mode in modes):
+                                raise ValueError("paper scope is not known")
+                            values = [stats.get(bot, {}).get("pnl") for bot, mode in zip(BOT_ORDER, modes) if mode]
+                            if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+                                raise ValueError("paper PnL is not known")
+                            paper_balance = 1000.0 + math.fsum(values)
+                            if not math.isfinite(paper_balance):
+                                raise ValueError("paper balance is not finite")
+                            new_data["balance_paper"] = f"{paper_balance:.2f} USDT"
+                        except Exception:
+                            new_data["balance_paper"] = "OFFEN"
 
                         # 2. Live Balance only if a bot is LIVE.
                         # On MEXC (and many exchanges) Spot and Futures are
@@ -1347,9 +1590,104 @@ class DataPoller:
                     new_data["spot_equity"]    = self.cache.get("spot_equity")
                     new_data["futures_equity"] = self.cache.get("futures_equity")
 
+                # Other poller work can outlive the earlier DAY read. Do not
+                # Scope binds both exact numbers and observed-only captions.
+                # Epoch currentness binds only the exact-current numbers.
+                if mode_is_sim.get('FUTREND') is False:
+                    candidate_stats = new_data.get('stats', self.cache.get('stats', {}))
+                    candidate_row = candidate_stats.get('FUTREND', {}) if isinstance(candidate_stats, dict) else {}
+                    if isinstance(candidate_row, dict) and (candidate_row.get('today_pnl') is not None
+                            or candidate_row.get('today_cnt') is not None or candidate_row.get('observed_day') is not None):
+                        candidate_stats = dict(candidate_stats)
+                        candidate_row = dict(candidate_row)
+                        candidate_row['observed_day'] = self._validated_futrend_observed_day(candidate_row.get('observed_day'))
+                        candidate_stats['FUTREND'] = candidate_row
+                        new_data['stats'] = candidate_stats
+                        exact_present = (candidate_row.get('today_pnl') is not None or candidate_row.get('today_cnt') is not None)
+                        if exact_present:
+                            try:
+                                final_epoch = (get_futrend_day_current_epoch() if futrend_subject is None
+                                    else get_futrend_day_current_epoch(read_subject=futrend_subject))
+                                exact_current = (type(final_epoch) is int
+                                    and final_epoch == candidate_row.get('today_source_epoch')
+                                    and self._futrend_today_is_current(candidate_row.get('today_day')))
+                            except Exception:
+                                exact_current = False
+                        try:
+                            final_status = self._futrend_read_status(futrend_subject)
+                            scope_ok = (futrend_binding is not None
+                                and self._futrend_runtime_binding(final_status, futrend_subject) == futrend_binding
+                                and self._futrend_subject_status_current(futrend_subject, runtime_status.get('FUTREND'), final_status))
+                        except Exception:
+                            scope_ok = False
+                        if not scope_ok:
+                            new_data['stats'] = self._unknown_futrend_stats(candidate_stats)
+                            final_modes = dict(new_data.get('mode_is_sim', {}))
+                            final_modes['FUTREND'] = None
+                            new_data['mode_is_sim'] = final_modes
+                            new_data['futrend_mode_source'] = 'unknown'
+                            self._last_futrend_binding = None
+                            self._last_futrend_subject = None
+                            self._metrics_next = 0.0
+                        elif exact_present:
+                            if not exact_current:
+                                observed = candidate_row.get('observed_day')
+                                refreshed = self._unknown_futrend_stats(candidate_stats)
+                                refreshed['FUTREND']['observed_day'] = observed
+                                new_data['stats'] = refreshed
+                                self._metrics_next = 0.0
                 with self.lock:
+                    if not self.running and not self._cached_futrend_sim_safe(new_data):
+                        new_data['stats'] = self._unknown_futrend_stats(new_data.get('stats', self.cache.get('stats', {})))
+                        stopped_modes = dict(new_data.get('mode_is_sim', self.cache.get('mode_is_sim', {})))
+                        stopped_modes['FUTREND'] = None
+                        new_data['mode_is_sim'] = stopped_modes
+                        new_data['futrend_mode_source'] = 'unknown'
                     self.cache.update(new_data)
+                    published_stats = new_data.get('stats', {})
+                    published_row = published_stats.get('FUTREND', {}) if isinstance(published_stats, dict) else {}
+                    published_modes = new_data.get('mode_is_sim', {})
+                    self._published_futrend_subject = futrend_subject
+                    self._published_futrend_binding = (futrend_binding
+                        if isinstance(published_modes, dict) and published_modes.get('FUTREND') is False
+                        and isinstance(published_row, dict) and (published_row.get('today_pnl') is not None
+                            or published_row.get('today_cnt') is not None or published_row.get('observed_day') is not None)
+                        else None)
+                    if self._published_futrend_binding is None:
+                        self._published_futrend_subject = None
             except Exception as e:
+                # An interrupted poll must never leave a previous LIVE value
+                # visible for a newly changed or unverified process scope.
+                try:
+                    preserve_sim = False
+                    cached_modes = self.cache.get('mode_is_sim', {})
+                    if isinstance(cached_modes, dict) and cached_modes.get('FUTREND') is True:
+                        subject = self._futrend_read_subject()
+                        identity = (False if subject is False else self._futrend_process_identity())
+                        if identity is None:
+                            preserve_sim = self.cache.get('futrend_mode_source') == 'historical_config'
+                        elif identity is not False:
+                            from core.runtime_status import read_runtime_status
+                            status = self._futrend_read_status(subject)
+                            preserve_sim = (self._futrend_status_identity(status, subject) == identity
+                                and status.get('simulation') is True)
+                    if not preserve_sim:
+                        with self.lock:
+                            self.cache['stats'] = self._unknown_futrend_stats(self.cache.get('stats', {}))
+                            cached_modes = dict(self.cache.get('mode_is_sim', {}))
+                            cached_modes['FUTREND'] = None
+                            self.cache['mode_is_sim'] = cached_modes
+                            self.cache['futrend_mode_source'] = 'unknown'
+                            self._published_futrend_binding = None
+                            self._published_futrend_subject = None
+                        self._last_futrend_binding = None
+                        self._last_futrend_subject = None
+                        self._metrics_next = 0.0
+                except Exception:
+                    with self.lock:
+                        self.cache['stats'] = self._unknown_futrend_stats(self.cache.get('stats', {}))
+                        self.cache['futrend_mode_source'] = 'unknown'
+                        self._published_futrend_binding = None
                 # Rate-limited stderr log so silent errors become visible
                 # without spamming the console at 1.5s intervals.
                 key = type(e).__name__
@@ -1363,6 +1701,25 @@ class DataPoller:
                     except Exception:
                         pass
                     last_error_log[key] = now
+            except BaseException as primary_error:
+                # Fatal thread exits must not leave an old LIVE snapshot in
+                # the UI cache. Preserve the actual escaping exception.
+                try:
+                    with self.lock:
+                        if not self._cached_futrend_sim_safe(self.cache):
+                            self.cache['stats'] = self._unknown_futrend_stats(self.cache.get('stats', {}))
+                            cached_modes = dict(self.cache.get('mode_is_sim', {}))
+                            cached_modes['FUTREND'] = None
+                            self.cache['mode_is_sim'] = cached_modes
+                            self.cache['futrend_mode_source'] = 'unknown'
+                            self._published_futrend_binding = None
+                except BaseException as cleanup_error:
+                    try:
+                        BaseException.add_note(primary_error,
+                            'FUTREND UI cache invalidation failed: ' + type(cleanup_error).__name__)
+                    except BaseException:
+                        pass
+                raise
             # Cancellable sleep  react to .stop() within <100ms instead of
             # blocking the full 1.5s.
             if self._stop_event.wait(timeout=1.5):
@@ -1378,10 +1735,58 @@ class DataPoller:
         thread mutates it.
         """
         with self.lock:
-            return {
+            result = {
                 k: (dict(v) if isinstance(v, dict) else v)
                 for k, v in self.cache.items()
             }
+            try:
+                worker = self._thread
+                active = self.running and worker is not None and worker.is_alive()
+            except Exception:
+                active = False
+            if not active and not self._cached_futrend_sim_safe(result):
+                result['stats'] = self._unknown_futrend_stats(result.get('stats', {}))
+                modes = dict(result.get('mode_is_sim', {}))
+                modes['FUTREND'] = None
+                result['mode_is_sim'] = modes
+                result['futrend_mode_source'] = 'unknown'
+            elif active:
+                modes = result.get('mode_is_sim', {})
+                stats = result.get('stats', {})
+                row = stats.get('FUTREND', {}) if isinstance(stats, dict) else {}
+                if (isinstance(modes, dict) and modes.get('FUTREND') is False
+                        and isinstance(row, dict) and (row.get('today_pnl') is not None
+                            or row.get('today_cnt') is not None or row.get('observed_day') is not None)):
+                    statuses = result.get('runtime_status', {})
+                    status = statuses.get('FUTREND') if isinstance(statuses, dict) else None
+                    binding = self._published_futrend_binding
+                    subject = getattr(self, '_published_futrend_subject', None)
+                    fresh_subject = self._futrend_read_subject()
+                    subject_ok = (fresh_subject is subject and subject is not False)
+                    if (not subject_ok or type(binding) is not tuple or len(binding) != 3
+                            or self._futrend_status_identity(status, subject) != binding[:2]
+                            or getattr(self, '_runtime_futrend_binding', None) != binding
+                            or not isinstance(status, dict) or status.get('simulation') is not False):
+                        result['stats'] = self._unknown_futrend_stats(stats)
+                        safe_modes = dict(modes)
+                        safe_modes['FUTREND'] = None
+                        result['mode_is_sim'] = safe_modes
+                        result['futrend_mode_source'] = 'unknown'
+                        self._published_futrend_binding = None
+                        self._published_futrend_subject = None
+                        self._last_futrend_binding = None
+                        self._last_futrend_subject = None
+                        self._metrics_next = 0.0
+                    else:
+                        selected_stats = dict(stats)
+                        selected_row = dict(row)
+                        selected_row['observed_day'] = self._validated_futrend_observed_day(row.get('observed_day'))
+                        if not self._futrend_today_is_current(row.get('today_day')):
+                            selected_row.update(today_pnl=None, today_cnt=None,
+                                today_available_by_ms=None, today_source_epoch=None, today_day=None)
+                        selected_stats['FUTREND'] = selected_row
+                        result['stats'] = selected_stats
+            return result
 
     def stop(self, *, timeout: float = 2.0) -> bool:
         if type(timeout) not in (int, float):
@@ -1397,6 +1802,19 @@ class DataPoller:
 
         self.running = False
         self._stop_event.set()
+        cache_timeout = min(max(0.0, deadline - time.monotonic()), threading.TIMEOUT_MAX)
+        if not self.lock.acquire(timeout=cache_timeout):
+            return False
+        try:
+            if not self._cached_futrend_sim_safe(self.cache):
+                self.cache['stats'] = self._unknown_futrend_stats(self.cache.get('stats', {}))
+                stopped_modes = dict(self.cache.get('mode_is_sim', {}))
+                stopped_modes['FUTREND'] = None
+                self.cache['mode_is_sim'] = stopped_modes
+                self.cache['futrend_mode_source'] = 'unknown'
+                self._published_futrend_binding = None
+        finally:
+            self.lock.release()
         lifecycle_lock = getattr(self, "_lifecycle_lock", None)
         if lifecycle_lock is None:
             candidates = (

@@ -9,6 +9,7 @@ to the same vocabulary.
 from __future__ import annotations
 
 import math
+import time
 
 from trading.market_filters import get_fear_greed, fg_label
 from news.llm_utils import (
@@ -18,6 +19,7 @@ from news.llm_utils import (
     generate_with_timeout,
 )
 from news.news_brain_core import (
+    get_latest_news as get_latest_news,
     load_prompt_template,
     render_prompt,
     parse_confidence as _parse_conf,
@@ -29,6 +31,8 @@ from news.news_keywords import BEARISH_KEYWORDS, find_keyword_matches
 from core.logger import log_event
 
 _BOT_NAME = "FUTURES"
+SUPPORTS_SCAN_DEADLINE = True
+SUPPORTS_CHALLENGE_SCAN_DEADLINE = True
 
 # Prompts live in PROJECT_ROOT/prompts/.
 from core.paths import (  # noqa: E402 - path bootstrap precedes project imports
@@ -101,6 +105,10 @@ def _futures_keyword_fallback(symbol, news, change, rsi_1h):
     return "[Keyword Fallback] Mixed signals.\nRESULT: WAIT"
 
 
+def _scan_deadline_elapsed(deadline_monotonic: float | None) -> bool:
+    return deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+
+
 def analyze_sentiment(
     symbol,
     change,
@@ -116,6 +124,7 @@ def analyze_sentiment(
     open_interest_usdt=None,
     oi_change=None,
     screener_direction: str = "",
+    deadline_monotonic: float | None = None,
     **_ignored_kwargs,
 ):
     """Six positionals (symbol, change, rsi_15m, rsi_1h, rsi_4h, news) matching
@@ -124,8 +133,11 @@ def analyze_sentiment(
     ``screener_direction`` (LONG/SHORT from the technical scan: MACD + price
     momentum) is prepended to the prompt as a context line so the LLM treats
     the scan's directional bias as an additional data point when scoring both
-    sides.
+    sides. The optional monotonic scan deadline gates dispatch and discards
+    late model results.
     """
+    if _scan_deadline_elapsed(deadline_monotonic):
+        return "RESULT: WAIT"
     if not is_valid_symbol(symbol):
         return _invalid_market_data_result()
     if market_regime is None:
@@ -178,7 +190,10 @@ def analyze_sentiment(
     if type(leverage) is not int or leverage <= 0:
         return _invalid_market_data_result()
     leverage_value = leverage
-    if not llm_available():
+    available = llm_available()
+    if _scan_deadline_elapsed(deadline_monotonic):
+        return "RESULT: WAIT"
+    if not available:
         return _futures_keyword_fallback(
             symbol, news, change_value, rsi_1h_value
         )
@@ -245,8 +260,14 @@ def analyze_sentiment(
     if reflection:
         prompt = reflection + "\n" + prompt
 
+    deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
-        response = generate_with_timeout(get_model_name(), prompt, use_json_format=True)
+        model = get_model_name()
+        if _scan_deadline_elapsed(deadline_monotonic):
+            return "RESULT: WAIT"
+        response = generate_with_timeout(model, prompt, use_json_format=True, **deadline_options)
+        if _scan_deadline_elapsed(deadline_monotonic):
+            return "RESULT: WAIT"
         if type(response) is not dict:
             return _futures_keyword_fallback(
                 symbol, news, change_value, rsi_1h_value
@@ -288,14 +309,19 @@ def analyze_sentiment(
             # the skeptical risk-manager downgrades the trade to WAIT. Costs a
             # 2nd LLM call per candidate.
             if direction in ("LONG", "SHORT"):
+                if _scan_deadline_elapsed(deadline_monotonic):
+                    return "RESULT: WAIT"
                 try:
                     verdict = futures_bull_bear_challenge(
                         symbol,
                         direction,
                         steelman or rationale or full_text,
                         context_brief=f"conf={confidence}, 24h={change}%",
+                        **deadline_options,
                     )
                 except Exception as _bb_exc:
+                    if _scan_deadline_elapsed(deadline_monotonic):
+                        return "RESULT: WAIT"
                     from news.llm_utils import challenge_failure_verdict
 
                     verdict = challenge_failure_verdict()
@@ -304,6 +330,8 @@ def analyze_sentiment(
                         f"({type(_bb_exc).__name__}: {_bb_exc})",
                         "WARN",
                     )
+                if _scan_deadline_elapsed(deadline_monotonic):
+                    return "RESULT: WAIT"
                 if verdict == "OVERRIDE_WAIT":
                     parsed["direction"] = "WAIT"
                     current_rationale = parsed.get("rationale")
@@ -341,6 +369,8 @@ def analyze_sentiment(
             return _json.dumps({"direction": "WAIT", "confidence": "LOW", "rationale": "Decision validation or risk challenge failed"})
 
     except Exception as exc:
+        if _scan_deadline_elapsed(deadline_monotonic):
+            return "RESULT: WAIT"
         # Log the exact reason so the user can diagnose keyword-fallback
         # incidents. Common causes:
         #  LLM timeout (model cold-loading, takes 15-30s)

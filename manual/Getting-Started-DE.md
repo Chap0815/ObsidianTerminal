@@ -48,6 +48,20 @@ CROSS strebt ausgewogene Long-/Short-Exponierung an; Marktneutralität oder Verl
 
 Prüfe vor dem Start alle Modusanzeigen: Sie müssen für den ersten Test **SIM** zeigen. Eine vorhandene private Konfiguration kann von den öffentlichen Defaults abweichen.
 
+Lege vor dem ersten Start von **CROSS** auf einer neuen, leeren SIM-Datenbank eine Risikoepoche für die konfigurierte Börse an. Starte den Launcher zunächst zur Initialisierung der Datenbank und schließe danach Launcher, Dashboard, Bots und TradingBot-Werkzeuge. Führe im Projektordner in PowerShell die Diagnose aus.
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.reset_cross_risk_epoch --mode SIM
+```
+
+Fahre fort, wenn die Diagnose `eligible_new_epoch` meldet und `old_sha256` mit dem unten angegebenen Hash für eine leere Risikoepoche übereinstimmt.
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.reset_cross_risk_epoch --mode SIM --reset-epoch --expected-old-sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --reason "Erste CROSS-SIM-Risikoepoche"
+```
+
+Öffne nach `new_epoch_committed` den Launcher erneut. Bei einer bestehenden Risikoepoche, offenen Positionen oder einem `veto` behältst du die vorhandenen Daten und klärst zuerst die Ursache.
+
 Starte zunächst einen Bot, lass Initialisierung und Datenaufbau abschließen und lies Status sowie Logs. Kontrolliere Bot, Modus und Zeitraum bei Positionen und PnL. SIM-Ergebnisse sind keine real erzielten Börsengewinne.
 
 Ein gesunder Bot muss nicht sofort handeln. Signale, Historie, Spread, Entryfilter, Positionsgrenzen, Kontostand, Cooldowns und Zeitpläne können einen Einstieg verhindern. Bei FUTURES existiert zusätzlich `NEW_ENTRIES_ENABLED`; deaktivierte Neueinstiege lassen die Verwaltung vorhandener Positionen weiterlaufen.

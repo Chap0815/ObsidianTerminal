@@ -13,7 +13,9 @@ import os
 import secrets
 import stat
 import sys
+import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -25,6 +27,8 @@ if _PROJECT_ROOT not in sys.path:
 from launcher.tool_processes import guard_tool_entrypoint
 
 guard_tool_entrypoint(__file__, __name__)
+
+from trading.file_paths import checked_path, io_path, is_linklike, logical_path
 
 from tools.backtester import calc_round_trip, simulate_fast
 from tools.futures_capture_replay import _json_safe
@@ -50,6 +54,8 @@ from trading.promotion_producers import build_validation_promotion_fragment
 _WORKER_INDEXED = None
 _WORKER_FUNDING = None
 _WORKER_CONFIG = None
+_WORKER_GAP_POLICY = None
+_WORKER_DATASET_FINGERPRINT = None
 _RESERVED_CONFIG = {
     "capture_replay",
     "futures_screener_parity",
@@ -93,13 +99,19 @@ _PHASE2_CODE_FILES = (
     "tools/futures_capture_replay.py",
     "tools/backtester.py",
     "tools/simulation_workspace.py",
+    "tools/cohort_workspace.py",
+    "trading/file_paths.py",
+    "trading/capture_replay_cohorts.py",
     "bots/main_bot_futures.py",
     "bot_utils/config.py",
     "trading/capture_replay_validation.py",
+    "trading/capture_integrity.py",
+    "trading/capture_window_eligibility.py",
     "trading/sim_evidence_availability.py",
     "trading/execution_cost_model.py",
-    "sqlite_safety.py",
+    "sqlite_safety.py", "sqlite_snapshot.py",
     "trading/cooldown_utils.py",
+    "trading/cooldown_policy.py",
     "trading/futures_capture_replay.py",
     "trading/historical_futures_evidence.py",
     "trading/promotion_assembly.py",
@@ -111,9 +123,11 @@ _PHASE2_CODE_FILES = (
     "bot_utils/indicators.py",
     "bot_utils/futures_funding.py",
     "bot_utils/futures_math.py",
+    "trading/futures_math.py",
     "core/constants.py",
     "trading/profit_research_runner.py",
     "trading/experiment_registry_contract.py",
+    "trading/experiment_registry.py",
 )
 _GIB = 1024**3
 _MIN_WORKER_RSS_BYTES = 512 * 1024**2
@@ -131,18 +145,13 @@ _RUNTIME_ENV_REPLAY_FIELDS = {
 
 
 def _is_linklike(path: Path) -> bool:
-    return path.is_symlink() or (
-        hasattr(path, "is_junction") and path.is_junction()
-    )
-
+    return is_linklike(path)
 
 def _absolute_without_links(path: Path, *, label: str) -> Path:
-    requested = path.expanduser().absolute()
-    components = (requested, *requested.parents)
-    if any(_is_linklike(component) for component in components):
-        raise ValueError(f"{label} must be a real path without links")
-    return requested
-
+    try:
+        return checked_path(path, label=label)
+    except ValueError as error:
+        raise ValueError(f"{label} must be a real path without links") from error
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
     value = {}
@@ -299,10 +308,10 @@ def _load_json_config_snapshot(
         requested = _absolute_without_links(path, label=label)
     except ValueError as exc:
         raise ValueError(f"{label} must be a real file without links") from exc
-    if not requested.is_file() or _is_linklike(requested):
+    if not io_path(requested).is_file() or _is_linklike(requested):
         raise ValueError(f"{label} must be a real file without links")
     try:
-        with requested.open("rb") as handle:
+        with io_path(requested).open("rb") as handle:
             raw = handle.read(maximum_bytes + 1)
     except OSError as exc:
         raise ValueError(f"{label} must be a readable real file") from exc
@@ -386,13 +395,16 @@ def _phase2_dependency_lock_file() -> Path:
     return Path(_PROJECT_ROOT) / "requirements.lock.txt"
 
 
-def _params(config: dict, funding, *, cost_bps: float | None = None) -> dict:
+def _params(config: dict, funding, *, cost_bps: float | None = None, gap_policy=None) -> dict:
     values = dict(config)
     values.update({
         "capture_replay": True,
         "futures_screener_parity": True,
         "historical_funding_timeline": funding,
     })
+    values.pop("capture_gap_policy", None)
+    if gap_policy is not None:
+        values["capture_gap_policy"] = gap_policy
     if cost_bps is not None:
         values["round_trip_cost_bps"] = cost_bps
     return values
@@ -406,15 +418,24 @@ def _period_index(indexed: dict, times: tuple) -> dict:
     }
 
 
-def _run_task(indexed: dict, funding, config: dict, task: dict) -> dict:
+def _run_task(indexed: dict, funding, config: dict, task: dict, *, gap_policy=None,
+              dataset_fingerprint=None, cohort_budget=None) -> dict:
     times = tuple(task["times"])
-    stats = _normalized_phase2_stats(simulate_fast(
-        _period_index(indexed, times),
-        list(times),
-        "FUTURES",
-        False,
-        _params(config, funding, cost_bps=task["round_trip_cost_bps"]),
-    ))
+    period_index = _period_index(indexed, times)
+    params = _params(config, funding, cost_bps=task["round_trip_cost_bps"], gap_policy=gap_policy)
+    cohorts = None
+    if gap_policy is not None and dataset_fingerprint is not None:
+        from trading.capture_replay_cohorts import run_independent_cohorts
+        cohorts = run_independent_cohorts(period_index, times, params,
+            dataset_fingerprint=dataset_fingerprint,
+            task_binding=_json_safe({key: value for key, value in task.items() if key != "times"}),
+            budget=cohort_budget)
+        raw_stats = cohorts["reference_result"]
+        if raw_stats is None:
+            raise ValueError("phase-2 cohort reference was not evaluated")
+    else:
+        raw_stats = simulate_fast(period_index, list(times), "FUTURES", False, params)
+    stats = _normalized_phase2_stats(raw_stats)
     positions = analyze_independent_positions(
         stats,
         indexed=indexed,
@@ -429,11 +450,12 @@ def _run_task(indexed: dict, funding, config: dict, task: dict) -> dict:
         },
         "stats": stats,
         "positions": positions,
+        **({"cohort_research": cohorts} if cohorts is not None else {}),
     })
 
 
 def _worker_initialize(dataset_path: str, config: dict) -> None:
-    global _WORKER_CONFIG, _WORKER_FUNDING, _WORKER_INDEXED
+    global _WORKER_CONFIG, _WORKER_FUNDING, _WORKER_INDEXED, _WORKER_GAP_POLICY, _WORKER_DATASET_FINGERPRINT
     dataset = load_replay_dataset(dataset_path)
     indexed, _times, _evidence = build_capture_replay_index(
         dataset,
@@ -442,9 +464,11 @@ def _worker_initialize(dataset_path: str, config: dict) -> None:
     _WORKER_INDEXED = indexed
     _WORKER_FUNDING = dataset.funding
     _WORKER_CONFIG = config
+    _WORKER_GAP_POLICY = dataset.manifest["fingerprint_payload"].get("gap_policy")
+    _WORKER_DATASET_FINGERPRINT = dataset.manifest["dataset_fingerprint"]
 
 
-def _worker_run(task: dict) -> tuple[int, dict]:
+def _worker_run(task: dict, cohort_budget=None) -> tuple[int, dict]:
     if _WORKER_INDEXED is None or _WORKER_CONFIG is None:
         raise RuntimeError("phase-2 worker was not initialized")
     return task["candidate_index"], _run_task(
@@ -452,7 +476,34 @@ def _worker_run(task: dict) -> tuple[int, dict]:
         _WORKER_FUNDING,
         _WORKER_CONFIG,
         task,
+        gap_policy=_WORKER_GAP_POLICY,
+        dataset_fingerprint=_WORKER_DATASET_FINGERPRINT,
+        cohort_budget=cohort_budget,
     )
+
+
+def _worker_continue(payload: dict) -> dict:
+    if _WORKER_INDEXED is None or _WORKER_CONFIG is None:
+        raise RuntimeError("phase-2 continuation worker was not initialized")
+    return _continue_cohort(payload, _WORKER_INDEXED, _WORKER_FUNDING,
+        _WORKER_CONFIG, _WORKER_GAP_POLICY, _WORKER_DATASET_FINGERPRINT)
+
+
+def _continue_cohort(payload, indexed, funding, config, gap_policy, dataset_fingerprint):
+    """Use the parent's transient deadline; never renew it in a worker."""
+    from trading.capture_replay_cohorts import run_independent_cohorts
+    if time.monotonic() >= payload["deadline_monotonic"]:
+        return payload["report"]
+    task, times = payload["task"], tuple(payload["times"])
+    selected = indexed if task is None else _period_index(indexed, times)
+    params = _params(config, funding, gap_policy=gap_policy,
+        **({"cost_bps": task["round_trip_cost_bps"]} if task is not None else {}))
+    binding = {"scope": "full_baseline"} if task is None else _json_safe(
+        {key: value for key, value in task.items() if key != "times"})
+    return run_independent_cohorts(selected, times, params,
+        dataset_fingerprint=dataset_fingerprint, task_binding=binding,
+        budget=payload["budget"], continuation=payload["report"],
+        deadline_monotonic=payload["deadline_monotonic"])
 
 
 def _task_params(task: dict, config: dict) -> dict:
@@ -592,7 +643,29 @@ def _validated_baseline_result(result: dict, indexed: dict, times: tuple) -> dic
     return stats
 
 
-def _phase2_record(record: dict, task: dict, indexed: dict) -> dict:
+def _validated_cohort_research(report, stats, indexed, times, params, *,
+                               dataset_fingerprint, task_binding):
+    from trading.capture_replay_cohorts import validate_cohort_report
+    report = validate_cohort_report(report, indexed, times, params,
+        dataset_fingerprint=dataset_fingerprint, task_binding=_json_safe(task_binding))
+    reference = report.get("reference_result")
+    if reference is None or _json_safe(_normalized_phase2_stats(reference)) != _json_safe(stats):
+        raise ValueError("phase-2 cohort reference differs from continuous model evidence")
+    for cohort in report["cohorts"]:
+        local = _validated_phase2_stats(
+            _json_safe(_normalized_phase2_stats(cohort["result"])), label="phase-2 counterfactual cohort")
+        allowed = tuple(times[cohort["start_index"]:cohort["last_processed_index"] + 1])
+        scope_index = _period_index(indexed, allowed)
+        canonical_index = {symbol: {_json_safe(when): tick for when, tick in rows.items()}
+                           for symbol, rows in scope_index.items()}
+        evidence = analyze_independent_positions(local, indexed=canonical_index,
+            allowed_times=tuple(_json_safe(when) for when in allowed))
+        if evidence.get("evidence_valid") is not True:
+            raise ValueError("phase-2 counterfactual cohort positions are invalid")
+    return report
+
+
+def _phase2_record(record: dict, task: dict, indexed: dict, *, cohort_context=None) -> dict:
     """Validate fresh and resumed task evidence before it can reach gates."""
     if not isinstance(record, dict):
         raise ValueError("phase-2 task record must be an object")
@@ -683,6 +756,14 @@ def _phase2_record(record: dict, task: dict, indexed: dict) -> dict:
         raise ValueError(
             "phase-2 position evidence conflicts with closed trades"
         )
+    cohort_report = record.get("cohort_research")
+    if cohort_context is not None and cohort_context["gap_policy"] is not None:
+        params = _params(cohort_context["config"], cohort_context["funding"],
+            cost_bps=task["round_trip_cost_bps"], gap_policy=cohort_context["gap_policy"])
+        _validated_cohort_research(cohort_report, stats, period_index, tuple(task["times"]), params,
+            dataset_fingerprint=cohort_context["dataset_fingerprint"], task_binding=expected_task)
+    elif cohort_report is not None:
+        raise ValueError("phase-2 cohort evidence needs its bound replay context")
     return record
 
 
@@ -768,6 +849,7 @@ def _summary(
         fold_nets = [float(row["stats"]["net"]) for row in folds]
         valid_folds = [
             row for row in folds if row["positions"].get("evidence_valid") is True
+            and row["stats"].get("capture_censoring", {}).get("continuous_execution_complete", True) is True
         ]
         positive = sum(value > 0.0 for value in fold_nets)
         by_profile[profile] = {
@@ -779,7 +861,14 @@ def _summary(
                 len(valid_folds) == len(folds) and positive > len(folds) / 2.0
             ),
             "final_holdout_net": holdout["stats"]["net"],
-            "final_holdout_positive": bool(holdout["stats"]["net"] > 0.0),
+            "final_holdout_positive": bool(
+                holdout["stats"]["net"] > 0.0
+                and holdout["stats"].get("capture_censoring", {}).get("continuous_execution_complete", True) is True
+            ),
+            **({"performance_scope": "complete_campaign_prefix_only",
+                "temporal_scope_starts_flat_by_model": True,
+                "continuous_runtime_pnl_verified": False,
+            } if "capture_censoring" in holdout["stats"] else {}),
         }
     stressed_oos = [
         row for row in records
@@ -802,6 +891,11 @@ def _summary(
         "symbol_concentration_pass": concentration["symbol_concentration_pass"],
         "regime_concentration_pass": concentration["regime_concentration_pass"],
     }
+    if any("capture_censoring" in row["stats"] for row in records):
+        gates["continuous_execution_coverage_complete"] = all(
+            row["stats"].get("capture_censoring", {}).get("continuous_execution_complete") is True
+            for row in records
+        )
     return {
         "profiles": by_profile,
         "stressed_oos_concentration": concentration,
@@ -838,13 +932,48 @@ def _validation_position_identity(position_id, task: dict, period: dict):
     })
 
 
+def _snapshot_cost_evidence(evidence: dict) -> dict:
+    """Detach a sealed report from caller-owned mutable data before qualification."""
+    scalar_types = (str, int, float, bool, type(None))
+
+    def is_scalar_type(kind):
+        return any(kind is scalar for scalar in scalar_types)
+
+    def copy_value(value):
+        kind = type(value)
+        if kind is dict:
+            copy = {}
+            for key, item in value.items():
+                if not is_scalar_type(type(key)):
+                    raise ValueError("cost evidence contract is inconsistent")
+                copy[key] = copy_value(item)
+            return copy
+        if kind is list:
+            return [copy_value(item) for item in value]
+        if kind is tuple:
+            return tuple(copy_value(item) for item in value)
+        if is_scalar_type(kind):
+            return value
+        raise ValueError("cost evidence contract is inconsistent")
+
+    if type(evidence) is not dict:
+        raise ValueError("cost evidence contract is inconsistent")
+    try:
+        return copy_value(evidence)
+    except RuntimeError as exc:
+        raise ValueError("cost evidence contract is inconsistent") from exc
+
+
 def build_validation_fragment_inputs(
-    records: list[dict], cost_evidence: dict
+    records: list[dict], cost_evidence: dict, *, replay_symbols=None
 ) -> dict:
     """Reconstruct validation producer inputs from raw Phase-2 evidence."""
+    cost_evidence = _snapshot_cost_evidence(cost_evidence)
     evidence_body = require_cost_calibration_scope(
         cost_evidence, bot_name="FUTURES", venue="mexc", market_type="swap"
     )
+    if evidence_body["source"]["availability_integrity_valid"] is not True:
+        raise ValueError("cost evidence availability integrity failed")
     training_anchors = {}
     for record in records:
         if not isinstance(record, dict) or not isinstance(record.get("task"), dict):
@@ -870,7 +999,7 @@ def build_validation_fragment_inputs(
         raise ValueError("initial training time anchors are unavailable or inconsistent")
     require_cost_calibration_scope(
         cost_evidence, bot_name="FUTURES", venue="mexc", market_type="swap",
-        not_after=training_anchors["normal"][1],
+        not_after=training_anchors["normal"][1], replay_symbols=replay_symbols,
     )
     costs = evidence_body.get("costs")
     markouts = evidence_body.get("markouts")
@@ -1012,6 +1141,138 @@ def build_validation_fragment_inputs(
         "noncausal_observation_count": noncausal,
         "periods": periods,
     }
+def _validated_continuation_budget(value):
+    policy = {"max_runs": 64, "max_input_work": None, "max_seconds": 60.0}
+    if value is not None:
+        if type(value) is not dict or set(value) - set(policy):
+            raise ValueError("invalid phase-2 cohort continuation budget fields")
+        policy.update(value)
+    if type(policy["max_runs"]) is not int or not 0 <= policy["max_runs"] <= 4096:
+        raise ValueError("cohort continuation max_runs must be between 0 and 4096")
+    work = policy["max_input_work"]
+    if work is not None and (type(work) is not int or not 0 <= work <= 10**15):
+        raise ValueError("cohort continuation max_input_work must be a non-negative integer")
+    seconds = policy["max_seconds"]
+    if (type(seconds) not in (int, float) or not math.isfinite(seconds)
+            or not 0 < seconds <= 3600):
+        raise ValueError("cohort continuation max_seconds must be between 0 and 3600")
+    policy["max_seconds"] = float(seconds)
+    return policy
+
+
+def _advance_cohort_research(run, baseline, records, tasks, indexed, all_times,
+        funding, config, gap_policy, dataset_fingerprint, dataset_path, workers, policy, mandatory_calls):
+    from tools.cohort_workspace import CohortContinuationStore
+    from trading.capture_replay_cohorts import next_cohort_work
+    store = CohortContinuationStore(run)
+    entities = [("baseline", None), *((task["candidate_index"], task) for task in tasks)]
+    entries = []
+    for entity, task in entities:
+        params = config if task is None else _task_params(task, config)
+        view = store.head(entity, params)
+        times = tuple(all_times) if task is None else tuple(task["times"])
+        selected = indexed if task is None else _period_index(indexed, times)
+        native_params = _params(config, funding, gap_policy=gap_policy,
+            **({"cost_bps": task["round_trip_cost_bps"]} if task is not None else {}))
+        binding = {"scope": "full_baseline"} if task is None else _json_safe(
+            {key: value for key, value in task.items() if key != "times"})
+        stats = ({key: value for key, value in baseline["result"].items()
+                  if key != "cohort_research"} if task is None else records[entity]["stats"])
+        validated = _validated_cohort_research(view["report"], stats, selected, times, native_params,
+            dataset_fingerprint=dataset_fingerprint, task_binding=binding)
+        needed = 0
+        if not validated["complete"]:
+            needed = next_cohort_work(validated, selected, times, native_params,
+                dataset_fingerprint=dataset_fingerprint, task_binding=binding)
+        entries.append({"entity": entity, "task": task, "params": params,
+            "times": times, "binding": binding, "native_params": native_params,
+            "stats": stats, "view": view, "needed": needed})
+    effective_work = policy["max_input_work"]
+    if effective_work is None:
+        effective_work = max(16_000_000, max((entry["needed"] for entry in entries), default=0))
+    usage = {"mandatory_reference_calls": mandatory_calls, "optional_native_calls": 0,
+        "reserved_native_calls": 0, "reserved_input_work": 0, "consumed_input_work": 0,
+        "resolved_max_input_work": effective_work,
+        "input_work_resolution": "max_16000000_and_largest_pending_suffix" if policy["max_input_work"] is None else "explicit",
+        "max_optional_native_calls_per_entity_per_invocation": 1,
+        "deadline_is_cooperative_between_native_calls": True, "deferred": []}
+    pending = sorted((entry for entry in entries if not entry["view"]["report"]["complete"]),
+        key=lambda entry: (entry["view"]["generation"], -1 if entry["entity"] == "baseline" else entry["entity"]))
+
+    # Every head needs validation, even when optional runs are disabled.
+    # Share one absolute deadline from reservation through native execution.
+    deadline = time.monotonic() + policy["max_seconds"]
+
+    def reserve(entry):
+        reason = None
+        if time.monotonic() >= deadline:
+            reason = "deadline_budget"
+        elif usage["reserved_native_calls"] >= policy["max_runs"]:
+            reason = "run_budget"
+        elif entry["needed"] > effective_work - usage["reserved_input_work"]:
+            reason = "input_work_budget"
+        if reason is not None:
+            usage["deferred"].append({"entity": entry["entity"], "reason": reason})
+            return None
+        # Reserve a complete suffix before either local execution or submit.
+        usage["reserved_native_calls"] += 1
+        usage["reserved_input_work"] += entry["needed"]
+        return {"task": entry["task"], "times": entry["times"], "report": entry["view"]["report"],
+            "deadline_monotonic": deadline,
+            "budget": {"max_runs": 1, "max_input_work": entry["needed"], "max_seconds": policy["max_seconds"]}}
+
+    def retain(entry, report):
+        selected = indexed if entry["task"] is None else _period_index(indexed, entry["times"])
+        _validated_cohort_research(report, entry["stats"], selected, entry["times"], entry["native_params"],
+            dataset_fingerprint=dataset_fingerprint, task_binding=entry["binding"])
+        advanced = len(report["cohorts"]) - len(entry["view"]["report"]["cohorts"])
+        if advanced == 0:
+            if canonical_evidence_sha256(report["cohorts"]) != canonical_evidence_sha256(entry["view"]["report"]["cohorts"]):
+                raise ValueError("cohort continuation changed a prefix without native progress")
+            usage["deferred"].append({"entity": entry["entity"], "reason": "deadline_before_native_call"})
+            return
+        if (advanced != 1 or report["budget_usage"]["batch_runs"] != 1
+                or report["budget_usage"]["batch_input_work"] != entry["needed"]):
+            raise ValueError("cohort continuation exceeded its complete-suffix reservation")
+        usage["optional_native_calls"] += 1
+        usage["consumed_input_work"] += entry["needed"]
+        entry["view"] = store.record(entry["entity"], entry["params"],
+            expected_head_token=entry["view"]["head_token"], report=report)
+
+    if workers == 1:
+        for entry in pending:
+            payload = reserve(entry)
+            if payload is not None:
+                retain(entry, _continue_cohort(payload, indexed, funding, config, gap_policy, dataset_fingerprint))
+    elif pending:
+        executor = None
+        futures = {}
+        try:
+            for entry in pending:
+                payload = reserve(entry)
+                if payload is None:
+                    continue
+                if executor is None:
+                    executor = concurrent.futures.ProcessPoolExecutor(max_workers=workers,
+                        initializer=_worker_initialize,
+                        initargs=(str(_absolute_without_links(dataset_path, label="phase-2 continuation dataset")), config))
+                futures[executor.submit(_worker_continue, payload)] = entry
+            for future in concurrent.futures.as_completed(futures):
+                retain(futures[future], future.result())
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
+    for entry in entries:
+        if entry["entity"] != "baseline":
+            record = {**records[entry["entity"]], "cohort_research": entry["view"]["report"]}
+            if entry["view"]["generation"]:
+                record["cohort_continuation"] = {key: value for key, value in entry["view"].items() if key != "report"}
+            records[entry["entity"]] = record
+    usage["deadline_overrun"] = time.monotonic() > deadline
+    usage["pending_entities"] = sum(not entry["view"]["report"]["complete"] for entry in entries)
+    return entries[0]["view"], usage
+
+
 def run_phase2(
     dataset_path: Path,
     config: dict,
@@ -1026,9 +1287,14 @@ def run_phase2(
     config_evidence: dict | None = None,
     registry_root: Path | None = None,
     trial_id: str | None = None,
+    cohort_continuation_budget: dict | None = None,
+    report_output: Path | None = None,
 ) -> dict:
-    from tools.simulation_workspace import register_planned_trial, validate_trial_registry_options
+    from tools.simulation_workspace import register_planned_trial_family, validate_trial_registry_options
     validate_trial_registry_options(registry_root, trial_id)
+    if registry_root is None:
+        raise ValueError("phase-2 evaluation requires explicit registry_root and trial_id")
+    continuation_policy = _validated_continuation_budget(cohort_continuation_budget)
     normalized_config = _validated_config(config)
     if config_evidence is None:
         config_evidence = {
@@ -1042,15 +1308,19 @@ def run_phase2(
         dataset,
         min_pump=float(normalized_config.get("min_pump", 1.0)),
     )
+    gap_policy = dataset.manifest["fingerprint_payload"].get("gap_policy")
+    cohort_context = {"gap_policy": gap_policy, "config": normalized_config,
+        "funding": dataset.funding, "dataset_fingerprint": dataset_report["dataset_fingerprint"]}
     _enforce_worker_memory(workers)
     splits = build_temporal_replay_splits(
         all_times,
         walk_forward_steps=walk_forward_steps,
         embargo_bars=embargo_bars,
     )
+    cost_evidence = _snapshot_cost_evidence(cost_evidence)
     require_cost_calibration_scope(
         cost_evidence, bot_name="FUTURES", venue="mexc", market_type="swap",
-        not_after=splits.initial_train[-1],
+        not_after=splits.initial_train[-1], replay_symbols=indexed,
     )
     default_cost = calc_round_trip(False, "FUTURES") * 10_000.0
     profiles = calibrated_cost_profiles(
@@ -1065,6 +1335,11 @@ def run_phase2(
         "cost_profiles": profiles,
         "cost_evidence_sha256": cost_evidence["evidence_sha256"],
     }
+    if gap_policy is not None:
+        run_config["cohort_continuation_policy"] = {**continuation_policy,
+            "max_optional_native_calls_per_entity_per_invocation": 1,
+            "fresh_mandatory_native_references_per_entity": 1,
+            "entity_order": "generation_then_baseline_and_candidate_index"}
     if registry_root is not None:
         registry_root = _absolute_without_links(registry_root, label="explicit phase-2 registry")
         identities = [trial_id + ":baseline", *(
@@ -1093,42 +1368,61 @@ def run_phase2(
                    for row in run.spec["code"]}
         if run.spec["dependency_lock"] is not None:
             sources["requirements.lock.txt"] = run.spec["dependency_lock"]
-        plans = [(trial_id + ":baseline", {"strategy_config": normalized_config, "evaluation": "full_baseline"},
-                  (run.root / "baseline.json").exists())]
+        plans = [(trial_id + ":baseline", {"strategy_config": normalized_config, "evaluation": "full_baseline"})]
         plans.extend((trial_id + ":task-" + str(task["candidate_index"]),
-                      _task_params(task, normalized_config),
-                      run._checkpoint_path(task["candidate_index"]).exists()) for task in tasks)
-        for identity, _controls, _finished in plans:
-            validate_trial_registry_options(registry_root, identity)
-        for identity, controls, finished in plans:
-            trial_receipts.append(register_planned_trial(registry_root, identity,
-                experiment_name="futures_capture_phase2", sources=sources,
-                dataset={"dataset_fingerprint": dataset_report["dataset_fingerprint"], "run_id": run.run_id},
-                controls=_json_safe(controls), baseline={"strategy_config": normalized_config},
-                split_policy={"specification": _json_safe(splits.specification),
-                              "cost_calibration_as_of": str(splits.initial_train[-1]),
-                              "independent_holdout_verified": False},
-                existing="required" if finished else "resume" if resume else "veto"))
+                      _task_params(task, normalized_config)) for task in tasks)
+        trial_receipts = register_planned_trial_family(registry_root,
+            experiment_name="futures_capture_phase2", sources=sources,
+            dataset={"dataset_fingerprint": dataset_report["dataset_fingerprint"], "run_id": run.run_id},
+            plans=[(identity, _json_safe(controls)) for identity, controls in plans],
+            baseline={"strategy_config": normalized_config},
+            split_policy={"specification": _json_safe(splits.specification),
+                          "cost_calibration_as_of": str(splits.initial_train[-1]),
+                          "independent_holdout_verified": False},
+            resume=resume)
+    mandatory_calls = 0
     baseline = run.baseline(normalized_config)
     if baseline is None:
-        baseline_stats = _normalized_phase2_stats(simulate_fast(
-            indexed,
-            all_times,
-            "FUTURES",
-            False,
-            _params(normalized_config, dataset.funding),
-        ))
+        params = _params(normalized_config, dataset.funding, gap_policy=gap_policy)
+        cohort_report = None
+        if gap_policy is not None:
+            from trading.capture_replay_cohorts import run_independent_cohorts
+            cohort_report = run_independent_cohorts(indexed, all_times, params,
+                dataset_fingerprint=dataset_report["dataset_fingerprint"],
+                task_binding={"scope": "full_baseline"}, budget={"max_runs": 1})
+            raw_baseline = cohort_report["reference_result"]
+            if raw_baseline is None:
+                raise ValueError("phase-2 cohort baseline was not evaluated")
+        else:
+            raw_baseline = simulate_fast(indexed, all_times, "FUTURES", False, params)
+        baseline_stats = _normalized_phase2_stats(raw_baseline)
         baseline_stats = _validated_baseline_result(
             baseline_stats, indexed, tuple(all_times)
         )
+        if cohort_report is not None:
+            _validated_cohort_research(cohort_report, baseline_stats, indexed, tuple(all_times), params,
+                dataset_fingerprint=dataset_report["dataset_fingerprint"],
+                task_binding={"scope": "full_baseline"})
+            baseline_stats = {**baseline_stats, "cohort_research": cohort_report}
         baseline = run.record_baseline(
             normalized_config,
             baseline_stats,
         )
+        mandatory_calls += 1
     else:
+        stored_stats = {key: value for key, value in baseline["result"].items()
+                        if key != "cohort_research"}
         _validated_baseline_result(
-            baseline["result"], indexed, tuple(all_times)
+            stored_stats, indexed, tuple(all_times)
         )
+        if gap_policy is not None:
+            _validated_cohort_research(baseline["result"].get("cohort_research"),
+                stored_stats, indexed, tuple(all_times),
+                _params(normalized_config, dataset.funding, gap_policy=gap_policy),
+                dataset_fingerprint=dataset_report["dataset_fingerprint"],
+                task_binding={"scope": "full_baseline"})
+        elif baseline["result"].get("cohort_research") is not None:
+            raise ValueError("legacy phase-2 baseline cannot assert unbound cohorts")
 
     records: dict[int, dict] = {}
     pending = []
@@ -1139,32 +1433,43 @@ def run_phase2(
         if checkpoint is None:
             pending.append(task)
         else:
-            records[index] = _phase2_record(checkpoint, task, indexed)
+            records[index] = _phase2_record(checkpoint, task, indexed, cohort_context=cohort_context)
     if workers == 1:
         completed = (
             (task["candidate_index"], _run_task(
-                indexed, dataset.funding, normalized_config, task
+                indexed, dataset.funding, normalized_config, task, gap_policy=gap_policy,
+                dataset_fingerprint=dataset_report["dataset_fingerprint"],
+                **({"cohort_budget": {"max_runs": 1}} if gap_policy is not None else {})
             ))
             for task in pending
         )
         for index, record in completed:
             task = tasks[index]
-            record = _phase2_record(record, task, indexed)
+            record = _phase2_record(record, task, indexed, cohort_context=cohort_context)
             run.record_checkpoint(index, _task_params(task, normalized_config), record)
             records[index] = record
+            mandatory_calls += 1
     elif pending:
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=workers,
             initializer=_worker_initialize,
-            initargs=(str(dataset_path.expanduser().absolute()), normalized_config),
+            initargs=(str(_absolute_without_links(dataset_path, label="phase-2 worker dataset")), normalized_config),
         ) as executor:
-            futures = {executor.submit(_worker_run, task): task for task in pending}
+            futures = {executor.submit(_worker_run, task,
+                **({"cohort_budget": {"max_runs": 1}} if gap_policy is not None else {})): task for task in pending}
             for future in concurrent.futures.as_completed(futures):
                 index, record = future.result()
                 task = tasks[index]
-                record = _phase2_record(record, task, indexed)
+                record = _phase2_record(record, task, indexed, cohort_context=cohort_context)
                 run.record_checkpoint(index, _task_params(task, normalized_config), record)
                 records[index] = record
+                mandatory_calls += 1
+    baseline_cohort_head = None
+    cohort_invocation = None
+    if gap_policy is not None:
+        baseline_cohort_head, cohort_invocation = _advance_cohort_research(run, baseline, records,
+            tasks, indexed, tuple(all_times), dataset.funding, normalized_config, gap_policy,
+            dataset_report["dataset_fingerprint"], dataset_path, workers, continuation_policy, mandatory_calls)
     ordered = [records[index] for index in range(len(tasks))]
     candidate_fingerprint = canonical_evidence_sha256(normalized_config)
     validation_fragment_inputs = None
@@ -1172,7 +1477,7 @@ def run_phase2(
     validation_fragment_error = None
     try:
         validation_fragment_inputs = build_validation_fragment_inputs(
-            ordered, cost_evidence
+            ordered, cost_evidence, replay_symbols=indexed
         )
         validation_fragment = build_validation_promotion_fragment(
             strategy="FUTURES",
@@ -1190,6 +1495,7 @@ def run_phase2(
         "candidate_params": normalized_config,
         "candidate_fingerprint": candidate_fingerprint,
         "run_root": run.root,
+        "replay_dataset_root": str(_absolute_without_links(Path(dataset_path), label="phase-2 dataset")),
         "config_evidence": config_evidence,
         "dataset": dataset_report,
         "splits": splits.specification,
@@ -1214,11 +1520,33 @@ def run_phase2(
         if verify_replay_dataset(dataset_path)["dataset_fingerprint"] != run.spec["dataset_fingerprint"]:
             raise ValueError("registered phase-2 dataset changed during evaluation")
         report["trial_registration"] = trial_receipts
-    return _json_safe(report)
+    if gap_policy is not None:
+        from trading.capture_replay_cohorts import METHOD
+        report["cohort_research"] = {"method": METHOD,
+            "reference_metrics_unchanged": True, "included_in_promotion_gates": False,
+            "statistical_independence_verified": False,
+            "all_evaluations_complete": all(row["cohort_research"]["complete"] for row in ordered),
+            "baseline_complete": baseline_cohort_head["report"]["complete"],
+            "baseline_head": baseline_cohort_head,
+            "continuation_policy": run_config["cohort_continuation_policy"],
+            "invocation": cohort_invocation,
+            "campaign_examples_by_profile": {
+                profile: [{"task": row["task"],
+                    "complete_campaigns": row["cohort_research"]["aggregate"]["complete_campaigns"],
+                    "cohorts": len(row["cohort_research"]["cohorts"]),
+                    "remaining_timestamps": row["cohort_research"]["remaining_timestamps"]}
+                    for row in ordered if row["task"]["cost_profile"] == profile]
+                for profile in ("normal", "stressed")}}
+    report = _json_safe(report)
+    if report_output is not None:
+        if gap_policy is not None:
+            report["cohort_research"]["latest_heads"] = _publication_heads(run, report, tasks)
+        _publish_phase2_report(report_output, report, run=run, tasks=tasks, resume=resume)
+    return report
 
 
 def _sync_phase2_output_directory(path: Path) -> None:
-    directory = path.resolve(strict=True)
+    directory = logical_path(io_path(path).resolve(strict=True), label="phase-2 directory")
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -1243,7 +1571,7 @@ def _sync_phase2_output_directory(path: Path) -> None:
         close_handle.restype = wintypes.BOOL
 
         handle = create_file(
-            str(directory),
+            str(io_path(directory)),
             0x40000000,  # GENERIC_WRITE
             0x00000007,  # FILE_SHARE_READ | WRITE | DELETE
             None,
@@ -1281,7 +1609,7 @@ def _sync_phase2_output_directory(path: Path) -> None:
         return
 
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    directory_fd = os.open(str(directory), flags)
+    directory_fd = os.open(str(io_path(directory)), flags)
     primary_error = None
     try:
         os.fsync(directory_fd)
@@ -1305,8 +1633,9 @@ def _sync_phase2_output_directory(path: Path) -> None:
 
 def _sync_phase2_publication_chain(path: Path, *, stop_at: Path | None = None) -> None:
     """Sync every changed namespace through the stable caller boundary."""
-    directory = path.resolve(strict=True)
-    boundary = stop_at.resolve(strict=True) if stop_at is not None else None
+    directory = logical_path(io_path(path).resolve(strict=True), label="phase-2 directory")
+    boundary = (logical_path(io_path(stop_at).resolve(strict=True), label="phase-2 boundary")
+                if stop_at is not None else None)
     if boundary is not None and not directory.is_relative_to(boundary):
         raise ValueError("phase-2 durability boundary is outside output ancestry")
     for _depth in range(_MAX_DURABILITY_PARENT_DEPTH):
@@ -1329,17 +1658,17 @@ def _windows_phase2_publication_boundary(path: Path) -> tuple[Path, tuple[int, i
     """
     anchor = Path(path.anchor)
     profile = Path.home().absolute()
-    if profile != anchor and path.parent.is_relative_to(profile) and profile.is_dir():
+    if profile != anchor and path.parent.is_relative_to(profile) and io_path(profile).is_dir():
         boundary = _absolute_without_links(profile, label="phase-2 profile boundary")
     else:
         relative = path.parent.relative_to(anchor)
         boundary = anchor / relative.parts[0] if relative.parts else anchor
-    if boundary == anchor or not boundary.is_dir():
+    if boundary == anchor or not io_path(boundary).is_dir():
         # Check before mkdir so a denied root barrier cannot leave new root refs.
         _sync_phase2_output_directory(anchor)
         boundary = anchor
     boundary = _absolute_without_links(boundary, label="phase-2 durability boundary")
-    identity = boundary.stat(follow_symlinks=False)
+    identity = io_path(boundary).stat(follow_symlinks=False)
     if not stat.S_ISDIR(identity.st_mode):
         raise ValueError("phase-2 durability boundary must be a directory")
     return boundary, (identity.st_dev, identity.st_ino)
@@ -1360,21 +1689,21 @@ def _atomic_json(path: Path, payload: dict) -> None:
     boundary, boundary_identity = (
         _windows_phase2_publication_boundary(path) if os.name == "nt" else (None, None)
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
+    io_path(path.parent).mkdir(parents=True, exist_ok=True)
     path = _absolute_without_links(path, label="immutable JSON output path")
     if boundary is not None:
-        current = boundary.stat(follow_symlinks=False)
+        current = io_path(boundary).stat(follow_symlinks=False)
         if (_is_linklike(boundary) or not stat.S_ISDIR(current.st_mode)
                 or (current.st_dev, current.st_ino) != boundary_identity):
             raise ValueError("phase-2 durability boundary changed during parent creation")
 
     def existing_matches() -> bool:
-        if not path.is_file() or _is_linklike(path):
+        if not io_path(path).is_file() or _is_linklike(path):
             return False
         try:
-            if path.stat().st_size != len(encoded):
+            if io_path(path).stat().st_size != len(encoded):
                 return False
-            with path.open("rb") as handle:
+            with io_path(path).open("rb") as handle:
                 return handle.read(len(encoded) + 1) == encoded
         except OSError:
             return False
@@ -1382,7 +1711,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
     def sync_publication() -> None:
         _sync_phase2_publication_chain(path.parent, stop_at=boundary)
 
-    if path.exists():
+    if io_path(path).exists():
         if existing_matches():
             sync_publication()
             return
@@ -1394,7 +1723,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
     temporary_identity: tuple[int, int] | None = None
     primary_error: BaseException | None = None
     try:
-        handle = temporary.open("xb")
+        handle = io_path(temporary).open("xb")
         temporary_owned = True
         write_primary: BaseException | None = None
         try:
@@ -1420,7 +1749,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
                 except BaseException:
                     pass
         try:
-            os.link(temporary, path)
+            os.link(io_path(temporary), io_path(path))
         except FileExistsError as exc:
             if existing_matches():
                 sync_publication()
@@ -1435,7 +1764,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
         same_generation = False
         if temporary_owned and temporary_identity is not None:
             try:
-                current = temporary.stat(follow_symlinks=False)
+                current = io_path(temporary).stat(follow_symlinks=False)
                 same_generation = (
                     stat.S_ISREG(current.st_mode)
                     and not _is_linklike(temporary)
@@ -1447,7 +1776,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
                 cleanup_error = exc
         if same_generation:
             try:
-                temporary.unlink()
+                io_path(temporary).unlink()
             except FileNotFoundError:
                 pass
             except BaseException as exc:
@@ -1464,6 +1793,280 @@ def _atomic_json(path: Path, payload: dict) -> None:
                 pass
 
 
+_PUBLICATION_MAX_REPORT_BYTES = 64 * 1024 * 1024
+_PUBLICATION_HEAD_FIELDS = frozenset({"entity", "generation", "head_token",
+    "base_evidence_sha256", "evidence_sha256"})
+
+
+def _publication_family(report):
+    if (type(report) is not dict or report.get("method") != "mexc_futures_capture_phase2_v1"
+            or type(report.get("dataset")) is not dict):
+        raise ValueError("invalid phase-2 report publication")
+    family = {"run_id": report.get("run_id"),
+              "dataset_fingerprint": report["dataset"].get("dataset_fingerprint")}
+    for value in family.values():
+        if (type(value) is not str or len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)):
+            raise ValueError("invalid phase-2 publication identity")
+    return family
+
+
+def _publication_head_vector(report):
+    research = report.get("cohort_research")
+    if research is None:
+        return []
+    heads = research.get("latest_heads") if type(research) is dict else None
+    if type(heads) is not list or not 1 <= len(heads) <= 128:
+        raise ValueError("phase-2 publication requires all bound cohort heads")
+    entities = []
+    for head in heads:
+        if type(head) is not dict or set(head) != _PUBLICATION_HEAD_FIELDS:
+            raise ValueError("invalid phase-2 publication head fields")
+        entity = head["entity"]
+        if entity != "baseline" and (type(entity) is not int or entity < 0):
+            raise ValueError("invalid phase-2 publication entity")
+        if type(head["generation"]) is not int or not 0 <= head["generation"] <= 256:
+            raise ValueError("invalid phase-2 publication generation")
+        for key in _PUBLICATION_HEAD_FIELDS - {"entity", "generation"}:
+            value = head[key]
+            if (type(value) is not str or len(value) != 64
+                    or any(character not in "0123456789abcdef" for character in value)):
+                raise ValueError("invalid phase-2 publication head binding")
+        entities.append(entity)
+    if entities != ["baseline", *range(len(heads) - 1)]:
+        raise ValueError("phase-2 publication head roster differs")
+    return heads
+
+
+def _publication_heads(run, report, tasks, *, store=None):
+    """Use the real run/store validators, including generation-zero evidence."""
+    if (type(run) is not ReproducibleRun or _publication_family(report)["run_id"] != run.run_id
+            or str(report.get("run_root")) != str(run.root)
+            or report["dataset"]["dataset_fingerprint"] != run.spec["dataset_fingerprint"]):
+        raise ValueError("phase-2 publication differs from its genuine run")
+    run._revalidate_sources()
+    if canonical_evidence_sha256(run.baseline(report["candidate_params"])) != canonical_evidence_sha256(report["baseline"]):
+        raise ValueError("phase-2 publication reference changed")
+    if report.get("cohort_research") is None:
+        return []
+    from tools.cohort_workspace import CohortContinuationStore
+    store = store if store is not None else CohortContinuationStore(run)
+    rows = report.get("evaluations")
+    if type(rows) is not list or len(rows) != len(tasks):
+        raise ValueError("phase-2 publication task roster changed")
+    research = report["cohort_research"]
+    heads = []
+    for entity, task, row in [("baseline", None, None), *(
+            (task["candidate_index"], task, row) for task, row in zip(tasks, rows))]:
+        if task is not None and row["task"] != _json_safe({key: value for key, value in task.items() if key != "times"}):
+            raise ValueError("phase-2 publication task identity changed")
+        params = report["candidate_params"] if task is None else _task_params(task, report["candidate_params"])
+        view = store.head(entity, params)
+        expected = research["baseline_head"] if task is None else {
+            **({key: value for key, value in view.items() if key != "report"}),
+            "report": row["cohort_research"]}
+        if canonical_evidence_sha256(view) != canonical_evidence_sha256(expected):
+            raise ValueError("phase-2 publication is behind the current workspace head")
+        if task is not None and view["generation"] > 0:
+            if row.get("cohort_continuation") != {key: value for key, value in view.items() if key != "report"}:
+                raise ValueError("phase-2 task publication head binding differs")
+        heads.append({"entity": entity, **{key: view[key] for key in _PUBLICATION_HEAD_FIELDS - {"entity"}}})
+    if (research["baseline_complete"] is not research["baseline_head"]["report"]["complete"]
+            or research["all_evaluations_complete"] is not all(row["cohort_research"]["complete"] for row in rows)):
+        raise ValueError("phase-2 publication completion differs from its bound reports")
+    return heads
+
+
+def _publication_read(path, *, maximum_bytes):
+    path = _absolute_without_links(path, label="phase-2 published evidence")
+    before = io_path(path).stat(follow_symlinks=False)
+    # _atomic_json may leave its owned temporary hard-linked after a crash
+    # immediately following os.link. Reads prove bytes/identity independently;
+    # they neither trust nor remove any other link to that file object.
+    if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= maximum_bytes:
+        raise ValueError("invalid phase-2 published evidence size or type")
+    identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+    with io_path(path).open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if identity(opened) != identity(before):
+            raise ValueError("phase-2 publication changed before read")
+        raw = stream.read(maximum_bytes + 1)
+        if identity(os.fstat(stream.fileno())) != identity(opened):
+            raise ValueError("phase-2 publication changed during read")
+    if len(raw) != before.st_size or identity(io_path(path).stat(follow_symlinks=False)) != identity(before):
+        raise ValueError("phase-2 publication changed after read")
+    _absolute_without_links(path, label="phase-2 published evidence")
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate phase-2 publication key")
+            result[key] = value
+        return result
+
+    def reject(_value):
+        raise ValueError("nonfinite phase-2 publication")
+    value = json.loads(raw, object_pairs_hook=unique, parse_constant=reject)
+    if type(value) is not dict:
+        raise ValueError("phase-2 publication must be an object")
+    return value, raw
+
+
+def _publication_paths(output):
+    output = _absolute_without_links(output, label="phase-2 report output")
+    directory = _absolute_without_links(output.with_name(output.name + ".research"),
+        label="phase-2 report publications")
+    return output, directory, directory / "latest.json"
+
+
+@contextmanager
+def _publication_lock(directory):
+    """Crash-released OS lock; a busy publisher asks the caller to retry."""
+    boundary = _windows_phase2_publication_boundary(directory / "latest.json")[0] if os.name == "nt" else None
+    io_path(directory).mkdir(parents=True, exist_ok=True)
+    _absolute_without_links(directory, label="phase-2 publication namespace")
+    _sync_phase2_publication_chain(directory, stop_at=boundary)
+    path = _absolute_without_links(directory / "publication.lock", label="phase-2 publication lock")
+    try:
+        stream = io_path(path).open("xb")
+    except FileExistsError:
+        stream = io_path(path).open("r+b")
+    locked = False
+    try:
+        info = os.fstat(stream.fileno())
+        current = io_path(path).stat(follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1
+                or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)):
+            raise ValueError("phase-2 publication lock generation changed")
+        _absolute_without_links(path, label="phase-2 publication lock")
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        finally:
+            stream.close()
+
+
+def _read_phase2_latest(output):
+    _output, directory, latest = _publication_paths(output)
+    value, _raw = _publication_read(latest, maximum_bytes=128 * 1024)
+    fields = {"schema_version", "kind", "run_id", "dataset_fingerprint", "report_sha256",
+        "report_filename", "latest_heads", "original_report_sha256"}
+    digest = value.get("report_sha256")
+    if (set(value) != fields or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or value["kind"] != "phase2_research_publication_v1" or type(digest) is not str
+            or len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest)
+            or value["report_filename"] != digest + ".json"):
+        raise ValueError("invalid phase-2 latest publication")
+    path = directory / value["report_filename"]
+    report, raw = _publication_read(path, maximum_bytes=_PUBLICATION_MAX_REPORT_BYTES)
+    if (_publication_family(report) != {key: value[key] for key in ("run_id", "dataset_fingerprint")}
+            or hashlib.sha256(raw).hexdigest() != digest or _publication_head_vector(report) != value["latest_heads"]):
+        raise ValueError("phase-2 latest report binding differs")
+    original, original_raw = _publication_read(_output, maximum_bytes=_PUBLICATION_MAX_REPORT_BYTES)
+    if (hashlib.sha256(original_raw).hexdigest() != value["original_report_sha256"]
+            or _publication_family(original) != _publication_family(report)):
+        raise ValueError("phase-2 original report binding differs")
+    return {"output": str(path), "latest": str(latest), "report_sha256": digest, "report": report}
+
+
+def _publish_phase2_report(output, report, *, run, tasks, resume):
+    """Preserve the first report and publish monotone, content-bound successors."""
+    output, directory, latest = _publication_paths(output)
+    family = _publication_family(report)
+    from tools.cohort_workspace import CohortContinuationStore
+    store = CohortContinuationStore(run)
+    with _publication_lock(directory):
+        heads = _publication_heads(run, report, tasks, store=store)
+        if heads != _publication_head_vector(report):
+            raise ValueError("phase-2 report omits its current bound heads")
+        if io_path(output).exists():
+            original, _raw = _publication_read(output, maximum_bytes=_PUBLICATION_MAX_REPORT_BYTES)
+            if _publication_family(original) != family:
+                raise ValueError("phase-2 output belongs to another run or dataset")
+            if not resume:
+                _atomic_json(output, report)
+        else:
+            _atomic_json(output, report)
+        _original, original_raw = _publication_read(output, maximum_bytes=_PUBLICATION_MAX_REPORT_BYTES)
+        original_digest = hashlib.sha256(original_raw).hexdigest()
+        previous = _read_phase2_latest(output) if io_path(latest).exists() else None
+        if previous is not None:
+            if _publication_family(previous["report"]) != family:
+                raise ValueError("phase-2 latest belongs to another run or dataset")
+            old = _publication_head_vector(previous["report"])
+            if len(old) != len(heads):
+                raise ValueError("phase-2 latest head roster changed")
+            for before, after in zip(old, heads):
+                if (before["entity"] != after["entity"] or before["generation"] > after["generation"]
+                        or (before["generation"] == after["generation"] and before != after)
+                        or before["base_evidence_sha256"] != after["base_evidence_sha256"]):
+                    raise ValueError("stale or conflicting phase-2 publication")
+            if old == heads:
+                # Latest names the last confirmed research head, not each
+                # invocation's diagnostics. Reuse it without orphan reports.
+                boundary = _windows_phase2_publication_boundary(latest)[0] if os.name == "nt" else None
+                _sync_phase2_publication_chain(directory, stop_at=boundary)
+                if heads != _publication_heads(run, report, tasks, store=store):
+                    raise ValueError("phase-2 workspace advanced during report publication")
+                run._revalidate_sources()
+                return previous
+        encoded = (json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        if len(encoded) > _PUBLICATION_MAX_REPORT_BYTES:
+            raise ValueError("phase-2 report publication byte budget exceeded")
+        digest = hashlib.sha256(encoded).hexdigest()
+        destination = directory / (digest + ".json")
+        _atomic_json(destination, report)
+        _value, actual = _publication_read(destination, maximum_bytes=_PUBLICATION_MAX_REPORT_BYTES)
+        if actual != encoded:
+            raise ValueError("phase-2 exported report bytes differ")
+        if heads != _publication_heads(run, report, tasks, store=store):
+            raise ValueError("phase-2 workspace advanced during report publication")
+        pointer = {"schema_version": 1, "kind": "phase2_research_publication_v1", **family,
+            "report_sha256": digest, "report_filename": destination.name, "latest_heads": heads,
+            "original_report_sha256": original_digest}
+        # Same-directory replace is protected by the OS lock; immutable report
+        # bytes are durable first. Reuse the strict phase-2 namespace barriers.
+        temporary = directory / (".latest." + secrets.token_hex(16) + ".json")
+        temporary_identity = None
+        try:
+            _atomic_json(temporary, pointer)
+            info = io_path(temporary).stat(follow_symlinks=False)
+            temporary_identity = (info.st_dev, info.st_ino)
+            _absolute_without_links(latest, label="phase-2 latest publication")
+            os.replace(io_path(temporary), io_path(latest))
+            temporary_identity = None
+            boundary = _windows_phase2_publication_boundary(latest)[0] if os.name == "nt" else None
+            _sync_phase2_publication_chain(directory, stop_at=boundary)
+            run._revalidate_sources()
+        finally:
+            if temporary_identity is not None:
+                try:
+                    info = io_path(temporary).stat(follow_symlinks=False)
+                    if (not _is_linklike(temporary) and stat.S_ISREG(info.st_mode)
+                            and (info.st_dev, info.st_ino) == temporary_identity):
+                        io_path(temporary).unlink()
+                except FileNotFoundError:
+                    pass
+        return _read_phase2_latest(output)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1474,6 +2077,7 @@ def main(argv: list[str] | None = None) -> int:
     evidence.add_argument("--json-output", type=Path, required=True)
     evidence.add_argument("--bot", choices=("SPOT", "TREND", "FUTURES", "FUTREND", "CROSS"))
     evidence.add_argument("--venue")
+    evidence.add_argument("--symbol", action="append", help="exact venue symbol (repeat to select a cohort)")
     evidence.add_argument("--market-type", choices=("spot", "swap"))
     evidence.add_argument("--calibration-as-of", help="explicit UTC cutoff, e.g. 2026-08-13T00:00:00Z")
 
@@ -1492,15 +2096,27 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--walk-forward-steps", type=_positive_int, default=4)
     run_parser.add_argument("--embargo-bars", type=_positive_int, default=24)
     run_parser.add_argument("--resume", action="store_true")
-    from tools.simulation_workspace import add_trial_registry_arguments, validate_trial_registry_options
-    add_trial_registry_arguments(run_parser)
+    run_parser.add_argument("--publish-ui-status", type=Path, metavar="ROOT",
+        help="publish this confirmed research report for the explicit local project UI")
+    run_parser.add_argument("--cohort-max-runs", type=int, default=64,
+        help="global optional cohort calls per invocation; completed checkpoints are reused")
+    run_parser.add_argument("--cohort-max-input-work", type=int,
+        help="global optional cohort work limit; default covers at least the largest pending suffix")
+    run_parser.add_argument("--cohort-max-seconds", type=float, default=60.0,
+        help="cooperative time limit for optional cohort continuation")
+    from tools.simulation_workspace import validate_trial_registry_options
+    run_parser.add_argument("--registry-root", type=Path, required=True,
+        help="explicit existing offline project with an experiment registry")
+    run_parser.add_argument("--trial-id", required=True,
+        help="immutable planned family id; reuse the same id only with --resume")
     args = parser.parse_args(argv)
     if args.command == "cost-evidence":
         payload = collect_sim_cost_evidence(
             args.runtime_root, bot_name=args.bot, venue=args.venue,
             market_type=args.market_type, calibration_as_of=args.calibration_as_of,
+            **({"symbols": args.symbol} if args.symbol is not None else {}),
         )
-        output = args.json_output.expanduser().absolute()
+        output = _absolute_without_links(args.json_output, label="phase-2 JSON output")
         _atomic_json(output, payload)
         print(json.dumps({
             "classification": payload["readiness"]["classification"],
@@ -1533,14 +2149,29 @@ def main(argv: list[str] | None = None) -> int:
         embargo_bars=args.embargo_bars,
         config_evidence=config_evidence,
         registry_root=args.registry_root, trial_id=args.trial_id,
+        cohort_continuation_budget={"max_runs": args.cohort_max_runs,
+            "max_input_work": args.cohort_max_input_work, "max_seconds": args.cohort_max_seconds},
+        report_output=args.json_output,
     )
-    output = args.json_output.expanduser().absolute()
-    _atomic_json(output, report)
-    print(json.dumps({
-        "classification": report["summary"]["classification"],
+    publication = _read_phase2_latest(args.json_output)
+    if _publication_family(publication["report"]) != _publication_family(report):
+        raise ValueError("phase-2 latest publication changed to another run")
+    response = {
+        "classification": publication["report"]["summary"]["classification"],
         "run_id": report["run_id"],
-        "output": str(output),
-    }, sort_keys=True))
+        "output": publication["output"], "latest": publication["latest"],
+        "original_output": str(_publication_paths(args.json_output)[0]),
+        "report_sha256": publication["report_sha256"],
+    }
+    if args.publish_ui_status is not None:
+        try:
+            from trading.training_status import publish_capture_research_ui_status
+            publish_capture_research_ui_status(args.publish_ui_status,
+                report=publication["report"], report_sha256=publication["report_sha256"])
+            response["ui_status_published"] = True
+        except Exception:
+            response["ui_status_published"] = False
+    print(json.dumps(response, sort_keys=True))
     return 0
 
 

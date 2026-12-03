@@ -1,11 +1,10 @@
 """
 core/paths.py  Central project paths.
 
-Single source of truth for all filesystem locations. Code lives in
-subpackages but all runtime data, prompts, logs and config files stay at
-the project root or in dedicated top-level folders. This module computes
-absolute paths from the root so modules in any sub-package can reach them
-without knowing their own location.
+Without optional research configuration, paths stay under the repository
+root. Configure research_runtime before core imports to route runtime data
+and bot_config.json to its separate root; prompts and .env stay at source.
+This changes path resolution only: it does not migrate data or copy secrets.
 
 PROJECT_ROOT uses ``.resolve()`` (follows symlinks  files land in the real
 target dir). Use ``.absolute()`` instead if you deploy via a symlink alias
@@ -18,16 +17,19 @@ Usage:
 from __future__ import annotations
 import threading
 from pathlib import Path
+from research_runtime import research_runtime_paths
 
 # core/paths.py  parent = core/  parent = project root
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+_RESEARCH = research_runtime_paths(PROJECT_ROOT)
+_RUNTIME_ROOT = _RESEARCH.runtime_root if _RESEARCH is not None else PROJECT_ROOT
 
 #  Top-level folders 
-DATA_DIR:       Path = PROJECT_ROOT / "data"
-LOGS_DIR:       Path = PROJECT_ROOT / "logs"
+DATA_DIR:       Path = _RUNTIME_ROOT / "data"
+LOGS_DIR:       Path = _RUNTIME_ROOT / "logs"
 PROMPTS_DIR:    Path = PROJECT_ROOT / "prompts"
-LLM_SLOTS_DIR:  Path = PROJECT_ROOT / "llm_slots"
-OPT_RESULTS:    Path = PROJECT_ROOT / "optimizer_results"
+LLM_SLOTS_DIR:  Path = _RUNTIME_ROOT / "llm_slots"
+OPT_RESULTS:    Path = _RUNTIME_ROOT / "optimizer_results"
 
 # Per-bot log directories (logs/Spot, logs/Trend, logs/Futures)
 LOG_DIR_SPOT: Path = LOGS_DIR / "Spot"
@@ -43,7 +45,9 @@ SYMBOL_FIRST_SEEN:     Path = DATA_DIR / "symbol_first_seen.json"
 
 #  Config files 
 ENV_FILE:        Path = PROJECT_ROOT / ".env"
-BOT_CONFIG:      Path = PROJECT_ROOT / "bot_config.json"
+BOT_CONFIG:      Path = (
+    (_RUNTIME_ROOT if _RESEARCH is not None else PROJECT_ROOT) / "bot_config.json"
+)
 
 #  Prompt files (user-editable + read-only defaults) 
 # Trend bot is mechanical (no LLM)  no prompt files.
@@ -71,6 +75,8 @@ def ensure_runtime_dirs() -> None:
     with _DIRS_ENSURED_LOCK:
         if _DIRS_ENSURED:
             return
+        if _RESEARCH is not None and research_runtime_paths(PROJECT_ROOT) is not _RESEARCH:
+            raise RuntimeError("research runtime root changed before directory creation")
         for d in (DATA_DIR, LOGS_DIR, LOG_DIR_SPOT, LOG_DIR_TREND,
                   LOG_DIR_FUTURES, LOG_DIR_CROSS, LOG_DIR_FUTREND,
                   LLM_SLOTS_DIR, OPT_RESULTS):
@@ -100,3 +106,4 @@ if __name__ == "__main__":
     print(f"  DB_PATH:              {DB_PATH}")
     print(f"  ENV_FILE:             {ENV_FILE}  (exists: {ENV_FILE.exists()})")
     print(f"  BOT_CONFIG:           {BOT_CONFIG}  (exists: {BOT_CONFIG.exists()})")
+

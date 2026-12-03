@@ -352,9 +352,10 @@ def with_network_retry(operation: Callable[[], Any],
         raise ValueError("base_delay must be a finite non-negative number")
 
     last_err: Optional[BaseException] = None
+    from trading.original_retry_capture import invoke_original_retry_operation
     for attempt in range(1, max_attempts + 1):
         try:
-            return operation()
+            return invoke_original_retry_operation(operation, attempt)
         except Exception as e:
             last_err = e
             # Some create-order failures are explicitly outcome-ambiguous: the

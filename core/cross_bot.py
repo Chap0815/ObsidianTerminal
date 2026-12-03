@@ -24,10 +24,13 @@ import base64
 import json
 import math
 import struct
+import sys
 import time
 import hashlib
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
 from typing import Dict, List, Optional, Tuple
 
 from shared_limits import normalize_gate_mode
@@ -80,6 +83,7 @@ class _CrossPreparedEntry:
     book: dict
     receipt_monotonic: float
     actual_cost: float
+    source_clock_sample: tuple[int | float, int | float] | None = None
 
 
 @dataclass
@@ -94,12 +98,70 @@ class _CrossApplyAttempt:
 
 @dataclass
 class _CrossApplyAuthority:
-    """Passed only through one live operation; never reconstructed on restart."""
+    """Fresh journal/kernel admission; persisted DATA alone is no authority."""
 
     owner: object
     operation_id: str
     target_payload: str
+    owner_nonce: str = ""
+    revision: int = -1
     active: bool = True
+
+
+def _cross_apply_claim_check():
+    from core.database import is_claimed_by_other
+    return is_claimed_by_other
+
+
+def _cross_apply_balance_reader():
+    from bot_utils.balance import safe_fetch_balance_usdt
+    return safe_fetch_balance_usdt
+
+
+def _cross_apply_services():
+    from types import SimpleNamespace
+    from core.logger import log_event
+    from trading.original_cross_runtime_capture import observe_original_cross_apply_policy
+    return SimpleNamespace(cross_type=CrossBot, attempt_type=_CrossApplyAttempt,
+        log_event=log_event, load_claim_check=_cross_apply_claim_check,
+        load_balance_reader=_cross_apply_balance_reader, observe_apply=observe_original_cross_apply_policy)
+
+
+def _cross_topup_services():
+    """Runtime bindings, loaded lazily at the original topup call sites."""
+    from types import SimpleNamespace
+    def owner_scope():
+        from trading.cross_rebalance_journal import owner_scope as value
+        return value
+    def logger():
+        from core.logger import log_event
+        return log_event
+    def claim_check():
+        from core.database import is_claimed_by_other
+        return is_claimed_by_other
+    def paused_check():
+        from trading.risk_manager import is_bot_paused
+        return is_bot_paused
+    def frozen_inputs():
+        from trading.cross_rebalance_recovery import frozen_inputs as value
+        return value
+    def connection():
+        from core.database import get_connection
+        return get_connection
+    def journal():
+        from trading import cross_rebalance_journal
+        return cross_rebalance_journal
+    def begin_capture():
+        from trading.original_cross_runtime_capture import begin_original_cross_topup
+        return begin_original_cross_topup
+    def finish_capture():
+        from trading.original_cross_runtime_capture import finish_original_cross_topup
+        return finish_original_cross_topup
+    return SimpleNamespace(cross_type=CrossBot, owner_scope=owner_scope, logger=logger,
+        claim_check=claim_check, paused_check=paused_check, frozen_inputs=frozen_inputs,
+        connection=connection, journal=journal, begin_capture=begin_capture,
+        finish_capture=finish_capture, rebalance_now_sec=_rebalance_now_sec,
+        compute_target_book=compute_target_book, encode_rebalance_state=_encode_rebalance_state)
 
 
 def _rebalance_now_sec() -> float:
@@ -179,7 +241,7 @@ def _funding_refresh_active(bot, base: str, expires_at: float) -> bool:
 
 def _encode_rebalance_state(slot: int, recent_returns, crash_flat: bool,
                             applied_manual_token: Optional[float] = None,
-                            *, risk_evidence: dict | None = None) -> str:
+                            *, risk_evidence: dict | None = None, risk_schema: int = 2) -> str:
     if isinstance(slot, bool) or not isinstance(slot, int) or not -1 <= slot <= (1 << 63) - 1:
         raise ValueError("rebalance slot must be an integer >= -1")
     if not isinstance(recent_returns, list) or len(recent_returns) > 50:
@@ -207,7 +269,9 @@ def _encode_rebalance_state(slot: int, recent_returns, crash_flat: bool,
             raise ValueError("invalid applied manual rebalance token")
         payload["applied_manual_token"] = rebalance_token
     if risk_evidence is not None:
-        payload["schema"] = 2
+        if type(risk_schema) is not int or risk_schema not in (2,3):
+            raise ValueError("explicit supported risk schema required")
+        payload["schema"] = risk_schema
         payload["risk"] = validate_risk_evidence(risk_evidence)
         if (payload["risk"]["reentry_slot"] is not None
                 and payload["risk"]["reentry_slot"] != slot):
@@ -220,7 +284,7 @@ def _encode_rebalance_state(slot: int, recent_returns, crash_flat: bool,
         separators=(",", ":"),
         sort_keys=True,
     )
-    if len(encoded) > 1024:
+    if len(encoded) > (2048 if payload["schema"]==3 else 1024):
         raise ValueError("rebalance state exceeds parameter size limit")
     return encoded
 
@@ -235,7 +299,7 @@ def _unique_rebalance_state_object(pairs: list[tuple[str, object]]) -> dict:
 
 
 def _decode_rebalance_state(raw: str) -> tuple[int, List[float], bool]:
-    if not isinstance(raw, str) or not raw.strip() or len(raw) > 1024:
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 2048:
         raise ValueError("rebalance state must be non-empty text")
     try:
         payload = json.loads(
@@ -247,7 +311,7 @@ def _decode_rebalance_state(raw: str) -> tuple[int, List[float], bool]:
     if not isinstance(payload, dict):
         raise ValueError("rebalance state has an invalid shape")
     schema = payload.get("schema")
-    extras = {"applied_manual_token"} | ({"risk"} if schema == 2 else set())
+    extras = {"applied_manual_token"} | ({"risk"} if schema in (2,3) else set())
     if (set(payload) - extras) != {
         "crash_flat", "history_b64", "history_count", "schema", "slot",
     }:
@@ -257,11 +321,16 @@ def _decode_rebalance_state(raw: str) -> tuple[int, List[float], bool]:
     if (
         isinstance(payload["schema"], bool)
         or type(payload["schema"]) is not int
-        or payload["schema"] not in (_REBALANCE_STATE_SCHEMA, 2)
+        or payload["schema"] not in (_REBALANCE_STATE_SCHEMA, 2, 3)
     ):
         raise ValueError("rebalance state schema is unsupported")
-    if payload["schema"] == 2:
+    if payload["schema"] in (2,3):
         risk = validate_risk_evidence(payload.get("risk"))
+        if payload["schema"]==2 and len(raw)>1024:
+            raise ValueError("legacy risk payload exceeds its bound")
+        pending=risk["pending"]
+        if pending is not None and ((payload["schema"]==3) != ("plan_sha256" in pending)):
+            raise ValueError("risk schema/pending plan binding differs")
         if risk["reentry_slot"] is not None and risk["reentry_slot"] != payload["slot"]:
             raise ValueError("reentry authorization must match committed slot")
         if payload["crash_flat"] is True and risk["reentry_slot"] is not None:
@@ -604,7 +673,8 @@ class CrossBot(FuturesBot):
             )
         except Exception:
             pass
-        return context
+        from trading.original_cross_runtime_capture import record_original_cross_market_context
+        return record_original_cross_market_context(self, context)
 
     def _open_leg_with_quality(self, base: str, full: str, side: str,
                                notional: float, price: float, lev: float,
@@ -648,14 +718,26 @@ class CrossBot(FuturesBot):
             accepts_quality = True
             accepts_prepared = False
             accepts_authority = False
-        if accepts_quality:
-            kwargs = {"quality_context": context}
-            if prepared_entry is not None and accepts_prepared:
-                kwargs["prepared_entry"] = prepared_entry
-            if accepts_authority:
-                kwargs["authority"] = authority
-            return self._open_leg(base, full, side, notional, price, lev, **kwargs)
-        return self._open_leg(base, full, side, notional, price, lev)
+        try:
+            if accepts_quality:
+                kwargs = {"quality_context": context}
+                if prepared_entry is not None and accepts_prepared:
+                    kwargs["prepared_entry"] = prepared_entry
+                if accepts_authority:
+                    kwargs["authority"] = authority
+                return self._open_leg(base, full, side, notional, price, lev, **kwargs)
+            return self._open_leg(base, full, side, notional, price, lev)
+        finally:
+            primary = sys.exception()
+            try:
+                from trading.original_cross_runtime_capture import finish_original_cross_private_leg
+                finish_original_cross_private_leg(self)
+            except Exception:
+                pass
+            except BaseException as cleanup:
+                if primary is None:
+                    raise
+                primary.add_note('CROSS private leg cleanup: '+type(cleanup).__name__)
 
     def _calculate_cross_entry_quality(self, side: str, quality_context: dict | None,
                                        spread_pct: float | None,
@@ -664,6 +746,7 @@ class CrossBot(FuturesBot):
 
         ctx = dict(quality_context or {})
         try:
+            cross_market_funding_limit = self._f("XSEC_MAX_FUNDING_PCT", 0.1)
             quality = score_cross_leg_entry(
                 side=side,
                 rank_position=ctx.get("rank_position"),
@@ -672,7 +755,7 @@ class CrossBot(FuturesBot):
                 spread_pct=spread_pct,
                 max_spread_pct=max_spread_pct,
                 funding_rate_pct=ctx.get("funding_rate_pct"),
-                max_funding_pct=self._f("XSEC_MAX_FUNDING_PCT", 0.1),
+                max_funding_pct=cross_market_funding_limit,
                 book_side_count=ctx.get("book_side_count"),
                 target_side_count=ctx.get("target_side_count"),
                 is_claimed=ctx.get("is_claimed", False),
@@ -681,7 +764,8 @@ class CrossBot(FuturesBot):
             quality = EntryQuality(
                 score=0, label="LOW", reasons=("score_error",),
                 components={})
-        return quality
+        from trading.original_cross_runtime_capture import record_original_cross_market_quality
+        return record_original_cross_market_quality(self, quality)
 
     def _quality_openable_candidates(self, bases, side, book, prices,
                                      target_side_count, lookback_hours: int | None = None):
@@ -949,6 +1033,13 @@ class CrossBot(FuturesBot):
         requested_amount: float | None = None,
         expected_client_id: str | None = None,
     ) -> tuple[float, float, bool, str]:
+        def _private_choice(source, kind):
+            try:
+                from trading.original_cross_runtime_capture import record_original_cross_private_fill_choice
+                record_original_cross_private_fill_choice(self, source, kind)
+            except Exception:
+                pass
+
         amount = self._safe_float((order or {}).get("filled"), 0.0)
         fill = fallback_fill
         price_verified = False
@@ -959,6 +1050,7 @@ class CrossBot(FuturesBot):
                 price_verified = True
                 break
         if amount > 0:
+            _private_choice(order, 'order')
             return amount, fill, False, "order" if price_verified else "order_unpriced"
 
         oid = (
@@ -995,7 +1087,13 @@ class CrossBot(FuturesBot):
                 if not reservation:
                     continue
                 try:
-                    refreshed = self.ex.fetch_order(oid, full)
+                    try:
+                        from trading.original_cross_runtime_capture import invoke_original_cross_private_direct
+                    except Exception:
+                        refreshed = self.ex.fetch_order(oid, full)
+                    else:
+                        refreshed = invoke_original_cross_private_direct(
+                            'cross.verify.fetch_order', self.ex.fetch_order, (oid, full))
                 except Exception:
                     if isinstance(reservation, ApiCallReservation):
                         try:
@@ -1039,6 +1137,7 @@ class CrossBot(FuturesBot):
                             fill = fv
                             price_verified = True
                             break
+                    _private_choice(refreshed, 'order_refresh')
                     return rf, fill, False, (
                         "order_refresh" if price_verified else "order_refresh_unpriced"
                     )
@@ -1063,6 +1162,7 @@ class CrossBot(FuturesBot):
 
             contracts = _position_contracts_abs(pos)
             if contracts is None:
+                _private_choice(pos, 'position')
                 return 0.0, fill, True, "position_quantity_unverified"
             price_verified = False
             for key in ("entryPrice", "entry_price"):
@@ -1071,6 +1171,7 @@ class CrossBot(FuturesBot):
                     fill = fv
                     price_verified = True
                     break
+            _private_choice(pos, 'position')
             return contracts, fill, False, "position" if price_verified else "position_unpriced"
         if refresh_conflict:
             return 0.0, fill, True, "order_refresh_conflict"
@@ -1677,11 +1778,10 @@ class CrossBot(FuturesBot):
             return True
         try:
             from config.exchange_config import safe_fetch_funding_rate
-            fr = safe_fetch_funding_rate(
-                self.ex,
-                full_symbol,
-                endpoint="cross_fetch_funding_rate",
-            )
+            from trading.original_cross_runtime_capture import invoke_original_cross_market_funding
+            fr = invoke_original_cross_market_funding(
+                self, safe_fetch_funding_rate, (self.ex, full_symbol),
+                dict(endpoint="cross_fetch_funding_rate"))
             if not isinstance(fr, dict) or "fundingRate" not in fr:
                 return False
             raw_rate = fr.get("fundingRate")
@@ -1696,7 +1796,9 @@ class CrossBot(FuturesBot):
                 if not isinstance(cache, dict):
                     cache = {}
                     setattr(self, "_cross_funding_pct", cache)
+                from trading.original_cross_runtime_capture import record_original_cross_funding_write
                 cache[base] = rate * 100.0
+                record_original_cross_funding_write(self)
             except Exception:
                 pass
             return abs(rate) * 100.0 <= max_pct
@@ -1725,11 +1827,12 @@ class CrossBot(FuturesBot):
     def _install_cross_risk_payload(self, raw: str) -> None:
         slot, recent, crash_flat = _decode_rebalance_state(raw)
         payload = json.loads(raw)
-        if payload["schema"] != 2:
+        if payload["schema"] != 3:
             raise ValueError("risk migration required")
         risk = validate_risk_evidence(payload["risk"])
         if risk["scope"] != CrossBot._cross_risk_scope(self):
             raise ValueError("risk scope mismatch")
+        self._cross_risk_raw=raw
         self._last_rebalance_slot = slot
         self._recent_rebalance_returns = recent
         self._cross_crash_flat = crash_flat
@@ -1740,6 +1843,188 @@ class CrossBot(FuturesBot):
         )
         self._rebalance_state_loaded = True
         self._rebalance_state_load_error = ""
+
+
+    def _cross_refresh_owner_snapshot(self,operation_id=None,*,close_only=False)->bool:
+        from trading import cross_rebalance_journal as journal
+        from core.logger import log_event
+        from core.clock import now_utc
+        owner=journal.current_owner(self)
+        owner.snapshot_verified=False;owner.snapshot_reconciled=False
+        close_generation=owner.close_mutation_generation
+        self._cross_risk_snapshot_ok=False
+        cutoff=now_utc().strftime('%Y-%m-%d %H:%M:%S')
+        terminal_partials = {}
+        recovery_ok,generation=self._refresh_entry_recovery_barrier(
+            log_event, context='cross_operation', terminal_partials=terminal_partials)
+        reconciled=True if self.simulation else self._startup_reconciliation(telemetry_phase='cross_operation')
+        if reconciled and not self.simulation:
+            if operation_id is not None and terminal_partials:
+                from trading.cross_rebalance_recovery import finalize_closed_partial_entries
+
+                finalize_closed_partial_entries(self, operation_id, generation, close_generation, terminal_partials)
+            recovery_ok=self._finalize_qualified_zero_fill_recoveries(log_event,reconciliation_ok=reconciled)
+            self._finalize_interrupted_candidates(log_event,reconciliation_ok=reconciled,startup_cutoff=cutoff)
+        complete=self._complete_entry_recovery_barrier(generation,recovery_ok=recovery_ok,reconciliation_ok=reconciled)
+        if not reconciled:return False
+        owner.check(self)
+        owner.snapshot_operation_id=operation_id;owner.snapshot_generation=generation
+        owner.snapshot_reconciled=True
+        self._monitor_tick()  # Earn a current original account-risk decision.
+        verified=(complete and self._cross_risk_snapshot_ok is True
+            and generation==getattr(self,'_entry_recovery_generation',None)
+            and close_generation==owner.close_mutation_generation)
+        owner.snapshot_verified=bool(verified)
+        owner.snapshot_close_generation=close_generation if verified else -1
+        # A known pending exit may keep entry barriers closed. Only its old
+        # generation/CID close recovery is permitted until a fresh full gate.
+        return bool(verified or close_only)
+
+    def _cross_risk_apply_allowed(self,authority=None)->bool:
+        from trading import cross_rebalance_journal as journal
+        try:
+            if type(authority) is not _CrossApplyAuthority or authority.owner is not self or authority.active is not True:
+                return False
+            owner=journal.current_owner(self)
+            if owner.authority is not authority or owner.nonce!=authority.owner_nonce:return False
+            from core.database import get_connection
+            row=journal._row(get_connection(),owner,authority.operation_id,authority.revision)
+            return row['target_risk']==authority.target_payload
+        except Exception:return False
+
+    def _cross_pending_operation(self):
+        try:
+            from core.database import get_connection
+            from trading import cross_rebalance_journal as journal
+            connection=get_connection();raw=journal._raw_risk(connection);payload=journal._risk(raw)
+            pending=payload['risk']['pending']
+            if pending is None:return None
+            row=journal.read_operation(connection,pending['id'])
+            if (row is None or row['scope']!=CrossBot._cross_risk_scope(self)
+                    or row['pending_risk']!=raw or row['phase'] not in journal._ACTIVE):return None
+            from trading.cross_rebalance_recovery import frozen_inputs
+            frozen_inputs(row)  # DATA validation only; claim/admission has not occurred.
+            return row
+
+        except Exception as error:
+            self._rebalance_deferred_reason='pending_operation_'+type(error).__name__
+            return None
+
+    def _cross_claim_operation(self,row):
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        owner=journal.current_owner(self);connection=get_connection()
+        committed=journal.claim(connection,owner,operation_id=row['operation_id'],expected_revision=row['revision'])
+        current=journal.read_operation(connection,row['operation_id'])
+        CrossBot._install_cross_risk_payload(self,current['pending_risk'])
+        authority=_CrossApplyAuthority(self,row['operation_id'],row['target_risk'],
+            owner_nonce=owner.nonce,revision=committed.revision)
+        owner.authority=authority
+        owner.snapshot_operation_id=row['operation_id']
+        return authority
+
+    def _cross_resume_paused_closes(self, row) -> None:
+        """Continue only the old closing generations of a frozen rebalance."""
+        if row['phase'] != 'CLOSES' or row['plan']['kind'] != 'rebalance':
+            return
+        active = CrossBot._active_legs(self)
+        closes = []
+        for leg in row['plan']['closes']:
+            base = leg['base']
+            current = active.get(base)
+            if (current is not None and current.get('entry_id') == leg['entry_id']
+                    and current.get('position_type') == leg['side']):
+                closes.append((base, current))
+        if (not closes or self._shutdown_event.is_set()
+                or (self.safe_mode is not None and self.safe_mode.is_active())):
+            return
+
+        authority = CrossBot._cross_claim_operation(self, row)
+        if authority is None:
+            return
+        self._rebalance_in_progress = True
+        try:
+            for base, current in closes:
+                if (self._shutdown_event.is_set()
+                        or (self.safe_mode is not None and self.safe_mode.is_active())):
+                    return
+                self._close_leg(base, current, reason="rebalance-out")
+        finally:
+            self._rebalance_in_progress = False
+            authority.active = False
+
+    def _cross_after_closes(self,authority):
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        from trading.cross_rebalance_recovery import close_generations_complete
+        if not CrossBot._cross_risk_apply_allowed(self,authority):return False
+        owner=journal.current_owner(self)
+        if (not owner.snapshot_verified or self._cross_risk_snapshot_ok is not True
+                or owner.snapshot_close_generation!=owner.close_mutation_generation):
+            if not CrossBot._cross_refresh_owner_snapshot(self,authority.operation_id):return False
+        return close_generations_complete(self,journal.read_operation(get_connection(),authority.operation_id))
+
+    def _cross_apply_gross_cap(self,authority,gross):
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        if not CrossBot._cross_risk_apply_allowed(self,authority):return 0.0
+        row=journal.read_operation(get_connection(),authority.operation_id)
+        if row['open_budget_json'] is not None:
+            gross=min(gross,json.loads(row['open_budget_json'])['gross_ceiling'])
+        return gross
+
+    def _cross_apply_notional_cap(self,authority,notional):
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        owner=journal.current_owner(self)
+        row=journal._row(get_connection(),owner,authority.operation_id,authority.revision)
+        if row['open_budget_json'] is not None:
+            notional=min(notional,json.loads(row['open_budget_json'])['notional_ceiling'])
+        return notional
+
+    def _cross_prepare_open_phase(self,authority,planned,notional,gross):
+        from trading.cross_rebalance_recovery import open_budget
+        return open_budget(self,authority,planned=planned,notional=notional,gross_cap=gross)
+
+    def _cross_count_topup_attempt(self,authority):
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        owner=journal.current_owner(self);connection=get_connection()
+        row=journal._row(connection,owner,authority.operation_id,authority.revision)
+        progress=journal._progress(row['progress_json'])
+        if 'topup_attempt' not in progress['legs']:
+            progress['legs']['topup_attempt']=dict(counted=True)
+            phase='APPLYING' if row['phase']=='OPEN_READY' else row['phase']
+            committed=journal.record_progress(connection,owner,operation_id=authority.operation_id,
+                revision=authority.revision,phase=phase,progress=progress)
+            authority.revision=committed.revision
+        self._topup_attempts=journal.topup_attempts(connection,owner.scope,json.loads(row['target_risk'])['slot'])
+        return self._topup_attempts
+
+    def _cross_ready_commit(self,authority):
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        # Complete/resolve NEW entries with a current original snapshot too;
+        # the pre-close/flat admission snapshot is not a post-open decision.
+        if not CrossBot._cross_refresh_owner_snapshot(self,authority.operation_id):return False
+        if not CrossBot._cross_after_closes(self,authority):return False
+        proof=CrossBot._cross_rebalance_state_proof(self)
+        if proof is None:return False
+        sides=[row.get('position_type') for row in CrossBot._active_legs(self).values()]
+        if any(side not in ('LONG','SHORT') for side in sides) or sides.count('LONG')!=sides.count('SHORT'):
+            return False
+        owner=journal.current_owner(self);connection=get_connection()
+        row=journal.read_operation(connection,authority.operation_id)
+        progress=journal._progress(row['progress_json'])
+        progress['legs']['completion:'+owner.nonce]=dict(state_sha256=journal._digest(proof),claims_sha256=journal.claims_digest(connection))
+        if row['phase']=='CLOSES':
+            committed=journal.seal_open_budget(connection,owner,operation_id=authority.operation_id,
+                revision=authority.revision,budget=dict(notional_ceiling=0.0,gross_ceiling=0.0,legs=[]))
+            authority.revision=committed.revision
+        committed=journal.record_progress(connection,owner,operation_id=authority.operation_id,
+            revision=authority.revision,phase='READY_COMMIT',progress=progress)
+        authority.revision=committed.revision
+        return True
 
     def _cross_risk_state_ready(self) -> bool:
         try:
@@ -1755,94 +2040,69 @@ class CrossBot(FuturesBot):
         except Exception:
             return False
 
-    def _cross_risk_entry_allowed(self, authority=None) -> bool:
-        try:
-            risk = validate_risk_evidence(getattr(self, "_cross_risk_evidence", None))
-            pending = risk["pending"]
-            return (
-                type(authority) is _CrossApplyAuthority
-                and authority.owner is self and authority.active is True
-                and getattr(self, "_rebalance_state_loaded", False) is True
-                and risk["scope"] == CrossBot._cross_risk_scope(self)
-                and pending is not None
-                and pending["id"] == authority.operation_id
-                and pending["target_sha256"] == hashlib.sha256(
-                    authority.target_payload.encode("utf-8")).hexdigest()
-                and getattr(self, "_rebalance_state_persist_pending", None) is None
-                and not getattr(self, "_rebalance_state_load_error", "")
-            )
-        except Exception:
-            return False
+    def _cross_risk_entry_allowed(self,authority=None)->bool:
+        if not CrossBot._cross_risk_apply_allowed(self,authority):return False
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        row=journal.read_operation(get_connection(),authority.operation_id)
+        owner=journal.current_owner(self)
+        return (row['phase'] in ('OPEN_READY','APPLYING') and owner.snapshot_verified is True
+            and owner.snapshot_operation_id==authority.operation_id
+            and owner.snapshot_close_generation==owner.close_mutation_generation
+            and owner.snapshot_generation==getattr(self,'_entry_recovery_generation',None)
+            and self._cross_risk_snapshot_ok is True and CrossBot._entry_recovery_allows_live_open(self))
 
-    def _begin_cross_risk_apply(self, kind: str, slot: int,
-                                target_payload: str, through: int):
-        """Durably record intent before any claim, entry or target-out close."""
-        if not CrossBot._cross_risk_state_ready(self):
-            return None
+    def _begin_cross_risk_apply(self,kind,slot,target_payload,through,*,book=None,params=None,
+                                sym_map=None,prices=None,planned=None):
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        from trading.cross_rebalance_recovery import make_plan
+        owner=journal.current_owner(self);connection=get_connection()
+        before=journal._raw_risk(connection);old=journal._risk(before)
+        target=journal._risk(target_payload)
+        if (old['risk']['pending'] is not None or old['risk']['scope']!=owner.scope
+                or target['risk']['scope']!=owner.scope or target['risk']['pending'] is not None
+                or target['risk']['cursor']!=through or through<old['risk']['cursor']
+                or target['slot']!=slot or slot<old['slot']):return None
+        operation_id=uuid.uuid4().hex
+        plan=make_plan(self,operation_id=operation_id,kind=kind,target_payload=target_payload,
+            book=book,params=params,sym_map=sym_map,prices=prices,planned=planned)
+        plan_sha=journal._digest(journal._plain(plan,limit=journal._MAX_PLAN))
+        pending_risk={**old['risk'],'pending':dict(id=operation_id,kind=kind,slot=slot,
+            through=through,target_sha256=journal._digest(target_payload),plan_sha256=plan_sha,journal_revision=0)}
+        raw=_encode_rebalance_state(old['slot'],_decode_rebalance_state(before)[1],old['crash_flat'],
+            old.get('applied_manual_token'),risk_evidence=pending_risk,risk_schema=3)
         try:
-            _decode_rebalance_state(target_payload)
-            target = json.loads(target_payload)
-            old = validate_risk_evidence(self._cross_risk_evidence)
-            target_risk = validate_risk_evidence(target.get("risk"))
-            if (target_risk["scope"] != old["scope"]
-                    or target_risk["pending"] is not None
-                    or target_risk["cursor"] != through
-                    or target_risk["cursor"] < old["cursor"]
-                    or target["slot"] != slot or slot < self._last_rebalance_slot):
-                raise ValueError("risk target is not monotonic")
-            operation_id = uuid.uuid4().hex
-            pending_risk = {**old, "pending": {
-                "id": operation_id, "kind": kind, "slot": slot,
-                "through": through,
-                "target_sha256": hashlib.sha256(target_payload.encode("utf-8")).hexdigest(),
-            }}
-            raw = _encode_rebalance_state(
-                self._last_rebalance_slot, self._recent_rebalance_returns,
-                self._cross_crash_flat, getattr(self, "_force_token_applied", None),
-                risk_evidence=pending_risk,
-            )
-        except Exception as exc:
-            self._rebalance_state_load_error = type(exc).__name__
-            return None
-        # A failed write may have committed before raising. Keep the barrier
-        # even in that case; retrying this payload cannot authorize an owner.
-        self._cross_risk_evidence = pending_risk
-        self._cross_risk_migration_state = "pending_apply_recovery"
-        try:
-            from core.database import set_param
-            set_param(self.BOT_NAME, _REBALANCE_STATE_PARAM, raw,
-                      reason="cross risk apply intent")
+            committed=journal.begin(connection,owner,before_risk=before,pending_risk=raw,
+                target_risk=target_payload,plan=plan)
         except Exception:
-            self._rebalance_state_persist_pending = (self._last_rebalance_slot, raw)
+            self._rebalance_state_persist_pending=dict(kind='begin',operation_id=operation_id,
+                expected=before,target=raw)
+            self._cross_risk_migration_state='pending_commit_readback'
             return None
-        return _CrossApplyAuthority(self, operation_id, target_payload)
+        CrossBot._install_cross_risk_payload(self,raw)
+        authority=_CrossApplyAuthority(self,operation_id,target_payload,
+            owner_nonce=owner.nonce,revision=committed.revision)
+        owner.authority=authority
+        owner.snapshot_operation_id=operation_id
+        return authority
 
-    def _finish_cross_risk_apply(self, authority, *, unchanged: bool = False) -> bool:
-        if not CrossBot._cross_risk_entry_allowed(self, authority):
-            return False
-        slot = self._last_rebalance_slot
+    def _finish_cross_risk_apply(self,authority,*,unchanged=False,preflight_attempt=None)->bool:
+        if not CrossBot._cross_risk_apply_allowed(self,authority):return False
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+        owner=journal.current_owner(self);connection=get_connection()
+        row=journal.read_operation(connection,authority.operation_id)
         try:
-            if unchanged:
-                risk = {**self._cross_risk_evidence, "pending": None}
-                payload = _encode_rebalance_state(
-                    self._last_rebalance_slot, self._recent_rebalance_returns,
-                    self._cross_crash_flat, getattr(self, "_force_token_applied", None),
-                    risk_evidence=risk,
-                )
-            else:
-                payload = authority.target_payload
-            slot = _decode_rebalance_state(payload)[0]
-            from core.database import set_param
-            set_param(self.BOT_NAME, _REBALANCE_STATE_PARAM, payload,
-                      reason="cross risk apply committed" if not unchanged
-                      else "cross risk intent cleared without mutation")
+            committed=journal.finish(connection,owner,operation_id=authority.operation_id,
+                revision=authority.revision,unchanged=unchanged,preflight_attempt=preflight_attempt)
         except Exception:
-            # The exact commit can safely be retried, never the trading action.
-            if "payload" in locals():
-                self._rebalance_state_persist_pending = (slot, payload)
+            self._rebalance_state_persist_pending=dict(kind='finish',operation_id=authority.operation_id,
+                expected=row['pending_risk'],target=row['before_risk'] if unchanged else row['target_risk'])
             return False
-        CrossBot._install_cross_risk_payload(self, payload)
-        self._rebalance_state_persist_pending = None
+        authority.revision=committed.revision
+        CrossBot._install_cross_risk_payload(self,row['before_risk'] if unchanged else row['target_risk'])
+        self._rebalance_state_persist_pending=None
         return True
 
     def _completed_cross_flat_slot(self, slot: int) -> bool:
@@ -1857,124 +2117,110 @@ class CrossBot(FuturesBot):
         )
 
     def _load_rebalance_state(self) -> bool:
-        """Load the crash-filter and cadence state once, failing closed."""
-        if getattr(self, "_rebalance_state_loaded", False):
-            return CrossBot._cross_risk_state_ready(self)
         try:
-            from core.database import get_param_text
-
-            raw = get_param_text(self.BOT_NAME, _REBALANCE_STATE_PARAM, "")
-            if raw:
-                slot, recent, crash_flat = _decode_rebalance_state(raw)
-                payload = json.loads(raw)
-                if payload["schema"] != 2:
-                    self._cross_risk_migration_state = "migration_required"
-                    raise ValueError("legacy risk evidence requires migration")
-                CrossBot._install_cross_risk_payload(self, raw)
-                if self._cross_risk_evidence["pending"] is not None:
+            from trading.cross_rebalance_journal import owner_scope
+            with owner_scope(self):
+                """Load the crash-filter and cadence state once, failing closed."""
+                try:
+                    from core.database import get_connection
+                    from trading.cross_rebalance_journal import _raw_risk
+                    raw = _raw_risk(get_connection())
+                    if raw:
+                        slot, recent, crash_flat = _decode_rebalance_state(raw)
+                        payload = json.loads(raw)
+                        if payload["schema"] != 3:
+                            self._cross_risk_migration_state = "migration_required"
+                            raise ValueError("legacy risk evidence requires migration")
+                        CrossBot._install_cross_risk_payload(self, raw)
+                        if self._cross_risk_evidence["pending"] is not None:
+                            return False
+                    else:
+                        self._cross_risk_migration_state = "migration_required"
+                        raise ValueError("risk seed requires migration")
+                except Exception as exc:
+                    self._rebalance_state_load_error = type(exc).__name__
                     return False
-            else:
-                self._cross_risk_migration_state = "migration_required"
-                raise ValueError("risk seed requires migration")
-        except Exception as exc:
-            self._rebalance_state_load_error = type(exc).__name__
+                try:
+                    current_slot = (
+                        int(_rebalance_now_sec())
+                        // self._rebalance_interval_sec()
+                    )
+                except Exception as exc:
+                    self._rebalance_state_load_error = type(exc).__name__
+                    return False
+                repair_future_slot = slot > current_slot
+                if repair_future_slot:
+                    # A persisted marker can predate the exchange-anchored clock and
+                    # contain an OS-clock jump. Keeping it would suppress scheduled
+                    # rebalances until wall time eventually caught up.
+                    slot = current_slot
+                    self._cross_risk_evidence["reentry_slot"] = None
+                self._last_rebalance_slot = slot
+                self._recent_rebalance_returns = recent
+                self._cross_crash_flat = crash_flat
+                self._rebalance_state_load_error = ""
+                self._rebalance_state_loaded = True
+                if repair_future_slot and not CrossBot._persist_rebalance_state(
+                    self,
+                    slot,
+                ):
+                    return False
+                return True
+        except Exception as error:
+            self._rebalance_state_load_error=type(error).__name__
+            self._cross_risk_migration_state=getattr(self,'_cross_risk_migration_state','migration_required')
             return False
-        try:
-            current_slot = (
-                int(_rebalance_now_sec())
-                // self._rebalance_interval_sec()
-            )
-        except Exception as exc:
-            self._rebalance_state_load_error = type(exc).__name__
-            return False
-        repair_future_slot = slot > current_slot
-        if repair_future_slot:
-            # A persisted marker can predate the exchange-anchored clock and
-            # contain an OS-clock jump. Keeping it would suppress scheduled
-            # rebalances until wall time eventually caught up.
-            slot = current_slot
-            self._cross_risk_evidence["reentry_slot"] = None
-        self._last_rebalance_slot = slot
-        self._recent_rebalance_returns = recent
-        self._cross_crash_flat = crash_flat
-        self._rebalance_state_load_error = ""
-        self._rebalance_state_loaded = True
-        if repair_future_slot and not CrossBot._persist_rebalance_state(
-            self,
-            slot,
-        ):
-            return False
-        return True
 
-    def _persist_rebalance_state(self, slot: int) -> bool:
-        payload = _encode_rebalance_state(
-            slot,
-            getattr(self, "_recent_rebalance_returns", []),
-            getattr(self, "_cross_crash_flat", False),
-            getattr(self, "_force_token_applied", None),
-            risk_evidence=validate_risk_evidence(self._cross_risk_evidence),
-        )
-        try:
-            from core.database import set_param
-
-            set_param(
-                self.BOT_NAME,
-                _REBALANCE_STATE_PARAM,
-                payload,
-                reason="cross rebalance state committed",
-            )
-        except Exception:
-            self._rebalance_state_persist_pending = (slot, payload)
-            return False
-        self._rebalance_state_persist_pending = None
-        # Keep the legacy numeric marker current for a recoverable downgrade.
-        try:
-            set_param(
-                self.BOT_NAME,
-                "REBALANCE_SLOT",
-                slot,
-                reason="cross rebalance applied",
-            )
-        except Exception:
-            self._rebalance_slot_persist_pending = slot
-        else:
-            self._rebalance_slot_persist_pending = None
-        return True
-
-    def _retry_rebalance_state_persistence(self) -> None:
-        pending = getattr(self, "_rebalance_state_persist_pending", None)
-        if pending is not None:
-            slot, payload = pending
+    def _persist_rebalance_state(self,slot:int)->bool:
+        from trading.cross_rebalance_journal import owner_scope
+        with owner_scope(self):
+            from core.database import get_connection
+            from trading import cross_rebalance_journal as journal
+            connection=get_connection();owner=journal.current_owner(self)
+            expected=getattr(self,'_cross_risk_raw',None)
+            if type(expected) is not str:return False
+            payload=_encode_rebalance_state(slot,getattr(self,'_recent_rebalance_returns',[]),
+                getattr(self,'_cross_crash_flat',False),getattr(self,'_force_token_applied',None),
+                risk_evidence=validate_risk_evidence(self._cross_risk_evidence),risk_schema=3)
             try:
-                from core.database import set_param
-
-                set_param(
-                    self.BOT_NAME,
-                    _REBALANCE_STATE_PARAM,
-                    payload,
-                    reason="cross rebalance state persistence retry",
-                )
+                if journal._raw_risk(connection)!=expected:
+                    self._rebalance_state_load_error='stale standalone risk writer refused'
+                    return False
+                journal.persist_without_operation(connection,owner,expected_risk=expected,target_risk=payload)
             except Exception:
+                self._rebalance_state_persist_pending=dict(kind='persist',operation_id=None,expected=expected,target=payload)
+                return False
+            CrossBot._install_cross_risk_payload(self,payload)
+            self._rebalance_state_persist_pending=None
+            return True
+
+    def _retry_rebalance_state_persistence(self)->None:
+        from trading.cross_rebalance_journal import owner_scope
+        with owner_scope(self):
+            pending=getattr(self,'_rebalance_state_persist_pending',None)
+            if pending is None:return
+            from core.database import get_connection
+            from trading import cross_rebalance_journal as journal
+            connection=get_connection();owner=journal.current_owner(self)
+            raw=journal._raw_risk(connection)
+            if raw==pending['target']:
+                # Exact durable readback is DATA; no old COMMIT ACK is reconstructed.
+                CrossBot._install_cross_risk_payload(self,raw)
+                self._rebalance_state_persist_pending=None
                 return
-            self._rebalance_state_persist_pending = None
-            self._rebalance_slot_persist_pending = slot
-            CrossBot._install_cross_risk_payload(self, payload)
-
-        pending_slot = getattr(self, "_rebalance_slot_persist_pending", None)
-        if pending_slot is None:
-            return
-        try:
-            from core.database import set_param
-
-            set_param(
-                self.BOT_NAME,
-                "REBALANCE_SLOT",
-                pending_slot,
-                reason="cross rebalance slot persistence retry",
-            )
-        except Exception:
-            return
-        self._rebalance_slot_persist_pending = None
+            if raw!=pending['expected']:
+                self._rebalance_state_load_error='stale persistence retry refused'
+                return
+            if pending['kind']=='persist':
+                journal.persist_without_operation(connection,owner,expected_risk=raw,target_risk=pending['target'])
+                CrossBot._install_cross_risk_payload(self,pending['target'])
+            elif pending['kind']=='begin':
+                if journal.read_operation(connection,pending['operation_id']) is not None:
+                    self._rebalance_state_load_error='ambiguous original operation remains blocked'
+                    return
+            # Pending finish is resumed through the original rebalance/apply caller;
+            # retry never writes a stale target or replays a trading action itself.
+            self._rebalance_state_persist_pending=None
 
     def _due_for_rebalance(self) -> bool:
         """Anchored to a fixed epoch grid AND PERSISTED across restarts.
@@ -1985,6 +2231,9 @@ class CrossBot(FuturesBot):
         when the slot actually advances; a fresh DB has no marker (-1) -> the
         first run establishes the book once.
         """
+        if not CrossBot._load_rebalance_state(self):
+            pending=CrossBot._cross_pending_operation(self)
+            return pending is not None and pending['plan']['kind']=='rebalance'
         iv = self._rebalance_interval_sec()
         slot = int(_rebalance_now_sec()) // iv
         CrossBot._retry_rebalance_state_persistence(self)
@@ -2046,6 +2295,9 @@ class CrossBot(FuturesBot):
         and the per-slot budget isn't spent. Independent of whether a rebalance
         ran THIS session - so a restart that adopted a partial book also fills."""
         if not CrossBot._load_rebalance_state(self):
+            pending=CrossBot._cross_pending_operation(self)
+            return pending is not None and pending['plan']['kind']=='topup'
+        if not CrossBot._load_rebalance_state(self):
             return False
         if self.safe_mode is not None and self.safe_mode.is_active():
             return False
@@ -2074,259 +2326,14 @@ class CrossBot(FuturesBot):
         worsening neutrality: first close a one-sided gap (bring the lagging
         side up to the leading side), then add balanced pairs. Bounded by K and
         available candidates. Returns (add_long, add_short)."""
-        cap_l = max(0, k - held_l)
-        cap_s = max(0, k - held_s)
-        cand_l = max(0, n_cand_l)
-        cand_s = max(0, n_cand_s)
-        catch_l = min(max(0, held_s - held_l), cap_l, cand_l)
-        catch_s = min(max(0, held_l - held_s), cap_s, cand_s)
-        pairs = max(0, min(cap_l - catch_l, cap_s - catch_s,
-                           cand_l - catch_l, cand_s - catch_s))
-        return catch_l + pairs, catch_s + pairs
+        from trading.cross_execution_policy import cross_topup_counts
+        return cross_topup_counts(held_l, held_s, k, n_cand_l, n_cand_s)
 
     def _topup_tick(self) -> bool:
-        """Fill missing legs toward K/side from the CURRENT signal - closes a
-        one-sided gap first, then adds balanced pairs. Only opens new, claimable
-        legs; never closes held/adopted ones (no churn). Works on a
-        restart-adopted book (no cached book needed). Returns True only for a
-        completed attempt or an intentional risk/shutdown/no-op skip."""
-        from core.logger import log_event
-        from core.database import is_claimed_by_other
-        from trading.risk_manager import is_bot_paused
-        if not CrossBot._load_rebalance_state(self):
-            return False
-        if self.safe_mode is not None and self.safe_mode.is_active():
-            log_event(f"[{self.BOT_NAME}] SAFE_MODE - top-up skipped "
-                      f"({self.safe_mode.reason()})", "WAIT")
-            return True
-        if getattr(self, "_cross_risk_snapshot_ok", True) is not True:
-            log_event(
-                f"[{self.BOT_NAME}] top-up skipped - account risk snapshot "
-                "is unavailable",
-                "WAIT",
-            )
-            return False
-        if not CrossBot._entry_recovery_allows_live_open(self):
-            log_event(
-                f"[{self.BOT_NAME}] top-up deferred - entry recovery "
-                "unresolved",
-                "WAIT",
-            )
-            return False
-        try:
-            paused, why = is_bot_paused(
-                self.BOT_NAME, exchange=self.ex, simulation=self.simulation)
-        except Exception as exc:
-            log_event(f"[{self.BOT_NAME}] top-up skipped - risk gate "
-                      f"unavailable ({type(exc).__name__})", "WARN")
-            return False
-        if paused:
-            log_event(f"[{self.BOT_NAME}] paused: {why}", "WAIT")
-            return True
-        params = self._xsec_params()
-        k = int(params.k_per_side)
-        prices, sym_map = self._fetch_universe_prices(params.lookback_hours)
-        if self._shutdown_event.is_set():
-            return True
-        if not prices:
-            log_event(f"[{self.BOT_NAME}] top-up: no universe data - skipped", "WARN")
-            return False
-        current_slot = int(_rebalance_now_sec()) // CrossBot._rebalance_interval_sec(self)
-        if current_slot != self._last_rebalance_slot:
-            return False
-        book = compute_target_book(
-            prices, self._recent_rebalance_returns, params,
-            completed_crash_flat_slot=CrossBot._completed_cross_flat_slot(self, current_slot),
-        )
-        self._cross_regime_snapshot = CrossBot._cross_market_structure(
-            book,
-            prices,
-            getattr(self, "_cross_quote_volumes", {}),
-            getattr(self, "_cross_funding_pct", {}),
-        )
-        if getattr(book, "is_flat", False):
-            return True
-        before_prepare = CrossBot._cross_rebalance_state_proof(self)
-        if before_prepare is None:
-            return False
-        cur = CrossBot._active_legs(self)
-        active_sides = {
-            base: CrossBot._safe_exchange_text(
-                row.get("position_type"),
-            ).upper()
-            for base, row in cur.items()
-        }
-        invalid_sides = sorted(
-            base for base, side in active_sides.items()
-            if side not in {"LONG", "SHORT"}
-        )
-        if invalid_sides:
-            log_event(
-                f"[{self.BOT_NAME}] top-up invalid active-leg sides "
-                f"{invalid_sides} - no new legs opened",
-                "ERROR",
-            )
-            return False
-        held_l = sum(1 for side in active_sides.values() if side == "LONG")
-        held_s = sum(1 for side in active_sides.values() if side == "SHORT")
-
-        def _cand(side_list):
-            return [b for b in side_list
-                    if not self.state.has(b) and sym_map.get(b)
-                    and prices.get(b, [0])[-1] > 0
-                    and not is_claimed_by_other(sym_map[b], self.BOT_NAME, is_futures=True)]
-        cand_l = _cand(book.longs)
-        cand_s = _cand(book.shorts)
-        cand_l = CrossBot._quality_openable_candidates(
-            self, cand_l, "LONG", book, prices, k, params.lookback_hours)
-        cand_s = CrossBot._quality_openable_candidates(
-            self, cand_s, "SHORT", book, prices, k, params.lookback_hours)
-        add_l, add_s = self._topup_counts(held_l, held_s, k,
-                                          len(cand_l), len(cand_s))
-        if add_l <= 0 and add_s <= 0:
-            return True
-        marked_book = CrossBot._cross_known_marked_book(self, cur)
-        if marked_book is None:
-            log_event(
-                f"[{self.BOT_NAME}] top-up marked exposure unknown "
-                "- no new legs opened", "WAIT",
-            )
-            return False
-        lev = self._leverage()
-        equity = self._equity()
-        gross = equity * lev * max(0.0, min(1.0, book.exposure_mult))
-        gross = min(gross, equity * max(0.0, self._f("MAX_GROSS_EXPOSURE_PCT", 100.0)) / 100.0)
-        notional = (gross / 2.0) / k if k > 0 else 0.0
-        if notional <= 0:
-            return False
-        retained_gross = math.fsum(cost for _side, cost in marked_book.values())
-        new_count = add_l + add_s
-        if new_count > 0:
-            remaining_gross = max(0.0, gross - retained_gross)
-            notional = min(notional, remaining_gross / new_count)
-            if notional <= 0:
-                log_event(f"[{self.BOT_NAME}] top-up skipped: retained gross "
-                          f"{retained_gross:.1f} already reaches cap "
-                          f"{gross:.1f}", "WAIT")
-                return True
-        planned = ([(base, "LONG") for base in cand_l[:add_l]]
-                   + [(base, "SHORT") for base in cand_s[:add_s]])
-        prepared_entries = CrossBot._prepare_cross_live_entries(
-            self, planned, notional, book, prices, sym_map, k, params.lookback_hours,
-        )
-        if prepared_entries is None:
-            return False
-        if before_prepare != CrossBot._cross_rebalance_state_proof(self):
-            return False
-        if not CrossBot._cross_projected_book_allows_entries(
-            self, marked_book, planned, prepared_entries, notional, gross,
-        ):
-            return False
-        target_payload = _encode_rebalance_state(
-            self._last_rebalance_slot, self._recent_rebalance_returns,
-            self._cross_crash_flat, getattr(self, "_force_token_applied", None),
-            risk_evidence=self._cross_risk_evidence,
-        )
-        authority = CrossBot._begin_cross_risk_apply(
-            self, "topup", current_slot, target_payload, self._cross_risk_evidence["cursor"],
-        )
-        if authority is None:
-            return False
-        attempt_no = self._topup_attempts + 1
-        log_event(f"[{self.BOT_NAME}] top-up {attempt_no}/{self._topup_max}: "
-                  f"book {held_l}L/{held_s}S -> adding {add_l}L/{add_s}S", "SCAN")
-        self._rebalance_in_progress = True
-        operation_raised = False
-        attempt_started = False
-        operation_completed = False
-        try:
-            for b in cand_l[:add_l]:
-                if self._shutdown_event.is_set():
-                    return True
-                if not attempt_started:
-                    self._topup_attempts = attempt_no
-                    attempt_started = True
-                CrossBot._open_leg_with_quality(
-                    self, b, sym_map[b], "LONG", notional, prices[b][-1],
-                    lev, book, prices, k, params.lookback_hours,
-                    authority=authority,
-                    **({"prepared_entry": prepared_entries[b]} if b in prepared_entries else {}))
-                if not CrossBot._entry_recovery_allows_live_open(self):
-                    return False
-            for b in cand_s[:add_s]:
-                if self._shutdown_event.is_set():
-                    return True
-                if not attempt_started:
-                    self._topup_attempts = attempt_no
-                    attempt_started = True
-                CrossBot._open_leg_with_quality(
-                    self, b, sym_map[b], "SHORT", notional, prices[b][-1],
-                    lev, book, prices, k, params.lookback_hours,
-                    authority=authority,
-                    **({"prepared_entry": prepared_entries[b]} if b in prepared_entries else {}))
-                if not CrossBot._entry_recovery_allows_live_open(self):
-                    return False
-            operation_completed = True
-        except BaseException:
-            operation_raised = True
-            raise
-        finally:
-            self._rebalance_in_progress = False
-            authority.active = False
-            if operation_raised:
-                # A failed apply cannot earn a settle window, even when state
-                # inspection itself fails or happens to report equal counts.
-                self._neutrality_settle_until = 0.0
-                self._last_neutrality_check = 0.0
-            try:
-                cur = CrossBot._active_legs(self)
-                settled_sides = {
-                    base: CrossBot._safe_exchange_text(
-                        row.get("position_type"),
-                    ).upper()
-                    for base, row in cur.items()
-                }
-                long_n = sum(
-                    1 for side in settled_sides.values() if side == "LONG"
-                )
-                short_n = sum(
-                    1 for side in settled_sides.values() if side == "SHORT"
-                )
-                invalid_sides = sorted(
-                    base for base, side in settled_sides.items()
-                    if side not in {"LONG", "SHORT"}
-                )
-                if long_n == short_n and not invalid_sides and not operation_raised:
-                    self._neutrality_settle_until = time.monotonic() + 120.0
-                elif long_n != short_n or invalid_sides:
-                    self._neutrality_settle_until = 0.0
-                    self._last_neutrality_check = 0.0
-                    self._neutrality_guard(force=True)
-            except Exception as recovery_error:
-                if not operation_raised:
-                    raise
-                try:
-                    log_event(
-                        f"[{self.BOT_NAME}] top-up neutrality recovery failed "
-                        f"({type(recovery_error).__name__})",
-                        "ERROR",
-                    )
-                except Exception:
-                    pass
-                try:
-                    self._log_error(
-                        "cross top-up neutrality recovery",
-                        recovery_error,
-                    )
-                except Exception:
-                    pass
-        if not operation_completed:
-            return False
-        authority.active = True
-        try:
-            return CrossBot._finish_cross_risk_apply(self, authority)
-        finally:
-            authority.active = False
+        """Run the original topup through its shared policy flow."""
+        from trading.cross_execution_policy import run_cross_topup
+        services = _cross_topup_services()
+        return run_cross_topup(self, services=services)
 
     #  REBALANCE loop (reuses the 'Scan' thread) 
     def _strategy_runtime_health(self) -> dict:
@@ -2506,7 +2513,11 @@ class CrossBot(FuturesBot):
             try:
                 forced = self._consume_force_rebalance()
                 if forced and not CrossBot._load_rebalance_state(self):
-                    raise RuntimeError("cross rebalance state unavailable")
+                    if CrossBot._cross_pending_operation(self) is None:
+                        raise RuntimeError("cross rebalance state unavailable")
+                    # Retain the manual token, but resume the already durable
+                    # operation through its own caller before any new request.
+                    forced=False
                 now = time.monotonic()
                 rebal_ready = (
                     getattr(self, "_force_token_new", False)
@@ -2545,7 +2556,23 @@ class CrossBot(FuturesBot):
                               f"{len(CrossBot._active_legs(self))} "
                               f"leg(s) under target - filling balanced pairs", "SCAN")
                     operation = "topup"
-                    completed = self._topup_tick()
+                    topup_capture = getattr(self, '_original_cross_topup_scan_capture', None)
+                    if topup_capture is None:
+                        completed = self._topup_tick()
+                    else:
+                        try:
+                            from core.original_cross_capture_service import (
+                                OriginalCrossCaptureService, invoke_topup_capture_or_original,
+                            )
+                            if type(topup_capture) is not OriginalCrossCaptureService:
+                                raise ValueError('original CROSS topup scan capture changed')
+                            topup_deadline = topup_capture._topup_scan_deadline
+                        except Exception:
+                            completed = self._topup_tick()
+                        else:
+                            completed = invoke_topup_capture_or_original(
+                                topup_capture, self._topup_tick,
+                                deadline=topup_deadline)
                     if completed is not True:
                         self._record_cross_scan_failure(
                             operation,
@@ -2606,246 +2633,276 @@ class CrossBot(FuturesBot):
         self._force_token_pending = None
 
     def _rebalance_tick(self) -> bool:
-        from core.logger import log_event, log_struct
-        from trading.risk_manager import is_bot_paused
+        from trading.cross_rebalance_journal import owner_scope
+        with owner_scope(self):
+            from core.logger import log_event, log_struct
+            from trading.risk_manager import is_bot_paused
 
-        self._rebalance_outcome = "incomplete"
-        self._rebalance_deferred_reason = ""
+            self._rebalance_outcome = "incomplete"
+            self._rebalance_deferred_reason = ""
 
-        if not CrossBot._load_rebalance_state(self):
-            self._rebalance_outcome = "deferred"
-            self._rebalance_deferred_reason = getattr(
-                self, "_cross_risk_migration_state", "migration_required")
-            return False
-
-        if self.safe_mode is not None and self.safe_mode.is_active():
-            log_event(f"[{self.BOT_NAME}] SAFE_MODE - rebalance skipped "
-                      f"({self.safe_mode.reason()})", "WAIT")
-            self._rebalance_outcome = "deferred"
-            self._rebalance_deferred_reason = "safe_mode"
-            return False
-        if getattr(self, "_cross_risk_snapshot_ok", True) is not True:
-            log_event(
-                f"[{self.BOT_NAME}] rebalance skipped - account risk snapshot "
-                "is unavailable",
-                "WAIT",
-            )
-            return False
-        paused, why = is_bot_paused(
-            self.BOT_NAME, exchange=self.ex, simulation=self.simulation)
-        if paused:
-            log_event(f"[{self.BOT_NAME}] paused: {why}", "WAIT")
-            self._rebalance_outcome = "deferred"
-            self._rebalance_deferred_reason = str(why or "risk_pause")[:300]
-            return False
-
-        params = self._xsec_params()
-        prices, sym_map = self._fetch_universe_prices(params.lookback_hours)
-        if self._shutdown_event.is_set():
-            self._rebalance_outcome = "deferred"
-            self._rebalance_deferred_reason = "shutdown"
-            return False
-        if not prices:
-            log_event(f"[{self.BOT_NAME}] no universe data - rebalance skipped "
-                      f"(book held)", "WARN")
-            return False
-
-        # 1. realize the PnL of the CURRENT book for the crash-filter signal,
-        #    BEFORE we change it (so the filter learns from what just happened).
-        before_read = CrossBot._cross_rebalance_state_proof(self)
-        if before_read is None:
-            self._neutrality_settle_until = 0.0
-            self._last_neutrality_check = 0.0
-            self._neutrality_guard(force=True)
-            return False
-        try:
-            closed = read_closed_trade_evidence(
-                self._cross_risk_evidence["cursor"], simulation=self.simulation,
-            )
-        except Exception as exc:
-            self._rebalance_outcome = "deferred"
-            self._rebalance_deferred_reason = "closed_trade_evidence_" + type(exc).__name__
-            return False
-        realized = self._book_return_since_last(closed_moves=closed.moves)
-        if (before_read != CrossBot._cross_rebalance_state_proof(self)
-                or (realized is None and (closed.moves or CrossBot._active_legs(self)))):
-            return False
-        last_slot = getattr(self, "_last_rebalance_slot", None)
-        current_slot = int(_rebalance_now_sec()) // CrossBot._rebalance_interval_sec(self)
-        if current_slot < last_slot:
-            return False
-        slot_advanced = current_slot > last_slot
-        was_crash_flat = bool(getattr(self, "_cross_crash_flat", False))
-        staged_returns = advance_crash_history(
-            list(self._recent_rebalance_returns),
-            realized,
-            was_crash_flat=was_crash_flat,
-            slot_advanced=slot_advanced,
-        )
-        crash_reentry = CrossBot._completed_cross_flat_slot(self, current_slot)
-
-        # 2. target book from the pure signal module
-        book = compute_target_book(
-            prices, staged_returns, params,
-            completed_crash_flat_slot=crash_reentry,
-        )
-        self._cross_regime_snapshot = CrossBot._cross_market_structure(
-            book,
-            prices,
-            getattr(self, "_cross_quote_volumes", {}),
-            getattr(self, "_cross_funding_pct", {}),
-        )
-        log_event(
-            f"[{self.BOT_NAME}] Rebalance | exposure x{book.exposure_mult:.0f} | "
-            f"long {book.longs} | short {book.shorts}", "SCAN")
-        log_struct("cross_rebalance", longs=book.longs, shorts=book.shorts,
-                   exposure_mult=book.exposure_mult,
-                   crash_reentry=crash_reentry,
-                   recent_returns=staged_returns[-params.crash_window:],
-                   strategy_shadow_version="xsec_regime_v2",
-                   **self._cross_regime_snapshot)
-
-        # 3. diff target vs current and execute. Suppress the monitor's
-        #    neutrality-guard for the duration + a short settle window: during
-        #    the sequential opens the book is TRANSIENTLY one-sided, and the
-        #    guard would otherwise trim legs the rebalance is still opening.
-        #    _apply_target_book runs its OWN count-based _enforce_neutrality at
-        #    the end; the monitor guard is only for drift BETWEEN rebalances.
-        target_risk = {
-            **self._cross_risk_evidence, "cursor": closed.through_id,
-            "pending": None,
-            "reentry_slot": current_slot if crash_reentry and not book.is_flat else None,
-        }
-        target_payload = _encode_rebalance_state(
-            current_slot, staged_returns, bool(book.exposure_mult <= 0.0),
-            getattr(self, "_force_token_pending", None), risk_evidence=target_risk,
-        )
-        authority = CrossBot._begin_cross_risk_apply(
-            self, "rebalance", current_slot, target_payload, closed.through_id,
-        )
-        if authority is None:
-            return False
-        self._rebalance_in_progress = True
-        completed = False
-        apply_raised = False
-        attempt = None
-        try:
-            attempt = _CrossApplyAttempt(
-                before_read, authority=authority,
-            )
-            if before_read != CrossBot._cross_rebalance_state_proof(self):
+            resume_row=None
+            loaded=CrossBot._load_rebalance_state(self)
+            if not loaded:
+                resume_row=CrossBot._cross_pending_operation(self)
+            if not loaded and resume_row is None:
+                self._rebalance_outcome = "deferred"
+                self._rebalance_deferred_reason = getattr(
+                    self, "_cross_risk_migration_state", "migration_required")
                 return False
-            completed = self._apply_target_book(book, params, sym_map, prices, attempt)
-        except BaseException:
-            apply_raised = True
-            raise
-        finally:
-            self._rebalance_in_progress = False
-            authority.active = False
-            if not completed:
-                unchanged_deferral = (
-                    not apply_raised and type(attempt) is _CrossApplyAttempt
-                    and attempt.preflight_veto and not attempt.mutation_possible
-                    and attempt.before_state is not None
-                    and attempt.before_state == CrossBot._cross_rebalance_state_proof(self)
-                )
-                if unchanged_deferral:
-                    # No trading action was even attempted and the complete,
-                    # generation-bound state is unchanged. Keep the ordinary
-                    # guard's cadence; this public-data veto is no emergency.
-                    self._rebalance_outcome = "deferred"
-                    self._rebalance_deferred_reason = "entry_preflight"
-                    authority.active = True
-                    try:
-                        CrossBot._finish_cross_risk_apply(self, authority, unchanged=True)
-                    finally:
-                        authority.active = False
-                else:
-                    # A stop or exception can land after one sequential close/open.
-                    # Do not persist a partial slot or suppress the notional guard.
-                    try:
-                        self._neutrality_settle_until = 0.0
-                        self._last_neutrality_check = 0.0
-                        self._neutrality_guard(force=True)
-                    except Exception as recovery_error:
-                        if not apply_raised:
-                            raise
-                        # Preserve the primary apply failure while keeping an
-                        # independent recovery failure operator-visible.
-                        try:
-                            log_event(
-                                f"[{self.BOT_NAME}] partial-rebalance neutrality "
-                                f"recovery failed "
-                                f"({type(recovery_error).__name__})",
-                                "ERROR",
-                            )
-                        except Exception:
-                            pass
-                        try:
-                            self._log_error(
-                                "cross partial-rebalance neutrality recovery",
-                                recovery_error,
-                            )
-                        except Exception:
-                            pass
-        if not completed:
-            log_event(
-                f"[{self.BOT_NAME}] rebalance apply incomplete - "
-                f"slot remains due",
-                "WARN",
-            )
-            return False
-        # Only a committed real rebalance starts a fresh in-slot top-up budget.
-        self._topup_attempts = 0
-        self._neutrality_settle_until = time.monotonic() + 120.0
-        # Mark this slot consumed ONLY now that a book was actually applied, so
-        # a restart inside the same slot resumes instead of re-rebalancing.
-        # Trading has finished, but the durable operation remains the only
-        # authority until its exact cursor/history/slot commit is acknowledged.
-        authority.active = True
-        try:
-            committed = CrossBot._finish_cross_risk_apply(self, authority)
-        finally:
-            authority.active = False
-        if not committed:
-            return False
 
-        # 4. Telegram summary - ONE message per rebalance (not per leg: a 12-leg
-        #    book would otherwise fire 12 opens + N closes = spam). CROSS sent
-        #    nothing to Telegram before this.
-        try:
-            if self._telegram_enabled():
-                from core.logger import send_telegram
-                from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
-                prev = (f"Prev book return: {realized * 100:+.2f}%\n"
-                        if realized is not None else "")
-                # Report the ACTUAL book that ended up open (read from state
-                # AFTER execution), not the target. Some legs may have been
-                # skipped and neutrality may trim the excess side.
-                _cur = CrossBot._active_legs(self)
-                act_l = sorted(b for b, d in _cur.items()
-                               if d.get("position_type") == "LONG")
-                act_s = sorted(b for b, d in _cur.items()
-                               if d.get("position_type") == "SHORT")
-                if book.is_flat or (not act_l and not act_s):
-                    body = (f"[{self.BOT_NAME}] REBALANCE -> FLAT (LIVE)\n"
-                            f"{prev}Crash filter active (own momentum negative) - "
-                            f"all legs closed, holding cash until it recovers.")
-                else:
-                    tgt = ""
-                    if len(act_l) < len(book.longs) or len(act_s) < len(book.shorts):
-                        tgt = (f"(target {len(book.longs)}/{len(book.shorts)} - some "
-                               f"legs skipped: below exchange min size / illiquid)\n")
-                    body = (f"[{self.BOT_NAME}] REBALANCE (LIVE) x{book.exposure_mult:.0f}\n"
-                            f"{prev}{tgt}"
-                            f"LONG ({len(act_l)}): {', '.join(act_l) or '-'}\n"
-                            f"SHORT ({len(act_s)}): {', '.join(act_s) or '-'}")
-                send_telegram(TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, body)
-        except Exception as _te:
-            if self._telegram_enabled():
-                log_event(f"[{self.BOT_NAME}] telegram rebalance summary failed: {_te}",
-                          "WARN")
-        return True
+            if self.safe_mode is not None and self.safe_mode.is_active():
+                log_event(f"[{self.BOT_NAME}] SAFE_MODE - rebalance skipped "
+                          f"({self.safe_mode.reason()})", "WAIT")
+                self._rebalance_outcome = "deferred"
+                self._rebalance_deferred_reason = "safe_mode"
+                return False
+            if not CrossBot._cross_refresh_owner_snapshot(self,None if resume_row is None else resume_row['operation_id'],close_only=resume_row is not None and resume_row['phase']=='CLOSES'):return False
+            if (getattr(self, "_cross_risk_snapshot_ok", True) is not True
+                    and not (resume_row is not None and resume_row['phase']=='CLOSES')):
+                log_event(
+                    f"[{self.BOT_NAME}] rebalance skipped - account risk snapshot "
+                    "is unavailable",
+                    "WAIT",
+                )
+                return False
+            paused, why = is_bot_paused(
+                self.BOT_NAME, exchange=self.ex, simulation=self.simulation)
+            if paused:
+                log_event(f"[{self.BOT_NAME}] paused: {why}", "WAIT")
+                self._rebalance_outcome = "deferred"
+                self._rebalance_deferred_reason = str(why or "risk_pause")[:300]
+                if resume_row is not None:
+                    CrossBot._cross_resume_paused_closes(self, resume_row)
+                return False
+
+            if resume_row is None:
+                params=self._xsec_params()
+            else:
+                from trading.cross_rebalance_recovery import frozen_inputs
+                book,params=frozen_inputs(resume_row)
+                if resume_row['plan']['kind']!='rebalance':return False
+            from trading.original_cross_runtime_capture import invoke_original_cross_universe
+            prices, sym_map = invoke_original_cross_universe(
+                self, self._fetch_universe_prices, (params.lookback_hours,))
+            if self._shutdown_event.is_set():
+                self._rebalance_outcome = "deferred"
+                self._rebalance_deferred_reason = "shutdown"
+                return False
+            if not prices:
+                log_event(f"[{self.BOT_NAME}] no universe data - rebalance skipped "
+                          f"(book held)", "WARN")
+                return False
+
+            from trading.original_cross_runtime_capture import invoke_original_cross_market_derive
+            if resume_row is not None:
+                from trading import cross_rebalance_journal as journal
+                if any(sym_map.get(base)!=full for base,full in resume_row['plan']['symbol_map'].items()):return False
+                before_read=CrossBot._cross_rebalance_state_proof(self)
+                staged_returns=_decode_rebalance_state(resume_row['target_risk'])[1]
+                realized=None;crash_reentry=False
+                current_slot=json.loads(resume_row['target_risk'])['slot']
+            else:
+                # 1. realize the PnL of the CURRENT book for the crash-filter signal,
+                #    BEFORE we change it (so the filter learns from what just happened).
+                before_read = CrossBot._cross_rebalance_state_proof(self)
+                if before_read is None:
+                    self._neutrality_settle_until = 0.0
+                    self._last_neutrality_check = 0.0
+                    self._neutrality_guard(force=True)
+                    return False
+                try:
+                    closed = read_closed_trade_evidence(
+                        self._cross_risk_evidence["cursor"], simulation=self.simulation,
+                    )
+                except Exception as exc:
+                    self._rebalance_outcome = "deferred"
+                    self._rebalance_deferred_reason = "closed_trade_evidence_" + type(exc).__name__
+                    return False
+                realized = self._book_return_since_last(closed_moves=closed.moves)
+                if (before_read != CrossBot._cross_rebalance_state_proof(self)
+                        or (realized is None and (closed.moves or CrossBot._active_legs(self)))):
+                    return False
+                last_slot = getattr(self, "_last_rebalance_slot", None)
+                current_slot = int(_rebalance_now_sec()) // CrossBot._rebalance_interval_sec(self)
+                if current_slot < last_slot:
+                    return False
+                slot_advanced = current_slot > last_slot
+                was_crash_flat = bool(getattr(self, "_cross_crash_flat", False))
+                staged_returns = advance_crash_history(
+                    list(self._recent_rebalance_returns),
+                    realized,
+                    was_crash_flat=was_crash_flat,
+                    slot_advanced=slot_advanced,
+                )
+                crash_reentry = CrossBot._completed_cross_flat_slot(self, current_slot)
+
+                # 2. target book from the pure signal module
+                book = invoke_original_cross_market_derive(
+                    self, 'target', compute_target_book, (prices, staged_returns, params),
+                    dict(completed_crash_flat_slot=crash_reentry))
+            self._cross_regime_snapshot = invoke_original_cross_market_derive(
+                self, 'macro', CrossBot._cross_market_structure,
+                (book, prices, getattr(self, "_cross_quote_volumes", {}),
+                 getattr(self, "_cross_funding_pct", {})))
+            log_event(
+                f"[{self.BOT_NAME}] Rebalance | exposure x{book.exposure_mult:.0f} | "
+                f"long {book.longs} | short {book.shorts}", "SCAN")
+            log_struct("cross_rebalance", longs=book.longs, shorts=book.shorts,
+                       exposure_mult=book.exposure_mult,
+                       crash_reentry=crash_reentry,
+                       recent_returns=staged_returns[-params.crash_window:],
+                       strategy_shadow_version="xsec_regime_v2",
+                       **self._cross_regime_snapshot)
+
+            # 3. diff target vs current and execute. Suppress the monitor's
+            #    neutrality-guard for the duration + a short settle window: during
+            #    the sequential opens the book is TRANSIENTLY one-sided, and the
+            #    guard would otherwise trim legs the rebalance is still opening.
+            #    _apply_target_book runs its OWN count-based _enforce_neutrality at
+            #    the end; the monitor guard is only for drift BETWEEN rebalances.
+            if resume_row is None:
+                target_risk = {
+                    **self._cross_risk_evidence, "cursor": closed.through_id,
+                    "pending": None,
+                    "reentry_slot": current_slot if crash_reentry and not book.is_flat else None,
+                }
+                target_payload = _encode_rebalance_state(
+                    current_slot, staged_returns, bool(book.exposure_mult <= 0.0),
+                    getattr(self, "_force_token_pending", None), risk_evidence=target_risk,risk_schema=3,
+                )
+                authority = CrossBot._begin_cross_risk_apply(
+                    self, "rebalance", current_slot, target_payload, closed.through_id,
+                        book=book,params=params,sym_map=sym_map,prices=prices,
+                )
+            else:
+                authority=CrossBot._cross_claim_operation(self,resume_row)
+            if authority is None:
+                return False
+            self._rebalance_in_progress = True
+            completed = False
+            apply_raised = False
+            attempt = None
+            try:
+                attempt = _CrossApplyAttempt(
+                    before_read, authority=authority,
+                )
+                if resume_row is None and before_read != CrossBot._cross_rebalance_state_proof(self):
+                    return False
+                from trading.original_cross_runtime_capture import invoke_original_cross_apply
+                completed = invoke_original_cross_apply(
+                    self, self._apply_target_book, book, params, sym_map, prices, attempt,
+                )
+            except BaseException:
+                apply_raised = True
+                raise
+            finally:
+                self._rebalance_in_progress = False
+                authority.active = False
+                if not completed:
+                    unchanged_deferral = (
+                        not apply_raised and type(attempt) is _CrossApplyAttempt
+                        and attempt.preflight_veto and not attempt.mutation_possible
+                        and attempt.before_state is not None
+                        and attempt.before_state == CrossBot._cross_rebalance_state_proof(self)
+                    )
+                    if unchanged_deferral:
+                        # No trading action was even attempted and the complete,
+                        # generation-bound state is unchanged. Keep the ordinary
+                        # guard's cadence; this public-data veto is no emergency.
+                        self._rebalance_outcome = "deferred"
+                        self._rebalance_deferred_reason = "entry_preflight"
+                        authority.active = True
+                        try:
+                            CrossBot._finish_cross_risk_apply(self, authority, unchanged=True,preflight_attempt=attempt)
+                        finally:
+                            authority.active = False
+                    else:
+                        # A stop or exception can land after one sequential close/open.
+                        # Do not persist a partial slot or suppress the notional guard.
+                        try:
+                            self._neutrality_settle_until = 0.0
+                            self._last_neutrality_check = 0.0
+                            self._neutrality_guard(force=True)
+                        except Exception as recovery_error:
+                            if not apply_raised:
+                                raise
+                            # Preserve the primary apply failure while keeping an
+                            # independent recovery failure operator-visible.
+                            try:
+                                log_event(
+                                    f"[{self.BOT_NAME}] partial-rebalance neutrality "
+                                    f"recovery failed "
+                                    f"({type(recovery_error).__name__})",
+                                    "ERROR",
+                                )
+                            except Exception:
+                                pass
+                            try:
+                                self._log_error(
+                                    "cross partial-rebalance neutrality recovery",
+                                    recovery_error,
+                                )
+                            except Exception:
+                                pass
+            if not completed:
+                log_event(
+                    f"[{self.BOT_NAME}] rebalance apply incomplete - "
+                    f"slot remains due",
+                    "WARN",
+                )
+                return False
+            # Trading has finished, but the durable operation remains the only
+            # authority until its exact cursor/history/slot commit is acknowledged.
+            authority.active = True
+            try:
+                committed = (CrossBot._cross_ready_commit(self,authority)
+                    and CrossBot._finish_cross_risk_apply(self, authority))
+            finally:
+                authority.active = False
+            if not committed:
+                return False
+            # Only a committed real rebalance starts a new settle period and
+            # resets the in-slot top-up budget.
+            self._topup_attempts = 0
+            self._neutrality_settle_until = time.monotonic() + 120.0
+
+            # 4. Telegram summary - ONE message per rebalance (not per leg: a 12-leg
+            #    book would otherwise fire 12 opens + N closes = spam). CROSS sent
+            #    nothing to Telegram before this.
+            try:
+                if self._telegram_enabled():
+                    from core.logger import send_telegram
+                    from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
+                    prev = (f"Prev book return: {realized * 100:+.2f}%\n"
+                            if realized is not None else "")
+                    # Report the ACTUAL book that ended up open (read from state
+                    # AFTER execution), not the target. Some legs may have been
+                    # skipped and neutrality may trim the excess side.
+                    _cur = CrossBot._active_legs(self)
+                    act_l = sorted(b for b, d in _cur.items()
+                                   if d.get("position_type") == "LONG")
+                    act_s = sorted(b for b, d in _cur.items()
+                                   if d.get("position_type") == "SHORT")
+                    if book.is_flat or (not act_l and not act_s):
+                        body = (f"[{self.BOT_NAME}] REBALANCE -> FLAT (LIVE)\n"
+                                f"{prev}Crash filter active (own momentum negative) - "
+                                f"all legs closed, holding cash until it recovers.")
+                    else:
+                        tgt = ""
+                        if len(act_l) < len(book.longs) or len(act_s) < len(book.shorts):
+                            tgt = (f"(target {len(book.longs)}/{len(book.shorts)} - some "
+                                   f"legs skipped: below exchange min size / illiquid)\n")
+                        body = (f"[{self.BOT_NAME}] REBALANCE (LIVE) x{book.exposure_mult:.0f}\n"
+                                f"{prev}{tgt}"
+                                f"LONG ({len(act_l)}): {', '.join(act_l) or '-'}\n"
+                                f"SHORT ({len(act_s)}): {', '.join(act_s) or '-'}")
+                    send_telegram(TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, body)
+            except Exception as _te:
+                if self._telegram_enabled():
+                    log_event(f"[{self.BOT_NAME}] telegram rebalance summary failed: {_te}",
+                              "WARN")
+            return True
 
     #  Universe + prices 
     def _fetch_universe_prices(self, lookback: int) -> Tuple[Dict[str, List[float]], Dict[str, str]]:
@@ -2875,14 +2932,23 @@ class CrossBot(FuturesBot):
             )
             return {}, {}
         try:
-            tickers = self.ex.fetch_tickers()
+            from trading.original_cross_runtime_capture import (
+                begin_original_cross_market_sdk, finish_original_cross_market_sdk,invoke_original_cross_market_sdk,
+                invoke_original_cross_market_guard, record_original_cross_market_active_cache,
+                invoke_original_cross_market_symbol_check, invoke_original_cross_market_parse,
+            )
+            cross_market_ticker_target = self.ex.fetch_tickers
+            cross_market_ticker_ticket = begin_original_cross_market_sdk(
+                self, 'tickers', cross_market_ticker_target, ())
+            tickers = invoke_original_cross_market_sdk(self,cross_market_ticker_ticket,cross_market_ticker_target)
             if not isinstance(tickers, dict) or any(
                 not isinstance(symbol, str)
                 or not isinstance(ticker, dict)
-                or not explicit_trade_symbol_matches(ticker, symbol)
+                or not invoke_original_cross_market_symbol_check(self, explicit_trade_symbol_matches, (ticker, symbol))
                 for symbol, ticker in tickers.items()
             ):
                 raise TypeError("cross ticker universe returned no ticker map")
+            finish_original_cross_market_sdk(self, cross_market_ticker_ticket, tickers)
         except Exception as e:
             if isinstance(ticker_reservation, ApiCallReservation):
                 try:
@@ -2899,7 +2965,7 @@ class CrossBot(FuturesBot):
                 continue
             base = sym.split("/")[0].upper()
             # Crypto-only: skip oil/metal/index/forex/stock perps.
-            if not _is_crypto_base(base):
+            if not invoke_original_cross_market_guard(self, _is_crypto_base, (base,)):
                 continue
             # Skip markets the exchange marks inactive/suspended/delisted - opening
             # there fails (MEXC 8823) and then neutrality trims the other side,
@@ -2908,7 +2974,9 @@ class CrossBot(FuturesBot):
             # _open_leg remains the backstop).
             try:
                 _mkt = (getattr(self.ex, "markets", {}) or {}).get(sym) or {}
-                if _mkt.get("active") is False:
+                cross_market_active = _mkt.get("active")
+                record_original_cross_market_active_cache(self)
+                if cross_market_active is False:
                     continue
             except Exception:
                 pass
@@ -2918,7 +2986,7 @@ class CrossBot(FuturesBot):
             # and lets a replacement fill the slot.
             try:
                 from core.database import is_blacklisted
-                if is_blacklisted(base, self.BOT_NAME):
+                if invoke_original_cross_market_guard(self, is_blacklisted, (base, self.BOT_NAME)):
                     continue
             except Exception as exc:
                 log_event(
@@ -2935,7 +3003,8 @@ class CrossBot(FuturesBot):
             if not math.isfinite(qv) or qv <= 0 or qv < min_vol:
                 continue
             # coexistence: don't trade a coin another bot already holds
-            if is_claimed_by_other(sym, self.BOT_NAME, is_futures=True):
+            if invoke_original_cross_market_guard(self, is_claimed_by_other,
+                    (sym, self.BOT_NAME), dict(is_futures=True)):
                 continue
             cands.append((qv, sym, base))
         cands.sort(reverse=True)
@@ -2952,6 +3021,12 @@ class CrossBot(FuturesBot):
         )
         if isinstance(funding_cache_before, dict):
             funding_cache_before = dict(funding_cache_before)
+        from trading.original_cross_runtime_capture import (
+            checkpoint_original_cross_universe_cache, invoke_original_cross_market_discard,
+            record_original_cross_market_parse, record_original_cross_market_universe,
+            invoke_original_cross_market_funding_guard,
+        )
+        checkpoint_original_cross_universe_cache(self)
 
         def discard_partial_snapshot():
             if funding_cache_before is missing_funding_cache:
@@ -2969,7 +3044,7 @@ class CrossBot(FuturesBot):
                     f"[{self.BOT_NAME}] partial universe discarded (shutdown)",
                     "INFO",
                 )
-                return discard_partial_snapshot()
+                return invoke_original_cross_market_discard(self, discard_partial_snapshot)
             try:
                 try:
                     ohlcv_reservation = try_consume_api_call(
@@ -2982,18 +3057,20 @@ class CrossBot(FuturesBot):
                             f"(API budget exhausted)",
                             "WARN",
                         )
-                        return discard_partial_snapshot()
+                        return invoke_original_cross_market_discard(self, discard_partial_snapshot)
                 except Exception as exc:
                     log_event(
                         f"[{self.BOT_NAME}] partial universe discarded "
                         f"(API budget gate unavailable: {type(exc).__name__})",
                         "WARN",
                     )
-                    return discard_partial_snapshot()
+                    return invoke_original_cross_market_discard(self, discard_partial_snapshot)
                 try:
-                    bars = self.ex.fetch_ohlcv(
-                        sym, timeframe="1h", limit=need
-                    )
+                    cross_market_bar_target = self.ex.fetch_ohlcv
+                    cross_market_bar_ticket = begin_original_cross_market_sdk(
+                        self, 'ohlcv', cross_market_bar_target, (sym,),
+                        dict(timeframe="1h", limit=need))
+                    bars = invoke_original_cross_market_sdk(self,cross_market_bar_ticket,cross_market_bar_target,(sym,),dict(timeframe="1h",limit=need))
                     if not isinstance(bars, list):
                         raise TypeError(
                             "cross OHLCV returned no candle list"
@@ -3034,11 +3111,12 @@ class CrossBot(FuturesBot):
                     current_time_ms = int(_clock_now_ms())
                 except Exception:
                     continue
-                closes = parse_ohlcv_closes(
-                    bars,
-                    expected_interval_ms=3_600_000,
-                    now_ms=current_time_ms,
-                )
+                closes = invoke_original_cross_market_parse(
+                    self, parse_ohlcv_closes, (bars,),
+                    dict(expected_interval_ms=3_600_000, now_ms=current_time_ms))
+                finish_original_cross_market_sdk(self, cross_market_bar_ticket, bars)
+                record_original_cross_market_parse(
+                    self, cross_market_bar_ticket, bars, closes, 3_600_000, current_time_ms)
                 if closes is None:
                     if isinstance(ohlcv_reservation, ApiCallReservation):
                         try:
@@ -3049,7 +3127,8 @@ class CrossBot(FuturesBot):
                             pass
                     continue
                 if len(closes) >= lookback + 1:
-                    if not self._funding_ok(sym, max_fund):
+                    if not invoke_original_cross_market_funding_guard(
+                            self, self._funding_ok, (sym, max_fund)):
                         skipped_fund.append(base)
                         continue
                     prices[base] = closes
@@ -3064,7 +3143,7 @@ class CrossBot(FuturesBot):
         self._cross_quote_volumes = {
             base: qv for qv, _symbol, base in cands if base in accepted
         }
-        return prices, sym_map
+        return record_original_cross_market_universe(self, (prices, sym_map))
 
     #  Equity + sizing 
     def _equity(self) -> float:
@@ -3324,271 +3403,15 @@ class CrossBot(FuturesBot):
                            sym_map: Dict[str, str],
                            prices: Dict[str, List[float]],
                            attempt: _CrossApplyAttempt | None = None) -> bool:
-        """Apply one target-book attempt; return false while it remains incomplete."""
-        from core.logger import log_event
-
-        current = CrossBot._active_legs(self)             # {base: active state-dict}
-        target: Dict[str, str] = {}
-        for b in book.longs:
-            target[b] = "LONG"
-        for b in book.shorts:
-            target[b] = "SHORT"
-
-        # CLOSE first (frees margin - critical for cross margin): held coins that
-        # left the book OR flipped side.
-        for base in list(current.keys()):
-            if self._shutdown_event.is_set():
-                return False
-            held_side = current[base].get("position_type", "LONG")
-            if base not in target or target[base] != held_side:
-                if type(attempt) is _CrossApplyAttempt:
-                    attempt.mutation_possible = True
-                self._close_leg(base, current[base], reason="rebalance-out")
-
-        # _close_leg deliberately has no optimistic success return: lock loss,
-        # exchange uncertainty, or recoverable accounting state can leave the
-        # active row in place. Never size/open or consume the slot until every
-        # target-out or side-flipped leg is verifiably absent from active state.
-        remaining = CrossBot._active_legs(self)
-        unresolved = [
-            base for base, leg in remaining.items()
-            if target.get(base) != leg.get("position_type", "LONG")
-        ]
-        if unresolved:
-            log_event(
-                f"[{self.BOT_NAME}] rebalance close incomplete for "
-                f"{sorted(unresolved)} - slot remains due",
-                "WARN",
-            )
-            return False
-
-        # OPEN new legs (size from equity x leverage x crash-mult).
-        if book.is_flat:
-            return True
-        if not CrossBot._entry_recovery_allows_live_open(self):
-            log_event(
-                f"[{self.BOT_NAME}] rebalance opens deferred - entry "
-                "recovery unresolved; slot remains due",
-                "WAIT",
-            )
-            return False
-        lev = self._leverage()
-        equity = self._equity()
-        if not self.simulation and equity <= 0:
-            log_event(
-                f"[{self.BOT_NAME}] free balance unavailable - slot remains due",
-                "WARN",
-            )
-            return False
-        # Gross-exposure CAP: never deploy more than MAX_GROSS_EXPOSURE_PCT% of
-        # equity, regardless of leverage (hard backstop against a mis-set lever).
-        gross = equity * lev * max(0.0, min(1.0, book.exposure_mult))
-        cap_pct = self._f("MAX_GROSS_EXPOSURE_PCT", 100.0)
-        gross = min(gross, equity * max(0.0, cap_pct) / 100.0)
-        notional = (gross / 2.0) / params.k_per_side if params.k_per_side > 0 else 0.0
-        if notional <= 0:
-            log_event(f"[{self.BOT_NAME}] computed leg notional 0 - nothing opened", "WARN")
-            return True
-        # Pre-balance against claimability BEFORE opening: another bot may have
-        # claimed target coins since the universe scan. Open only as many longs
-        # as shorts that are actually free, so we never open an orphan leg that
-        # neutrality would immediately close again (open-then-close churn).
-        from core.database import is_claimed_by_other
-        held_l = [b for b in book.longs if self.state.has(b)]
-        held_s = [b for b in book.shorts if self.state.has(b)]
-        new_l = [b for b in book.longs
-                 if not self.state.has(b) and sym_map.get(b)
-                 and prices.get(b, [0])[-1] > 0
-                 and not is_claimed_by_other(sym_map[b], self.BOT_NAME, is_futures=True)]
-        new_s = [b for b in book.shorts
-                 if not self.state.has(b) and sym_map.get(b)
-                 and prices.get(b, [0])[-1] > 0
-                 and not is_claimed_by_other(sym_map[b], self.BOT_NAME, is_futures=True)]
-        final = min(len(held_l) + len(new_l), len(held_s) + len(new_s))
-        claimable_final = final
-        new_l = CrossBot._quality_openable_candidates(
-            self, new_l, "LONG", book, prices, final, params.lookback_hours)
-        new_s = CrossBot._quality_openable_candidates(
-            self, new_s, "SHORT", book, prices, final, params.lookback_hours)
-        final = min(len(held_l) + len(new_l), len(held_s) + len(new_s))
-        if final < claimable_final and final < max(len(held_l), len(held_s)):
-            # A planning veto is not an instruction to close retained legs.
-            # Leave the incomplete slot due; the independent risk guard stays active.
-            log_event(
-                f"[{self.BOT_NAME}] quality-eligible counterpart capacity "
-                "cannot balance retained legs - no new orders, slot remains due",
-                "WAIT",
-            )
-            return False
-        # Cap new legs to what FREE balance can actually margin (shared cross
-        # account). Reduce BOTH sides equally so the book stays dollar-neutral
-        # instead of opening legs the exchange would reject for InsufficientBalance.
-        planned_new_l = max(0, final - len(held_l))
-        planned_new_s = max(0, final - len(held_s))
-        free_cap_limited = False
-        if not self.simulation and (planned_new_l + planned_new_s) > 0:
-            margin_per_leg = notional / max(lev, 1.0)
-            free = None
-            try:
-                from bot_utils.balance import safe_fetch_balance_usdt
-                free = safe_fetch_balance_usdt(self.ex, error_logger=self._log_error)
-            except Exception:
-                free = None
-            if free is None or free <= 0 or margin_per_leg <= 0:
-                log_event(
-                    f"[{self.BOT_NAME}] free balance unavailable - "
-                    f"skip opening new balanced pairs fail-closed; slot remains due",
-                    "WARN",
-                )
-                return False
-            else:
-                cap_n = final
-                while cap_n > 0:
-                    new_needed = (max(0, cap_n - len(held_l))
-                                  + max(0, cap_n - len(held_s)))
-                    if new_needed * margin_per_leg <= free * 0.95:
-                        break
-                    cap_n -= 1
-                if cap_n < final:
-                    log_event(f"[{self.BOT_NAME}] free balance {free:.1f} USDT caps "
-                              f"new legs to {cap_n}/side (margin {margin_per_leg:.1f}/leg) "
-                              f"- opening fewer balanced pairs", "WAIT")
-                    free_cap_limited = True
-                    final = cap_n
-        to_open = ([(b, "LONG") for b in new_l[:max(0, final - len(held_l))]]
-                   + [(b, "SHORT") for b in new_s[:max(0, final - len(held_s))]])
-        before_prepare = CrossBot._cross_rebalance_state_proof(self)
-        marked_book = {}
-        if to_open:
-            marked_book = CrossBot._cross_known_marked_book(self, CrossBot._active_legs(self))
-            if before_prepare is None or marked_book is None:
-                if type(attempt) is _CrossApplyAttempt:
-                    attempt.preflight_veto = True
-                log_event(
-                    f"[{self.BOT_NAME}] retained marked exposure unknown "
-                    "- no new legs opened", "WAIT",
-                )
-                return False
-            retained_gross = math.fsum(cost for _side, cost in marked_book.values())
-            remaining_gross = max(0.0, gross - retained_gross)
-            notional = min(notional, remaining_gross / len(to_open))
-            if notional <= 0:
-                log_event(f"[{self.BOT_NAME}] gross cap reached by retained "
-                          f"legs ({retained_gross:.1f}/{gross:.1f}) - "
-                          f"no new legs opened", "WAIT")
-                to_open = []
-        if not to_open:
-            log_event(f"[{self.BOT_NAME}] no balanced book openable this cycle "
-                      f"(coins claimed by other bots / illiquid) - staying as-is",
-                      "WAIT")
-            if free_cap_limited:
-                capped = CrossBot._active_legs(self)
-                capped_l = sum(
-                    1 for leg in capped.values()
-                    if leg.get("position_type") == "LONG"
-                )
-                capped_s = sum(
-                    1 for leg in capped.values()
-                    if leg.get("position_type") == "SHORT"
-                )
-                invalid_sides = sorted(
-                    base for base, leg in capped.items()
-                    if leg.get("position_type") not in {"LONG", "SHORT"}
-                )
-                if invalid_sides or capped_l != capped_s:
-                    log_event(
-                        f"[{self.BOT_NAME}] capacity-limited book remains "
-                        f"imbalanced ({capped_l}L/{capped_s}S, "
-                        f"invalid={invalid_sides}) - slot remains due",
-                        "WARN",
-                    )
-                    return False
-                return True
-        prepared_entries = CrossBot._prepare_cross_live_entries(
-            self, to_open, notional, book, prices, sym_map, final, params.lookback_hours,
-        )
-        if prepared_entries is None:
-            if type(attempt) is _CrossApplyAttempt:
-                attempt.preflight_veto = True
-            return False
-        if to_open and (
-            before_prepare != CrossBot._cross_rebalance_state_proof(self)
-            or not CrossBot._cross_projected_book_allows_entries(
-                self, marked_book, to_open, prepared_entries, notional, gross,
-            )
-        ):
-            if type(attempt) is _CrossApplyAttempt:
-                attempt.preflight_veto = True
-            return False
-        for base, side in to_open:
-            if self._shutdown_event.is_set():
-                return False
-            if type(attempt) is _CrossApplyAttempt:
-                attempt.mutation_possible = True
-            CrossBot._open_leg_with_quality(
-                self, base, sym_map[base], side, notional, prices[base][-1],
-                lev, book, prices, final, params.lookback_hours,
-                authority=attempt.authority if type(attempt) is _CrossApplyAttempt else None,
-                **({"prepared_entry": prepared_entries[base]} if base in prepared_entries else {}))
-            if not CrossBot._entry_recovery_allows_live_open(self):
-                log_event(
-                    f"[{self.BOT_NAME}] rebalance interrupted - entry "
-                    "outcome requires reconciliation",
-                    "WAIT",
-                )
-                self._enforce_neutrality(book)
-                return False
-
-        # Backstop: a leg can still fail mid-open (min-size / claim race) and
-        # leave the book net-directional - trim the excess to stay neutral.
-        self._enforce_neutrality(book)
-        settled = CrossBot._active_legs(self)
-        settled_l = sum(
-            1 for leg in settled.values()
-            if leg.get("position_type") == "LONG"
-        )
-        settled_s = sum(
-            1 for leg in settled.values()
-            if leg.get("position_type") == "SHORT"
-        )
-        invalid_sides = sorted(
-            base for base, leg in settled.items()
-            if leg.get("position_type") not in {"LONG", "SHORT"}
-        )
-        if invalid_sides or settled_l != settled_s:
-            log_event(
-                f"[{self.BOT_NAME}] rebalance neutrality incomplete "
-                f"({settled_l}L/{settled_s}S, invalid={invalid_sides}) - "
-                f"slot remains due",
-                "WARN",
-            )
-            return False
-        return True
+        """Keep the original runtime caller; share its complete apply flow."""
+        from trading.cross_execution_policy import run_cross_apply
+        services = _cross_apply_services()
+        return run_cross_apply(self, book, params, sym_map, prices, attempt, services=services)
 
     def _enforce_neutrality(self, book) -> None:
-        """Ensure equal LONG and SHORT count (= equal notional -> dollar-neutral).
-        If a leg failed to open, close the WEAKEST-conviction excess on the
-        heavier side rather than run net-directional until the next rebalance."""
-        from core.logger import log_event
-        cur = CrossBot._active_legs(self)
-        open_l = [b for b, d in cur.items() if d.get("position_type") == "LONG"]
-        open_s = [b for b, d in cur.items() if d.get("position_type") == "SHORT"]
-        nl, ns = len(open_l), len(open_s)
-        if nl == ns:
-            return
-        if nl > ns:
-            # book.longs ranked strongest-first -> weakest conviction at the end
-            excess = [b for b in reversed(book.longs) if b in open_l][:nl - ns]
-        else:
-            # book.shorts ranked: weakest performer last -> weakest conviction first
-            excess = [b for b in book.shorts if b in open_s][:ns - nl]
-        if excess:
-            log_event(f"[{self.BOT_NAME}] neutrality: book imbalanced "
-                      f"({nl}L/{ns}S) - closing {len(excess)} excess leg(s) "
-                      f"{excess}", "WARN")
-            for b in excess:
-                if self.state.has(b):
-                    self._close_leg(b, cur[b], reason="neutrality")
+        """Use the shared original excess-leg ordering and close caller."""
+        from trading.cross_execution_policy import run_cross_neutrality
+        return run_cross_neutrality(self, book, services=_cross_apply_services())
 
     #  Leg execution (SIM-first; live uses the proven futures helpers) 
     def _cross_prepared_entry_fresh(self, prepared, full, side, notional) -> bool:
@@ -3629,6 +3452,7 @@ class CrossBot(FuturesBot):
                     return False
                 reservation = try_consume_api_call(
                     "cross_entry_fetch_order_book", return_reservation=True,
+                    deadline_monotonic=deadline,
                 )
                 checked = time.monotonic()
                 if not math.isfinite(checked) or not now <= checked <= deadline:
@@ -3649,11 +3473,11 @@ class CrossBot(FuturesBot):
         except Exception:
             return False
 
-    def _cross_book_timestamp_valid(self, book) -> bool:
+    def _cross_book_timestamp_observation(self, book):
         if self.simulation or book.get("timestamp") is None:
             # Legacy adapters may omit timestamp. Local cache age remains
             # bounded; absence is not evidence of venue-source freshness.
-            return True
+            return True, None
         from core.clock import now_ms
         from trading.execution_quality import _BOOK_CLOCK_FUTURE_TOLERANCE_MS
 
@@ -3666,39 +3490,75 @@ class CrossBot(FuturesBot):
                 or not math.isfinite(stamp) or stamp <= 0
                 or not math.isfinite(now) or now <= 0
             ):
-                return False
-            age = now - stamp
+                return False, None
             return (
-                -_BOOK_CLOCK_FUTURE_TOLERANCE_MS <= age
-                <= _CROSS_ENTRY_BOOK_MAX_SOURCE_AGE_MS
+                -_BOOK_CLOCK_FUTURE_TOLERANCE_MS <= now - stamp
+                <= _CROSS_ENTRY_BOOK_MAX_SOURCE_AGE_MS,
+                (stamp, now),
             )
         except Exception:
-            return False
+            return False, None
 
-    def _cross_maximum_veto(self, full, amount, actual_cost) -> str:
+    def _cross_entry_limits_veto(self, full, amount, cost, *, check_maximum=True,
+                                 execution_terms=None) -> str:
         try:
             market = (getattr(self.ex, "markets", {}) or {}).get(full) or {}
-            limits = market.get("limits") or {}
+            limits = market.get("limits")
+            if limits is None:
+                return ""
+            if not isinstance(limits, Mapping):
+                return "invalid_market_limits"
+            maximum_veto = ""
             for dimension, value, reason in (
-                ("amount", amount, "max_contract_amount"),
-                ("cost", actual_cost, "max_notional"),
+                ("amount", amount, "contract_amount"),
+                ("cost", cost, "notional"),
             ):
-                maximum = (limits.get(dimension) or {}).get("max")
-                if maximum is None:
+                field = limits.get(dimension)
+                if field is None:
                     continue
-                if isinstance(maximum, bool):
+                if not isinstance(field, Mapping):
                     return "invalid_market_limits"
-                bound = float(maximum)
-                if not math.isfinite(bound) or bound < 0:
+                exact_cost = dimension == "cost" and execution_terms is not None
+                if exact_cost:
+                    # Three float-normalized decimal operands need at most 51
+                    # significant digits. Compare before any rounding to float.
+                    contract_size, execution_price = execution_terms
+                    with localcontext(Context(prec=60)):
+                        value = (
+                            Decimal(str(amount)) * Decimal(str(contract_size))
+                            * Decimal(str(execution_price))
+                        )
+                bounds = [field.get("min"), field.get("max")]
+                for index, bound in enumerate(bounds):
+                    if bound is None:
+                        continue
+                    if isinstance(bound, bool):
+                        return "invalid_market_limits"
+                    numeric = float(bound)
+                    if not math.isfinite(numeric) or numeric < 0:
+                        return "invalid_market_limits"
+                    if exact_cost:
+                        # Keep published decimal-string precision. Other
+                        # legacy numeric inputs retain their float conversion.
+                        text = bound if type(bound) in (int, float, str, Decimal) else numeric
+                        numeric = Decimal(str(text))
+                        if numeric < 0:
+                            return "invalid_market_limits"
+                    bounds[index] = numeric
+
+                minimum, maximum = bounds
+                if minimum is not None and maximum is not None and minimum > maximum:
                     return "invalid_market_limits"
-                if value > bound:
-                    return reason
-            return ""
+                if minimum is not None and value < minimum:
+                    return f"min_{reason}"
+                if check_maximum and maximum is not None and value > maximum and not maximum_veto:
+                    maximum_veto = f"max_{reason}"
+            return maximum_veto
         except Exception:
             return "invalid_market_limits"
 
     def _cross_entry_book(self, base, full, side, notional, entry_price,
-                          prepared_entry=None):
+                          prepared_entry=None, *, source_clock_samples=None):
         from core.logger import log_event
 
         #  Realistic execution + liquidity gate 
@@ -3708,6 +3568,11 @@ class CrossBot(FuturesBot):
         # open without a fresh bid/ask; SIM may fall back to the signal price.
         exec_price = entry_price
         receipt_monotonic = 0.0
+        cross_market_book_ticket = None
+        from trading.original_cross_runtime_capture import (
+            begin_original_cross_market_sdk, finish_original_cross_market_sdk,invoke_original_cross_market_sdk,
+            record_original_cross_market_book, invoke_original_cross_market_symbol_check,
+        )
         book_ok = False
         arrival_book = None
         arrival_book_unavailable = False
@@ -3715,21 +3580,43 @@ class CrossBot(FuturesBot):
         max_spread = self._f("XSEC_MAX_SPREAD_PCT", 0.5)
         try:
             entry_book_reservation = None
-            if CrossBot._cross_prepared_entry_fresh(
+            reuse_prepared = CrossBot._cross_prepared_entry_fresh(
                 self, prepared_entry, full, side, notional,
-            ):
+            )
+            if reuse_prepared:
                 ob = prepared_entry.book
                 receipt_monotonic = prepared_entry.receipt_monotonic
-            else:
+                if not invoke_original_cross_market_symbol_check(self, explicit_trade_symbol_matches, (ob, full)):
+                    raise ValueError("prepared cross order book changed requested symbol")
+                timestamp_valid, sample = CrossBot._cross_book_timestamp_observation(self, ob)
+                previous = prepared_entry.source_clock_sample
+                stamp = sample[0] if sample is not None else None
+                previous_stamp = previous[0] if previous is not None else None
+                if stamp != previous_stamp:
+                    raise ValueError("prepared cross order book changed source timestamp")
+                if not timestamp_valid:
+                    # Refresh only the previously observed timestamp after
+                    # ordinary aging within the existing cache lifetime.
+                    if not (
+                        previous is not None and sample is not None
+                        and sample[1] - sample[0] > _CROSS_ENTRY_BOOK_MAX_SOURCE_AGE_MS
+                        and 0.0 <= sample[1] - previous[1] <= _CROSS_ENTRY_PREFLIGHT_MAX_AGE_SECONDS * 1000
+                    ):
+                        raise ValueError("cross order book has an invalid or stale timestamp")
+                    reuse_prepared = False
+            if not reuse_prepared:
                 entry_book_reservation = CrossBot._reserve_cross_entry_book(self)
                 if not entry_book_reservation:
                     raise RuntimeError("API budget denied")
                 try:
-                    ob = self.ex.fetch_order_book(full, limit=5)
+                    cross_market_book_target = self.ex.fetch_order_book
+                    cross_market_book_ticket = begin_original_cross_market_sdk(
+                        self, 'book', cross_market_book_target, (full,), dict(limit=5))
+                    ob = invoke_original_cross_market_sdk(self,cross_market_book_ticket,cross_market_book_target,(full,),dict(limit=5))
                     receipt_monotonic = time.monotonic()
                     if not self.simulation and not math.isfinite(receipt_monotonic):
                         raise ValueError("invalid cross book receipt clock")
-                    if not explicit_trade_symbol_matches(ob, full):
+                    if not invoke_original_cross_market_symbol_check(self, explicit_trade_symbol_matches, (ob, full)):
                         raise ValueError(
                             "cross entry order book changed requested symbol"
                         )
@@ -3745,9 +3632,10 @@ class CrossBot(FuturesBot):
                         except Exception:
                             pass
                     raise
-            if not explicit_trade_symbol_matches(ob, full):
-                raise ValueError("prepared cross order book changed requested symbol")
-            if not CrossBot._cross_book_timestamp_valid(self, ob):
+                if not invoke_original_cross_market_symbol_check(self, explicit_trade_symbol_matches, (ob, full)):
+                    raise ValueError("cross order book changed requested symbol")
+                timestamp_valid, sample = CrossBot._cross_book_timestamp_observation(self, ob)
+            if not timestamp_valid:
                 if isinstance(entry_book_reservation, ApiCallReservation):
                     try:
                         record_api_error("cross_entry_fetch_order_book", entry_book_reservation)
@@ -3831,10 +3719,15 @@ class CrossBot(FuturesBot):
             )
             return
 
-        return (
+        if source_clock_samples is not None:
+            # Bind the accepted sample before capture finalization can delay the caller.
+            source_clock_samples.append(sample)
+        if cross_market_book_ticket is not None:
+            finish_original_cross_market_sdk(self, cross_market_book_ticket, arrival_book)
+        return record_original_cross_market_book(self, (
             exec_price, arrival_book, spread_pct,
             arrival_book_unavailable, receipt_monotonic,
-        )
+        ))
 
     def _prepare_cross_live_entries(self, planned, notional, book, prices,
                                     sym_map, target_side_count, lookback_hours):
@@ -3857,12 +3750,16 @@ class CrossBot(FuturesBot):
             if not CrossBot._entry_recovery_allows_live_open(self):
                 return None
             full = sym_map[base]
-            quote = CrossBot._cross_entry_book(
+            from trading.original_cross_runtime_capture import invoke_original_cross_entry_book
+            source_clock_samples = []
+            quote = invoke_original_cross_entry_book(self, CrossBot._cross_entry_book,
                 self, base, full, side, notional, prices[base][-1],
+                source_clock_samples=source_clock_samples,
             )
             if quote is None:
                 return None
             exec_price, arrival_book, spread, _unavailable, received = quote
+            source_clock_sample, = source_clock_samples
             reason = ""
             try:
                 cs = futures_contract_size_or_none(self.ex, full)
@@ -3873,33 +3770,28 @@ class CrossBot(FuturesBot):
                     reason = "invalid_contract_size"
                 else:
                     contracts = notional / exec_price / float(cs)
-                    market = (getattr(self.ex, "markets", {}) or {}).get(full) or {}
-                    limits = market.get("limits") or {}
-                    minimum = (limits.get("amount") or {}).get("min")
-                    min_cost = (limits.get("cost") or {}).get("min")
                     if not math.isfinite(contracts) or contracts <= 0:
                         reason = "invalid_contract_amount"
-                    elif minimum and contracts < float(minimum):
-                        reason = "min_contract_amount"
-                    elif min_cost and notional < float(min_cost):
-                        reason = "min_notional"
                     else:
-                        amount = safe_amount_to_precision(self.ex, full, contracts)
-                        if (
-                            isinstance(amount, bool)
-                            or not math.isfinite(float(amount)) or float(amount) <= 0
-                        ):
-                            reason = "precision_amount"
-                        else:
-                            actual_cost = float(amount) * float(cs) * exec_price
-                            if not math.isfinite(actual_cost) or actual_cost <= 0:
-                                reason = "invalid_contract_amount"
-                            elif min_cost and actual_cost < float(min_cost):
-                                reason = "min_notional"
+                        reason = CrossBot._cross_entry_limits_veto(
+                            self, full, contracts, notional, check_maximum=False,
+                        )
+                        if not reason:
+                            amount = safe_amount_to_precision(self.ex, full, contracts)
+                            if (
+                                isinstance(amount, bool)
+                                or not math.isfinite(float(amount)) or float(amount) <= 0
+                            ):
+                                reason = "precision_amount"
                             else:
-                                reason = CrossBot._cross_maximum_veto(
-                                    self, full, float(amount), actual_cost,
-                                )
+                                actual_cost = float(amount) * float(cs) * exec_price
+                                if not math.isfinite(actual_cost) or actual_cost <= 0:
+                                    reason = "invalid_contract_amount"
+                                else:
+                                    reason = CrossBot._cross_entry_limits_veto(
+                                        self, full, float(amount), actual_cost,
+                                        execution_terms=(cs, exec_price),
+                                    )
             except Exception:
                 reason = "entry_amount_unavailable"
             if not reason and CrossBot._entry_quality_filter_enabled(self):
@@ -3922,6 +3814,7 @@ class CrossBot(FuturesBot):
                 return None
             prepared[base] = _CrossPreparedEntry(
                 self.ex, full, side, notional, arrival_book, received, actual_cost,
+                source_clock_sample,
             )
         return prepared
 
@@ -3976,7 +3869,8 @@ class CrossBot(FuturesBot):
         provisional = False
         cs = 1.0
 
-        quote = CrossBot._cross_entry_book(
+        from trading.original_cross_runtime_capture import invoke_original_cross_entry_book
+        quote = invoke_original_cross_entry_book(self, CrossBot._cross_entry_book,
             self, base, full, side, notional, entry_price, prepared_entry,
         )
         if quote is None:
@@ -3984,11 +3878,14 @@ class CrossBot(FuturesBot):
         exec_price, arrival_book, spread_pct, arrival_book_unavailable, _received = quote
         max_spread = self._f("XSEC_MAX_SPREAD_PCT", 0.5)
 
-        from trading.entry_lifecycle import (emit_entry_lifecycle,
-                                             new_entry_id)
+        from trading.entry_lifecycle import emit_entry_lifecycle
         entry_mode = "SIM" if self.simulation else "LIVE"
-        entry_id = new_entry_id(
-            bot=self.BOT_NAME, symbol=base, mode=entry_mode, direction=side)
+        from trading.cross_rebalance_recovery import planned_entry
+        try:planned_identity=planned_entry(self,authority,base,full,side)
+        except Exception:return
+        entry_id=planned_identity['entry_id']
+        from trading.original_cross_runtime_capture import begin_original_cross_feature_observation
+        cross_feature_phase = begin_original_cross_feature_observation(self)
         quality = self._score_cross_entry_quality(
             base, full, side, quality_context, spread_pct, max_spread,
             entry_id)
@@ -4018,6 +3915,8 @@ class CrossBot(FuturesBot):
             expectancy_features[feature_name] = (quality_context or {}).get(
                 feature_name
             )
+        from trading.original_cross_runtime_capture import record_original_cross_feature_observation
+        record_original_cross_feature_observation(self, cross_feature_phase)
         from trading.expectancy_telemetry import emit_expectancy_candidate
 
         emit_expectancy_candidate(
@@ -4055,6 +3954,8 @@ class CrossBot(FuturesBot):
                 direction=side)
             return
 
+        from trading.original_cross_runtime_capture import record_original_cross_entry_begin
+        record_original_cross_entry_begin(self)
         sim_tca_pending = None
         if self.simulation:
             fill = exec_price
@@ -4140,30 +4041,16 @@ class CrossBot(FuturesBot):
                     stage="aborted", mode=entry_mode,
                     reason="invalid_contract_amount", direction=side)
                 return
-            _cmin = None
-            try:
-                _mkt = (getattr(self.ex, "markets", {}) or {}).get(full, {})
-                _lim = (_mkt.get("limits") or {})
-                _min = ((_lim.get("amount") or {}).get("min"))
-                if _min and contracts < float(_min):
-                    log_event(f"[{self.BOT_NAME}] {base}: contracts {contracts:g} < "
-                              f"exchange min {_min:g} - skip (notional too small)", "INFO")
-                    emit_entry_lifecycle(
-                        entry_id, bot=self.BOT_NAME, symbol=base,
-                        stage="blocked", mode=entry_mode,
-                        reason="min_contract_amount", direction=side)
-                    return
-                _cmin = ((_lim.get("cost") or {}).get("min"))
-                if _cmin and notional < float(_cmin):
-                    log_event(f"[{self.BOT_NAME}] {base}: notional {notional:.2f} < "
-                              f"exchange min-cost {float(_cmin):.2f} - skip leg", "INFO")
-                    emit_entry_lifecycle(
-                        entry_id, bot=self.BOT_NAME, symbol=base,
-                        stage="blocked", mode=entry_mode,
-                        reason="min_notional", direction=side)
-                    return
-            except Exception:
-                pass
+            limit_veto = CrossBot._cross_entry_limits_veto(
+                self, full, contracts, notional, check_maximum=False,
+            )
+            if limit_veto:
+                log_event(f"[{self.BOT_NAME}] {base}: {limit_veto} - skip leg", "WAIT")
+                emit_entry_lifecycle(
+                    entry_id, bot=self.BOT_NAME, symbol=base,
+                    stage="blocked", mode=entry_mode,
+                    reason=limit_veto, direction=side)
+                return
             try:
                 raw_contracts = safe_amount_to_precision(self.ex, full, contracts)
                 contracts = 0.0 if isinstance(raw_contracts, bool) else float(raw_contracts)
@@ -4185,28 +4072,15 @@ class CrossBot(FuturesBot):
                     stage="aborted", mode=entry_mode,
                     reason="invalid_contract_amount", direction=side)
                 return
-            try:
-                minimum_cost = float(_cmin) if _cmin else 0.0
-            except (TypeError, ValueError, OverflowError):
-                minimum_cost = 0.0
-            if actual_cost < minimum_cost:
-                log_event(
-                    f"[{self.BOT_NAME}] {base}: rounded notional "
-                    f"{actual_cost:.2f} < exchange min-cost "
-                    f"{minimum_cost:.2f} - skip leg", "INFO",
-                )
+            limit_veto = CrossBot._cross_entry_limits_veto(
+                self, full, contracts, actual_cost, execution_terms=(cs, exec_price),
+            )
+            if limit_veto:
+                log_event(f"[{self.BOT_NAME}] {base}: {limit_veto} - skip leg", "WAIT")
                 emit_entry_lifecycle(
                     entry_id, bot=self.BOT_NAME, symbol=base,
                     stage="blocked", mode=entry_mode,
-                    reason="min_notional", direction=side)
-                return
-            maximum_veto = CrossBot._cross_maximum_veto(self, full, contracts, actual_cost)
-            if maximum_veto:
-                log_event(f"[{self.BOT_NAME}] {base}: {maximum_veto} - skip leg", "WAIT")
-                emit_entry_lifecycle(
-                    entry_id, bot=self.BOT_NAME, symbol=base,
-                    stage="blocked", mode=entry_mode,
-                    reason=maximum_veto, direction=side)
+                    reason=limit_veto, direction=side)
                 return
             from trading.entry_admission import evaluate_entry_admission
             from trading.portfolio_risk import portfolio_limits_from_config
@@ -4217,18 +4091,30 @@ class CrossBot(FuturesBot):
             expectancy_mode = normalize_gate_mode(
                 self.C("NET_EXPECTANCY_MODE", "shadow")
             )
-            admission = evaluate_entry_admission(
-                exchange=self.ex,
-                intent_id=entry_id,
-                bot_name=self.BOT_NAME,
-                symbol=full,
-                side=side,
-                requested_notional=notional,
-                portfolio_mode=portfolio_mode,
-                expectancy_mode=expectancy_mode,
-                features=expectancy_features,
-                limits=portfolio_limits_from_config(self.C),
+            from trading.entry_model_pin import (
+                prepare_entry_model_context, entry_model_decision_scope, entry_model_protocol_ready,
             )
+            try:
+                model_context = prepare_entry_model_context(self, entry_id=entry_id,
+                    symbol=full, direction=side, execution_mode=entry_mode)
+            except (ValueError, TypeError):
+                emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=base,
+                    stage="blocked", mode=entry_mode, reason="entry_model_pin_unavailable", direction=side)
+                return
+            with entry_model_decision_scope(model_context):
+                from trading.original_cross_runtime_capture import invoke_original_cross_admission
+                admission = invoke_original_cross_admission(self, evaluate_entry_admission,
+                    exchange=self.ex,
+                    intent_id=entry_id,
+                    bot_name=self.BOT_NAME,
+                    symbol=full,
+                    side=side,
+                    requested_notional=notional,
+                    portfolio_mode=portfolio_mode,
+                    expectancy_mode=expectancy_mode,
+                    features=expectancy_features,
+                    limits=portfolio_limits_from_config(self.C),
+                )
             try:
                 log_struct(
                     "entry_admission",
@@ -4247,6 +4133,10 @@ class CrossBot(FuturesBot):
                 )
             except Exception:
                 pass
+            if not entry_model_protocol_ready(model_context):
+                emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=base,
+                    stage="blocked", mode=entry_mode, reason="entry_model_pin_unavailable", direction=side)
+                return
             if not admission.allowed:
                 emit_entry_lifecycle(
                     entry_id,
@@ -4261,7 +4151,8 @@ class CrossBot(FuturesBot):
             lev_int = max(1, int(__import__("math").ceil(lev)))
             order_side = "buy" if side == "LONG" else "sell"
             from trading.execution_quality import make_client_order_id
-            _cid = make_client_order_id(entry_id, "entry", self.BUY_PREFIX)
+            _cid=planned_identity['client_order_id']
+            if _cid!=make_client_order_id(entry_id,"entry",self.BUY_PREFIX):return
             params = entry_params(
                 position_side="long" if side == "LONG" else "short",
                 margin_mode="cross",
@@ -4291,7 +4182,7 @@ class CrossBot(FuturesBot):
             # the account-default leverage (could be 20x -> instant liquidation).
             try:
                 must_set_leverage(self.ex, lev_int, full, direction=side,
-                                  margin_mode="cross")
+                                  margin_mode="cross", shutdown_event=self._shutdown_event)
             except LeverageNotSetError as e:
                 log_event(f"[{self.BOT_NAME}] {base}: set_leverage failed "
                           f"({e}) - skipping leg", "WARN")
@@ -4316,7 +4207,7 @@ class CrossBot(FuturesBot):
                         )
                 return
             safe_set_margin_mode(self.ex, "cross", full, leverage=lev_int,
-                                 direction=side.upper())
+                                 direction=side.upper(), shutdown_event=self._shutdown_event)
             provisional_row = {
                 "position_type": side,
                 "buy": exec_price,
@@ -4329,6 +4220,7 @@ class CrossBot(FuturesBot):
                 "original_amount": contracts,
                 "funding_paid": 0.0,
                 "fees_paid": 0.0,
+                "initial_entry_fee": 0.0,
                 "strategy": "xsec",
                 "contract_size": cs,
                 "entry_quality_score": quality.score,
@@ -4344,7 +4236,9 @@ class CrossBot(FuturesBot):
             }
             from bot_utils.trade_state import promote_position_generation
 
-            provisional_added = promote_position_generation(
+            from trading.original_cross_state_capture import invoke_original_cross_state_promotion
+            provisional_added = invoke_original_cross_state_promotion(
+                self, promote_position_generation,
                 self.state,
                 base,
                 provisional_row,
@@ -4555,6 +4449,7 @@ class CrossBot(FuturesBot):
                             "leverage": lev, "amount": _amt,
                             "original_amount": _amt, "funding_paid": 0.0,
                             "fees_paid": 0.0, "strategy": "xsec",
+                            "initial_entry_fee": 0.0,
                             "contract_size": cs,
                             "entry_quality_score": quality.score,
                             "entry_quality_label": quality.label,
@@ -4571,11 +4466,14 @@ class CrossBot(FuturesBot):
                             promote_position_generation,
                         )
 
-                        landed_added = promote_position_generation(
+                        from trading.original_cross_state_capture import invoke_original_cross_state_promotion
+                        landed_added = invoke_original_cross_state_promotion(
+                            self, promote_position_generation,
                             self.state,
                             base,
                             landed_row,
                             {"entry_id": entry_id},
+                            stage="entry_recovery_promotion",
                         )
                         if landed_added is None:
                             log_event(
@@ -4702,6 +4600,7 @@ class CrossBot(FuturesBot):
             "original_amount": amount,
             "funding_paid": 0.0,
             "fees_paid": fees,
+            "initial_entry_fee": fees,
             "strategy": "xsec",
             "contract_size": cs,
             "entry_quality_score": quality.score,
@@ -4722,7 +4621,9 @@ class CrossBot(FuturesBot):
             state_row[self._SIM_TCA_PENDING_FIELD] = sim_tca_pending
         from bot_utils.trade_state import promote_position_generation
 
-        tracked = promote_position_generation(
+        from trading.original_cross_state_capture import invoke_original_cross_state_promotion
+        tracked = invoke_original_cross_state_promotion(
+            self, promote_position_generation,
             self.state,
             base,
             state_row,
@@ -4786,6 +4687,8 @@ class CrossBot(FuturesBot):
                 pass
 
     def _close_leg(self, base: str, d: dict, reason: str) -> None:
+        from trading.cross_rebalance_journal import before_close
+        before_close(self)
         # Serialize closes per coin: monitor (disaster/killswitch) and scan
         # (rebalance/neutrality) threads can target the same leg at once. The
         # lock + state re-check prevents two reduce-only orders -> double-booked PnL.
@@ -4803,6 +4706,8 @@ class CrossBot(FuturesBot):
                 return
             if not same_position_generation(live, d) and live != d:
                 return
+            from trading.cross_rebalance_recovery import plan_close_admitted
+            if not plan_close_admitted(self,base,live):return
             self._close_leg_inner(base, live if live else d, reason)
 
     def _cleanup_accounted_close_state(self, base: str, d: dict,
@@ -4850,7 +4755,10 @@ class CrossBot(FuturesBot):
             try:
                 keep = dict(restore)
                 keep["futures_state_cleanup_pending"] = True
-                update_many_if_current(self.state, base, keep, d)
+                from trading.original_cross_state_capture import invoke_original_cross_state_update
+                invoke_original_cross_state_update(
+                    self, 'cleanup_pending', update_many_if_current, self.state, base, keep, d,
+                )
             except Exception as state_exc:
                 self._log_error(f"cross mark cleanup pending {base}", state_exc)
             retry_delay = _defer_offline_accounting_retry(self, base, d)
@@ -4863,8 +4771,9 @@ class CrossBot(FuturesBot):
             return False
 
         try:
-            ok = remove_with_restore_fields(
-                self.state, base, restore, expected_row=d
+            from trading.original_cross_state_capture import invoke_original_cross_state_remove
+            ok = invoke_original_cross_state_remove(
+                self, remove_with_restore_fields, self.state, base, restore, expected_row=d
             )
         except Exception as exc:
             ok = False
@@ -5564,8 +5473,10 @@ class CrossBot(FuturesBot):
                     update_many_if_current,
                 )
 
-                pending_persisted = update_many_if_current(
-                    self.state, base, pending_close, d,
+                from trading.original_cross_state_capture import invoke_original_cross_state_update
+                pending_persisted = invoke_original_cross_state_update(
+                    self, 'terminal_recovery_wal' if pending_accounting else 'terminal_wal',
+                    update_many_if_current, self.state, base, pending_close, d,
                 )
                 getter = getattr(self.state, "get", None)
                 if pending_persisted and callable(getter):
@@ -5599,6 +5510,13 @@ class CrossBot(FuturesBot):
                 return
             try:
                 from core.database import save_trade_db
+                from trading.cross_close_evidence import FIELD as cross_close_field, validate_close_evidence
+
+                close_evidence = d.get(cross_close_field)
+                if close_evidence is not None:
+                    validate_close_evidence(close_evidence, symbol=base, entry_id=d.get("entry_id"),
+                        buy_time=d.get("buy_time"), position_side=pos_type, contracts=amt,
+                        exchange_order_id=exch_oid, scope=CrossBot._cross_risk_scope(self))
                 saved_ok = save_trade_db(
                     bot_name=self.BOT_NAME, mode_is_sim=accounting_mode_is_sim, symbol=base,
                     buy_price=entry, sell_price=close_price,
@@ -5613,7 +5531,8 @@ class CrossBot(FuturesBot):
                     entry_quality_score=entry_quality_score,
                     entry_quality_label=entry_quality_label,
                     entry_quality_reasons=entry_quality_reasons,
-                    entry_id=d.get("entry_id")) is True
+                    entry_id=d.get("entry_id"),
+                    **({"cross_close_evidence": close_evidence} if close_evidence is not None else {})) is True
                 if not saved_ok:
                     raise RuntimeError("save_trade_db did not return True")
             except Exception as e:
@@ -6034,15 +5953,22 @@ class CrossBot(FuturesBot):
             CrossBot._log_recovery_coverage(self, (), log_event)
             self._cross_risk_snapshot_ok = True
             return
+        failed_recovery = set()
         for base, d in list(raw_trades.items()):
-            if d.get("provisional") or d.get("entry_price_unverified") is True:
-                if self._heal_provisional_leg(base, d):
-                    healed = self.state.get(base)
-                    if healed:
-                        raw_trades[base] = healed
-                elif d.get("entry_price_unverified") is True:
-                    from core.futures_bot_exits import _protect_unpriced_futures_position
-                    _protect_unpriced_futures_position(self, base, d)
+            try:
+                if d.get("provisional") or d.get("entry_price_unverified") is True:
+                    if self._heal_provisional_leg(base, d):
+                        healed = self.state.get(base)
+                        if healed:
+                            raw_trades[base] = healed
+                    elif d.get("entry_price_unverified") is True:
+                        from core.futures_bot_exits import _protect_unpriced_futures_position
+                        _protect_unpriced_futures_position(self, base, d)
+            except Exception as exc:
+                # Keep the full state/exposure unresolved while independent
+                # positions still receive their original protective checks.
+                failed_recovery.add(base)
+                self._log_error(f"cross provisional safety {base}", exc)
         from core.symbol_locks import close_lock
         for base, d in list(raw_trades.items()):
             if d.get("accounting_already_booked"):
@@ -6078,13 +6004,13 @@ class CrossBot(FuturesBot):
             base for base, row in raw_trades.items()
             if not CrossBot._is_active_leg(row)
         ]
-        coverage_complete = not excluded_bases
-        CrossBot._log_recovery_coverage(self, excluded_bases, log_event)
+        coverage_complete = not excluded_bases and not failed_recovery
+        CrossBot._log_recovery_coverage(self, set(excluded_bases) | failed_recovery, log_event)
         if not coverage_complete:
             self._last_ks_check = 0.0
         trades = CrossBot._active_legs(self, raw_trades)
         if not trades:
-            self._cross_risk_snapshot_ok = not bool(raw_trades)
+            self._cross_risk_snapshot_ok = not bool(raw_trades) and not failed_recovery
             return
         monitored_trades = {}
         invalid_sides = []
@@ -6360,7 +6286,8 @@ class CrossBot(FuturesBot):
                 self._close_leg(base, d, reason="disaster-stop")
                 self._neutrality_settle_until = 0.0
                 self._last_neutrality_check = 0.0
-                self._neutrality_guard(force=True)
+                if not failed_recovery:
+                    self._neutrality_guard(force=True)
                 continue
             # CROSS keeps time-decay observational: a unilateral expiry would
             # break the dollar-neutral basket. Promotion requires a paired
@@ -6438,7 +6365,10 @@ class CrossBot(FuturesBot):
         # interrupted rebalance, an open that was skipped - is rebalanced back
         # toward neutral within minutes instead of staying directional for up
         # to REBALANCE_HOURS.
-        self._neutrality_guard()
+        # A failed heal cannot certify whole-basket neutrality from the active
+        # subset; retain its exposure rather than trimming other legs as flat.
+        if not failed_recovery:
+            self._neutrality_guard()
 
     def _neutrality_guard(self, force: bool = False) -> None:
         """Trim the heavier side back to dollar-neutral by NOTIONAL.

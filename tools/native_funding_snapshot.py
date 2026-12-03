@@ -294,6 +294,19 @@ def _validate(snapshot):
     return chosen, fair_records
 
 
+def model_inputs(snapshot, *, as_of_ms):
+    """Return settlement operands and the upper receipt bound of their sources."""
+    rows, marks = _validate(snapshot)
+    _integer(as_of_ms)
+    receipt_upper_ms = max(record["received_ms"] for record in snapshot["requests"])
+    if receipt_upper_ms > as_of_ms:
+        raise ValueError("native funding observations were received after as_of")
+    values = [(row["settleTime"], row["fundingRate"],
+               mark["response"]["data"]["close"][0], row["collectCycle"])
+              for row, mark in zip(rows, marks)]
+    return values, receipt_upper_ms
+
+
 def model_timeline(snapshot, *, as_of_ms):
     """Feed the existing formula only after all recorded source receipts.
 
@@ -302,14 +315,11 @@ def model_timeline(snapshot, *, as_of_ms):
     publication/storage flags; this function never qualifies training labels.
     """
     from trading.historical_futures_evidence import HistoricalFundingTimeline
-    rows, marks = _validate(snapshot)
-    _integer(as_of_ms)
-    if any(record["received_ms"] > as_of_ms for record in snapshot["requests"]):
-        raise ValueError("native funding observations were received after as_of")
-    values = [(datetime.fromtimestamp(row["settleTime"] / 1000, timezone.utc),
-               row["fundingRate"], mark["response"]["data"]["close"][0], row["collectCycle"])
-              for row, mark in zip(rows, marks)]
-    return HistoricalFundingTimeline.from_settled_history({snapshot["symbol"]: values})
+    values, _receipt_upper_ms = model_inputs(snapshot, as_of_ms=as_of_ms)
+    return HistoricalFundingTimeline.from_settled_history({
+        snapshot["symbol"]: [(datetime.fromtimestamp(stamp / 1000, timezone.utc), *rest)
+                             for stamp, *rest in values],
+    })
 
 
 def _plain_path(path):

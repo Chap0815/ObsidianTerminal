@@ -647,97 +647,153 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name):
 
 
 def _safe_get_indicators(
-    exchange, symbol: str, timeframe: str, bot_name: str = ""
+    exchange, symbol: str, timeframe: str, bot_name: str = "", *,
+    _upstream=None, deadline_monotonic: float | None = None,
 ) -> dict:
-    cache_key = (symbol, timeframe)
-    expiry = _symbol_failure_cache.get(cache_key)
-    if expiry is not None:
-        if time.monotonic() < expiry:
-            return {}
-        _symbol_failure_cache.pop(cache_key, None)
-    if _is_hard_suppressed(symbol, timeframe):
-        return {}
+    from trading.spot_upstream_capture import observe_public_call,begin_spot_indicator_math,record_spot_indicators
+    from trading.original_futures_market_capture import (
+        OriginalFuturesOhlcvDeadlineExpired,
+        observe_original_futures_public_call,
+        original_futures_indicator_scan_deadline,
+    )
 
-    # Track this symbol for grace-period detection
-    record_seen(symbol)
-
+    upstream_call=upstream_math=None
+    bars=last_closed=result=None
+    scan_deadline = original_futures_indicator_scan_deadline()
+    if deadline_monotonic is not None and (scan_deadline is None or deadline_monotonic < scan_deadline):
+        scan_deadline = deadline_monotonic
     try:
-        from bot_utils.api_budget import (
-            ApiCallReservation,
-            record_api_error,
-            try_consume_api_call,
-        )
+        if scan_deadline is not None and time.monotonic() >= scan_deadline:
+            result = {}
+            return result
+        cache_key = (symbol, timeframe)
+        expiry = _symbol_failure_cache.get(cache_key)
+        if expiry is not None:
+            if time.monotonic() < expiry:
+                result={}
+                return result
+            _symbol_failure_cache.pop(cache_key, None)
+        if _is_hard_suppressed(symbol, timeframe):
+            result={}
+            return result
 
-        endpoint = f"screener_fetch_ohlcv/{timeframe}"
-        reservation = try_consume_api_call(
-            endpoint,
-            return_reservation=True,
-        )
-    except Exception as exc:
-        log_event(
-            f"OHLCV fetch skipped for {symbol} {timeframe}: API budget "
-            f"gate unavailable ({type(exc).__name__})",
-            "WARN",
-        )
-        return {}
-    if not reservation:
-        return {}
+        # Track this symbol for grace-period detection
+        record_seen(symbol)
 
-    try:
-        bars = exchange.fetch_ohlcv(
-            symbol, timeframe=timeframe, limit=SCREENER_OHLCV_LIMIT
-        )
-        from trading.ohlcv_validation import validate_recent_ohlcv
-        last_closed = validate_recent_ohlcv(bars, timeframe)
-        if not isinstance(bars, list):
-            raise TypeError("screener OHLCV returned no candle list")
-        if any(
-            not isinstance(bar, (list, tuple)) or len(bar) < 5
-            for bar in bars
-        ):
-            raise TypeError("screener OHLCV returned a malformed candle row")
-        for bar in bars:
-            if isinstance(bar[4], bool):
-                raise ValueError("screener OHLCV returned a boolean close")
-            try:
-                close = float(bar[4])
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError(
-                    "screener OHLCV returned a nonnumeric close"
-                ) from exc
-            if not math.isfinite(close) or close <= 0:
-                raise ValueError("screener OHLCV returned an invalid close")
-    except Exception as e:
-        if isinstance(reservation, ApiCallReservation):
-            try:
-                record_api_error(endpoint, reservation)
-            except Exception:
-                pass
-        _handle_ohlcv_exception(symbol, timeframe, e, bot_name)
-        return {}
-
-    if not bars or len(bars) < 30:
-        in_grace = is_in_grace_period(symbol)
-        if in_grace:
-            _symbol_failure_cache.set(
-                cache_key, time.monotonic() + _SOFT_FAILURE_TTL * 3
+        try:
+            from bot_utils.api_budget import (
+                ApiCallReservation,
+                record_api_error,
+                try_consume_api_call,
             )
-        else:
+
+            endpoint = f"screener_fetch_ohlcv/{timeframe}"
+            budget_options = {} if scan_deadline is None else {"deadline_monotonic": scan_deadline}
+            reservation = try_consume_api_call(
+                endpoint,
+                return_reservation=True,
+                **budget_options,
+            )
+        except Exception as exc:
+            if (isinstance(exc, TimeoutError) and scan_deadline is not None
+                    and time.monotonic() >= scan_deadline):
+                result = {}
+                return result
+            log_event(
+                f"OHLCV fetch skipped for {symbol} {timeframe}: API budget "
+                f"gate unavailable ({type(exc).__name__})",
+                "WARN",
+            )
+            result={}
+            return result
+        if not reservation or (scan_deadline is not None and time.monotonic() >= scan_deadline):
+            result={}
+            return result
+
+        dispatch_veto = None
+        try:
+            original_ohlcv_fetch=exchange.fetch_ohlcv
+            with observe_original_futures_public_call(exchange,'fetch_ohlcv',original_ohlcv_fetch) as native_trace:
+                with observe_public_call(_upstream,exchange,'fetch_ohlcv') as upstream_call:
+                    if scan_deadline is not None and (
+                        (native_trace is not None and native_trace.pre_dispatch_aborted)
+                        or time.monotonic() >= scan_deadline
+                    ):
+                        dispatch_veto = OriginalFuturesOhlcvDeadlineExpired()
+                        if native_trace is not None:
+                            native_trace.scan_dispatch_veto = dispatch_veto
+                        raise dispatch_veto
+                    bars = original_ohlcv_fetch(
+                        symbol, timeframe=timeframe, limit=SCREENER_OHLCV_LIMIT
+                    )
+                    from trading.ohlcv_validation import validate_recent_ohlcv
+                    last_closed = validate_recent_ohlcv(bars, timeframe)
+            if not isinstance(bars, list):
+                raise TypeError("screener OHLCV returned no candle list")
+            if any(
+                not isinstance(bar, (list, tuple)) or len(bar) < 5
+                for bar in bars
+            ):
+                raise TypeError("screener OHLCV returned a malformed candle row")
+            for bar in bars:
+                if isinstance(bar[4], bool):
+                    raise ValueError("screener OHLCV returned a boolean close")
+                try:
+                    close = float(bar[4])
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(
+                        "screener OHLCV returned a nonnumeric close"
+                    ) from exc
+                if not math.isfinite(close) or close <= 0:
+                    raise ValueError("screener OHLCV returned an invalid close")
+        except Exception as e:
+            if e is dispatch_veto:
+                result = {}
+                return result
+            if isinstance(reservation, ApiCallReservation):
+                try:
+                    record_api_error(endpoint, reservation)
+                except Exception:
+                    pass
+            _handle_ohlcv_exception(symbol, timeframe, e, bot_name)
+            result={}
+            return result
+
+        if not bars or len(bars) < 30:
+            in_grace = is_in_grace_period(symbol)
+            if in_grace:
+                _symbol_failure_cache.set(
+                    cache_key, time.monotonic() + _SOFT_FAILURE_TTL * 3
+                )
+            else:
+                _symbol_failure_cache.set(
+                    cache_key, time.monotonic() + _SOFT_FAILURE_TTL
+                )
+                _record_indicator_fail(symbol, timeframe)
+            result={}
+            return result
+
+        if native_trace is not None and native_trace.ohlcv_post_aborted:
+            result = {}
+            return result
+
+        try:
+            upstream_math=begin_spot_indicator_math(_upstream)
+            from trading.original_futures_market_capture import (begin_original_futures_indicator_math,finish_original_futures_indicator_math)
+            futures_math=begin_original_futures_indicator_math(exchange,bars,last_closed)
+            result=_compute_indicators(bars,last_index=last_closed)
+            finish_original_futures_indicator_math(futures_math,bars,last_closed,result)
+            return result
+        except Exception as e:
             _symbol_failure_cache.set(
                 cache_key, time.monotonic() + _SOFT_FAILURE_TTL
             )
-            _record_indicator_fail(symbol, timeframe)
-        return {}
-
-    try:
-        return _compute_indicators(bars, last_index=last_closed)
-    except Exception as e:
-        _symbol_failure_cache.set(
-            cache_key, time.monotonic() + _SOFT_FAILURE_TTL
-        )
-        # Computation failure ist real-Bug-Indikator  WARN beibehalten
-        log_event(f"Indicator computation failed for {symbol} {timeframe}: {e}", "WARN")
-        return {}
+            # Computation failure ist real-Bug-Indikator  WARN beibehalten
+            log_event(f"Indicator computation failed for {symbol} {timeframe}: {e}", "WARN")
+            result={}
+            return result
+    finally:
+        record_spot_indicators(_upstream,upstream_call,bars,last_closed,result,upstream_math)
 
 
 def _clone_exchange(exchange):
@@ -768,21 +824,62 @@ def _clone_exchange(exchange):
 
         cfg = build_public_async_config(src)
         cfg.pop("newUpdates", None)
+        # This factory creates a SYNCHRONOUS CCXT client. An async-only
+        # ssl_context does not protect its original Requests session. Preserve
+        # only the source's explicit public transport route, never auth state.
+        source_session = getattr(src, "session", None)
+        if source_session is not None:
+            cfg["requests_trust_env"] = source_session.trust_env
+            session_proxies = source_session.proxies.copy()
+        else:
+            session_proxies = None
         clone = cls(cfg)
+        if session_proxies is not None:
+            clone.session.proxies = session_proxies
         clone.timeout = getattr(src, "timeout", 10_000)
         src_markets = getattr(src, "markets", None)
         if src_markets:
-            try:
-                clone.markets = copy.deepcopy(src_markets)
-            except (TypeError, copy.Error):
-                try:
-                    clone.markets = dict(src_markets)
-                except TypeError:
-                    clone.markets = src_markets
+            if not isinstance(src_markets, dict):
+                raise ValueError("exchange market metadata is invalid")
+            markets = copy.deepcopy(src_markets)
+            if not isinstance(markets, dict) or markets is src_markets:
+                raise ValueError("independent screener market metadata required")
+            src_currencies = getattr(src, "currencies", None)
+            currencies = None
+            if src_currencies is not None:
+                if not isinstance(src_currencies, dict):
+                    raise ValueError("exchange currency metadata is invalid")
+                currencies = copy.deepcopy(src_currencies)
+                if not isinstance(currencies, dict) or currencies is src_currencies:
+                    raise ValueError("independent screener currency metadata required")
+            # The original SDK setter also constructs symbols/ids/by-id maps.
+            # Finish clone metadata before its first public request, without a fetch.
+            setter = getattr(clone, "set_markets", None)
+            if not callable(setter):
+                raise ValueError("original screener market setter required")
+            setter(markets, currencies)
+        from config.exchange_config import _apply_ssl_workaround
+
+        secured = _apply_ssl_workaround(clone)
+        if secured is not clone:
+            raise RuntimeError("native synchronous clone identity changed")
         return clone
-    except Exception as exc:
+    except BaseException as exc:
         if clone is not None and clone is not src:
-            _close_clone_or_queue(clone)
+            try:
+                _close_clone_or_queue(clone)
+            except BaseException as cleanup:
+                # Cleanup control can escape before the existing helper queues
+                # an unresolved close. Retain this exact owned client first.
+                with _CLONE_POOL_LOCK:
+                    if not any(clone is prior for prior in _CLONE_CLOSE_RETRY):
+                        _CLONE_CLOSE_RETRY.append(clone)
+                if isinstance(exc, Exception) and not isinstance(cleanup, Exception):
+                    cleanup.add_note("Original screener clone setup: " + type(exc).__name__)
+                    raise
+                exc.add_note("Own screener clone cleanup: " + type(cleanup).__name__)
+        if not isinstance(exc, Exception):
+            raise
         raise RuntimeError(
             "independent screener exchange clone unavailable"
         ) from exc
@@ -1425,6 +1522,8 @@ def _get_top_momentum_coins_impl(
     bot_name: str = "",
     direction: str = "long",
     quiet_market: bool = False,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> "pd.DataFrame":
     """Screen market for high-momentum LONG and/or SHORT candidates.
 
@@ -1444,6 +1543,8 @@ def _get_top_momentum_coins_impl(
         Lowers vol_surge threshold from 1.3 to 1.15 so spot bots can
         find candidates in low-volatility periods.
     """
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return pd.DataFrame()
     if exchange is None:
         from config.exchange_config import get_spot_exchange_connection
 
@@ -1471,23 +1572,46 @@ def _get_top_momentum_coins_impl(
             try_consume_api_call,
         )
 
+        budget_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
         reservation = try_consume_api_call(
             "screener_fetch_tickers",
             return_reservation=True,
+            **budget_options,
         )
     except Exception as exc:
+        if (isinstance(exc, TimeoutError) and deadline_monotonic is not None
+                and time.monotonic() >= deadline_monotonic):
+            return pd.DataFrame()
         log_event(
             f"Ticker fetch skipped: API budget gate unavailable "
             f"({type(exc).__name__})",
             "WARN",
         )
         return pd.DataFrame()
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return pd.DataFrame()
     if not reservation:
         log_event("Ticker fetch skipped: API budget exhausted", "WAIT")
         return pd.DataFrame()
 
+    from trading.spot_upstream_capture import screener_upstream_data,observe_public_call,record_spot_tickers,record_spot_ticker_selection,consume_spot_indicators
+    from trading.original_trend_worker_capture import (register_original_spot_pool_future,
+        enter_original_spot_pool_data,finish_original_spot_pool_data,consume_original_spot_pool_data)
+    upstream=screener_upstream_data()
+    dispatch_veto = None
     try:
-        tickers = exchange.fetch_tickers()
+        from trading.original_futures_market_capture import (observe_original_futures_public_call,record_original_futures_screener_tickers)
+        original_tickers_fetch=exchange.fetch_tickers
+        with observe_original_futures_public_call(exchange,'fetch_tickers',original_tickers_fetch) as native_trace:
+            with observe_public_call(upstream,exchange,'fetch_tickers') as upstream_ticker_call:
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    dispatch_veto = TimeoutError("screener scan deadline expired before ticker dispatch")
+                    if native_trace is not None:
+                        native_trace.scan_dispatch_veto = dispatch_veto
+                    raise dispatch_veto
+                tickers = original_tickers_fetch()
+        record_original_futures_screener_tickers(exchange,tickers)
+        record_spot_tickers(upstream,upstream_ticker_call,tickers)
         if not isinstance(tickers, dict) or any(
             not isinstance(symbol, str)
             or not isinstance(ticker, dict)
@@ -1496,12 +1620,19 @@ def _get_top_momentum_coins_impl(
         ):
             raise TypeError("screener ticker fetch returned invalid payload")
     except Exception as e:
+        if e is dispatch_veto:
+            return pd.DataFrame()
         if isinstance(reservation, ApiCallReservation):
             try:
                 record_api_error("screener_fetch_tickers", reservation)
             except Exception:
                 pass
         log_event(f"Ticker fetch failed: {e}", "WARN")
+        return pd.DataFrame()
+
+    # Keep the completed fetch and capture, but skip candidate processing once
+    # the scan can no longer start its indicator workers.
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         return pd.DataFrame()
 
     is_futures_market = any(_is_futures_symbol(s) for s in tickers)
@@ -1565,6 +1696,7 @@ def _get_top_momentum_coins_impl(
             continue
 
         entry = {"symbol": symbol, "change_percent": chg, "price": last, "volume": vol}
+        record_spot_ticker_selection(upstream,symbol,ticker,entry)
 
         if "long" in directions:
             if min_pump <= chg <= MAX_24H_PUMP:
@@ -1610,8 +1742,12 @@ def _get_top_momentum_coins_impl(
     timeframes = ["15m", "1h", "4h"]
     tasks = [(sym, tf) for sym in all_syms for tf in timeframes]
 
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return pd.DataFrame()
     n_workers = min(MAX_PARALLEL_WORKERS, max(1, len(tasks)))
     clones = _get_clone_pool(exchange, n_workers)
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return pd.DataFrame()
 
     _tls = threading.local()
     _clone_counter = [0]
@@ -1628,7 +1764,18 @@ def _get_top_momentum_coins_impl(
         return clones[idx]
 
     def _fetch_with_clone(sym, tf):
-        return _safe_get_indicators(_my_clone(), sym, tf, bot_name)
+        clone=_my_clone()
+        task=None
+        if upstream is not None:
+            try:task=enter_original_spot_pool_data(upstream,sym,tf,clone)
+            except Exception:pass
+        result = _safe_get_indicators(
+            clone, sym, tf, bot_name, _upstream=task, deadline_monotonic=deadline_monotonic,
+        )
+        if task is not None:
+            try:finish_original_spot_pool_data(task,result)
+            except Exception:pass
+        return result
 
     _PER_FUTURE_TIMEOUT_SEC = 30.0
     _GATHER_TIMEOUT_SEC = max(60.0, _PER_FUTURE_TIMEOUT_SEC * 3)
@@ -1641,40 +1788,79 @@ def _get_top_momentum_coins_impl(
     clones_retired = False
     try:
         for sym, tf in tasks:
-            future_map[pool.submit(_fetch_with_clone, sym, tf)] = (sym, tf)
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
+            from trading.original_futures_market_capture import original_futures_pool_submit
+            future=original_futures_pool_submit(pool,_fetch_with_clone,sym,tf)
+            if future is None:
+                break
+            future_map[future]=(sym,tf)
+            if upstream is not None:
+                try:register_original_spot_pool_future(upstream,pool,future,_fetch_with_clone,sym,tf)
+                except Exception:upstream['losses'].add('original_pool_submit_binding_unavailable')
+        completed = []
+        fallback_ready = set()
+        gather_timed_out = False
+        gather_timeout = _GATHER_TIMEOUT_SEC
+        if future_map:
+            from trading.original_futures_market_capture import original_futures_screener_gather_limit
+
+            gather_timeout = original_futures_screener_gather_limit(
+                exchange, deadline_monotonic, _GATHER_TIMEOUT_SEC,
+            )
+        if deadline_monotonic is not None:
+            gather_timeout = min(gather_timeout, max(0.0, deadline_monotonic - time.monotonic()))
         try:
-            for future in as_completed(future_map, timeout=_GATHER_TIMEOUT_SEC):
-                sym, tf = future_map[future]
-                try:
-                    results[(sym, tf)] = future.result(timeout=_PER_FUTURE_TIMEOUT_SEC)
-                except FuturesTimeout:
+            # Keep receipt emission outside the timed Future collection.
+            # extend retains the already yielded Futures when the iterator times out.
+            completed.extend(as_completed(future_map, timeout=gather_timeout))
+        except FuturesTimeout:
+            gather_timed_out = True
+            log_event(
+                f"Screener gather hit {gather_timeout:.1f}s limit "
+                f" some indicators empty",
+                "WARN",
+            )
+            yielded = set(completed)
+            for future, (sym, tf) in future_map.items():
+                if future in yielded:
+                    continue
+                if future.done():
+                    fallback_ready.add(future)
+                    completed.append(future)
+                else:
                     results[(sym, tf)] = {}
+                    try:
+                        future.cancel()
+                    except Exception:
+                        pass
+
+        for future in completed:
+            sym, tf = future_map[future]
+            fallback = future in fallback_ready
+            try:
+                result = future.result(timeout=0 if fallback else _PER_FUTURE_TIMEOUT_SEC)
+                results[(sym, tf)] = result
+                from trading.original_futures_market_capture import consume_original_futures_pool_result
+                consume_original_futures_pool_result(future, result, sym, tf)
+                if upstream is not None:
+                    try:
+                        rows = consume_original_spot_pool_data(upstream, future, result, sym, tf)
+                        consume_spot_indicators(upstream, rows, sym, tf, result)
+                    except Exception:
+                        pass
+            except FuturesTimeout:
+                results[(sym, tf)] = {}
+                if not fallback:
                     log_event(
                         f"Indicator fetch timed out for {sym} {tf} "
                         f"(>{_PER_FUTURE_TIMEOUT_SEC:.0f}s)  using empty",
                         "WARN",
                     )
-                except Exception:
-                    results[(sym, tf)] = {}
-        except FuturesTimeout:
-            log_event(
-                f"Screener gather hit {_GATHER_TIMEOUT_SEC:.0f}s limit "
-                f" some indicators empty",
-                "WARN",
-            )
-            for fut, (sym, tf) in future_map.items():
-                if (sym, tf) not in results:
-                    if fut.done():
-                        try:
-                            results[(sym, tf)] = fut.result(timeout=0)
-                        except Exception:
-                            results[(sym, tf)] = {}
-                    else:
-                        results[(sym, tf)] = {}
-                        try:
-                            fut.cancel()
-                        except Exception:
-                            pass
+            except Exception:
+                results[(sym, tf)] = {}
+
+        if gather_timed_out:
             # Running futures cannot be cancelled safely. Detach this pool so
             # the next scan gets fresh sessions, but close it only after every
             # worker has actually returned.
@@ -1754,6 +1940,8 @@ def get_top_momentum_coins(
     bot_name: str = "",
     direction: str = "long",
     quiet_market: bool = False,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> "pd.DataFrame":
     """Run one terminally admitted market scan with an owned resource lease."""
     if not _begin_screener_scan():
@@ -1767,6 +1955,7 @@ def get_top_momentum_coins(
             bot_name=bot_name,
             direction=direction,
             quiet_market=quiet_market,
+            deadline_monotonic=deadline_monotonic,
         )
     finally:
         _end_screener_scan()

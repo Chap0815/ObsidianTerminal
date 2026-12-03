@@ -28,6 +28,7 @@ from bot_utils.silent_log import silent_log
 from core.constants import TICKER_STALE_MAX_SEC
 from trading.l2_stream import (
     build_public_async_config,
+    build_public_network_config,
 )
 
 CACHE_STALE_SEC    = TICKER_STALE_MAX_SEC
@@ -90,9 +91,27 @@ def _clone_exchange(exchange):
     clone = None
     try:
         cls  = type(exchange)
-        cfg = build_public_async_config(exchange)
+        cfg = build_public_network_config(exchange)
         cfg.pop("newUpdates", None)
+        from ccxt import Exchange
+        source_session = getattr(exchange, 'session', None)
+        if isinstance(exchange, Exchange):
+            from config import native_tls_policy as tls
+            import requests
+            if (exchange.verify is not True or exchange.validateServerSsl is not True
+                    or type(source_session) not in (requests.Session, tls._PinnedSession)):
+                raise tls.NativeTLSPolicyError('public REST source needs supported native TLS')
+            tls._validate_existing_session(source_session)
+            if type(source_session.trust_env) is not bool:
+                raise tls.NativeTLSPolicyError('public REST source routing must be boolean')
+            cfg['requests_trust_env'] = source_session.trust_env
         clone = cls(cfg)
+        if clone is exchange:
+            raise RuntimeError("exchange constructor returned shared client")
+        if isinstance(clone, Exchange):
+            from config.exchange_config import _apply_ssl_workaround
+            clone.session.proxies = source_session.proxies.copy()
+            _apply_ssl_workaround(clone)
         clone.timeout = getattr(exchange, "timeout", 10_000)
         src_markets = getattr(exchange, "markets", None)
         if src_markets:
@@ -103,8 +122,6 @@ def _clone_exchange(exchange):
                     clone.markets = dict(src_markets)
                 except TypeError:
                     clone.markets = src_markets
-        if clone is exchange:
-            raise RuntimeError("exchange constructor returned shared client")
         return clone
     except Exception as exc:
         if clone is not None and clone is not exchange:
@@ -160,10 +177,12 @@ class WebSocketFeed:
         self._ws_mode = self._ws_capable
 
     def _detect_ws_mode(self) -> bool:
+        from config.native_tls_policy import NativeTLSPolicyError
         try:
+            from config.native_async_tls_policy import install_native_async_tls
             import ccxt.pro as ccxt_pro
             return hasattr(ccxt_pro, type(self._exchange).__name__.lower())
-        except ImportError:
+        except (ImportError, NativeTLSPolicyError):
             return False
 
     def start(self, symbols: List[str]) -> None:
@@ -928,6 +947,8 @@ class WebSocketFeed:
         generation: int | None = None,
         state: dict | None = None,
     ) -> None:
+        from config.native_async_tls_policy import install_native_async_tls
+        from ccxt.async_support.base.exchange import Exchange
         import ccxt.pro as ccxt_pro
         ex_name  = type(self._exchange).__name__.lower()
         ex_class = getattr(ccxt_pro, ex_name)
@@ -951,6 +972,8 @@ class WebSocketFeed:
                 if state is not None:
                     state["clients"].append(async_ex)
             try:
+                if isinstance(async_ex, Exchange):
+                    install_native_async_tls(async_ex)
                 while self._ws_generation_active(generation):
                     # Re-read the live subscription set every iteration (the WS
                     # thread is started ONCE, guarded by _ws_thread_started).

@@ -90,6 +90,15 @@ def _canonical(value):
 
 def validate_funding_evidence(value: dict) -> dict:
     """Validate a closed evidence contract; no account authenticity is inferred."""
+    if type(value) is dict and type(value.get("schema_version")) is int and value["schema_version"] == 4:
+        from trading.native_cash_price_evidence_v4 import validate_native_cash_price_evidence
+        return validate_native_cash_price_evidence(value)
+    if type(value) is dict and type(value.get("schema_version")) is int and value["schema_version"] == 3:
+        from trading.position_cash_batch_evidence import validate_position_cash_batch_evidence
+        return validate_position_cash_batch_evidence(value)
+    if type(value) is dict and type(value.get("schema_version")) is int and value["schema_version"] == 2:
+        from trading.position_cash_evidence import validate_position_cash_evidence
+        return validate_position_cash_evidence(value)
     _keys(value, _FIELDS, "root")
     if type(value["schema_version"]) is not int or value["schema_version"] != FUNDING_EVIDENCE_SCHEMA:
         raise ValueError("funding evidence schema is unsupported")
@@ -200,15 +209,23 @@ def serialize_funding_evidence(
     if value is None:
         return None
     normalized = validate_funding_evidence(value)
+    if normalized["schema_version"] == 4:
+        from trading.native_cash_price_evidence_v4 import bind_native_cash_price_evidence
+        bound = bind_native_cash_price_evidence(normalized, bot_name=bot_name,
+            mode_is_sim=mode_is_sim, symbol=symbol, entry_id=entry_id, buy_time=buy_time,
+            sell_time=sell_time, is_futures=is_futures, is_partial=is_partial,
+            exchange_order_id=exchange_order_id, funding_paid=funding_paid)
+        return _canonical(bound)
     expected = build_funding_evidence(
         status="unknown", bot_name=bot_name, mode_is_sim=mode_is_sim, symbol=symbol,
         entry_id=entry_id, buy_time=buy_time, sell_time=sell_time,
         is_futures=is_futures, is_partial=is_partial, exchange_order_id=exchange_order_id,
         booked_cost_usdt=_number(funding_paid), source="unavailable", model_basis="unknown",
     )
-    if normalized["binding"] != expected["binding"] or not math.isclose(
-        normalized["booked_cost_usdt"], expected["booked_cost_usdt"], rel_tol=0.0, abs_tol=1e-9
-    ):
+    same_cost = (normalized["booked_cost_usdt"] == expected["booked_cost_usdt"]
+                 if normalized["schema_version"] in (2, 3) else math.isclose(
+                     normalized["booked_cost_usdt"], expected["booked_cost_usdt"], rel_tol=0.0, abs_tol=1e-9))
+    if normalized["binding"] != expected["binding"] or not same_cost:
         raise ValueError("funding evidence does not match the frozen trade fragment")
     return _canonical(normalized)
 
@@ -262,6 +279,12 @@ def funding_quality_for_trade(value, **binding) -> str:
         serialize_funding_evidence(evidence, **binding)
     except (TypeError, ValueError, OverflowError):
         return "invalid"
+    if evidence["schema_version"] == 4:
+        return "observed_native_cash_price_operand"
+    if evidence["schema_version"] == 3:
+        return "observed_position_cash_batch"
+    if evidence["schema_version"] == 2:
+        return "observed_position_cash_allocation"
     if evidence["status"] == "verified_account_payment":
         return "verified_account_payment"
     if evidence["status"] == "estimated_public_model":

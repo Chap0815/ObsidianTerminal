@@ -25,6 +25,8 @@ from typing import Iterable
 import pandas as pd
 
 from sqlite_safety import harden_sqlite_connection
+from sqlite_snapshot import copy_sqlite_snapshot
+from trading.file_paths import checked_path, io_path, is_linklike, logical_path, sqlite_file_uri
 from bot_utils.indicators import atr, ema, macd_signal, rsi
 from core.constants import (
     MAX_24H_PUMP_PCT,
@@ -33,6 +35,7 @@ from core.constants import (
     STOCK_TOKEN_BASES,
 )
 from trading.historical_futures_evidence import (
+    FundingPeriod,
     HistoricalFundingTimeline,
     OverviewSnapshot,
     load_overview_snapshots,
@@ -40,7 +43,10 @@ from trading.historical_futures_evidence import (
 )
 
 
-REPLAY_DATASET_SCHEMA = 4
+REPLAY_DATASET_SCHEMA = 5
+REPLAY_GAP_POLICY = "segment_warmup_censor_v1"
+MODELED_NATIVE_SOURCE = "native_mexc_snapshot_replay_diagnostic_v1"
+_REPLAY_KIND = "mexc_futures_capture_replay"
 REPLAY_SCAN_SECONDS = 150
 REPLAY_MAX_SNAPSHOT_AGE_SECONDS = 120
 REPLAY_MANIFEST_MAX_BYTES = 16 * 1024 * 1024
@@ -73,21 +79,16 @@ def _sha256_bytes(raw: bytes) -> str:
 
 
 def _is_linklike(path: Path) -> bool:
-    return path.is_symlink() or (
-        hasattr(path, "is_junction") and path.is_junction()
-    )
+    return is_linklike(path)
 
 
 def _absolute_without_links(path: str | Path, *, label: str) -> Path:
-    requested = Path(path).expanduser().absolute()
-    if any(_is_linklike(component) for component in (requested, *requested.parents)):
-        raise ValueError(f"{label} must not contain links")
-    return requested
+    return checked_path(path, label=label)
 
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with io_path(path).open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -99,7 +100,7 @@ def _atomic_write(path: Path, raw: bytes) -> None:
     temporary_owned = False
     handle = None
     try:
-        handle = temporary.open("xb")
+        handle = io_path(temporary).open("xb")
         temporary_owned = True
         try:
             handle.write(raw)
@@ -122,7 +123,7 @@ def _atomic_write(path: Path, raw: bytes) -> None:
                     )
                 except BaseException:
                     pass
-        os.replace(temporary, path)
+        os.replace(io_path(temporary), io_path(path))
     except BaseException as exc:
         if primary_error is None:
             primary_error = exc
@@ -130,7 +131,7 @@ def _atomic_write(path: Path, raw: bytes) -> None:
     finally:
         if temporary_owned:
             try:
-                temporary.unlink()
+                io_path(temporary).unlink()
             except FileNotFoundError:
                 pass
             except BaseException as cleanup_error:
@@ -148,7 +149,7 @@ def _atomic_write(path: Path, raw: bytes) -> None:
 def _fsync_directory(path: Path) -> None:
     try:
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        directory_fd = os.open(str(path), flags)
+        directory_fd = os.open(str(io_path(path)), flags)
     except AttributeError:
         return
     except OSError as exc:
@@ -158,7 +159,7 @@ def _fsync_directory(path: Path) -> None:
             if (
                 isinstance(exc, FileNotFoundError)
                 and path == Path(path.anchor)
-                and path.is_dir()
+                and io_path(path).is_dir()
             ):
                 return
         raise
@@ -185,7 +186,7 @@ def _fsync_directory(path: Path) -> None:
 
 def _fsync_file(path: Path) -> None:
     flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
-    file_fd = os.open(str(path), flags)
+    file_fd = os.open(str(io_path(path)), flags)
     primary_error: BaseException | None = None
     try:
         os.fsync(file_fd)
@@ -209,8 +210,9 @@ def _fsync_file(path: Path) -> None:
 
 def _fsync_replay_tree(root: Path, *, sync_files: bool) -> None:
     if sync_files:
-        for path in sorted(root.rglob("*"), key=lambda item: item.as_posix()):
-            if not path.is_file():
+        for path in sorted((logical_path(item, label="replay tree entry") for item in io_path(root).rglob("*")),
+                           key=lambda item: item.as_posix()):
+            if not io_path(path).is_file():
                 continue
             _fsync_file(path)
     for name in ("overview", "series", "funding"):
@@ -219,17 +221,17 @@ def _fsync_replay_tree(root: Path, *, sync_files: bool) -> None:
 
 
 def _mark_replay_files_readonly(root: Path) -> None:
-    for path in root.rglob("*"):
-        if not path.is_file():
+    for path in (logical_path(item, label="replay tree entry") for item in io_path(root).rglob("*")):
+        if not io_path(path).is_file():
             continue
         try:
-            path.chmod(0o400)
+            io_path(path).chmod(0o400)
         except OSError:
             pass
 
 
 def _mkdir_with_parent_fsync(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
+    io_path(path).mkdir(parents=True, exist_ok=True)
     parent = path.parent
     while True:
         _fsync_directory(parent)
@@ -238,7 +240,7 @@ def _mkdir_with_parent_fsync(path: Path) -> None:
         parent = parent.parent
 
 
-def _normalized_bars(raw_rows, timeframe: str) -> list[list[float | int]]:
+def _normalized_bars(raw_rows, timeframe: str, *, gap_policy=None) -> list[list[float | int]]:
     interval = _TIMEFRAME_MS.get(timeframe)
     if interval is None:
         raise ValueError(f"unsupported replay timeframe: {timeframe}")
@@ -262,8 +264,12 @@ def _normalized_bars(raw_rows, timeframe: str) -> list[list[float | int]]:
         ):
             raise ValueError("OHLCV evidence must be finite")
         timestamp = int(timestamp_number)
-        if previous is not None and timestamp - previous != interval:
-            raise ValueError(f"{timeframe} OHLCV must be contiguous")
+        if gap_policy is not None and timestamp % interval:
+            raise ValueError("OHLCV timestamp must lie on its timeframe grid")
+        if previous is not None and (
+            timestamp <= previous or (gap_policy is None and timestamp - previous != interval)
+        ):
+            raise ValueError(f"{timeframe} OHLCV must be contiguous and ordered")
         opening, high, low, close, volume = values
         if (
             min(opening, high, low, close) <= 0.0
@@ -279,7 +285,7 @@ def _normalized_bars(raw_rows, timeframe: str) -> list[list[float | int]]:
     return rows
 
 
-def _normalized_funding(raw_rows) -> list[list[float | int]]:
+def _normalized_funding(raw_rows, *, gap_policy=None) -> list[list[float | int]]:
     by_timestamp = {}
     for raw in raw_rows:
         if not isinstance(raw, (list, tuple)) or len(raw) not in (2, 3, 4):
@@ -314,7 +320,7 @@ def _normalized_funding(raw_rows) -> list[list[float | int]]:
                 raise ValueError("verified funding settlement requires a positive mark")
             values.append(validate_funding_collection_cycle(raw[3]))
         timestamp = int(timestamp_number)
-        if timestamp in by_timestamp and by_timestamp[timestamp] != values:
+        if timestamp in by_timestamp and (gap_policy is not None or by_timestamp[timestamp] != values):
             raise ValueError("conflicting funding settlement evidence")
         by_timestamp[timestamp] = values
     rows = [[timestamp, *by_timestamp[timestamp]] for timestamp in sorted(by_timestamp)]
@@ -323,13 +329,69 @@ def _normalized_funding(raw_rows) -> list[list[float | int]]:
     if any(len(row) == 4 for row in rows):
         if not all(len(row) == 4 for row in rows):
             raise ValueError("funding settlement cycle evidence must cover every row")
-        if any(
+        if gap_policy is None and any(
             left[3] != right[3]
             or right[0] - left[0] != right[3] * 3_600_000
             for left, right in zip(rows, rows[1:])
         ):
             raise ValueError("funding settlement history or cycle transition is incomplete")
     return rows
+
+
+def _is_sha256(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def _require_modeled_funding_rows(rows, economic_cutoff_ms: int) -> None:
+    if any(len(row) != 4 or row[0] + 60_000 > economic_cutoff_ms for row in rows):
+        raise ValueError("modeled funding requires marks and cycles with a closed fair-price minute")
+
+
+def _modeled_native_windows(source: dict, symbols) -> dict[str, tuple[int, int]] | None:
+    if source.get("kind") != MODELED_NATIVE_SOURCE:
+        return None
+    cutoff = source.get("evidence_as_of_ms")
+    ohlcv = source.get("ohlcv")
+    funding = source.get("funding")
+    if (
+        type(cutoff) is not int or not 0 < cutoff <= 253402300799999
+        or not isinstance(ohlcv, dict)
+        or not _is_sha256(ohlcv.get("manifest_sha256"))
+        or any(type(ohlcv.get(key)) is not int for key in ("start_ms", "end_ms", "as_of_ms"))
+        or not 0 < ohlcv["start_ms"] < ohlcv["end_ms"] <= ohlcv["as_of_ms"] <= cutoff
+        or not isinstance(funding, list)
+        or any(source.get(flag) is not False for flag in (
+            "historical_publication_times_verified", "storage_availability_verified",
+            "account_payment_verified", "training_eligible", "promotion_eligible",
+        ))
+    ):
+        raise ValueError("invalid modeled native replay provenance")
+    windows = {}
+    for item in funding:
+        if not isinstance(item, dict):
+            raise ValueError("invalid modeled native funding provenance")
+        symbol = item.get("symbol")
+        start, end, economic_cutoff, receipt = (
+            item.get(key) for key in ("start_ms", "end_ms", "cutoff_ms", "receipt_upper_ms")
+        )
+        if (
+            not isinstance(symbol, str) or symbol in windows
+            or not _is_sha256(item.get("source_sha256"))
+            or item.get("model_basis") != "last_closed_fair_min1_close_v1"
+            or any(type(bound) is not int for bound in (start, end, economic_cutoff, receipt))
+            or not 0 < start < end <= economic_cutoff <= receipt <= cutoff
+        ):
+            raise ValueError("invalid modeled native funding receipt bound")
+        windows[symbol] = economic_cutoff, receipt
+    if set(windows) != set(symbols):
+        raise ValueError("modeled native funding receipts must cover the replay symbols")
+    return windows
+
+
+def _require_modeled_overview_bound(snapshots, cutoff_ms: int) -> None:
+    cutoff = datetime.fromtimestamp(cutoff_ms / 1000, tz=timezone.utc)
+    if len(snapshots) < 2 or any(row.received_time > cutoff for row in snapshots):
+        raise ValueError("modeled replay requires two overview snapshots received by as_of")
 
 
 def freeze_replay_dataset(
@@ -340,13 +402,18 @@ def freeze_replay_dataset(
     *,
     venue: str,
     source: dict | None = None,
+    gap_policy: str | None = REPLAY_GAP_POLICY,
 ) -> Path:
     """Publish a byte-verified immutable replay dataset below ``datasets``."""
+    if gap_policy not in {None, REPLAY_GAP_POLICY}:
+        raise ValueError("unsupported replay gap policy")
     normalized_venue = "".join(char for char in venue.lower() if char.isalnum())
     if normalized_venue != "mexc":
         raise ValueError("FUTURES capture replay currently requires venue=mexc")
     if source is not None and not isinstance(source, dict):
         raise ValueError("replay source provenance must be an object")
+    source = source or {}
+    native_windows = _modeled_native_windows(source, funding_history)
     overview = []
     for raw_path in overview_partitions:
         try:
@@ -355,7 +422,7 @@ def freeze_replay_dataset(
             raise ValueError(
                 f"overview partition is missing or linked: {raw_path}"
             ) from exc
-        if not path.is_file():
+        if not io_path(path).is_file():
             raise ValueError(f"overview partition is missing or linked: {path}")
         overview.append(path)
     overview.sort(key=lambda path: str(path).casefold())
@@ -371,25 +438,21 @@ def freeze_replay_dataset(
     _mkdir_with_parent_fsync(datasets)
     datasets = _absolute_without_links(datasets, label="replay workspace")
     staging = datasets / f".replay-{os.getpid()}-{uuid.uuid4().hex}"
-    staging.mkdir()
+    io_path(staging).mkdir()
     primary_error: BaseException | None = None
     result: Path | None = None
     try:
         overview_manifest = []
         overview_dir = staging / "overview"
-        overview_dir.mkdir()
+        io_path(overview_dir).mkdir()
         for index, path in enumerate(overview):
             target = overview_dir / f"{index:04d}-{path.name}"
-            source_connection = destination_connection = None
+            destination_connection = None
             primary_error: BaseException | None = None
             try:
-                source_connection = harden_sqlite_connection(sqlite3.connect(
-                    f"file:{path.as_posix()}?mode=ro",
-                    uri=True,
-                ))
-                destination_connection = harden_sqlite_connection(sqlite3.connect(target))
-                source_connection.backup(destination_connection)
-                destination_connection.commit()
+                copy_sqlite_snapshot(path, target, timeout=30.)
+                destination_connection = harden_sqlite_connection(sqlite3.connect(
+                    sqlite_file_uri(target, mode="ro"), uri=True))
                 integrity = destination_connection.execute(
                     "PRAGMA quick_check"
                 ).fetchone()
@@ -407,7 +470,6 @@ def freeze_replay_dataset(
                 close_error: BaseException | None = None
                 for label, connection in (
                     ("destination", destination_connection),
-                    ("source", source_connection),
                 ):
                     if connection is None:
                         continue
@@ -430,13 +492,17 @@ def freeze_replay_dataset(
             _fsync_file(target)
             overview_manifest.append({
                 "path": target.relative_to(staging).as_posix(),
-                "bytes": target.stat().st_size,
+                "bytes": io_path(target).stat().st_size,
                 "sha256": _sha256_file(target),
             })
 
+        if native_windows is not None:
+            snapshots = load_overview_snapshots(staging / item["path"] for item in overview_manifest)
+            _require_modeled_overview_bound(snapshots, source["evidence_as_of_ms"])
+
         series_manifest = []
         series_dir = staging / "series"
-        series_dir.mkdir()
+        io_path(series_dir).mkdir()
         normalized_series = {}
         for key in sorted(ohlcv):
             if not isinstance(key, tuple) or len(key) != 2:
@@ -444,13 +510,13 @@ def freeze_replay_dataset(
             symbol, timeframe = key
             if not isinstance(symbol, str) or not symbol.strip():
                 raise ValueError("OHLCV symbol must be a non-empty string")
-            rows = _normalized_bars(ohlcv[key], timeframe)
+            rows = _normalized_bars(ohlcv[key], timeframe, gap_policy=gap_policy)
             normalized_series[(symbol, timeframe)] = rows
             raw = _canonical_bytes(rows)
             identity = hashlib.sha256(f"{symbol}\0{timeframe}".encode()).hexdigest()
             relative = f"series/{identity}.json"
             target = staging / relative
-            with target.open("xb") as handle:
+            with io_path(target).open("xb") as handle:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -479,16 +545,19 @@ def freeze_replay_dataset(
             raise ValueError("funding_history must be a non-empty symbol mapping")
         funding_manifest = []
         funding_dir = staging / "funding"
-        funding_dir.mkdir()
+        io_path(funding_dir).mkdir()
         for symbol in sorted(funding_history):
             if symbol not in symbols:
                 raise ValueError(f"funding symbol has no OHLCV evidence: {symbol}")
-            rows = _normalized_funding(funding_history[symbol])
+            rows = _normalized_funding(funding_history[symbol], gap_policy=gap_policy)
+            if native_windows is not None:
+                economic_cutoff, _receipt = native_windows[symbol]
+                _require_modeled_funding_rows(rows, economic_cutoff)
             raw = _canonical_bytes(rows)
             identity = hashlib.sha256(symbol.encode("utf-8")).hexdigest()
             relative = f"funding/{identity}.json"
             target = staging / relative
-            with target.open("xb") as handle:
+            with io_path(target).open("xb") as handle:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -509,8 +578,9 @@ def freeze_replay_dataset(
                 + ", ".join(missing[:5])
             )
         payload = {
-            "schema_version": REPLAY_DATASET_SCHEMA,
-            "kind": "mexc_futures_capture_replay",
+            "schema_version": REPLAY_DATASET_SCHEMA if gap_policy is not None else 4,
+            **({"gap_policy": gap_policy} if gap_policy is not None else {}),
+            "kind": MODELED_NATIVE_SOURCE if native_windows is not None else _REPLAY_KIND,
             "venue": normalized_venue,
             "scan_interval_seconds": REPLAY_SCAN_SECONDS,
             "overview": overview_manifest,
@@ -525,16 +595,16 @@ def freeze_replay_dataset(
         }
         _atomic_write(staging / "dataset_manifest.json", _canonical_bytes(manifest))
         final = datasets / fingerprint
-        if final.exists():
+        if io_path(final).exists():
             verify_replay_dataset(final)
             _fsync_replay_tree(final, sync_files=False)
             result = final
         else:
             _fsync_replay_tree(staging, sync_files=True)
             try:
-                os.rename(staging, final)
+                os.rename(io_path(staging), io_path(final))
             except OSError:
-                if final.is_dir():
+                if io_path(final).is_dir():
                     verify_replay_dataset(final)
                     _fsync_replay_tree(final, sync_files=False)
                     result = final
@@ -547,7 +617,10 @@ def freeze_replay_dataset(
         raise
     finally:
         try:
-            shutil.rmtree(staging)
+            cleanup = checked_path(staging, label="owned replay staging cleanup")
+            if cleanup.parent != datasets or not cleanup.name.startswith(".replay-"):
+                raise ValueError("replay staging cleanup escaped its owned workspace")
+            shutil.rmtree(io_path(cleanup))
         except FileNotFoundError:
             pass
         except BaseException as cleanup_error:
@@ -572,9 +645,9 @@ def _read_manifest(path: Path) -> dict:
         path = _absolute_without_links(path, label="replay manifest")
     except ValueError as exc:
         raise ValueError("replay manifest must be a real file") from exc
-    if not path.is_file():
+    if not io_path(path).is_file():
         raise ValueError("replay manifest must be a real file")
-    with path.open("rb") as handle:
+    with io_path(path).open("rb") as handle:
         raw = handle.read(REPLAY_MANIFEST_MAX_BYTES + 1)
     if len(raw) > REPLAY_MANIFEST_MAX_BYTES:
         raise ValueError("replay manifest is oversized")
@@ -650,7 +723,7 @@ def _artifact_path(root: Path, item: dict) -> Path:
         raise ValueError(
             f"replay dataset file missing or linked: {relative}"
         ) from exc
-    if not path.is_file():
+    if not io_path(path).is_file():
         raise ValueError(f"replay dataset file missing: {relative}")
     return path
 
@@ -658,7 +731,7 @@ def _artifact_path(root: Path, item: dict) -> Path:
 def _read_verified_artifact(root: Path, item: dict, *, group: str) -> bytes:
     expected_bytes, expected_sha256 = _artifact_contract(item, group=group)
     path = _artifact_path(root, item)
-    with path.open("rb") as handle:
+    with io_path(path).open("rb") as handle:
         raw = handle.read(expected_bytes + 1)
     if (
         len(raw) != expected_bytes
@@ -682,7 +755,7 @@ def _copy_verified_artifact(
     source = _artifact_path(root, item)
     digest = hashlib.sha256()
     copied = 0
-    with source.open("rb") as reader, destination.open("xb") as writer:
+    with io_path(source).open("rb") as reader, io_path(destination).open("xb") as writer:
         while chunk := reader.read(
             min(1024 * 1024, expected_bytes - copied + 1)
         ):
@@ -703,7 +776,7 @@ def verify_replay_dataset(dataset_root: str | Path) -> dict:
         root = _absolute_without_links(dataset_root, label="replay dataset root")
     except ValueError as exc:
         raise ValueError("replay dataset root must be a real directory") from exc
-    if not root.is_dir():
+    if not io_path(root).is_dir():
         raise ValueError("replay dataset root must be a real directory")
     manifest = _read_manifest(root / "dataset_manifest.json")
     if set(manifest) != {"dataset_fingerprint", "fingerprint_payload"}:
@@ -712,13 +785,19 @@ def verify_replay_dataset(dataset_root: str | Path) -> dict:
     fingerprint = manifest.get("dataset_fingerprint")
     if (
         not isinstance(payload, dict)
-        or payload.get("schema_version") != REPLAY_DATASET_SCHEMA
-        or payload.get("kind") != "mexc_futures_capture_replay"
+        or type(payload.get("schema_version")) is not int
+        or payload.get("schema_version") not in {4, REPLAY_DATASET_SCHEMA}
+        or (payload.get("schema_version") == 5 and payload.get("gap_policy") != REPLAY_GAP_POLICY)
+        or (payload.get("schema_version") == 4 and "gap_policy" in payload)
+        or payload.get("kind") not in (_REPLAY_KIND, MODELED_NATIVE_SOURCE)
         or payload.get("venue") != "mexc"
         or payload.get("scan_interval_seconds") != REPLAY_SCAN_SECONDS
         or not isinstance(payload.get("source"), dict)
     ):
         raise ValueError("unsupported replay dataset contract")
+    modeled = payload["kind"] == MODELED_NATIVE_SOURCE
+    if modeled != (payload["source"].get("kind") == MODELED_NATIVE_SOURCE):
+        raise ValueError("modeled native replay kind conflicts with source provenance")
     if fingerprint != _sha256_bytes(_canonical_bytes(payload)) or root.name != fingerprint:
         raise ValueError("replay dataset fingerprint mismatch")
     expected = {"dataset_manifest.json"}
@@ -786,10 +865,10 @@ def verify_replay_dataset(dataset_root: str | Path) -> dict:
                 path.relative_to(root)
             except ValueError as exc:
                 raise ValueError("replay dataset path escapes root") from exc
-            if not path.is_file():
+            if not io_path(path).is_file():
                 raise ValueError(f"replay dataset file missing: {relative}")
             if (
-                path.stat().st_size != expected_bytes
+                io_path(path).stat().st_size != expected_bytes
                 or _sha256_file(path) != expected_sha256
             ):
                 raise ValueError(f"replay dataset file fingerprint mismatch: {relative}")
@@ -802,23 +881,32 @@ def verify_replay_dataset(dataset_root: str | Path) -> dict:
         raise ValueError("replay dataset timeframe coverage is incomplete")
     if funding_symbols != set(series_timeframes):
         raise ValueError("replay funding symbols must match OHLCV symbols")
-    discovered = list(root.rglob("*"))
+    if modeled:
+        _modeled_native_windows(payload["source"], funding_symbols)
+    discovered = [logical_path(item, label="replay tree entry") for item in io_path(root).rglob("*")]
     if any(_is_linklike(path) for path in discovered):
         raise ValueError("replay dataset contains linked paths")
     actual = {
         path.relative_to(root).as_posix()
         for path in discovered
-        if path.is_file()
+        if io_path(path).is_file()
     }
     if actual != expected:
         raise ValueError("replay dataset contains unmanifested files")
     return manifest
 
 
-def load_replay_dataset(dataset_root: str | Path) -> ReplayDataset:
+def load_replay_dataset(
+    dataset_root: str | Path, *, allow_modeled_native_snapshots: bool = False,
+) -> ReplayDataset:
     manifest = verify_replay_dataset(dataset_root)
     root = _absolute_without_links(dataset_root, label="replay dataset root")
     payload = manifest["fingerprint_payload"]
+    gap_policy = payload.get("gap_policy")
+    source = payload["source"]
+    native_windows = _modeled_native_windows(source, (item["symbol"] for item in payload["funding"]))
+    if native_windows is not None and allow_modeled_native_snapshots is not True:
+        raise ValueError("modeled native snapshot dataset is diagnostic only")
     with tempfile.TemporaryDirectory(prefix="tradingbot-replay-") as temporary:
         temporary_root = Path(temporary)
         overview_paths = [
@@ -832,12 +920,14 @@ def load_replay_dataset(dataset_root: str | Path) -> ReplayDataset:
         snapshots = tuple(load_overview_snapshots(overview_paths))
     if len(snapshots) < 2:
         raise ValueError("replay dataset requires at least two overview snapshots")
+    if native_windows is not None:
+        _require_modeled_overview_bound(snapshots, source["evidence_as_of_ms"])
     ohlcv = {}
     for item in payload["series"]:
         rows = json.loads(
             _read_verified_artifact(root, item, group="series").decode("utf-8")
         )
-        normalized = _normalized_bars(rows, item["timeframe"])
+        normalized = _normalized_bars(rows, item["timeframe"], gap_policy=gap_policy)
         if (
             len(normalized) != item["rows"]
             or normalized[0][0] != item["first_ts"]
@@ -848,18 +938,34 @@ def load_replay_dataset(dataset_root: str | Path) -> ReplayDataset:
             tuple(row) for row in normalized
         )
     funding_history = {}
+    native_periods = []
     for item in payload["funding"]:
         rows = json.loads(
             _read_verified_artifact(root, item, group="funding").decode("utf-8")
         )
-        normalized = _normalized_funding(rows)
+        normalized = _normalized_funding(rows, gap_policy=gap_policy)
         if (
             len(normalized) != item["rows"]
             or normalized[0][0] != item["first_ts"]
             or normalized[-1][0] != item["last_ts"]
         ):
             raise ValueError(f"replay funding metadata mismatch: {item['path']}")
-        funding_history[item["symbol"]] = tuple(
+        symbol = item["symbol"]
+        if native_windows is not None:
+            economic_cutoff, receipt = native_windows[symbol]
+            _require_modeled_funding_rows(normalized, economic_cutoff)
+            for stamp, rate, mark, cycle in normalized:
+                native_periods.append(FundingPeriod(
+                    symbol=symbol,
+                    settlement_time=datetime.fromtimestamp(stamp / 1000, tz=timezone.utc),
+                    rate=rate,
+                    observed_time=datetime.fromtimestamp(receipt / 1000, tz=timezone.utc),
+                    event_id=f"native-model:{symbol}:{stamp}",
+                    mark_price=mark,
+                    collection_cycle_hours=cycle,
+                ))
+            continue
+        funding_history[symbol] = tuple(
             (
                 datetime.fromtimestamp(row[0] / 1000.0, tz=timezone.utc),
                 row[1],
@@ -872,11 +978,31 @@ def load_replay_dataset(dataset_root: str | Path) -> ReplayDataset:
         manifest=manifest,
         snapshots=snapshots,
         ohlcv=ohlcv,
-        funding=HistoricalFundingTimeline.from_settled_history(funding_history),
+        funding=(
+            HistoricalFundingTimeline(native_periods, settled_history=True)
+            if native_windows is not None
+            else HistoricalFundingTimeline.from_settled_history(funding_history)
+        ),
     )
 
 
-def _indicator_panel(rows, timeframe: str) -> tuple[list[datetime], list[dict]]:
+def _indicator_panel(rows, timeframe: str, *, gap_policy=None) -> tuple[list[datetime], list[dict]]:
+    if gap_policy is not None:
+        # A missing candle restarts indicator state; gaps are never compressed.
+        times, values, segment = [], [], []
+        interval = _TIMEFRAME_MS[timeframe]
+        for row in rows:
+            if segment and row[0] - segment[-1][0] != interval:
+                segment_times, segment_values = _indicator_panel(segment, timeframe)
+                times.extend(segment_times)
+                values.extend(value if index >= 59 else {} for index, value in enumerate(segment_values))
+                segment = []
+            segment.append(row)
+        if segment:
+            segment_times, segment_values = _indicator_panel(segment, timeframe)
+            times.extend(segment_times)
+            values.extend(value if index >= 59 else {} for index, value in enumerate(segment_values))
+        return times, values
     frame = pd.DataFrame(
         rows, columns=["timestamp", "open", "high", "low", "close", "volume"]
     )
@@ -943,6 +1069,7 @@ def build_capture_replay_index(
     """Create a sparse 150-second backtester index without future evidence."""
     if not math.isfinite(float(min_pump)) or float(min_pump) <= 0.0:
         raise ValueError("min_pump must be finite and positive")
+    gap_policy = dataset.manifest.get("fingerprint_payload", {}).get("gap_policy")
     snapshots = dataset.snapshots
     available_times = [snapshot.received_time for snapshot in snapshots]
     start = available_times[0] + timedelta(hours=24)
@@ -965,9 +1092,10 @@ def build_capture_replay_index(
             continue
         if not dataset.funding.has_complete_coverage(symbol, start, end):
             incomplete_funding_symbols.append(symbol)
-            continue
+            if gap_policy is None:
+                continue
         indicator_panels[symbol] = {
-            timeframe: _indicator_panel(dataset.ohlcv[(symbol, timeframe)], timeframe)
+            timeframe: _indicator_panel(dataset.ohlcv[(symbol, timeframe)], timeframe, gap_policy=gap_policy)
             for timeframe in _TIMEFRAME_MS
         }
 
@@ -1077,6 +1205,18 @@ def build_capture_replay_index(
                 ),
                 "scan_due": True,
             }
+            if gap_policy is not None:
+                # Declared observed cadence, not continuous exchange-price proof.
+                left = prior_scan if prior_scan is not None else when
+                points = [(snap.received_time, symbol in snap.markets)
+                          for snap in snapshots[max(0, bisect.bisect_right(available_times, left) - 1):snapshot_cursor]]
+                tick["capture_path_observed"] = bool(
+                    points and points[0][0] <= left
+                    and all(present for _, present in points)
+                    and (when - points[-1][0]).total_seconds() <= maximum_snapshot_age_seconds
+                    and all((right[0] - prior[0]).total_seconds() <= maximum_snapshot_age_seconds
+                            for prior, right in zip(points, points[1:]))
+                )
             # Missing executable quotes fail closed for entry, but the mark is
             # still retained so an already-open position can be monitored.
             indexed[symbol][when] = tick
@@ -1090,8 +1230,14 @@ def build_capture_replay_index(
         "usable_scans": usable_scans,
         "stale_scans": stale_scans,
         "symbols_with_mtf_history": len(indicator_panels),
-        "symbols_excluded_incomplete_funding": len(incomplete_funding_symbols),
+        "symbols_excluded_incomplete_funding": len(incomplete_funding_symbols) if gap_policy is None else 0,
+        **({"gap_policy": gap_policy,
+            "symbols_with_incomplete_funding": len(incomplete_funding_symbols),
+            "execution_coverage": "campaign_and_dependent_portfolio_censoring",
+            "continuous_runtime_pnl_verified": False,
+        } if gap_policy is not None else {}),
         "symbols_indexed": len(indexed),
+        "indexed_symbols": sorted(indexed),
         "market_observations": market_observations,
         "funding_evidence": dataset.funding.summary(start, end),
         "first_scan": scan_times[0].isoformat() if scan_times else None,
@@ -1111,4 +1257,6 @@ def build_capture_replay_index(
             "runtime risk/bad-hour/regime gates are not reconstructed",
         ],
     }
-    return indexed, sorted({time for ticks in indexed.values() for time in ticks}), report
+    return indexed, (scan_times if gap_policy is not None else sorted(
+        {time for ticks in indexed.values() for time in ticks}
+    )), report

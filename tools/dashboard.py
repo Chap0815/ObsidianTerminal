@@ -17,6 +17,7 @@ import sqlite3
 import math
 import html
 import threading
+import time
 import sys as _sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -493,6 +494,8 @@ h1, h2, h3 { letter-spacing: -0.02em; }
     background: #16131f; border: 1px solid #2b2740; border-radius: 12px;
     padding: 12px 14px; min-width: 0;
 }
+.research-cell-wide { grid-column: span 2; }
+.research-section { margin: 18px 0 4px; font-size: 0.95rem; font-weight: 650; color: #e9e7f2; }
 .research-value { font-size: 1.05rem; font-weight: 650; color: #e9e7f2; margin: 6px 0; }
 .research-detail { font-size: 0.8rem; color: #a39db8; line-height: 1.5; }
 .research-evidence { margin-top: 8px; }
@@ -502,6 +505,7 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 .research-value, .research-detail { overflow-wrap: anywhere; }
 @media (max-width: 1100px) { .research-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 480px) { .research-grid { grid-template-columns: 1fr; } }
+@media (max-width: 480px) { .research-cell-wide { grid-column: span 1; } }
 
 /*  DataFrame / Tabellen Dark-Theme  */
 [data-testid="stDataFrame"],
@@ -771,24 +775,33 @@ def load_training_status() -> dict:
         return {}
 
 
-def _render_training_status(status: dict) -> None:
-    from launcher.ui.training_presenter import training_status_cards
+@st.cache_data(ttl=5, show_spinner=False)
+def load_capture_runtime_status() -> dict:
+    """Use the bounded heartbeat reader, never scan capture partitions."""
+    try:
+        from core.runtime_status import read_runtime_status
+        return read_runtime_status(LOG_DIRS["FUTURES"])
+    except Exception:
+        return {}
 
-    _section("Training & model readiness")
-    st.caption("Research evidence · Bot SIM/LIVE modes remain separate from model approval.")
-    cards = []
-    for card in training_status_cards(status):
-        title, value, detail = (html.escape(card[key], quote=True)
-                                for key in ("title", "value", "detail"))
-        cards.append(
-            '<div class="research-cell">'
-            f'<div class="kpi-label">{title}</div>'
-            f'<div class="research-value">{value}</div>'
-            '<details class="research-evidence"><summary>Evidence details</summary>'
-            f'<div class="research-detail">{detail}</div></details></div>'
-        )
-    st.markdown('<div class="research-grid">' + "".join(cards) + '</div>',
-                unsafe_allow_html=True)
+
+def _render_capture_quality(runtime_status) -> None:
+    from trading.capture_quality_status import capture_runtime_quality
+    quality = capture_runtime_quality(runtime_status,
+        now_monotonic=time.monotonic(), now_wall=time.time())
+    color = {"error": "#ef4444", "warning": "#f59e0b", "success": "#10b981"}.get(
+        quality["severity"], "#94a3b8")
+    details = ''.join('<div><b>' + html.escape(card['title'], quote=True) + ': '
+        + html.escape(card['value'], quote=True) + '</b> · '
+        + html.escape(card['detail'], quote=True) + '</div>' for card in quality['cards'])
+    st.markdown('<details style="margin:8px 0 14px"><summary style="color:' + color + '">'
+        + html.escape(quality['summary'], quote=True) + '</summary>' + details + '</details>',
+        unsafe_allow_html=True)
+
+
+def _render_training_status(status: dict) -> None:
+    from launcher.ui.training_browser import render_training_status
+    render_training_status(status, streamlit_api=st, section_renderer=_section)
 
 
 def _section(text: str):
@@ -1579,10 +1592,19 @@ def build_pnl_snapshot(
             group["realized"] = None
         if not group["unrealized_complete"] or not math.isfinite(group["unrealized"]):
             group["unrealized"] = None
-        group["net"] = (group["realized"] + group["unrealized"]
-                        if group["realized"] is not None and group["unrealized"] is not None else None)
-        if group["net"] is not None and not math.isfinite(group["net"]):
-            group["net"] = None
+        subtotal = (group["realized"] + group["unrealized"]
+                    if group["realized"] is not None and group["unrealized"] is not None else None)
+        if subtotal is not None and not math.isfinite(subtotal):
+            subtotal = None
+        group["booked_plus_price_mtm"] = subtotal
+        # The existing open-position helper returns price PnL. It proves no
+        # allocation of already-paid funding/entry fees against booked costs.
+        # Keep that useful subtotal separate until the full cost join exists.
+        group["net_complete"] = (subtotal is not None and group["open_count"] == 0
+                                 and group["pending_accounting"] == 0)
+        group["net"] = subtotal if group["net_complete"] else None
+        if (group["open_count"] or group["pending_accounting"]):
+            group["reasons"].append("open cash costs are not fully reconciled")
     return {"modes": modes, "bots": bots, "bot_modes": bot_modes}
 
 
@@ -1726,7 +1748,7 @@ with st.sidebar:
     if st.button("  Refresh now", use_container_width=True):
         for loader in (load_all_trades, load_futures_live, load_open_spot_trades,
                        get_live_prices, load_bot_params, load_learning_log, load_market_regime,
-                       load_training_status):
+                       load_training_status, load_capture_runtime_status):
             loader.clear()
         st.rerun()
 
@@ -1813,6 +1835,7 @@ st.markdown(
 )
 if selected_view in {"Overview", "Bots"}:
     _render_training_status(load_training_status())
+    _render_capture_quality(load_capture_runtime_status())
 
 #  Separate LIVE (real money) from SIM (paper)
 # The headline number is LIVE-only (real money, matches the exchange); SIM
@@ -1944,10 +1967,13 @@ open_fut = open_fut_live
 
 if selected_view == "Overview":
 
-    st.caption("LIVE · Source completeness: " + ("complete" if live_money["net"] is not None else "incomplete — values marked Unknown are not zero"))
+    st.caption("LIVE | Money completeness: " + ("complete" if live_money["net_complete"] else "incomplete | values marked Unknown are not zero"))
+    if live_money["booked_plus_price_mtm"] is not None and not live_money["net_complete"]:
+        st.caption("Booked result + open price PnL: " + _money_text(live_money["booked_plus_price_mtm"])
+                   + " USDT. Open funding and fees are not fully reconciled; net result is unavailable.")
     c1, c2, c3 = st.columns(3)
     for column, label, value in ((c1, "REALIZED (LIVE)", live_total),
-                                 (c2, "UNREALIZED (LIVE)", total_unreal),
+                                 (c2, "OPEN PRICE PNL (LIVE)", total_unreal),
                                  (c3, "NET MTM (LIVE)", net_pnl)):
         with column:
             detail = "USDT · LIVE · booked history only" if label == "REALIZED (LIVE)" else "USDT · LIVE"
