@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -33,6 +34,8 @@ from trading.research_experiment_suite import (  # noqa: E402
     write_immutable_experiment_report,
     write_immutable_research_report,
 )
+
+from tools.simulation_workspace import validate_trial_registry_options  # noqa: E402
 
 RESEARCH_JSON_MAX_BYTES = 4 * 1024 * 1024
 
@@ -145,6 +148,83 @@ def _write_report(root: Path, payload: dict) -> Path:
     return write_immutable_research_report(root, payload, report_kind="status")
 
 
+
+def _original_futrend_options(args):
+    """Admit an explicit offline original corpus before opening any segment."""
+    values = (args.original_segment, args.original_as_of, args.original_venue,
+              args.original_cost_policy, args.original_account_scope)
+    if all(value is None for value in values):
+        return None
+    if (any(value is None for value in values[:4])
+            or str(args.bot).strip().upper() != "FUTREND"):
+        raise ValueError("original corpus requires FUTREND and segment/as-of/venue/cost-policy together")
+    if not 1 <= len(args.original_segment) <= 128:
+        raise ValueError("original corpus requires 1..128 explicit receipt segments")
+    from trading import original_futrend_training as original
+    scope = original._scope(dict(bot="FUTREND", mode=args.mode.upper(),
+        venue=args.original_venue, market_type="swap", account_scope=args.original_account_scope))
+    as_of = original._utc(args.original_as_of)
+    if (args.original_cost_policy == 'native_closed_receipt_pit_v1'
+            and (scope['venue'] != 'mexc' or scope['account_scope'] is None)):
+        raise ValueError('native closed PIT requires an explicit actual MEXC account scope')
+    if (scope["mode"] == "LIVE") != (args.original_cost_policy in (
+            "private_account_payments_v1", "private_position_payments_v2", "native_closed_receipt_pit_v1")):
+        raise ValueError("original corpus cost policy is incompatible with its native mode")
+    return {"segments": tuple(args.original_segment), "scope": scope,
+            "as_of": as_of, "cost_policy": args.original_cost_policy}
+
+
+@contextmanager
+def _original_futrend_snapshots(options, registry_root):
+    """Use the original trainer's read-only snapshot/endpoint-identity pattern.
+
+    These are explicit caller snapshots, not complete namespace admission or an
+    atomic filesystem/whole-account snapshot. The Suite reads the handles once.
+    """
+    import sqlite3
+    import stat
+    from sqlite_safety import harden_sqlite_connection
+    from trading.file_paths import checked_path, io_path, sqlite_file_uri
+    segments = tuple(checked_path(path, label="original receipt segment")
+                     for path in options["segments"])
+    registry = checked_path(registry_root, label="original research registry")
+    database = registry / "data" / "trading_bot.db"
+    identities = []
+    for path in segments:
+        info = io_path(path).stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
+            raise ValueError("original receipt segment must be a regular unaliased identifiable file")
+        if path == database:
+            raise ValueError("original receipts and the writable trial registry must be separate")
+        identities.append((info.st_dev, info.st_ino))
+    if len(set(identities)) != len(identities):
+        raise ValueError("original receipt segment identity repeats")
+    if io_path(database).exists():
+        info = io_path(database).stat()
+        if (info.st_dev, info.st_ino) in identities:
+            raise ValueError("original receipts and the writable trial registry must be separate")
+
+    def recheck():
+        for path, identity in zip(segments, identities):
+            info = io_path(checked_path(path, label="original receipt segment")).stat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (info.st_dev, info.st_ino) != identity):
+                raise ValueError("original receipt segment was replaced during research")
+
+    with ExitStack() as stack:
+        connections = []
+        for path in segments:
+            conn = sqlite3.connect(sqlite_file_uri(path, mode="ro"), uri=True, timeout=1.)
+            stack.callback(conn.close)
+            harden_sqlite_connection(conn, close_on_failure=False)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            connections.append(conn)
+        recheck()
+        yield tuple(connections), recheck
+        recheck()
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -218,6 +298,18 @@ def _parser() -> argparse.ArgumentParser:
     experiments.add_argument("--minimum-momentum-windows", type=_positive_int, default=30)
     experiments.add_argument("--as-of-ms", type=_positive_int)
     experiments.add_argument("--write-report", action="store_true")
+    experiments.add_argument("--registry-root", type=Path, required=True,
+                             help="explicit existing offline trial registry; no runtime default")
+    experiments.add_argument("--trial-id", required=True,
+                             help="unique immutable planned suite id")
+    experiments.add_argument("--original-segment", type=Path, action="append",
+                             help="explicit original FUTREND receipt segment; repeat for the pinned corpus")
+    experiments.add_argument("--original-as-of", help="aware original-corpus cutoff; independent of OHLCV --as-of-ms")
+    experiments.add_argument("--original-venue", help="canonical venue of the original FUTREND scope")
+    experiments.add_argument("--original-account-scope", help="declared native scope; absent means explicit null")
+    experiments.add_argument("--original-cost-policy", choices=(
+        "private_account_payments_v1", "private_position_payments_v2", "native_closed_receipt_pit_v1",
+        "public_settlements_v1", "public_current_rate_schedule_v1"))
     verify_report = sub.add_parser(
         "verify-experiment-report",
         help="read-only verification of a published experiment and current source",
@@ -266,6 +358,11 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.command == "run-experiments":
+            validate_trial_registry_options(args.registry_root, args.trial_id)
+            if len(args.trial_id) > 87:
+                raise ValueError("run-experiments --trial-id must be at most 87 characters (unit suffix reserved)")
+            original_options = _original_futrend_options(args)
         root = _real_project_root(args.root)
         if args.command == "status":
             funding_options = {}
@@ -340,8 +437,35 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         if args.command == "run-experiments":
+            if original_options is not None:
+                with _original_futrend_snapshots(original_options, args.registry_root) as (connections, recheck), ExitStack() as finance_stack:
+                    if original_options["cost_policy"] == "native_closed_receipt_pit_v1":
+                        from tools.original_futrend_train import _actual_finance_connection
+                        finance_connection=finance_stack.enter_context(_actual_finance_connection())
+                    else:
+                        finance_connection=None
+                    payload = run_research_experiments(root,
+                        registry_root=args.registry_root, trial_id=args.trial_id,
+                        bot=args.bot, mode=args.mode,
+                        minimum_expectancy_rows=args.minimum_expectancy_rows,
+                        minimum_entry_rows=args.minimum_entry_rows,
+                        minimum_cost_samples=args.minimum_cost_samples,
+                        minimum_momentum_windows=args.minimum_momentum_windows, as_of_ms=args.as_of_ms,
+                        original_futrend_connections=connections,
+                        original_futrend_scope=original_options["scope"],
+                        original_futrend_as_of=original_options["as_of"],
+                        original_futrend_cost_policy=original_options["cost_policy"],
+                        original_futrend_finance_connection=finance_connection)
+                    recheck()
+                    if args.write_report:
+                        payload["report"] = str(write_immutable_experiment_report(root, payload))
+                    recheck()
+                _print(payload)
+                return 0
             payload = run_research_experiments(
                 root,
+                registry_root=args.registry_root,
+                trial_id=args.trial_id,
                 bot=args.bot,
                 mode=args.mode,
                 minimum_expectancy_rows=args.minimum_expectancy_rows,

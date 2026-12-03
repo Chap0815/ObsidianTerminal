@@ -219,9 +219,7 @@ def _validate_manifest(manifest):
     return manifest
 
 
-def verify_snapshot(directory: Path) -> dict:
-    """Verify a completed snapshot before/after a research run, read-only."""
-    directory = _plain_path(directory)
+def _read_verified_manifest(directory: Path) -> tuple[dict, str]:
     path = _plain_path(directory / "native_manifest.json")
     if path.stat().st_size > 128_000:
         raise ValueError("native snapshot manifest exceeds byte limit")
@@ -233,15 +231,55 @@ def verify_snapshot(directory: Path) -> dict:
         raw, object_pairs_hook=_unique_object,
         parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("non-finite manifest")),
     ))
+    return manifest, hashlib.sha256(raw).hexdigest()
+
+
+def _read_verified_stream(directory: Path, stream: dict) -> bytes:
+    path = _plain_path(directory / stream["file"])
+    if path.stat().st_size != stream["bytes"]:
+        raise ValueError("native snapshot CSV size mismatch")
+    with path.open("rb") as handle:
+        data = handle.read(stream["bytes"] + 1)
+    if len(data) != stream["bytes"] or hashlib.sha256(data).hexdigest() != stream["sha256"]:
+        raise ValueError("native snapshot CSV hash mismatch")
+    return data
+
+
+def verify_snapshot(directory: Path) -> dict:
+    """Verify a completed snapshot before/after a research run, read-only."""
+    directory = _plain_path(directory)
+    manifest, _manifest_sha256 = _read_verified_manifest(directory)
     for stream in manifest["streams"]:
-        path = _plain_path(directory / stream["file"])
-        if path.stat().st_size != stream["bytes"]:
-            raise ValueError("native snapshot CSV size mismatch")
-        with path.open("rb") as handle:
-            data = handle.read(MAX_FILE_BYTES + 1)
-        if len(data) != stream["bytes"] or hashlib.sha256(data).hexdigest() != stream["sha256"]:
-            raise ValueError("native snapshot CSV hash mismatch")
+        _read_verified_stream(directory, stream)
     return manifest
+
+
+def read_snapshot_rows(directory: Path) -> tuple[dict, str, dict]:
+    """Decode the exact verified native bytes into the original base-unit grid."""
+    directory = _plain_path(directory)
+    manifest, manifest_sha256 = _read_verified_manifest(directory)
+    series = {}
+    for stream in manifest["streams"]:
+        data = _read_verified_stream(directory, stream)
+        reader = csv.reader(io.StringIO(data.decode("utf-8"), newline=""), strict=True)
+        if next(reader, None) != list(_HEADER):
+            raise ValueError("native snapshot CSV header mismatch")
+        rows = []
+        step = _TF_MS[stream["timeframe"]]
+        for index, row in enumerate(reader):
+            if index >= stream["rows"] or len(row) != 6 or any(len(cell) > 64 for cell in row):
+                raise ValueError("native snapshot CSV exceeds its declared shape")
+            stamp = manifest["start_ms"] + index * step
+            if row[0] != datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat():
+                raise ValueError("native snapshot CSV grid mismatch")
+            candle = [stamp, *(float(cell) for cell in row[1:])]
+            if not _valid_ohlcv_row(candle, since_ms=manifest["start_ms"], until_ms=manifest["end_ms"]):
+                raise ValueError("invalid native snapshot candle")
+            rows.append(candle)
+        if len(rows) != stream["rows"]:
+            raise ValueError("incomplete native snapshot CSV grid")
+        series[(stream["symbol"], stream["timeframe"])] = rows
+    return manifest, manifest_sha256, series
 
 
 def write_snapshot(directory: Path, manifest: dict, files: dict[str, bytes]) -> None:

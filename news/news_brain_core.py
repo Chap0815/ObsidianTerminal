@@ -194,7 +194,8 @@ def _fetch_one_feed(url: str):
         if cached and (now - cached[0]) < _RSS_CACHE_TTL:
             return cached[1]
     try:
-        r = requests.get(
+        from config.native_http_policy import get
+        r = get(
             url,
             timeout=_RSS_HTTP_TIMEOUT,
             proxies=_HTTP_PROXIES,
@@ -248,8 +249,7 @@ def fetch_rss(symbol: str) -> list:
 #
 
 def fetch_cryptopanic(symbol: str) -> list:
-    """CryptoPanic headlines. auth_token is passed as a query parameter, so the
-    token never appears in the request URL embedded in tracebacks/logs."""
+    """CryptoPanic headlines; transport errors never include the query token."""
     if not is_valid_symbol(symbol) or not CRYPTOPANIC_TOKEN:
         return []
     try:
@@ -259,7 +259,8 @@ def fetch_cryptopanic(symbol: str) -> list:
             "public":     "true",
             "kind":       "news",
         }
-        r = requests.get(
+        from config.native_http_policy import get
+        r = get(
             "https://cryptopanic.com/api/developer/v2/posts/",
             params=params, timeout=12, proxies=_HTTP_PROXIES, stream=True,
         )

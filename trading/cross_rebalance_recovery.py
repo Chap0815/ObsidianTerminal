@@ -1,0 +1,684 @@
+"""CROSS recovery input and generation fences; no simulated fills or ACKs."""
+from contextlib import nullcontext
+from dataclasses import asdict
+from threading import get_ident
+from datetime import datetime
+import json
+import math
+
+from trading import cross_rebalance_journal as journal
+
+
+def make_plan(host, *, operation_id, kind, target_payload, book, params, sym_map,
+              prices, planned=None):
+    from core.cross_bot import CrossBot
+    from trading.entry_lifecycle import new_entry_id
+    from trading.execution_quality import make_client_order_id
+    rows = CrossBot._active_legs(host)
+    target = {base: side for bases, side in ((book.longs,'LONG'),(book.shorts,'SHORT'))
+              for base in bases}
+    closes = [];retained=[]
+    for base, row in rows.items():
+        side = row.get('position_type','LONG')
+        if target.get(base) != side and kind == 'rebalance':
+            identity = row.get('entry_id')
+            if type(identity) is not str or not identity:
+                raise journal.RecoveryConflict('exact close generation required before mutation')
+            closes.append(dict(base=base, entry_id=identity, side=side,
+                amount=row.get('amount'), margin=row.get('invested_usdt'),
+                buy_time=row.get('buy_time')))
+        else:
+            retained.append(dict(base=base,entry_id=row.get('entry_id'),side=side,
+                amount=row.get('amount'),margin=row.get('invested_usdt'),buy_time=row.get('buy_time')))
+
+    candidates = (list(planned) if planned is not None else
+                  [(base,side) for base,side in target.items()
+                   if base not in rows or rows[base].get('position_type','LONG') != side])
+    entries = []
+    for base, side in candidates:
+        entry_id = new_entry_id(bot=host.BOT_NAME,symbol=base,
+            mode='SIM' if host.simulation else 'LIVE',direction=side)
+        entries.append(dict(base=base, symbol=sym_map.get(base), side=side,
+            entry_id=entry_id, client_order_id=make_client_order_id(entry_id,'entry',host.BUY_PREFIX)))
+    from core.database import get_connection
+    before_state=CrossBot._cross_rebalance_state_proof(host)
+    if type(before_state) is not str:
+        raise journal.RecoveryConflict('known original CROSS before state required')
+    value = dict(version=1,operation_id=operation_id,kind=kind,
+        before_state_sha256=journal._digest(before_state),
+        before_claims_sha256=journal.claims_digest(get_connection()),
+        target_sha256=journal._digest(target_payload),book=asdict(book),params=asdict(params),
+        symbol_map={base:sym_map.get(base) for base in target},
+        # This snapshot is historical signal DATA only. Recovery supplies a new
+        # original universe/quote snapshot and never treats these as live quotes.
+        signal_prices={base:list(prices.get(base,())) for base in target},
+        closes=closes,retained=retained,entries=entries)
+    journal._plain(value,limit=journal._MAX_PLAN)
+    return value
+
+
+def planned_entry(host, authority, base, full, side):
+    owner = journal.current_owner(host)
+    if authority.owner is not host or authority.owner_nonce != owner.nonce:
+        raise journal.RecoveryConflict('live admitted CROSS entry authority required')
+    from core.database import get_connection
+    row = journal.read_operation(get_connection(),authority.operation_id)
+    if (row is None or row['owner_nonce'] != owner.nonce or row['revision'] != authority.revision
+            or row['phase'] not in ('OPEN_READY','APPLYING')
+            or row['target_risk'] != authority.target_payload):
+        raise journal.RecoveryConflict('current CROSS entry operation differs')
+    matches = [leg for leg in row['plan']['entries'] if leg['base']==base]
+    if len(matches)!=1 or matches[0]['symbol']!=full or matches[0]['side']!=side:
+        raise journal.RecoveryConflict('entry outside frozen CROSS plan')
+    leg = matches[0]
+    # Existing intents are recovered by the original startup entry barrier,
+    # never submitted again under a newly generated identity.
+    intent = get_connection().execute('SELECT status FROM order_intents WHERE intent_id=?',
+        (leg['entry_id'],)).fetchone()
+    current = host.state.get(base)
+    if intent is not None or current is not None:
+        raise journal.RecoveryConflict('planned CROSS generation requires original entry recovery')
+    return dict(leg)
+
+
+def _terminal_plan_entry(connection, host, leg, intent):
+    from core.database import _base_symbol, _is_futures_ptype
+
+    if (tuple(intent[:6]) != (1, 1, 1, 1, 1, 1) or not all(type(value) in (int, float)
+                and math.isfinite(value) and value > 0 for value in intent[6:8])
+            or not intent[8] or not intent[9]):
+        return False
+    entry_id = leg['entry_id']
+    trades = connection.execute(
+        """SELECT CASE WHEN typeof(symbol)='text' AND length(CAST(symbol AS BLOB))<=64 THEN symbol END,
+                  CASE WHEN typeof(position_type)='text' AND length(CAST(position_type AS BLOB))<=16 THEN position_type END,
+                  CASE WHEN typeof(is_partial)='integer' THEN is_partial END,
+                  CASE WHEN typeof(is_futures)='integer' THEN is_futures END,
+                  CASE WHEN typeof(is_sim)='integer' THEN is_sim END,
+                  CASE WHEN typeof(reason)='text' AND length(CAST(reason AS BLOB))<=64 THEN reason END,
+                  CASE WHEN typeof(buy_time)='text' AND length(CAST(buy_time AS BLOB))<=32 THEN buy_time END,
+                  CASE WHEN typeof(sell_time)='text' AND length(CAST(sell_time AS BLOB))<=32 THEN sell_time END,
+                  CASE WHEN typeof(invested_usdt) IN ('real','integer') THEN invested_usdt END,
+                  CASE WHEN typeof(leverage) IN ('real','integer') THEN leverage END,
+                  CASE WHEN typeof(exchange_order_id)='text'
+                         AND length(CAST(exchange_order_id AS BLOB)) BETWEEN 1 AND 128 THEN exchange_order_id END
+           FROM main.trades WHERE entry_id=? AND bot_name=? LIMIT 2""",
+        (entry_id, host.BOT_NAME),
+    ).fetchmany(2)
+    if len(trades) != 1:
+        return False
+    symbol, side, partial, futures, sim, reason, bought, sold, margin, leverage, close_id = trades[0]
+    if symbol is None or bought is None or sold is None:
+        return False
+    try:
+        bought_at = datetime.strptime(bought, '%Y-%m-%d %H:%M:%S')
+        sold_at = datetime.strptime(sold, '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return False
+    if (_base_symbol(symbol) != leg['base'] or (side, partial, futures, sim, reason)
+            != (leg['side'], 0, 1, 0, 'Cross neutrality-guard')
+            or bought_at > sold_at
+            or not all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                       for value in (margin, leverage))
+            or not math.isclose(margin * leverage, intent[7], rel_tol=1e-9)
+            or not close_id or close_id == intent[8]):
+        return False
+    if connection.execute(
+        'SELECT 1 FROM main.futures_state WHERE entry_id=? OR (bot_name=? AND symbol IN (?,?)) LIMIT 1',
+        (entry_id, host.BOT_NAME, leg['base'], leg['symbol']),
+    ).fetchone() or connection.execute(
+        "SELECT 1 FROM main.portfolio_reservations WHERE intent_id=? "
+        "AND status NOT IN ('CONSUMED','RELEASED') LIMIT 1", (entry_id,),
+    ).fetchone():
+        return False
+    journal.claims_digest(connection)
+    claims = connection.execute(
+        "SELECT symbol,position_type FROM main.bot_open_positions "
+        "WHERE UPPER(TRIM(state)) NOT IN ('CLOSED','FLAT') LIMIT 257"
+    ).fetchmany(257)
+    return len(claims) <= 256 and not any(
+        _base_symbol(base) == leg['base'] and _is_futures_ptype(position_type)
+        for base, position_type in claims
+    )
+
+
+def _closed_partial_trade(connection, host, leg, attempt, scope):
+    from core.database import _portfolio_reservation_matches_intent_db, _unique_json_object_db
+    from trading.cross_close_evidence import validate_close_evidence
+
+    entry_id = leg["entry_id"]
+    intent = connection.execute(
+        """SELECT bot_name='CROSS', mode='LIVE', symbol=?, direction=?, client_order_id=?,
+                  status='RECOVERY_REQUIRED',
+                  CASE WHEN typeof(filled_amount) IN ('real','integer') THEN filled_amount END,
+                  CASE WHEN typeof(filled_notional) IN ('real','integer') THEN filled_notional END,
+                  CASE WHEN typeof(exchange_order_id)='text'
+                         AND length(CAST(exchange_order_id AS BLOB)) BETWEEN 1 AND 128 THEN exchange_order_id END,
+                  fallback_client_order_id IS NULL AND fallback_exchange_order_id IS NULL,
+                  CASE WHEN typeof(target_amount) IN ('real','integer') THEN target_amount END,
+                  CASE WHEN typeof(fee_usdt) IN ('real','integer') THEN fee_usdt END
+             FROM main.order_intents WHERE intent_id=?""",
+        (leg["symbol"], leg["side"], leg["client_order_id"], entry_id),
+    ).fetchone()
+    if (intent is None or attempt["client_order_id"] != leg["client_order_id"]
+            or tuple(intent[6:9]) != (attempt["filled_amount"], attempt["filled_notional"], attempt["exchange_order_id"])
+            or tuple(intent[10:]) != (attempt["target_amount"], attempt["fee_usdt"])
+            or not _terminal_plan_entry(connection, host, leg, intent)):
+        return False
+    recovery = connection.execute(
+        "SELECT attempt_count, evidence_state='found', budget_denied FROM main.order_intent_recovery_state "
+        "WHERE intent_id=? AND bot_name='CROSS'", (entry_id,),
+    ).fetchone()
+    if recovery is None or tuple(recovery) != (attempt["attempt_count"], 1, 0):
+        return False
+    reservation = connection.execute(
+        """SELECT reservation_id, intent_id, bot_name, symbol, mode, status, notional_usdt, created_at, expires_at
+             FROM main.portfolio_reservations
+            WHERE intent_id=? AND reservation_id=? AND bot_name='CROSS' AND mode='LIVE'
+              AND status='RELEASED' AND symbol=?
+              AND typeof(notional_usdt) IN ('real','integer')
+              AND length(CAST(created_at AS BLOB))<=32 AND length(CAST(expires_at AS BLOB))<=32""",
+        (entry_id, f"res:{entry_id}", leg["base"]),
+    ).fetchone()
+    if reservation is None or not _portfolio_reservation_matches_intent_db(
+            reservation, intent_id=entry_id, bot_name="CROSS", mode="LIVE",
+            symbol=leg["symbol"], allowed_statuses=frozenset(("RELEASED",))):
+        return False
+    trade = connection.execute(
+        """SELECT buy_time, exchange_order_id,
+                  CASE WHEN length(CAST(cross_terminal_close_json AS BLOB)) <= 8192
+                       THEN cross_terminal_close_json END
+             FROM main.trades WHERE entry_id=? AND bot_name='CROSS' LIMIT 1""", (entry_id,),
+    ).fetchone()
+    if trade is None or trade[2] is None:
+        return False
+    try:
+        close = validate_close_evidence(
+            json.loads(trade[2], object_pairs_hook=_unique_json_object_db),
+            symbol=leg["base"], entry_id=entry_id, buy_time=trade[0], position_side=leg["side"],
+            exchange_order_id=trade[1], contracts=attempt["filled_amount"], scope=scope,
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return close["market"] == leg["symbol"] and close["close_cid"] != leg["client_order_id"]
+
+
+def finalize_closed_partial_entries(host, operation_id, generation, close_generation, attempts):
+    """Use this reconcile pass to resolve booked terminal partials of a frozen plan."""
+    from bot_utils.trade_state import TradeState
+    from core import database
+    from core.symbol_locks import close_lock
+
+    owner = journal.current_owner(host)
+    state = host.state
+    snapshot = getattr(host, "_entry_recovery_position_snapshot", None)
+    if (type(state) is not TradeState or type(snapshot) is not dict or snapshot.get("complete") is not True
+            or snapshot.get("cross_thread") != get_ident()
+            or type(snapshot.get("open_bases")) is not frozenset
+            or type(snapshot.get("ambiguous_bases")) is not frozenset):
+        return
+    try:
+        connection = database.get_connection()
+        journal._connection(connection)
+        operation = journal.read_operation(connection, operation_id)
+        if (operation is None or operation["scope"] != owner.scope or operation["phase"] != "APPLYING"
+                or operation["plan"]["kind"] != "rebalance" or operation["open_budget_json"] is None
+                or journal._progress(operation["progress_json"])["unknown_seen"]
+                or journal._raw_risk(connection) != operation["pending_risk"]):
+            return
+        budget = json.loads(operation["open_budget_json"])
+    except Exception as exc:
+        host._log_error("CROSS closed partial plan recovery", exc)
+        return
+
+    def same_snapshot():
+        owner.check(host)
+        return (host.state is state and getattr(host, "_entry_recovery_position_snapshot", None) is snapshot
+                and owner.close_mutation_generation == close_generation
+                and getattr(host, "_entry_recovery_generation", 0) == generation)
+
+    def locally_flat(base):
+        return not any(database._base_symbol(symbol) == base for symbol in state._trades)
+
+    for leg in operation["plan"]["entries"]:
+        base = leg["base"]
+        attempt = attempts.get(leg["entry_id"])
+        if (attempt is None or {"base": base, "side": leg["side"]} not in budget["legs"]
+                or base in snapshot["open_bases"] or base in snapshot["ambiguous_bases"]
+                or leg["symbol"] != f"{base}/USDT:USDT"):
+            continue
+        try:
+            # Read-only filter saves a scoped account read on legacy/mismatched
+            # evidence. Every predicate is checked again in the write transaction.
+            connection.execute("BEGIN")
+            try:
+                qualified = _closed_partial_trade(connection, host, leg, attempt, owner.scope)
+            finally:
+                connection.rollback()
+            if not qualified:
+                continue
+            with close_lock(base, bot_name="CROSS") as acquired:
+                if not acquired or not same_snapshot():
+                    continue
+                with state._lock:
+                    if not locally_flat(base):
+                        continue
+                if host._still_open_on_exchange(base) is not False:
+                    continue
+                # The kernel and symbol locks fence the original CROSS actors.
+                # Serialize the entry-generation check against recovery signals.
+                with getattr(host, "_entry_recovery_lock", None) or nullcontext():
+                    if not same_snapshot():
+                        continue
+                    previous_sync = database._enable_full_sync_for_venue_boundary(connection)
+                    try:
+                        connection.execute("BEGIN IMMEDIATE")
+                        mirror_params = database._literal_symbol_match_params(base)
+                        if (same_snapshot() and journal.read_operation(connection, operation_id) == operation
+                                and journal._raw_risk(connection) == operation["pending_risk"]
+                                and _closed_partial_trade(connection, host, leg, attempt, owner.scope)
+                                and not connection.execute(
+                                    "SELECT 1 FROM main.futures_state "
+                                    "WHERE symbol=? OR symbol LIKE ? ESCAPE '!' OR symbol LIKE ? ESCAPE '!' LIMIT 1",
+                                    mirror_params,
+                                ).fetchone()):
+                            # Never wait for a RAM owner while holding SQLite's
+                            # writer lock. State stays fixed through commit.
+                            if not state._lock.acquire(blocking=False):
+                                continue
+                            try:
+                                if not same_snapshot() or not locally_flat(base):
+                                    continue
+                                updated = connection.execute(
+                                    """UPDATE main.order_intents SET status='FINALIZED', last_error=?, updated_at=?
+                                        WHERE intent_id=? AND bot_name='CROSS' AND status='RECOVERY_REQUIRED'""",
+                                    ("automatic recovery: terminal partial closed and booked",
+                                     database._utcnow_str(), leg["entry_id"]),
+                                )
+                                if updated.rowcount != 1:
+                                    raise journal.RecoveryConflict("CROSS closed partial intent changed")
+                                connection.commit()
+                            finally:
+                                state._lock.release()
+                    except BaseException as exc:
+                        if connection.in_transaction:
+                            database._rollback_transaction_preserving(connection, exc, "CROSS closed partial")
+                        raise
+                    finally:
+                        try:
+                            if connection.in_transaction:
+                                connection.rollback()
+                        finally:
+                            database._restore_sync_after_venue_boundary(connection, previous_sync)
+        except Exception as exc:
+            host._log_error("CROSS closed partial finalization", exc)
+
+
+def prune_consumed_rebalance_entries(host, authority, planned, book):
+    """Prune a flat interrupted apply without changing the surviving ranking."""
+    from core.database import get_connection
+
+    owner = journal.current_owner(host)
+    connection = get_connection()
+    if connection.in_transaction:
+        return planned
+    connection.execute('BEGIN')
+    try:
+        consumed = _consumed_rebalance_entries(connection, host, owner, authority, planned)
+    finally:
+        connection.rollback()
+    if not consumed:
+        return planned
+    longs = {base for base, side in planned if side == 'LONG' and (base, side) not in consumed}
+    shorts = {base for base, side in planned if side == 'SHORT' and (base, side) not in consumed}
+    # Mirror the original neutrality ranking for projected new legs only.
+    if len(longs) > len(shorts):
+        excess = [base for base in reversed(book.longs) if base in longs][:len(longs) - len(shorts)]
+        consumed.update((base, 'LONG') for base in excess)
+    elif len(shorts) > len(longs):
+        excess = [base for base in book.shorts if base in shorts][:len(shorts) - len(longs)]
+        consumed.update((base, 'SHORT') for base in excess)
+    return [choice for choice in planned if choice not in consumed]
+
+
+def _consumed_rebalance_entries(connection, host, owner, authority, planned):
+    row = journal._row(connection, owner, authority.operation_id, authority.revision)
+    if (row['phase'] != 'APPLYING' or row['plan']['kind'] != 'rebalance'
+            or row['open_budget_json'] is None or host.state.get_all()
+            or journal._progress(row['progress_json'])['unknown_seen']
+            or not owner.snapshot_verified or owner.snapshot_operation_id != row['operation_id']
+            or owner.snapshot_close_generation != owner.close_mutation_generation
+            or owner.snapshot_generation != getattr(host, '_entry_recovery_generation', None)
+            or host._cross_risk_snapshot_ok is not True):
+        return None
+    entries = {(leg['base'], leg['side']): leg for leg in row['plan']['entries']}
+    consumed = set()
+    for choice in planned:
+        leg = entries.get(choice)
+        if leg is None:
+            return None
+        intent = connection.execute(
+            """SELECT bot_name=?, mode='LIVE', symbol=?, direction=?, client_order_id=?,
+                      status='FINALIZED',
+                      CASE WHEN typeof(filled_amount) IN ('real','integer') THEN filled_amount END,
+                      CASE WHEN typeof(filled_notional) IN ('real','integer') THEN filled_notional END,
+                      CASE WHEN typeof(exchange_order_id)='text'
+                             AND length(CAST(exchange_order_id AS BLOB)) BETWEEN 1 AND 128 THEN exchange_order_id END,
+                      fallback_client_order_id IS NULL AND fallback_exchange_order_id IS NULL
+               FROM main.order_intents WHERE intent_id=?""",
+            (host.BOT_NAME, leg['symbol'], leg['side'], leg['client_order_id'], leg['entry_id']),
+        ).fetchone()
+        if intent is not None:
+            if not _terminal_plan_entry(connection, host, leg, intent):
+                return None
+            consumed.add(choice)
+    return consumed
+
+
+def frozen_inputs(row):
+    from trading.xsec_signal import TargetBook, XSecParams
+    plan = row['plan']
+    if type(plan) is not dict or set(plan) != {'version','operation_id','kind','target_sha256',
+            'book','params','symbol_map','signal_prices','closes','entries',
+            'before_state_sha256','before_claims_sha256','retained'} or plan['version']!=1:
+        raise journal.RecoveryConflict('closed original CROSS recovery plan required')
+    if (plan['operation_id']!=row['operation_id'] or plan['target_sha256']!=journal._digest(row['target_risk'])
+            or plan['kind'] not in ('rebalance','topup')):
+        raise journal.RecoveryConflict('original CROSS recovery plan binding differs')
+    book,params=plan['book'],plan['params']
+    if (type(book) is not dict or set(book)!={'longs','shorts','exposure_mult'}
+            or type(params) is not dict or set(params)!={'lookback_hours','k_per_side','crash_filter','crash_window'}
+            or type(plan['version']) is not int or type(params['crash_filter']) is not bool
+            or any(type(params[key]) is not int or params[key]<0 for key in ('lookback_hours','k_per_side','crash_window'))):
+        raise journal.RecoveryConflict('closed original CROSS signal inputs required')
+    if (type(book['exposure_mult']) not in (int,float) or not math.isfinite(book['exposure_mult'])
+            or not 0<=book['exposure_mult']<=1 or any(type(book[key]) is not list or len(book[key])>128 for key in ('longs','shorts'))):
+        raise journal.RecoveryConflict('bounded original CROSS target required')
+    symbols=book['longs']+book['shorts']
+    if any(type(base) is not str or not 1<=len(base)<=64 for base in symbols) or len(set(symbols))!=len(symbols):
+        raise journal.RecoveryConflict('unique original CROSS target symbols required')
+    if (type(plan['closes']) is not list or type(plan['retained']) is not list or type(plan['entries']) is not list
+            or max(len(plan[key]) for key in ('closes','retained','entries'))>256):
+        raise journal.RecoveryConflict('bounded original CROSS generation lists required')
+    if (type(plan['symbol_map']) is not dict or set(plan['symbol_map'])!=set(symbols)
+            or any(type(full) is not str or not 1<=len(full)<=64 for full in plan['symbol_map'].values())
+            or type(plan['signal_prices']) is not dict or set(plan['signal_prices'])!=set(symbols)
+            or any(type(values) is not list or len(values)>1024
+                or any(type(value) not in (int,float) or not math.isfinite(value) for value in values)
+                for values in plan['signal_prices'].values())):
+        raise journal.RecoveryConflict('bounded original CROSS historical inputs required')
+    identities=set();bases=set()
+    for leg in plan['entries']:
+        if (type(leg) is not dict or set(leg)!={'base','symbol','side','entry_id','client_order_id'}
+                or leg['base'] not in symbols or leg['side'] not in ('LONG','SHORT')
+                or type(leg['entry_id']) is not str or len(leg['entry_id'])!=32
+                or any(char not in '0123456789abcdef' for char in leg['entry_id'])
+                or type(leg['client_order_id']) is not str or not 1<=len(leg['client_order_id'])<=32
+                or leg['base'] in bases or leg['entry_id'] in identities):
+            raise journal.RecoveryConflict('unique frozen CROSS entry generation/client required')
+        if (type(leg['symbol']) is not str or len(leg['symbol'])>64
+                or leg['side']!=('LONG' if leg['base'] in book['longs'] else 'SHORT')
+                or plan['symbol_map'].get(leg['base'])!=leg['symbol']):
+            raise journal.RecoveryConflict('frozen original CROSS symbol/side differs')
+        bases.add(leg['base']);identities.add(leg['entry_id'])
+    if len({leg['client_order_id'] for leg in plan['entries']})!=len(plan['entries']):
+        raise journal.RecoveryConflict('unique frozen original CROSS client identities required')
+    generations=set()
+    for key in ('closes','retained'):
+        for leg in plan[key]:
+            if (type(leg) is not dict or set(leg)!={'base','entry_id','side','amount','margin','buy_time'}
+                    or type(leg['base']) is not str or not 1<=len(leg['base'])<=64
+                    or leg['base'] in generations or type(leg['entry_id']) is not str
+                    or not 1<=len(leg['entry_id'])<=64 or leg['side'] not in ('LONG','SHORT')
+                    or any(type(leg[field]) not in (int,float) or not math.isfinite(leg[field])
+                        or leg[field]<0 for field in ('amount','margin'))
+                    or type(leg['buy_time']) is not str or not 1<=len(leg['buy_time'])<=64):
+                raise journal.RecoveryConflict('closed original CROSS existing generation required')
+            if leg['entry_id'] in identities:
+                raise journal.RecoveryConflict('new CROSS generation must differ from old/retained identity')
+            generations.add(leg['base'])
+    return TargetBook(**book),XSecParams(**params)
+
+
+def close_generations_complete(host, row):
+    """Require original accounting and cleanup, separately from venue flatness.
+
+    The startup reconcile owns authenticated snapshot/ownership validation.
+    Existing close helpers remain responsible for CID lookup, cumulative fill
+    WAL, fresh physical flatness, accounting and exact generation removal.
+    """
+    from core.database import get_connection
+    owner=journal.current_owner(host)
+    if (getattr(host,'_cross_risk_snapshot_ok',False) is not True
+            or owner.snapshot_verified is not True or owner.snapshot_operation_id!=row['operation_id']
+            or owner.snapshot_close_generation!=owner.close_mutation_generation
+            or owner.snapshot_generation!=getattr(host,'_entry_recovery_generation',None)):
+        return False
+    return _closed_generations_complete(get_connection(), host, row, host.state.get_all(),
+                                       row['plan']['closes'])
+
+
+def _closed_generations_complete(connection, host, row, rows, legs, *, reason=None):
+    from core.database import (_base_symbol,_is_futures_ptype,
+        _metric_bot_for_mode,_strict_claim_extra_object)
+
+    allowed={leg['base']:{leg['entry_id']} for leg in row['plan'].get('retained',[])}
+    for leg in row['plan']['entries']:allowed.setdefault(leg['base'],set()).add(leg['entry_id'])
+    for base,current in rows.items():
+        if base not in allowed or current.get('entry_id') not in allowed[base]:return False
+    metric_bot=_metric_bot_for_mode(host.BOT_NAME,host.simulation)
+    for leg in legs:
+        base, identity = leg['base'],leg['entry_id']
+        current=rows.get(base);replacement=None
+        if current is not None:
+            # A successfully opened side-flip is a NEW frozen generation,
+            # never proof that the old close was incomplete or vice versa.
+            matches=[candidate for candidate in row['plan']['entries'] if candidate['base']==base]
+            if (len(matches)!=1 or current.get('entry_id')!=matches[0]['entry_id']
+                    or current.get('position_type')!=matches[0]['side']
+                    or matches[0]['entry_id']==identity):return False
+            replacement=matches[0]
+        # Malformed local rows cannot transfer unbounded TEXT/BLOB values.
+        trades = connection.execute(
+            "SELECT CASE WHEN typeof(entry_id)='text' AND length(CAST(entry_id AS BLOB))<=64 THEN entry_id END,"
+            "CASE WHEN typeof(is_partial)='integer' THEN is_partial END,"
+            "CASE WHEN typeof(invested_usdt) IN ('integer','real') THEN invested_usdt END,"
+            "CASE WHEN typeof(symbol)='text' AND length(CAST(symbol AS BLOB))<=64 THEN symbol END,"
+            "CASE WHEN typeof(is_futures)='integer' THEN is_futures END,"
+            "CASE WHEN typeof(is_sim)='integer' THEN is_sim END,"
+            "CASE WHEN typeof(position_type)='text' AND length(CAST(position_type AS BLOB))<=16 THEN position_type END,"
+            "CASE WHEN typeof(buy_time)='text' AND length(CAST(buy_time AS BLOB))<=64 THEN buy_time END,"
+            "CASE WHEN typeof(reason)='text' AND length(CAST(reason AS BLOB))<=64 THEN reason END "
+            'FROM main.trades WHERE bot_name=? AND entry_id=? LIMIT 2',(metric_bot,identity)).fetchmany(2)
+        if (len(trades)!=1 or trades[0][0]!=identity or trades[0][1]!=0
+                or trades[0][2]!=leg['margin'] or _base_symbol(trades[0][3])!=base
+                or trades[0][4]!=1 or trades[0][5]!=int(host.simulation)
+                or trades[0][6]!=leg['side'] or trades[0][7]!=leg['buy_time']
+                or reason is not None and trades[0][8]!=reason):
+            return False
+        if connection.execute('SELECT 1 FROM main.futures_state WHERE bot_name=? AND entry_id=? LIMIT 1',
+                (metric_bot,identity)).fetchone() is not None:
+            return False
+        # Original normalization and wallet-class semantics, INCLUDING own
+        # claims. The canonical registry stores base keys, not CCXT symbols.
+        claims=connection.execute("SELECT CASE WHEN typeof(symbol)='text' AND length(CAST(symbol AS BLOB))<=64 THEN symbol END,"
+            "CASE WHEN typeof(position_type)='text' AND length(CAST(position_type AS BLOB))<=16 THEN position_type END,"
+            "CASE WHEN typeof(state)='text' AND length(CAST(state AS BLOB))<=32 THEN state END,"
+            "CASE WHEN typeof(bot_name)='text' AND length(CAST(bot_name AS BLOB))<=32 THEN bot_name END,"
+            "CASE WHEN typeof(extra_json)='text' AND length(CAST(extra_json AS BLOB))<=16384 THEN extra_json END,extra_json IS NULL "
+            "FROM main.bot_open_positions WHERE NOT (typeof(state)='text' AND length(CAST(state AS BLOB))<=32 "
+            "AND UPPER(TRIM(state)) IN ('CLOSED','FLAT')) LIMIT 257").fetchmany(257)
+        if len(claims)>256:return False
+        replacement_claims=0
+        for symbol,position_type,state,bot_name,extra,extra_is_null in claims:
+            if (any(type(value) is not str for value in (symbol,position_type,state,bot_name))
+                    or extra is None and extra_is_null!=1):return False
+            if _base_symbol(symbol)!=base or not _is_futures_ptype(position_type):continue
+            metadata=_strict_claim_extra_object(extra)
+            if (replacement is None or bot_name!=host.BOT_NAME
+                    or position_type!=replacement['side'] or metadata is None
+                    or metadata.get('entry_id')!=replacement['entry_id']):return False
+            replacement_claims+=1
+        if replacement is not None and not host.simulation and replacement_claims!=1:return False
+    return True
+
+
+def topup_supersession_proof(connection, host, row, rows):
+    """Prove a completed protective trim and the missing, unsubmitted top-up legs."""
+    from core.cross_bot import CrossBot
+    from core.database import (_base_symbol, _is_futures_ptype, _metric_bot_for_mode,
+        _strict_claim_extra_object)
+
+    plan = row['plan']
+    retained = {leg['base']: leg for leg in plan['retained']}
+    entries = {leg['base']: leg for leg in plan['entries']}
+    removed = [leg for base, leg in retained.items() if base not in rows]
+    unsent = [leg for base, leg in entries.items() if base not in rows]
+    if (retained.keys() & entries.keys()
+            or not removed or not unsent or not (rows.keys() & entries.keys())
+            or rows.keys() - retained.keys() - entries.keys()):
+        return None
+    for base, current in rows.items():
+        leg = retained.get(base) or entries[base]
+        if current.get('entry_id') != leg['entry_id'] or current.get('position_type') != leg['side']:
+            return None
+
+    marked = CrossBot._cross_known_marked_book(host, rows)
+    if not marked:
+        return None
+    longs = [cost for side, cost in marked.values() if side == 'LONG']
+    shorts = [cost for side, cost in marked.values() if side == 'SHORT']
+    if len(longs) != len(shorts):
+        return None
+    gross = math.fsum(cost for _, cost in marked.values())
+    net = math.fsum(cost if side == 'LONG' else -cost for side, cost in marked.values())
+    tolerance = max(0.0, host._f('CROSS_NEUTRALITY_TOL_PCT', 15.0)) / 100.0
+    if not math.isfinite(tolerance) or abs(net) / gross > tolerance:
+        return None
+    if not _closed_generations_complete(connection, host, row, rows, removed,
+                                         reason='Cross neutrality-guard'):
+        return None
+
+    metric_bot = _metric_bot_for_mode(host.BOT_NAME, host.simulation)
+    for leg in unsent:
+        identity, cid = leg['entry_id'], leg['client_order_id']
+        if connection.execute(
+            'SELECT 1 FROM main.order_intents WHERE intent_id=? OR client_order_id=? '
+            'OR fallback_client_order_id=? LIMIT 1', (identity, cid, cid)
+        ).fetchone() is not None:
+            return None
+        if connection.execute('SELECT 1 FROM main.trades WHERE entry_id=? LIMIT 1',
+                              (identity,)).fetchone() is not None:
+            return None
+        if connection.execute(
+            "SELECT 1 FROM main.portfolio_reservations WHERE intent_id=? "
+            "AND status IS NOT 'RELEASED' LIMIT 1", (identity,)
+        ).fetchone() is not None:
+            return None
+        if connection.execute(
+            'SELECT 1 FROM main.futures_state WHERE entry_id=? OR (bot_name IN (?,?) '
+            'AND symbol IN (?,?)) LIMIT 1',
+            (identity, host.BOT_NAME, metric_bot, leg['base'], leg['symbol'])
+        ).fetchone() is not None:
+            return None
+
+    # The original claim digest validates the bounded active registry. Reject
+    # a claim on any missing candidate, including one for another generation.
+    claims_sha = journal.claims_digest(connection)
+    missing = {leg['base'] for leg in unsent}
+    claims = connection.execute(
+        "SELECT symbol,position_type,bot_name,extra_json FROM main.bot_open_positions "
+        "WHERE UPPER(TRIM(state)) NOT IN ('CLOSED','FLAT') LIMIT 257"
+    ).fetchmany(257)
+    held_claims = set()
+    for symbol, side, bot_name, extra in claims:
+        if not _is_futures_ptype(side):
+            continue
+        base = _base_symbol(symbol)
+        if base in missing:
+            return None
+        if not host.simulation and base in rows:
+            current = rows[base]
+            metadata = _strict_claim_extra_object(extra)
+            if (base in held_claims or bot_name != host.BOT_NAME
+                    or side != current['position_type'] or metadata is None
+                    or metadata.get('entry_id') != current['entry_id']):
+                return None
+            held_claims.add(base)
+    if not host.simulation and held_claims != rows.keys():
+        return None
+    return dict(closed_entry_ids=sorted(leg['entry_id'] for leg in removed),
+                unsent_entry_ids=sorted(leg['entry_id'] for leg in unsent),
+                claims_sha256=claims_sha)
+
+
+def open_budget(host, authority, *, planned, notional, gross_cap):
+    """Freeze ceilings after actual closes; do not persist a live quote token."""
+    from core.database import get_connection
+    owner=journal.current_owner(host); connection=get_connection()
+    row=journal._row(connection,owner,authority.operation_id,authority.revision)
+    if row is None or not close_generations_complete(host,row):
+        return False
+    if type(notional) not in (int,float) or not math.isfinite(notional) or notional<0:
+        return False
+    budget=dict(notional_ceiling=notional,gross_ceiling=gross_cap,
+        legs=[dict(base=base,side=side) for base,side in planned])
+    reserved=[(leg['base'],leg['side']) for leg in row['plan']['entries']]
+    candidate=[(leg['base'],leg['side']) for leg in budget['legs']]
+    positions={leg:index for index,leg in enumerate(reserved)}
+    if (len(set(candidate))!=len(candidate) or any(leg not in positions for leg in candidate)
+            or [positions[leg] for leg in candidate]!=sorted(positions[leg] for leg in candidate)):
+        return False
+    if row['open_budget_json'] is None:
+        committed=journal.seal_open_budget(connection,owner,operation_id=authority.operation_id,
+            revision=authority.revision,budget=budget)
+        authority.revision=committed.revision
+    else:
+        old=json.loads(row['open_budget_json'])
+        # Fresh guards may reduce a budget. A restart never raises the original
+        # sealed notional/gross ceilings or changes its candidate side/ranking.
+        previous=[(leg['base'],leg['side']) for leg in old['legs']]
+        current=[(leg['base'],leg['side']) for leg in budget['legs']]
+        positions={leg:index for index,leg in enumerate(previous)}
+        if (len(positions)!=len(previous) or len(set(current))!=len(current)
+                or any(leg not in positions for leg in current)
+                or [positions[leg] for leg in current]!=sorted(positions[leg] for leg in current)
+                or notional>old['notional_ceiling'] or gross_cap>old['gross_ceiling']):
+            return False
+    return True
+
+
+def plan_close_admitted(host,base,row):
+    """Current physical lookup before a NEW remaining reduce-only intent.
+
+    A previously persisted CID is recovered with its original full amount and
+    cumulative baseline; an empty lookup never authorizes a new submission.
+    """
+    owner=journal._ACTIVE_OWNER.get()
+    if owner is None:return True  # Original independent monitor/exit path.
+    owner.check(host)
+    if owner.authority is None:return True  # Original emergency pre-plan protection.
+    authority=owner.authority
+    from core.database import get_connection
+    operation=journal._row(get_connection(),owner,authority.operation_id,authority.revision)
+    known=[leg for leg in operation['plan']['closes'] if leg['base']==base and leg['entry_id']==row.get('entry_id')]
+    known+= [leg for leg in operation['plan'].get('retained',[]) if leg['base']==base and leg['entry_id']==row.get('entry_id')]
+    known+= [leg for leg in operation['plan']['entries'] if leg['base']==base and leg['entry_id']==row.get('entry_id')]
+    if len(known)!=1 or row.get('position_type')!=known[0]['side']:return False
+    if row.get('accounting_already_booked') or row.get('verified_flat_pending_accounting'):
+        return True  # Original accounting/cleanup has its own generation checks.
+    from bot_utils.futures_order import fetch_open_position,_position_contracts_abs
+    from bot_utils.close_fragments import pending_close_values
+    full=base+'/USDT:USDT';side=row.get('position_type')
+    position,unavailable=fetch_open_position(host.ex,full,expected_position_side=side,
+        _api_endpoint_prefix='cross_plan_close_positions:',_api_critical=True)
+    if unavailable:return False
+    amount=0.0 if position is None else _position_contracts_abs(position)
+    if amount is None or not math.isfinite(amount) or amount<0:return False
+    original=row.get('amount')
+    if type(original) not in (int,float) or not math.isfinite(original) or original<=0:return False
+    if row.get('full_exit_client_order_id'):
+        return amount<=original+max(1e-12,original*1e-9)
+    filled,_price,_fee,_oid=pending_close_values(row)
+    remaining=original-filled
+    return remaining>0 and abs(amount-remaining)<=max(1e-12,remaining*1e-9)

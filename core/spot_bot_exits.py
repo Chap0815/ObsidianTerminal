@@ -340,8 +340,19 @@ class ExitsMixin:
                 return
             if not _spot_accounting_retry_due(live):
                 return
+            from trading.spot_acquisition_basis import retry_close_journal_record,check_runtime_acquisition
+            try:check_runtime_acquisition(live,bot_name=self.BOT_NAME,mode_is_sim=self.simulation)
+            except ValueError:return
+            for item in pending:
+                payload=item.get("spot_acquisition_record")
+                if payload is not None:
+                    item["spot_acquisition_record"]=retry_close_journal_record(payload,
+                        live.get("spot_close_acquisition_v1"),bot_name=self.BOT_NAME,
+                        symbol=sym,mode_is_sim=self.simulation)
             try:
-                durable = update_many_if_current(
+                from trading.original_spot_state_capture import invoke_original_spot_state_update
+                durable = invoke_original_spot_state_update(
+                    self, "recovery_wal", update_many_if_current,
                     self.state,
                     sym,
                     {"accounting_pending_partials": pending},
@@ -391,7 +402,9 @@ class ExitsMixin:
                 if not saved:
                     remaining.append(item)
             try:
-                cleared = update_many_if_current(
+                from trading.original_spot_state_capture import invoke_original_spot_state_update
+                cleared = invoke_original_spot_state_update(
+                    self, "recovery_clear", update_many_if_current,
                     self.state,
                     sym,
                     {"accounting_pending_partials": remaining},
@@ -471,10 +484,28 @@ class ExitsMixin:
                 or "Close"
             ),
         }
+        if "spot_acquisition_entry_v1"in d:
+            restore["accounting_booked_sell_time"]=d.get("accounting_pending_sell_time")
+            restore["accounting_booked_exchange_order_id"]=d.get("accounting_pending_exchange_order_id")
         try:
-            ok = remove_with_restore_fields(
-                self.state, sym, restore, expected_row=d
-            )
+            from trading.original_spot_state_capture import invoke_original_spot_state_remove
+            from trading.spot_acquisition_basis import runtime_residual_record_ready,runtime_entry_marker
+            residual_ready=runtime_residual_record_ready(self.state,sym,d,
+                bot_name=self.BOT_NAME,mode_is_sim=self.simulation)
+            if residual_ready and runtime_entry_marker(d)is not None:
+                from trading.original_spot_state_capture import (
+                    native_acquisition_capture_available,confirm_original_spot_acquisition_residual)
+                if native_acquisition_capture_available(self.state):
+                    confirm_original_spot_acquisition_residual(self.state,sym,d)
+            if not residual_ready:
+                from bot_utils.trade_state import update_many_if_current
+                update_many_if_current(self.state,sym,restore,d)
+                ok=False  # Keep genuine booked barrier; existing retry/backoff below.
+            else:
+                ok = invoke_original_spot_state_remove(
+                    self, "terminal_remove", remove_with_restore_fields,
+                    self.state, sym, restore, expected_row=d
+                )
         except Exception as exc:
             ok = False
             self._log_error(f"spot accounted state cleanup {sym}", exc)
@@ -1622,9 +1653,9 @@ class ExitsMixin:
                     return False
                 return True
 
-            return self._execute_partial_tp_unlocked(
-                sym, d_live, curr, partial_pct, live_sld_test
-            )
+            from trading.original_trend_worker_capture import invoke_original_spot_worker_financial
+            return invoke_original_spot_worker_financial(self,'partial',
+                self._execute_partial_tp_unlocked,(sym,d_live,curr,partial_pct,live_sld_test))
 
     def _execute_partial_tp_unlocked(self, sym: str, d: dict, curr: float,
                                        partial_pct: float,
@@ -1639,6 +1670,21 @@ class ExitsMixin:
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
         from bot_utils.trade_state import update_many_if_current
 
+        from trading.spot_acquisition_basis import runtime_entry_marker,check_runtime_acquisition
+        from bot_utils.trade_state import same_position_generation
+        fresh=self.state.get(sym)
+        if not isinstance(fresh,dict)or not same_position_generation(fresh,d):return False
+        d=fresh
+        if d.get("verified_flat_pending_accounting") is True:
+            return False
+        runtime_entry_marker(d,bot_name=self.BOT_NAME,mode_is_sim=self.simulation)
+        if d.get("entry_fee_finalization_pending")is True:
+            if update_many_if_current(self.state,sym,{"entry_price_unverified":True},d)is not True:return False
+            d=self.state.get(sym)
+        if not self.simulation and d.get("entry_price_unverified"):
+            from bot_utils.spot_exits import recover_spot_entry_basis
+            recover_spot_entry_basis(self,sym,d,already_locked=True)
+        check_runtime_acquisition(d,allow_pending=True,bot_name=self.BOT_NAME,mode_is_sim=self.simulation)
         buy = _positive_finite(d.get("buy"))
         amount = _positive_finite(d.get("amount"))
         current_invested = _positive_finite(d.get("invested_usdt"))
@@ -1864,7 +1910,10 @@ class ExitsMixin:
             sold_amount * (fill_price - buy) - prop_entry_fee - partial_fee, 2
         )
 
-        sold_invested = sold_amount * buy
+        from trading.spot_acquisition_basis import allocate_runtime_close,bind_consumed_remainder
+        acquisition=allocate_runtime_close(d,sold_amount,fill_price)
+        sold_invested = (float(acquisition['sold_acquisition_quote'])
+            if acquisition is not None else sold_amount * buy)
         slice_fees_total = prop_entry_fee + partial_fee
         mfe_pct, mae_pct, giveback_pct = _spot_excursion_metrics(d, fill_price)
 
@@ -1897,8 +1946,13 @@ class ExitsMixin:
         # disk after its partial PnL was already committed.
         new_invested = max(0.0, current_invested - sold_invested)
         new_amount = safe_remaining(amount, sold_amount)
+        acquisition_next=bind_consumed_remainder(acquisition,new_amount,new_invested)
         new_fees_paid = _finite_float(d.get("fees_paid", 0.0)) + partial_fee
         updates = {
+            "spot_acquisition_basis_v1": acquisition_next,
+            "spot_close_acquisition_v1": _original_spot_acquisition_record(
+                d,acquisition,order if not self.simulation else None,sold_amount,fill_price,exch_oid,
+                d.get('partial_exit_client_order_id')),
             "partial_sold": True,
             "invested_usdt": new_invested,
             "amount": new_amount,
@@ -1919,10 +1973,18 @@ class ExitsMixin:
         )
         pending = normalize_pending_accounting_items(
             d.get("accounting_pending_partials"))
+        from trading.spot_acquisition_basis import close_journal_record
+        partial_trade["spot_acquisition_record"] = close_journal_record(
+            updates["spot_close_acquisition_v1"],bot_name=self.BOT_NAME,symbol=sym,mode_is_sim=self.simulation)
+        if acquisition is None:
+            updates.pop("spot_acquisition_basis_v1",None)
+            updates.pop("spot_close_acquisition_v1",None)
         pending.append(partial_trade)
         updates["accounting_pending_partials"] = pending
         try:
-            state_persisted = update_many_if_current(
+            from trading.original_spot_state_capture import invoke_original_spot_state_update
+            state_persisted = invoke_original_spot_state_update(
+                self, "partial_wal", update_many_if_current,
                 self.state,
                 sym,
                 updates,
@@ -1963,7 +2025,9 @@ class ExitsMixin:
             self._log_error(f"spot partial save_trade_db {sym}", e)
         if accounting_ok:
             try:
-                cleared = update_many_if_current(
+                from trading.original_spot_state_capture import invoke_original_spot_state_update
+                cleared = invoke_original_spot_state_update(
+                    self, "partial_clear", update_many_if_current,
                     self.state,
                     sym,
                     {"accounting_pending_partials": pending[:-1]},
@@ -2018,7 +2082,9 @@ class ExitsMixin:
                     f"another thread is closing it", "WARN"
                 )
                 return
-            self._execute_full_exit_inner(sym, d, curr, reason)
+            from trading.original_trend_worker_capture import invoke_original_spot_worker_financial
+            invoke_original_spot_worker_financial(self,'terminal',
+                self._execute_full_exit_inner,(sym,d,curr,reason))
 
     def _execute_full_exit_inner(self, sym: str, d: dict, curr: float, reason: str) -> None:
         """Inner full-exit body  assumes caller already holds close_lock(sym).
@@ -2057,6 +2123,14 @@ class ExitsMixin:
         # before the lock  a partial-TP that ran in between could otherwise
         # make us sell a stale `amount`.
         d = d_live
+        if d.get("verified_flat_pending_accounting") is True:
+            return
+        if self.BOT_NAME == "TREND" and (
+            d.get("accounting_pending") or d.get("accounting_already_booked")
+        ):
+            return
+        from trading.spot_acquisition_basis import runtime_entry_marker,check_runtime_acquisition
+        runtime_entry_marker(d,bot_name=self.BOT_NAME,mode_is_sim=self.simulation)
 
         if not self.simulation and has_pending_spot_exit_for_other_leg(d, "full"):
             log_event(f"{sym}: full sell deferred while another sell intent is pending", "WARN")
@@ -2075,6 +2149,8 @@ class ExitsMixin:
                 return
             if d.get("entry_price_unverified") and spot_entry_close_amount(d) <= 0:
                 return
+
+        check_runtime_acquisition(d,allow_pending=True,bot_name=self.BOT_NAME,mode_is_sim=self.simulation)
 
         if _has_pending_spot_partial_exit(d):
             log_event(
@@ -2339,7 +2415,12 @@ class ExitsMixin:
             remaining_amount * (fill_price - buy)
             - proportional_entry_fee - close_fee, 2
         )
-        if partial_live_fill and requested_amount > 0:
+        from trading.spot_acquisition_basis import allocate_runtime_close,bind_consumed_remainder
+        acquisition=allocate_runtime_close(d,remaining_amount,fill_price)
+        if acquisition is not None:
+            booked_invested=float(acquisition['sold_acquisition_quote'])
+            booked_reason=f"{reason} (partial fill)" if partial_live_fill else reason
+        elif partial_live_fill and requested_amount > 0:
             booked_invested = current_invested * (remaining_amount / requested_amount)
             booked_reason = f"{reason} (partial fill)"
         else:
@@ -2424,6 +2505,12 @@ class ExitsMixin:
             mae_pct=mae_pct,
             giveback_pct=giveback_pct,
         )
+        acquisition_record=_original_spot_acquisition_record(
+            d,acquisition,order if not self.simulation else None,remaining_amount,
+            fill_price,exch_oid,d.get('full_exit_client_order_id'))
+        from trading.spot_acquisition_basis import close_journal_record
+        trade_row["spot_acquisition_record"] = close_journal_record(acquisition_record,
+            bot_name=self.BOT_NAME,symbol=sym,mode_is_sim=self.simulation)
         pending_partials = None
         if partial_live_fill:
             trade_row["is_partial"] = True
@@ -2440,6 +2527,9 @@ class ExitsMixin:
             )
             pending_partials.append(trade_row)
             partial_state = {
+                "spot_acquisition_basis_v1": bind_consumed_remainder(acquisition,remaining_after_fill,
+                    max(0.0,current_invested-booked_invested)),
+                "spot_close_acquisition_v1": acquisition_record,
                 "amount": remaining_after_fill,
                 "invested_usdt": max(
                     0.0, current_invested - booked_invested
@@ -2454,8 +2544,13 @@ class ExitsMixin:
                 "closing_retry_reason": reason,
                 **residual_intent_updates,
             }
+            if acquisition is None:
+                partial_state.pop("spot_acquisition_basis_v1",None)
+                partial_state.pop("spot_close_acquisition_v1",None)
             try:
-                pending_persisted = update_many_if_current(
+                from trading.original_spot_state_capture import invoke_original_spot_state_update
+                pending_persisted = invoke_original_spot_state_update(
+                    self, "full_partial_wal", update_many_if_current,
                     self.state,
                     sym,
                     partial_state,
@@ -2500,6 +2595,8 @@ class ExitsMixin:
                 "accounting_pending_sell_time": sell_time,
                 "accounting_pending_profit_pct": real_prof_pct,
                 "accounting_pending_profit_usdt": profit_usdt,
+                "spot_close_acquisition_v1": acquisition_record,
+                "accounting_pending_spot_acquisition_record": trade_row["spot_acquisition_record"],
                 "accounting_pending_invested_usdt": booked_invested,
                 "accounting_pending_mode_is_sim": accounting_mode_is_sim,
                 "accounting_pending_fees_usdt": (
@@ -2513,7 +2610,9 @@ class ExitsMixin:
             from trading.cooldown_utils import exit_cooldown_fields
             pending_close.update(exit_cooldown_fields(self, reason, profit_usdt, sell_time))
             try:
-                pending_persisted = update_many_if_current(
+                from trading.original_spot_state_capture import invoke_original_spot_state_update
+                pending_persisted = invoke_original_spot_state_update(
+                    self, "terminal_wal", update_many_if_current,
                     self.state,
                     sym,
                     pending_close,
@@ -2562,7 +2661,9 @@ class ExitsMixin:
             return
         if partial_live_fill:
             try:
-                cleared = update_many_if_current(
+                from trading.original_spot_state_capture import invoke_original_spot_state_update
+                cleared = invoke_original_spot_state_update(
+                    self, "full_partial_clear", update_many_if_current,
                     self.state,
                     sym,
                     {"accounting_pending_partials": pending_partials[:-1]},
@@ -2634,3 +2735,19 @@ class ExitsMixin:
                 release_lock(sym)
             except Exception:
                 pass
+
+
+def _original_spot_acquisition_record(row,allocation,order,sold,price,order_id,client_id):
+    execution=None;unavailable=None
+    try:
+        from trading.native_training_qualification import _origin
+        projection,binding=_origin('trading.original_spot_entry_capture','_order')
+        execution=projection(order)
+        current,_=_origin('trading.original_spot_entry_capture','_order')
+        if current is not projection or not binding.matches(current):raise ValueError('original order projection changed')
+    except Exception as error:
+        execution=None;unavailable=type(error).__name__
+    return dict(kind='spot_close_acquisition_record_v1',schema_version=1,
+        entry_id=row.get('entry_id'),exchange_order_id=order_id,client_order_id=client_id,
+        allocation=allocation,execution=execution,projection_unavailable_type=unavailable,legacy_or_unready=allocation is None,
+        physical_flatness_verified=False,cash_label_qualified=False)

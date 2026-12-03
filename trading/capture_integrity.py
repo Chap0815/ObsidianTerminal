@@ -81,6 +81,11 @@ UNIVERSE_CONTRACT = "persisted_point_in_time_dynamic"
 SEQUENCE_CONTRACT = "l2_sequence_unverified_snapshot_only"
 AVAILABILITY_CONTRACT_V2 = "bounded_outage_exclusion_v2"
 AVAILABILITY_CONTRACT_V3 = "bounded_outage_exclusion_v3"
+AVAILABILITY_CONTRACT_V4 = "scoped_observation_coverage_v4"
+COVERAGE_DURATION_BASIS = "all_core_streams_per_expected_market_v1"
+COVERAGE_INTERVAL_MAX_ROWS = 100_000
+COVERAGE_METADATA_MAX_BYTES = 2 * 1024 * 1024
+COVERAGE_METADATA_MAX_WORK = 1_000_000
 OVERVIEW_NUMERIC_QUARANTINE = "overview_numeric_payload_quarantined"
 
 
@@ -362,7 +367,7 @@ def _availability_summary(
     contract: str = AVAILABILITY_CONTRACT_V2,
 ) -> dict:
     if type(contract) is not str or contract not in {
-        AVAILABILITY_CONTRACT_V2, AVAILABILITY_CONTRACT_V3,
+        AVAILABILITY_CONTRACT_V2, AVAILABILITY_CONTRACT_V3, AVAILABILITY_CONTRACT_V4,
     }:
         raise ValueError("unsupported capture availability contract")
     raw_windows = _merge_gap_windows(gaps, day, buffer=timedelta(0))
@@ -434,6 +439,99 @@ def _availability_summary(
     }
 
 
+def _serialize_coverage_windows(windows: list[dict]) -> list[dict]:
+    return [{
+        "start": _iso_z(row["start"]), "end": _iso_z(row["end"]),
+        "duration_seconds": round((row["end"] - row["start"]).total_seconds(), 6),
+        "streams": sorted(row["streams"]), "markets": sorted(row["markets"]),
+        "reasons": sorted(row["reasons"]),
+    } for row in windows]
+
+
+def _scoped_gap_windows(gaps: list[dict], day: date, *, buffer: timedelta) -> list[dict]:
+    grouped = defaultdict(list)
+    for gap in gaps:
+        grouped[(gap["stream"], gap["market"])].append(gap)
+    return [window for key in sorted(grouped)
+            for window in _merge_gap_windows(grouped[key], day, buffer=buffer)]
+
+
+def _membership_rows(intervals: dict) -> list[dict]:
+    result = []
+    for market in sorted(intervals):
+        merged = []
+        for started, ended in sorted(intervals[market]):
+            if ended <= started:
+                continue
+            if merged and started <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], ended))
+            else:
+                merged.append((started, ended))
+        result.extend({"market": market, "start": _iso_z(started), "end": _iso_z(ended),
+                       "duration_seconds": round((ended - started).total_seconds(), 6)}
+                      for started, ended in merged)
+    return result
+
+
+def _v4_availability_summary(gaps, day, *, connection_epochs, intervals, observed_streams,
+                             representation="exact_scoped_intervals"):
+    if (representation == "exact_scoped_intervals" and
+            (len(gaps) > COVERAGE_INTERVAL_MAX_ROWS or
+             sum(len(windows) for windows in intervals.values()) > COVERAGE_INTERVAL_MAX_ROWS or
+             sum(len(windows) for windows in intervals.values()) * max(1, len(gaps))
+             > COVERAGE_METADATA_MAX_WORK)):
+        return _v4_metadata_unavailable(day, connection_epochs, observed_streams, gaps)
+    result = _availability_summary(gaps, day, connection_epochs=connection_epochs,
+                                   contract=AVAILABILITY_CONTRACT_V4)
+    scoped = _scoped_gap_windows(gaps, day, buffer=GAP_EXCLUSION_BUFFER)
+    membership = _membership_rows(intervals)
+    expected_seconds = sum(row["duration_seconds"] for row in membership)
+    excluded_seconds = 0.0
+    # This is the explicitly declared intersection of all four core streams.
+    # A consumer needing fewer streams must compute its own scoped windows.
+    for row in membership:
+        started, ended = _utc(row["start"]), _utc(row["end"])
+        applicable = [
+            _gap_record("intersection", row["market"], "excluded",
+                        max(started, gap["start"]), min(ended, gap["end"]))
+            for gap in scoped
+            if row["market"] in gap["markets"] or "ALL_USDT_SWAPS" in gap["markets"]
+        ]
+        excluded_seconds += sum((gap["end"] - gap["start"]).total_seconds()
+                                for gap in _merge_gap_windows(applicable, day, buffer=timedelta(0)))
+    result.update(
+        scoped_gap_intervals=_serialize_coverage_windows(
+            _scoped_gap_windows(gaps, day, buffer=timedelta(0))),
+        scoped_exclusion_intervals=_serialize_coverage_windows(scoped),
+        market_membership_intervals=membership,
+        expected_market_seconds=round(expected_seconds, 6),
+        excluded_market_seconds=round(excluded_seconds, 6),
+        usable_market_seconds=round(max(0.0, expected_seconds - excluded_seconds), 6),
+        coverage_duration_basis=COVERAGE_DURATION_BASIS,
+        coverage_representation=representation,
+        observed_streams=sorted(observed_streams),
+        unavailable_streams=sorted(set(CORE_STREAMS) - set(observed_streams)),
+    )
+    if not membership or not observed_streams:
+        result["state"] = "none"
+    if (representation == "exact_scoped_intervals" and len(json.dumps(
+            result, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+            > COVERAGE_METADATA_MAX_BYTES):
+        return _v4_metadata_unavailable(day, connection_epochs, observed_streams, gaps)
+    return result
+
+
+def _v4_metadata_unavailable(day, epochs, observed_streams, original_gaps):
+    started, ended = _day_bounds(day)
+    gaps = [_gap_record(stream, "ALL_USDT_SWAPS", "metadata_resource_limit", started, ended)
+            for stream in CORE_STREAMS]
+    if any(row["reason"] == OVERVIEW_NUMERIC_QUARANTINE for row in original_gaps):
+        gaps.append(_gap_record("overview", "ALL_USDT_SWAPS", OVERVIEW_NUMERIC_QUARANTINE,
+                                started, ended))
+    return _v4_availability_summary(gaps, day, connection_epochs=epochs, intervals={},
+        observed_streams=observed_streams, representation="unavailable_metadata_budget")
+
+
 def _connection_epoch_gaps(
     observations: list[tuple[datetime, int]],
     day: date,
@@ -479,6 +577,7 @@ class _CoverageGapTracker:
         *,
         stream: str,
         maximum_gap: timedelta,
+        include_short_intervals: bool = False,
     ) -> None:
         self._stream = stream
         self._maximum_gap = maximum_gap
@@ -492,7 +591,7 @@ class _CoverageGapTracker:
                     "cadence_gaps": [],
                 }
                 for started, ended in expected
-                if ended - started >= maximum_gap
+                if ended > started and (include_short_intervals or ended - started >= maximum_gap)
             ]
             for market, expected in intervals.items()
         }
@@ -655,11 +754,39 @@ def capture_continuity_health(reports: list[dict]) -> dict:
         "end_day": window[-1][0].isoformat() if window else None,
     }
     if not result["ready"]:
+        if any(report.get("schema_version") == 2 and isinstance(report.get("availability"), dict)
+               and report["availability"].get("contract") == AVAILABILITY_CONTRACT_V4 for report in reports):
+            result["data_eligibility_gate"] = False
         return result
     expected = [
         window[0][0] + timedelta(days=index)
         for index in range(CONTINUITY_WINDOW_DAYS)
     ]
+    v4_days = {report.get("day") for report in reports if report.get("schema_version") == 2
+               and isinstance(report.get("availability"), dict)
+               and report["availability"].get("contract") == AVAILABILITY_CONTRACT_V4}
+    if v4_days:
+        warnings = []
+        if [day for day, _ in window] != expected:
+            warnings.append("closed_day_calendar_gap")
+        if result["degraded_days"] > maximum_degraded:
+            warnings.append("degraded_day_budget_exceeded")
+        no_coverage = sum(status == "no_coverage" for _, status in window)
+        if no_coverage:
+            warnings.append("closed_days_without_coverage")
+        legacy_degraded = sum(status == "usable_with_gaps" and day.isoformat() not in v4_days
+                              for day, status in window)
+        hard_invalid = any(status not in ({"valid", "usable_with_gaps", "no_coverage"}
+            if day.isoformat() in v4_days else {"valid", "usable_with_gaps"}) for day, status in window)
+        result.update(data_eligibility_gate=False, coverage_warnings=warnings,
+                      no_coverage_days=no_coverage)
+        if hard_invalid:
+            result.update(ok=False, reason="invalid_closed_day")
+        elif legacy_degraded > maximum_degraded:
+            result.update(ok=False, reason="degraded_day_budget_exceeded")
+        else:
+            result.update(ok=True, reason="scoped_coverage_slo_warning" if warnings else "")
+        return result
     if [day for day, _ in window] != expected:
         result.update(ok=False, reason="closed_day_calendar_gap")
         return result
@@ -874,6 +1001,8 @@ def _partition_rows(
     ) = None,
     maximum_gap: timedelta | None = None,
     quarantine_numeric_overview: bool = False,
+    allow_empty: bool = False,
+    include_short_coverage_intervals: bool = False,
 ) -> tuple[dict, dict]:
     if _linklike(path):
         raise ValueError(f"{stream} partition is linked")
@@ -907,6 +1036,7 @@ def _partition_rows(
                 coverage_intervals,
                 stream=stream,
                 maximum_gap=maximum_gap,
+                include_short_intervals=include_short_coverage_intervals,
             )
         epoch_tracker = (
             _ConnectionEpochGapTracker(day)
@@ -1391,7 +1521,7 @@ def _partition_rows(
                 )
             except BaseException:
                 pass
-    if not event_count:
+    if not event_count and not allow_empty:
         raise ValueError(f"{stream} partition is empty")
     coverage_gaps = coverage_tracker.finish() if coverage_tracker else []
     if epoch_tracker is None:
@@ -1606,13 +1736,13 @@ def validate_capture_day(
     max_symbols: int,
     micro_interval_seconds: float,
     l2_sample_interval_seconds: float,
-    availability_contract: str = AVAILABILITY_CONTRACT_V3,
+    availability_contract: str = AVAILABILITY_CONTRACT_V4,
 ) -> dict:
     """Validate one closed UTC day while retaining only bounded index fields."""
     if type(day) is not date:
         raise ValueError("capture day must be a date")
     if type(availability_contract) is not str or availability_contract not in {
-        AVAILABILITY_CONTRACT_V2, AVAILABILITY_CONTRACT_V3,
+        AVAILABILITY_CONTRACT_V2, AVAILABILITY_CONTRACT_V3, AVAILABILITY_CONTRACT_V4,
     }:
         raise ValueError("unsupported capture availability contract")
     rest_gap, l2_gap = _capture_policy_gaps(
@@ -1627,6 +1757,8 @@ def validate_capture_day(
     if day >= _capture_now_utc().date():
         raise ValueError("capture day is not closed")
     issues = []
+    coverage_issues = []
+    scoped_v4 = availability_contract == AVAILABILITY_CONTRACT_V4
     availability_gaps = []
     manifest = []
     stream_data = {}
@@ -1643,7 +1775,7 @@ def validate_capture_day(
             issues.append(f"{stream}:partition_parent_linked")
             continue
         if not path.is_file():
-            issues.append(f"{stream}:partition_missing")
+            (coverage_issues if scoped_v4 else issues).append(f"{stream}:partition_missing")
             continue
         try:
             coverage_gap = {
@@ -1659,8 +1791,10 @@ def validate_capture_day(
                 ),
                 maximum_gap=coverage_gap,
                 quarantine_numeric_overview=(
-                    availability_contract == AVAILABILITY_CONTRACT_V3
+                    availability_contract in {AVAILABILITY_CONTRACT_V3, AVAILABILITY_CONTRACT_V4}
                 ),
+                allow_empty=scoped_v4,
+                include_short_coverage_intervals=scoped_v4,
             )
         except (OSError, sqlite3.Error, ValueError) as exc:
             issues.append(f"{stream}:{type(exc).__name__}:{str(exc)[:400]}")
@@ -1687,6 +1821,8 @@ def validate_capture_day(
             continue
         manifest.append(entry)
         stream_data[stream] = data
+        if scoped_v4 and not entry["events"]:
+            coverage_issues.append(f"{stream}:partition_empty")
         if stream == "overview":
             if data["overview"]:
                 intervals, overview_issues, overview_gaps = _membership_intervals(
@@ -1695,7 +1831,7 @@ def validate_capture_day(
                 issues.extend(overview_issues)
                 availability_gaps.extend(overview_gaps)
             else:
-                issues.append("overview_no_usable_rows")
+                (coverage_issues if scoped_v4 else issues).append("overview_no_usable_rows")
             availability_gaps.extend(_numeric_overview_gaps(
                 data["overview"], data["overview_quarantined_times"], day,
             ))
@@ -1717,28 +1853,53 @@ def validate_capture_day(
         "trades" in stream_data
         and not stream_data["trades"].get("websocket_trade_events")
     ):
-        issues.append("trades_ws_primary_stream_missing")
+        (coverage_issues if scoped_v4 else issues).append("trades_ws_primary_stream_missing")
     # Public trades are event-driven. Silence is not proof of transport loss,
     # so it must never invent an outage for a low-activity market. Shared
     # connection epochs remain visible in the availability report; actual
     # outage windows come from periodic overview/depth and sampled L2.
-    availability = _availability_summary(
-        availability_gaps,
-        day,
-        connection_epochs=sorted(observed_epochs),
-        contract=availability_contract,
-    )
+    if scoped_v4:
+        observed = {entry["path"].split("/", 1)[0] for entry in manifest
+                    if entry.get("events", 0) > 0}
+        if not stream_data.get("overview", {}).get("overview"):
+            observed.discard("overview")
+        if not stream_data.get("trades", {}).get("websocket_trade_events"):
+            observed.discard("trades")
+        day_start, day_end = _day_bounds(day)
+        for stream in CORE_STREAMS:
+            if stream not in observed:
+                expected = {"ALL_USDT_SWAPS": [(day_start, day_end)]} if stream == "overview" else intervals
+                reason = ("missing_partition" if stream not in stream_data else
+                          "empty_partition" if any(item.get("path") == f"{stream}/{day.isoformat()}.sqlite3"
+                              and item.get("events") == 0 for item in manifest) else
+                          "no_usable_overview" if stream == "overview" else "missing_ws_primary")
+                for market, windows in expected.items():
+                    availability_gaps.extend(_gap_record(stream, market, reason, start, end)
+                                             for start, end in windows if end > start)
+        if not intervals:
+            for stream in CORE_STREAMS:
+                availability_gaps.append(_gap_record(stream, "ALL_USDT_SWAPS", "membership_unknown",
+                                                     day_start, day_end))
+        availability = _v4_availability_summary(availability_gaps, day,
+            connection_epochs=sorted(observed_epochs), intervals=intervals, observed_streams=observed)
+    else:
+        availability = _availability_summary(availability_gaps, day,
+            connection_epochs=sorted(observed_epochs), contract=availability_contract)
     if not availability["within_daily_budget"]:
-        issues.append("availability_daily_budget_exceeded")
+        (coverage_issues if scoped_v4 else issues).append("availability_daily_budget_exceeded")
+    if scoped_v4 and availability["coverage_representation"] == "unavailable_metadata_budget":
+        coverage_issues.append("coverage_metadata_budget_exceeded")
     issues = sorted(set(issues))
     if issues:
         status = "invalid"
+    elif scoped_v4 and availability["state"] == "none":
+        status = "no_coverage"
     elif availability["state"] == "degraded":
         status = "usable_with_gaps"
     else:
         status = "valid"
     result = {
-        "schema_version": 1,
+        "schema_version": 2 if scoped_v4 else 1,
         "day": day.isoformat(),
         "status": status,
         "issues": issues,
@@ -1747,6 +1908,8 @@ def validate_capture_day(
         "sequence_contract": SEQUENCE_CONTRACT,
         "manifest": sorted(manifest, key=lambda item: item["path"]),
     }
+    if scoped_v4:
+        result["coverage_issues"] = sorted(set(coverage_issues))
     result["report_sha256"] = hashlib.sha256(
         json.dumps(
             result,
@@ -1822,6 +1985,128 @@ def _fsync_parent_directory(path: Path) -> None:
     _sync_directory(path)
 
 
+def _verify_v4_coverage(report: dict, day: date) -> bool:
+    """Check coverage facts independently of the obsolete daily readiness gate."""
+    availability = report.get("availability")
+    if not isinstance(availability, dict) or availability.get("contract") != AVAILABILITY_CONTRACT_V4:
+        raise RuntimeError("sealed capture V4 availability is invalid")
+    started, ended = _day_bounds(day)
+
+    def bounded_text(value):
+        return (type(value) is str and 0 < len(value) <= 256 and value == value.strip()
+                and not any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
+                            for char in value))
+
+    def bounds(row):
+        left, right = _utc(row.get("start")), _utc(row.get("end"))
+        duration = row.get("duration_seconds")
+        if (not started <= left < right <= ended or type(duration) not in {int, float}
+                or not math.isfinite(duration) or duration != round((right - left).total_seconds(), 6)):
+            raise ValueError("V4 coverage interval bounds are invalid")
+        return left, right
+
+    try:
+        membership = availability.get("market_membership_intervals")
+        if type(membership) is not list or len(membership) > COVERAGE_INTERVAL_MAX_ROWS:
+            raise ValueError("V4 membership metadata limit")
+        intervals = defaultdict(list)
+        for row in membership:
+            if (type(row) is not dict or set(row) != {"market", "start", "end", "duration_seconds"}
+                    or not bounded_text(row["market"]) or row["market"] == "ALL_USDT_SWAPS"):
+                raise ValueError("V4 membership identity is invalid")
+            intervals[row["market"]].append(bounds(row))
+        if _membership_rows(intervals) != membership:
+            raise ValueError("V4 membership chronology is invalid")
+        raw = availability.get("scoped_gap_intervals")
+        if type(raw) is not list or len(raw) > COVERAGE_INTERVAL_MAX_ROWS:
+            raise ValueError("V4 scoped metadata limit")
+        reasons = {"start_gap", "end_gap", "cadence_gap", "missing_interval", "connection_epoch_change",
+                   OVERVIEW_NUMERIC_QUARANTINE, "missing_partition", "empty_partition", "missing_ws_primary",
+                   "membership_unknown", "no_usable_overview", "metadata_resource_limit"}
+        gaps = []
+        for row in raw:
+            if (type(row) is not dict or set(row) != {
+                    "start", "end", "duration_seconds", "streams", "markets", "reasons"}
+                    or type(row["streams"]) is not list or len(row["streams"]) != 1
+                    or row["streams"][0] not in {*CORE_STREAMS, "transport"}
+                    or type(row["markets"]) is not list or len(row["markets"]) != 1
+                    or not bounded_text(row["markets"][0])
+                    or type(row["reasons"]) is not list or not row["reasons"]
+                    or any(type(reason) is not str or reason not in reasons for reason in row["reasons"])
+                    or row["reasons"] != sorted(set(row["reasons"]))):
+                raise ValueError("V4 scoped coverage provenance is invalid")
+            stream, market = row["streams"][0], row["markets"][0]
+            if ((stream in {"overview", "transport"} and market != "ALL_USDT_SWAPS")
+                    or (stream == "transport" and row["reasons"] != ["connection_epoch_change"])
+                    or ("connection_epoch_change" in row["reasons"] and stream != "transport")
+                    or (OVERVIEW_NUMERIC_QUARANTINE in row["reasons"] and stream != "overview")
+                    or ("missing_ws_primary" in row["reasons"] and stream != "trades")
+                    or (market != "ALL_USDT_SWAPS" and market not in intervals)):
+                raise ValueError("V4 scoped coverage meaning is invalid")
+            left, right = bounds(row)
+            gaps.extend(_gap_record(stream, market, reason, left, right) for reason in row["reasons"])
+        observed = availability.get("observed_streams")
+        epochs = availability.get("transport_connection_epochs")
+        representation = availability.get("coverage_representation")
+        if (type(observed) is not list or any(type(stream) is not str or stream not in CORE_STREAMS
+                for stream in observed) or observed != sorted(set(observed))
+                or type(epochs) is not list or any(type(epoch) is not int or epoch < 1 for epoch in epochs)
+                or epochs != sorted(set(epochs))
+                or representation not in {"exact_scoped_intervals", "unavailable_metadata_budget"}):
+            raise ValueError("V4 observation identity is invalid")
+        if representation == "unavailable_metadata_budget":
+            if membership or any(row["market"] != "ALL_USDT_SWAPS" or row["start"] != started
+                                 or row["end"] != ended for row in gaps):
+                raise ValueError("V4 bounded metadata state is invalid")
+        expected = _v4_availability_summary(gaps, day, connection_epochs=epochs,
+            intervals=intervals, observed_streams=observed, representation=representation)
+        if json.dumps(expected, sort_keys=True, allow_nan=False) != json.dumps(
+                availability, sort_keys=True, allow_nan=False):
+            raise ValueError("V4 coverage arithmetic or shape is invalid")
+        coverage_issues = report.get("coverage_issues")
+        allowed_issues = {"availability_daily_budget_exceeded", "overview_no_usable_rows",
+                          "trades_ws_primary_stream_missing", "coverage_metadata_budget_exceeded",
+                          *(f"{stream}:{reason}" for stream in CORE_STREAMS
+                            for reason in ("partition_missing", "partition_empty"))}
+        if (type(coverage_issues) is not list or any(type(issue) is not str or issue not in allowed_issues
+                for issue in coverage_issues) or coverage_issues != sorted(set(coverage_issues))
+                or ("availability_daily_budget_exceeded" in coverage_issues)
+                != (availability["within_daily_budget"] is False)
+                or ("coverage_metadata_budget_exceeded" in coverage_issues)
+                != (representation == "unavailable_metadata_budget")):
+            raise ValueError("V4 coverage issues are invalid")
+        valid_entries = {item["path"].split("/", 1)[0]: item for item in report["manifest"]
+                         if type(item) is dict and set(item) == {"path", "bytes", "sha256", "events", "warnings"}
+                         and type(item["path"]) is str}
+        expected_observed = {stream for stream, item in valid_entries.items()
+                             if type(item["events"]) is int and item["events"] > 0}
+        if "overview_no_usable_rows" in coverage_issues:
+            expected_observed.discard("overview")
+        if "trades_ws_primary_stream_missing" in coverage_issues:
+            expected_observed.discard("trades")
+        if sorted(expected_observed) != observed:
+            raise ValueError("V4 observed streams disagree with their manifest")
+        for stream, item in valid_entries.items():
+            if (f"{stream}:partition_empty" in coverage_issues) != (item["events"] == 0):
+                raise ValueError("V4 empty partition evidence is invalid")
+        # Every unavailable scope must remain excluded, not merely named in a warning.
+        for stream in availability["unavailable_streams"]:
+            required = [(started, ended, "ALL_USDT_SWAPS")] if stream == "overview" or not membership else [
+                (*bounds(row), row["market"]) for row in membership]
+            own = [row for row in availability["scoped_exclusion_intervals"] if row["streams"] == [stream]]
+            for left, right, market in required:
+                if not any(row["markets"] == [market] and _utc(row["start"]) <= left
+                           and _utc(row["end"]) >= right for row in own):
+                    raise ValueError("V4 unavailable scope is not excluded")
+        expected_status = ("invalid" if report["issues"] else "no_coverage" if expected["state"] == "none"
+                           else "usable_with_gaps" if expected["state"] == "degraded" else "valid")
+        if report["status"] != expected_status:
+            raise ValueError("V4 status disagrees with its evidence")
+        return any(OVERVIEW_NUMERIC_QUARANTINE in row["reasons"] for row in raw)
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("sealed capture V4 coverage is invalid") from exc
+
+
 def _verify_sealed_report(
     root: Path,
     report: dict,
@@ -1833,7 +2118,7 @@ def _verify_sealed_report(
     if (
         not isinstance(report, dict)
         or type(report.get("schema_version")) is not int
-        or report.get("schema_version") != 1
+        or report.get("schema_version") not in {1, 2}
     ):
         raise RuntimeError("sealed capture report schema is invalid")
     expected_day_text = (
@@ -1849,11 +2134,13 @@ def _verify_sealed_report(
     if report.get("day") != expected_day_text:
         raise RuntimeError("sealed capture report day does not match seal path")
     status = report.get("status")
+    scoped_v4 = report["schema_version"] == 2
     numeric_quarantine_excluded = False
     numeric_quarantine_contract = False
-    if status not in {"valid", "usable_with_gaps", "invalid"}:
+    if status not in ({"valid", "usable_with_gaps", "invalid", "no_coverage"} if scoped_v4 else
+                      {"valid", "usable_with_gaps", "invalid"}):
         raise RuntimeError("sealed capture report status is invalid")
-    if status in {"valid", "usable_with_gaps"} and set(report) != {
+    expected_report_fields = {
         "schema_version",
         "day",
         "status",
@@ -1863,13 +2150,20 @@ def _verify_sealed_report(
         "sequence_contract",
         "manifest",
         "report_sha256",
-    }:
+    }
+    if scoped_v4:
+        expected_report_fields.add("coverage_issues")
+    if (scoped_v4 or status in {"valid", "usable_with_gaps"}) and set(report) != expected_report_fields:
         raise RuntimeError("sealed capture report fields are invalid")
     if report.get("universe_contract") != UNIVERSE_CONTRACT:
         raise RuntimeError("sealed capture universe contract is invalid")
     if report.get("sequence_contract") != SEQUENCE_CONTRACT:
         raise RuntimeError("sealed capture sequence contract is invalid")
-    if status in {"valid", "usable_with_gaps"}:
+    if scoped_v4:
+        numeric_quarantine_contract = True
+    elif isinstance(report.get("availability"), dict) and report["availability"].get("contract") == AVAILABILITY_CONTRACT_V4:
+        raise RuntimeError("sealed capture report contract and schema disagree")
+    elif status in {"valid", "usable_with_gaps"}:
         availability = report.get("availability")
         availability_contract = (
             availability.get("contract")
@@ -2105,6 +2399,8 @@ def _verify_sealed_report(
     ).hexdigest().upper()
     if reported_hash != expected_hash:
         raise RuntimeError("sealed capture report hash is invalid")
+    if scoped_v4:
+        numeric_quarantine_excluded = _verify_v4_coverage(report, parsed_expected_day)
     issues = report.get("issues")
     if (
         not isinstance(issues, list)
@@ -2142,14 +2438,24 @@ def _verify_sealed_report(
     required_paths = {
         f"{stream}/{expected_day_text}.sqlite3" for stream in CORE_STREAMS
     }
-    if status in {"valid", "usable_with_gaps"}:
+    if scoped_v4:
+        if any(path not in required_paths and not (
+                path.endswith((".sqlite3-wal", ".sqlite3-shm"))
+                and path.rsplit("-", 1)[0] in required_paths) for path in manifest_paths):
+            raise RuntimeError("sealed capture V4 manifest paths are invalid")
+        for stream in CORE_STREAMS:
+            missing = f"{stream}/{expected_day_text}.sqlite3" not in manifest_paths
+            declared_missing = f"{stream}:partition_missing" in report["coverage_issues"]
+            if declared_missing != (missing and not any(issue.startswith(f"{stream}:") for issue in report["issues"])):
+                raise RuntimeError("sealed capture V4 absence evidence is invalid")
+    if status in {"valid", "usable_with_gaps"} and not scoped_v4:
         if manifest_paths != required_paths:
             raise RuntimeError(
                 "sealed capture manifest core partition bindings are incomplete"
             )
     else:
         issues = report.get("issues")
-        issue_rows = issues if isinstance(issues, list) else []
+        issue_rows = (issues if isinstance(issues, list) else []) + (report["coverage_issues"] if scoped_v4 else [])
         # Legacy invalid seals omitted both genuinely missing partitions and
         # partitions that existed but failed validation.  The hash-bound issue
         # identifies which state was sealed.  Preserve that existence truth;
@@ -2190,7 +2496,7 @@ def _verify_sealed_report(
     for item in manifest_items:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             raise RuntimeError("sealed capture manifest is invalid")
-        if status in {"valid", "usable_with_gaps"}:
+        if status in {"valid", "usable_with_gaps"} or (scoped_v4 and "events" in item):
             if set(item) != {
                 "path",
                 "bytes",
@@ -2202,7 +2508,7 @@ def _verify_sealed_report(
                     "sealed capture manifest fields are invalid"
                 )
             events = item.get("events")
-            if type(events) is not int or events < 1:
+            if type(events) is not int or events < (0 if scoped_v4 else 1):
                 raise RuntimeError(
                     "sealed capture manifest event count is invalid"
                 )
@@ -2233,6 +2539,11 @@ def _verify_sealed_report(
                 != numeric_quarantine_excluded
             ):
                 raise RuntimeError("sealed numeric quarantine provenance is invalid")
+        elif scoped_v4 and (status != "invalid" or set(item) != {"path", "bytes", "sha256", "validation"}
+                            or item.get("validation") != "failed"
+                            or not any(issue.startswith(item["path"].split("/", 1)[0] + ":")
+                                       for issue in report["issues"])):
+            raise RuntimeError("sealed capture V4 failed manifest is invalid")
         reported_bytes = item.get("bytes")
         if type(reported_bytes) is not int or reported_bytes < 0:
             raise RuntimeError("sealed capture manifest byte length is invalid")
@@ -2534,8 +2845,9 @@ def seal_closed_capture_days(
     invalid = [
         report["day"]
         for report in reports
-        if report.get("status") not in {"valid", "usable_with_gaps"}
+        if report.get("status") == "invalid"
     ]
+    no_coverage = [report["day"] for report in reports if report.get("status") == "no_coverage"]
     degraded = [
         report["day"]
         for report in reports
@@ -2559,6 +2871,14 @@ def seal_closed_capture_days(
         for report in reports
         if report.get("status") == "invalid"
     ][-8:]
+    v4_reports = [report for report in reports if report.get("schema_version") == 2
+                  and report.get("status") in {"valid", "usable_with_gaps", "no_coverage"}
+                  and report.get("availability", {}).get("contract") == AVAILABILITY_CONTRACT_V4]
+    coverage_v4 = {
+        "reports": len(v4_reports), "duration_basis": COVERAGE_DURATION_BASIS,
+        **{key: round(sum(report["availability"][key] for report in v4_reports), 6)
+           for key in ("expected_market_seconds", "usable_market_seconds", "excluded_market_seconds")},
+    } if v4_reports else None
     return {
         "ok": not invalid,
         "sealed_days": len(reports),
@@ -2566,6 +2886,8 @@ def seal_closed_capture_days(
         "usable_days": len(strict_valid) + len(degraded),
         "degraded_days": degraded,
         "invalid_days": invalid,
+        "no_coverage_days": no_coverage,
+        "coverage_v4": coverage_v4,
         "invalid_day_issues": invalid_day_issues,
         "latest_day": reports[-1]["day"] if reports else None,
         "continuity": capture_continuity_health(reports),

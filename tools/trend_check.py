@@ -507,9 +507,11 @@ _SIZING_FIELDS = ("POSITION_SIZE", "POSITION_SIZE_MAX", "TREND_VOL_TARGET_LOOKBA
 _SIZING_SOURCE_FILES = (
     "tools/trend_check.py", "trading/trend_signal.py", "trading/vol_target.py",
     "tools/native_ohlcv_snapshot.py", "tools/ohlcv_cache.py",
-    "bot_utils/safe_numeric.py", "bot_utils/config.py", "bot_utils/atomic_publish.py",
+    "bot_utils/safe_numeric.py", "trading/safe_numeric.py",
+    "bot_utils/config.py", "bot_utils/atomic_publish.py",
     "tools/simulation_workspace.py", "trading/profit_research_runner.py",
-    "trading/experiment_registry_contract.py", "sqlite_safety.py",
+    "trading/file_paths.py",
+    "trading/experiment_registry_contract.py", "trading/experiment_registry.py", "sqlite_safety.py",
 )
 
 
@@ -765,14 +767,56 @@ def _event_source_hashes():
     return {**_sizing_source_hashes(), **_trend_event_code_hashes()}
 
 
+def _event_math_snapshot():
+    """Bind the actual defaults of the two implicitly called policy helpers."""
+    import math
+    from types import FunctionType
+    from trading import trend_signal, vol_target
+
+    bindings, values = [], {}
+    for module, name, arguments, default_names in (
+            (trend_signal, "is_in_trend", ("closes", "p", "currently_held"), ("currently_held",)),
+            (vol_target, "vol_target_multiplier", ("coin_vol", "basket_median_vol", "lo", "hi"), ("lo", "hi"))):
+        function = vars(module)[name]
+        if (type(function) is not FunctionType or function.__globals__ is not vars(module)
+                or function.__name__ != name or function.__qualname__ != name
+                or function.__module__ != module.__name__ or function.__closure__ is not None
+                or "__wrapped__" in function.__dict__ or "__signature__" in function.__dict__
+                or function.__kwdefaults__ is not None
+                or function.__code__.co_argcount != len(arguments)
+                or function.__code__.co_posonlyargcount != 0
+                or function.__code__.co_kwonlyargcount != 0
+                or function.__code__.co_flags & 12
+                or function.__code__.co_varnames[:len(arguments)] != arguments
+                or type(function.__defaults__) is not tuple
+                or len(function.__defaults__) != len(default_names)):
+            raise ValueError("unsupported TREND event policy binding")
+        defaults = function.__defaults__
+        if name == "is_in_trend":
+            valid = type(defaults[0]) is bool
+        else:
+            valid = (all(type(value) in (int, float) and math.isfinite(value) for value in defaults)
+                     and 0 < defaults[0] <= defaults[1] <= 1)
+        if not valid:
+            raise ValueError("unsupported TREND event policy defaults")
+        values[name] = dict(zip(default_names, defaults))
+        # Retain immutable actual defaults too: bool/int/float are distinct here.
+        bindings.extend((function, function.__code__, function.__globals__, defaults))
+    return tuple(bindings), values
+
+
 def _event_replay_report(path, *, compare_vol_target=False, registry_root=None, trial_id=None):
     """Explicit paper accounting, with no historical scheduler/account grant."""
     import hashlib
     from copy import deepcopy
+    from types import FunctionType
+    from tools import backtester as event_engine
     from tools.backtester import _trend_event_encode, simulate_trend_events
     from tools.simulation_workspace import register_planned_trial, validate_trial_registry_options
 
     validate_trial_registry_options(registry_root, trial_id)
+    if registry_root is None:
+        raise ValueError("event evaluation requires explicit registry_root and trial_id")
     if type(compare_vol_target) is not bool:
         raise ValueError("event comparison flag must be boolean")
     suffixes = ("off", "on") if compare_vol_target else ("explicit",)
@@ -787,6 +831,11 @@ def _event_replay_report(path, *, compare_vol_target=False, registry_root=None, 
             or type(trace.get("execution_model")) is not dict):
         raise ValueError("event trace requires explicit strategy, signal and execution parameters")
     canonical = _trend_event_encode(trace)
+    if type(simulate_trend_events) is not FunctionType:
+        raise ValueError("unsupported TREND event evaluator binding")
+    engine_code, engine_globals = simulate_trend_events.__code__, simulate_trend_events.__globals__
+    math_bindings, math_defaults = _event_math_snapshot()
+    math_default_bytes = _trend_event_encode(math_defaults)
     file_sha = hashlib.sha256(raw).hexdigest()
     comparable = deepcopy(trace)
     if compare_vol_target:
@@ -800,6 +849,7 @@ def _event_replay_report(path, *, compare_vol_target=False, registry_root=None, 
         if compare_vol_target:
             variant["strategy_params"]["vol_target"] = suffix == "on"
         variants.append((suffix, variant))
+    variant_bytes = tuple(_trend_event_encode(value) for _suffix, value in variants)
     baseline = {"policy": "fixed_off" if compare_vol_target else "explicit_trace_no_comparison",
                 "strategy_params": variants[0][1]["strategy_params"],
                 "no_benchmark_performance_claim": True}
@@ -808,18 +858,48 @@ def _event_replay_report(path, *, compare_vol_target=False, registry_root=None, 
         for suffix, variant in variants:
             trials.append(register_planned_trial(registry_root, trial_id + ":" + suffix,
                 experiment_name="trend_explicit_event_replay", sources=sources, dataset=dataset,
-                controls={name: variant[name] for name in ("strategy_params", "signal_params", "execution_model")},
+                controls={**{name: variant[name] for name in ("strategy_params", "signal_params", "execution_model")},
+                          "implicit_policy_defaults": math_defaults},
                 baseline=baseline,
                 split_policy={"method": "explicit_ordered_trace_exploratory_only",
                               "historical_trace_provenance_verified": False,
                               "independent_holdout_verified": False}))
-    results = [{"variant": suffix, "result": simulate_trend_events(variant)}
-               for suffix, variant in variants]
+    results = []
+    for index, (suffix, variant) in enumerate(variants):
+        # PLANNED writes and each prior variant are intervening operations.
+        # Admit only the same held operands and sources immediately before math.
+        if (_trend_event_encode(trace) != canonical
+                or _trend_event_encode(variant) != variant_bytes[index]
+                or _event_trace_input(path)[0] != raw
+                or _event_source_hashes() != sources):
+            raise ValueError("event replay inputs or policy changed before evaluation")
+        if (event_engine.simulate_trend_events is not simulate_trend_events
+                or simulate_trend_events.__code__ is not engine_code
+                or simulate_trend_events.__globals__ is not engine_globals):
+            raise ValueError("event replay evaluator changed before evaluation")
+        current_bindings, current_defaults = _event_math_snapshot()
+        if (any(current is not held for current, held in zip(current_bindings, math_bindings))
+                or _trend_event_encode(current_defaults) != math_default_bytes
+                or _trend_event_encode(math_defaults) != math_default_bytes):
+            raise ValueError("event replay inputs or policy changed before evaluation")
+        results.append({"variant": suffix, "result": simulate_trend_events(variant)})
     if _trend_event_encode(trace) != canonical or _event_trace_input(path)[0] != raw:
         raise ValueError("event trace changed during calculation")
     if _event_source_hashes() != sources:
         raise ValueError("event replay source changed during calculation")
+    if tuple(_trend_event_encode(value) for _suffix, value in variants) != variant_bytes:
+        raise ValueError("event replay held variants changed during calculation")
+    if (event_engine.simulate_trend_events is not simulate_trend_events
+            or simulate_trend_events.__code__ is not engine_code
+            or simulate_trend_events.__globals__ is not engine_globals):
+        raise ValueError("event replay evaluator changed during calculation")
+    current_bindings, current_defaults = _event_math_snapshot()
+    if (any(current is not held for current, held in zip(current_bindings, math_bindings))
+            or _trend_event_encode(current_defaults) != math_default_bytes
+            or _trend_event_encode(math_defaults) != math_default_bytes):
+        raise ValueError("event replay policy changed during calculation")
     identity = {"dataset": dataset, "sources": sources,
+                "implicit_policy_defaults": math_defaults,
                 "variants": [{"name": suffix, "strategy_params": variant["strategy_params"]}
                              for suffix, variant in variants]}
     report = {"schema_version": 1, "kind": "trend_explicit_event_replay",
@@ -828,6 +908,7 @@ def _event_replay_report(path, *, compare_vol_target=False, registry_root=None, 
               "historical_trace_provenance_verified": False,
               "independent_holdout_verified": False,
               "comparison_policy": baseline["policy"], "dataset": dataset,
+              "implicit_policy_defaults": math_defaults,
               "source_sha256": sources,
               "experiment_identity_sha256": hashlib.sha256(_trend_event_encode(identity)).hexdigest(),
               "variants": results}
@@ -844,13 +925,16 @@ def _event_replay_main(arguments):
     from bot_utils.atomic_publish import atomic_create_bytes
     from tools.native_ohlcv_snapshot import _plain_path
     from tools.backtester import _trend_event_encode
-    from tools.simulation_workspace import add_trial_registry_arguments, validate_trial_registry_options
+    from tools.simulation_workspace import validate_trial_registry_options
 
     parser = argparse.ArgumentParser(description="Offline TREND explicit event replay; research only")
     parser.add_argument("--event-trace", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path, help="fresh immutable JSON report")
     parser.add_argument("--compare-vol-target", action="store_true")
-    add_trial_registry_arguments(parser)
+    parser.add_argument("--registry-root", type=Path, required=True,
+        help="explicit existing offline project with an experiment registry")
+    parser.add_argument("--trial-id", required=True,
+        help="unique immutable planned evaluation id")
     try:
         args = parser.parse_args(arguments)
         validate_trial_registry_options(args.registry_root, args.trial_id)

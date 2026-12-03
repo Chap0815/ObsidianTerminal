@@ -89,10 +89,59 @@ def _positions_summary(snapshot: dict, is_futures: bool):
     return lines, total
 
 
+def _futrend_settlement_status(settlement_host):
+    """Read the strict current DAY port; display only an amount or a public code."""
+    try:
+        if (settlement_host is None or getattr(settlement_host, "BOT_NAME", None) != "FUTREND"
+                or getattr(settlement_host, "simulation", None) is not False):
+            return None, "futrend_settlement_host_unavailable"
+        from trading.futrend_risk_day_v4 import read_actual_futrend_risk_day
+        value = read_actual_futrend_risk_day(settlement_host)
+    except Exception:
+        # Do not forward exception text, source details or caller-supplied data.
+        return None, "futrend_settlement_reader_unavailable"
+    invalid = (None, "futrend_settlement_result_invalid")
+    if (type(value) is not dict or type(value.get("schema")) is not int or value["schema"] != 2
+            or value.get("kind") != "actual_futrend_risk_day_snapshot_v2"
+            or type(value.get("qualified")) is not bool):
+        return invalid
+    reasons = value.get("pending_reasons")
+    if (type(reasons) is not list or len(reasons) > 128
+            or any(type(reason) is not str or not 0 < len(reason) <= 128
+                   or any(char not in "abcdefghijklmnopqrstuvwxyz0123456789_" for char in reason)
+                   for reason in reasons)):
+        return invalid
+    amount = value.get("total_profit")
+    if value["qualified"]:
+        if type(amount) is not float or not math.isfinite(amount) or reasons:
+            return invalid
+        return amount, None
+    if amount is not None or not reasons:
+        return invalid
+    # Never echo unknown text, even when it resembles a syntactically valid code.
+    public_reasons = (
+        "actual_complete_day_snapshot_unavailable",
+        "actual_day_source_inventory_changed",
+        "actual_day_calendar_policy_differs",
+        "actual_historical_day_revision_frontier_unproven",
+        "actual_native_event_window_completeness_unproven",
+        "explicit_coverage_lag_policy_missing",
+        "actual_risk_clock_unavailable",
+        "day_not_available_at_risk_snapshot",
+        "economic_coverage_cutoff_after_risk_snapshot",
+        "economic_coverage_lag_exceeds_explicit_policy",
+    )
+    for reason in public_reasons:
+        if reason in reasons:
+            return None, reason
+    return None, "futrend_settlement_unqualified"
+
+
 def maybe_send_hourly_status(*, bot_name: str, is_futures: bool,
                              simulation: bool, state, last_sent: float,
                              interval_sec: int = 10800,
-                             safe_mode_active: bool = False) -> float:
+                             safe_mode_active: bool = False,
+                             settlement_host=None) -> float:
     """If at least ``interval_sec`` elapsed since ``last_sent``, build + send the
     status summary and return the new timestamp; otherwise return ``last_sent``
     unchanged. Safe to call every heartbeat (it self-throttles).
@@ -134,19 +183,25 @@ def maybe_send_hourly_status(*, bot_name: str, is_futures: bool,
         unpriced_count = max(0, open_count - len(lines))
 
         realized = None
-        try:
-            realized = _finite_float_or_none(get_today_pnl(
-                bot_name, mode_is_sim=simulation).get("total_profit", 0.0) or 0.0)
-            if realized is None:
-                raise ValueError("today PnL is not finite")
-        except Exception as exc:
-            _log_status_report_error("3h status realized PnL", exc)
+        settlement_reason = None
+        if bot_name == "FUTREND" and simulation is False:
+            realized, settlement_reason = _futrend_settlement_status(settlement_host)
+        else:
+            try:
+                realized = _finite_float_or_none(get_today_pnl(
+                    bot_name, mode_is_sim=simulation).get("total_profit", 0.0) or 0.0)
+                if realized is None:
+                    raise ValueError("today PnL is not finite")
+            except Exception as exc:
+                _log_status_report_error("3h status realized PnL", exc)
 
         mode = "LIVE" if not simulation else "SIM"
         sm = "  SAFE_MODE" if safe_mode_active else ""
         realized_text = (
             f"{realized:+.2f} USDT" if realized is not None else "unknown"
         )
+        if realized is None and settlement_reason is not None:
+            realized_text += f" ({settlement_reason})"
         if unpriced_count:
             unrealized_text = (
                 f"{unreal:+.2f} USDT (priced subset)" if lines else "unknown"

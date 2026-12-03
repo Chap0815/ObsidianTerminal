@@ -27,6 +27,17 @@ _TOOL_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _TOOL_PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _TOOL_PROJECT_ROOT)
 
+# The offline entry uses the same original update barrier without importing the
+# launcher's eager account/helper package. The ordinary entry path is unchanged.
+if __name__ == '__main__' and any(arg.split('=', 1)[0] == '--event-input' for arg in sys.argv[1:]):
+    from update_barrier import UpdateInProgressError, assert_process_start_allowed
+    try:
+        assert_process_start_allowed(str(Path(__file__).resolve(strict=False).parent.parent))
+    except UpdateInProgressError as exc:
+        raise SystemExit(str(exc)) from exc
+    from tools.cross_event_cli import event_main
+    raise SystemExit(event_main(sys.argv[1:]))
+
 from launcher.tool_processes import guard_tool_entrypoint
 
 guard_tool_entrypoint(__file__, __name__)
@@ -686,6 +697,7 @@ def _replay_metrics(periods: list[dict]) -> dict:
 
 _RETENTION_SOURCE_FILES = (
     "tools/xsec_momentum.py", "trading/xsec_signal.py", "tools/simulation_workspace.py",
+    "trading/file_paths.py",
 )
 MAX_RETENTION_SOURCE_BYTES = 2 * 1024 * 1024
 
@@ -697,7 +709,7 @@ def _retention_source_identity(source_root=None, *, include_registry=False):
     names = _RETENTION_SOURCE_FILES
     if include_registry:
         names += ("trading/profit_research_runner.py", "trading/experiment_registry_contract.py",
-                  "sqlite_safety.py")
+                  "trading/experiment_registry.py", "sqlite_safety.py")
     for name in names:
         path = _absolute_without_links(root / name, label="retention experiment source")
         if not path.is_file():
@@ -745,11 +757,13 @@ def _retention_experiment_identity(manifest, parameters, sources):
 
 def _offline_replay(argv: list[str]) -> dict:
     from tools.simulation_workspace import (
-        add_trial_registry_arguments, validate_trial_registry_options,
-        register_planned_trial, verify_history_dataset,
+        validate_trial_registry_options, register_planned_trial, verify_history_dataset,
     )
     parser = argparse.ArgumentParser(description="Immutable MEXC CROSS replay")
-    add_trial_registry_arguments(parser)
+    parser.add_argument("--registry-root", type=Path, required=True,
+        help="explicit existing offline project with an experiment registry")
+    parser.add_argument("--trial-id", required=True,
+        help="unique immutable planned evaluation family id")
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--exchange", default="mexc")
     parser.add_argument("--lookback", type=int, default=24)
@@ -1168,16 +1182,167 @@ def apply_filter(rets, kind, W=4, target=0.04):
     return out
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else list(argv)
-    if "--dataset" in args:
-        report = _offline_replay(args)
-        print(json.dumps(report, allow_nan=False, indent=2, sort_keys=True))
-        return 0
-    days = _parse_online_days(args)
-    if days is None:
-        print(f"Usage: python -m tools.xsec_momentum [days: 1..{MAX_DAYS}]")
-        return 2
+def _online_panel_identity(panel):
+    """Fingerprint exact held numeric column bytes, UTC timeline and column order."""
+    import struct
+    digest = hashlib.sha256()
+    metadata = {"symbols": list(panel.columns), "dtypes": [str(dtype) for dtype in panel.dtypes],
+                "utc_nanoseconds": [int(value.value) for value in panel.index],
+                "rows": len(panel), "columns": len(panel.columns)}
+    digest.update(json.dumps(metadata, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+    for symbol in panel.columns:
+        values = panel[symbol].to_numpy()
+        if not values.dtype.hasobject:
+            data = values.tobytes(order="C")
+        else:
+            # Nullable numeric extension arrays may materialize ordinary scalars.
+            # Preserve each exact integer/IEEE value; never hash object pointers.
+            parts = []
+            for value in values:
+                if isinstance(value, bool):
+                    raise ValueError("unsupported online panel scalar")
+                if isinstance(value, int):
+                    parts.append(b"i" + str(value).encode() + b";")
+                elif isinstance(value, float):
+                    parts.append(b"f" + struct.pack("!d", value))
+                else:
+                    raise ValueError("unsupported online panel scalar")
+            data = b"".join(parts)
+        digest.update(str(len(data)).encode() + b":" + data)
+    return {"sha256": digest.hexdigest(), "rows": len(panel), "columns": len(panel.columns),
+            "symbols": list(panel.columns), "first_utc": panel.index[0].isoformat(),
+            "last_utc": panel.index[-1].isoformat(), "identity_basis": "exact_numeric_bytes_and_ordered_UTC_index",
+            "historical_universe_verified": False, "historical_publication_times_verified": False}
+
+
+def _online_parameter_snapshot():
+    from types import FunctionType
+    import platform
+
+    def value(raw):
+        if raw is None or type(raw) in (bool, str, int):
+            return raw
+        if type(raw) is float and math.isfinite(raw):
+            return raw
+        if type(raw) in (tuple, list):
+            return {"type": type(raw).__name__, "items": [value(item) for item in raw]}
+        if type(raw) is dict and all(type(key) is str for key in raw):
+            return {key: value(item) for key, item in sorted(raw.items())}
+        raise ValueError("unsupported online research parameter")
+
+    def actual_defaults(function):
+        if (type(function) is not FunctionType
+                or "__signature__" in function.__dict__
+                or "__wrapped__" in function.__dict__):
+            raise ValueError("custom research signature or wrapped callable is unsupported")
+        code = function.__code__
+        actual_positional = function.__defaults__
+        positional = actual_positional
+        keyword = function.__kwdefaults__
+        positional = () if positional is None else positional
+        keyword = {} if keyword is None else keyword
+        names = code.co_varnames[:code.co_argcount]
+        keyword_names = code.co_varnames[code.co_argcount:code.co_argcount + code.co_kwonlyargcount]
+        if (type(positional) is not tuple or len(positional) > len(names)
+                or type(keyword) is not dict
+                or any(type(name) is not str or name not in keyword_names for name in keyword)):
+            raise ValueError("unsupported actual research default shape")
+        keyword = dict(keyword)
+        named = {name: value(raw) for name, raw in
+                 zip(names[len(names) - len(positional):], positional)}
+        named.update({name: value(keyword[name]) for name in keyword_names if name in keyword})
+        return named, (function, code, actual_positional, keyword)
+
+    functions = (run, best_config, stats, equity_stats, _filter_exposure, _validated_online_stats)
+    defaults, bindings = {}, []
+    for index, function in enumerate(functions):
+        named, binding = actual_defaults(function)
+        defaults[str(index) + ":" + function.__name__] = named
+        bindings.append(binding)
+    grid = GRID
+    if type(grid) not in (list, tuple):
+        raise ValueError("online GRID must be a native list or tuple")
+    grid_values = []
+    for row in grid:
+        if type(row) not in (list, tuple):
+            raise ValueError("online GRID rows must be native lists or tuples")
+        grid_values.append(tuple(row))
+    if any(len(row) != 3 or any(type(item) is not int for item in row) for row in grid_values):
+        raise ValueError("online GRID requires exact integer triples")
+    parameters = {"actual_GRID_in_order": [list(row) for row in grid_values], "effective_defaults": defaults,
+        "environment": {"python": platform.python_version(), "pandas": pd.__version__},
+        "selection_policy": "original_best_config_training_Sharpe_strict_greater_first_tie",
+        "window_rule": "nwin=max(4,N//(45*24));seg=N//nwin;train=[(w-1)*seg,w*seg);test=[w*seg,(w+1)*seg)",
+        "independent_holdout_verified": False}
+    bindings = tuple(bindings)
+    return parameters, bindings
+
+
+def _online_source_identity():
+    sources = _retention_source_identity(include_registry=True)
+    root = Path(__file__).resolve().parents[1]
+    for name in ("tools/backtester.py", "tools/trend_check.py"):
+        path = _absolute_without_links(root / name, label="online replay source")
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_RETENTION_SOURCE_BYTES + 1)
+        if not raw or len(raw) > MAX_RETENTION_SOURCE_BYTES:
+            raise ValueError("online replay source byte budget exceeded")
+        sources[name] = {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+    return sources
+
+
+def _recheck_online_research(prepared, panel):
+    if (_online_panel_identity(panel) != prepared["panel"]
+            or _online_source_identity() != prepared["sources"]
+            or _online_parameter_snapshot() != (prepared["parameters"], prepared["bindings"])):
+        raise ValueError("registered online research inputs, sources or parameters changed")
+
+
+def _register_online_package(prepared, suffix, *, stage, slice_start, slice_end, overrides, selection=None):
+    from tools.simulation_workspace import register_planned_trial
+    control = {"stage": stage, "parameters": prepared["parameters"], "explicit_overrides": overrides,
+               "evaluation_unit": suffix, "selection": selection}
+    receipt = register_planned_trial(prepared["registry_root"], prepared["trial_id"] + ":" + suffix,
+        experiment_name="cross_online_reference", sources=prepared["sources"],
+        dataset={"panel": prepared["panel"], "iloc_slice": [slice_start, slice_end],
+                 "scope": "held_public_close_panel_not_historical_runtime_truth"},
+        controls=control, baseline={"policy": "fixed_main_baseline_L24_reb72_K8_and_train_only_selected_WF",
+            "repeated_baseline_evaluations_counted_separately": True},
+        split_policy={"method": "original_adjacent_train_test_windows",
+            "training_selection_only": True, "independent_holdout_verified": False})
+    prepared["receipts"].append(receipt)
+    return receipt
+
+
+def _prepare_online_plans(panel, registry_root, trial_id, fee, funding, L, reb, K):
+    from tools.simulation_workspace import validate_trial_registry_options
+    parameters, bindings = _online_parameter_snapshot()
+    prepared = {"registry_root": registry_root, "trial_id": trial_id, "panel": _online_panel_identity(panel),
+        "sources": _online_source_identity(), "parameters": parameters, "bindings": bindings, "receipts": []}
+    n = len(panel)
+    nwin = max(4, n // (45 * 24))
+    seg = n // nwin
+    specs = []
+    if "BTC/USDT" in panel.columns:
+        specs.append(("benchmark:btc", "btc_buy_hold", 0, n, {"symbol": "BTC/USDT", "formula": "(last/first-1)*100"}))
+    fixed = {"lookback": L, "rebalance": reb, "k": K, "fee": fee, "fund_day": funding}
+    specs.append(("full:baseline", "full_baseline", 0, n, dict(fixed)))
+    for ordinal, kind in enumerate(("none", "voltarget", "ownmom", "combo")):
+        specs.append(("full:filter:" + str(ordinal), "full_filter", 0, n, dict(fixed, exposure_filter=kind)))
+    for w in range(1, nwin):
+        for ordinal, cfg in enumerate(parameters["actual_GRID_in_order"]):
+            specs.append((f"wf:{w}:train:{ordinal}", "wf_train_candidate", (w-1)*seg, w*seg,
+                {"lookback": cfg[0], "rebalance": cfg[1], "k": cfg[2], "fee": fee, "fund_day": funding}))
+    for suffix in [row[0] for row in specs] + [f"wf:{w}:test:{kind}" for w in range(1,nwin) for kind in ("baseline","combo")]:
+        validate_trial_registry_options(registry_root, trial_id + ":" + suffix)
+    _recheck_online_research(prepared, panel)
+    for suffix, stage, start, end, overrides in specs:
+        _register_online_package(prepared, suffix, stage=stage, slice_start=start, slice_end=end, overrides=overrides)
+    _recheck_online_research(prepared, panel)
+    return prepared
+
+
+def _run_online_research(days, registry_root, trial_id):
     try:
         ex = connect_exchange()
         coins = get_top_volume_coins(ex, n=120)  # breiteres Universum
@@ -1223,15 +1388,18 @@ def main(argv: list[str] | None = None) -> int:
         f"Voll-Historie-Universum: {stable.shape[1]} von {prices.shape[1]} Coins "
         f"(frisch gelistete Pumper entfernt)"
     )
+    stable = stable.copy(deep=True)
+    REAL_FEE, REAL_FUND = 0.0006, 0.0006
+    L, reb, K = 24, 72, 8
+    prepared = _prepare_online_plans(stable, registry_root, trial_id, REAL_FEE, REAL_FUND, L, reb, K)
     if "BTC/USDT" in stable.columns:
         b = stable["BTC/USDT"]
         print(f"Benchmark BTC B&H: {(b.iloc[-1] / b.iloc[0] - 1) * 100:+.1f}%")
 
-    REAL_FEE, REAL_FUND = 0.0006, 0.0006
-    L, reb, K = 24, 72, 8
 
     #  B) CRASH-FILTER: Vergleich auf dem GANZEN Fenster
     try:
+        _recheck_online_research(prepared, stable)
         base_result = run(stable, L, reb, K, REAL_FEE, REAL_FUND)
     except Exception as exc:
         print(f"Simulation failed: {_safe_exc(exc)}")
@@ -1254,6 +1422,7 @@ def main(argv: list[str] | None = None) -> int:
     print("-" * 42)
     for kind in ("none", "voltarget", "ownmom", "combo"):
         try:
+            _recheck_online_research(prepared, stable)
             filtered = run(stable, L, reb, K, REAL_FEE, REAL_FUND, exposure_filter=kind)[0]
         except Exception as exc:
             print(f"Simulation failed: {_safe_exc(exc)}")
@@ -1279,7 +1448,9 @@ def main(argv: list[str] | None = None) -> int:
         tr = stable.iloc[(w - 1) * seg : w * seg]
         te = stable.iloc[w * seg : (w + 1) * seg]
         try:
+            _recheck_online_research(prepared, stable)
             cfg = best_config(tr, REAL_FEE, REAL_FUND)
+            _recheck_online_research(prepared, stable)
             if cfg is None:
                 continue
             if not isinstance(cfg, tuple) or cfg not in GRID:
@@ -1288,6 +1459,19 @@ def main(argv: list[str] | None = None) -> int:
                     "cannot produce a reliable report"
                 )
                 return 1
+            selection = {"selected_config": list(cfg), "training_panel": _online_panel_identity(tr),
+                "selector": "original_best_config", "training_metrics_retained": False,
+                "candidate_plan_ids": [trial_id + f":wf:{w}:train:{index}" for index in range(len(GRID))],
+                "rule": prepared["parameters"]["selection_policy"]}
+            selection["selection_sha256"] = hashlib.sha256(json.dumps(selection, sort_keys=True,
+                separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+            for kind in ("baseline", "combo"):
+                _register_online_package(prepared, f"wf:{w}:test:{kind}", stage="wf_test_selected",
+                    slice_start=w*seg, slice_end=(w+1)*seg,
+                    overrides={"lookback": cfg[0], "rebalance": cfg[1], "k": cfg[2],
+                        "fee": REAL_FEE, "fund_day": REAL_FUND, **({"exposure_filter": kind} if kind == "combo" else {})},
+                    selection=selection)
+            _recheck_online_research(prepared, stable)
             raw_result = run(te, *cfg, REAL_FEE, REAL_FUND)
         except Exception as exc:
             print(f"Walk-forward failed: {_safe_exc(exc)}")
@@ -1303,6 +1487,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         raw = raw_result[0]
         try:
+            _recheck_online_research(prepared, stable)
             filt = run(te, *cfg, REAL_FEE, REAL_FUND, exposure_filter="combo")[0]
         except Exception as exc:
             print(f"Walk-forward failed: {_safe_exc(exc)}")
@@ -1339,7 +1524,51 @@ def main(argv: list[str] | None = None) -> int:
         f"  kombiniert OOS:  baseline {tb[0]:+.1f}% (maxDD {tb[1]:.0f}%)  "
         f"combo-Filter {tf[0]:+.1f}% (maxDD {tf[1]:.0f}%)"
     )
+    _recheck_online_research(prepared, stable)
+    print(json.dumps({"trial_registrations": prepared["receipts"], "trial_registration_scope": {
+        "planned_evaluation_units": len(prepared["receipts"]), "includes_btc_benchmark": "BTC/USDT" in stable.columns,
+        "repeated_baselines_counted_separately": True, "unevaluated_WF_test_configs_not_registered": True,
+        "independent_trial_count_verified": False, "historical_preregistration_verified": False,
+        "historical_universe_verified": False, "promotion_eligible": False}}, sort_keys=True, allow_nan=False))
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if "--dataset" in args:
+        report = _offline_replay(args)
+        print(json.dumps(report, allow_nan=False, indent=2, sort_keys=True))
+        return 0
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from tools.simulation_workspace import validate_trial_registry_options
+    parser = argparse.ArgumentParser(description="Public-data XSec research; explicit preregistration required")
+    parser.add_argument("days", nargs="*")
+    parser.add_argument("--registry-root", type=Path, required=True)
+    parser.add_argument("--trial-id", required=True)
+    parsed = parser.parse_args(args)
+    try:
+        validate_trial_registry_options(parsed.registry_root, parsed.trial_id)
+    except ValueError as exc:
+        parser.error(str(exc))
+    days = _parse_online_days(parsed.days)
+    if days is None:
+        print(f"Usage: python -m tools.xsec_momentum [days: 1..{MAX_DAYS}]")
+        return 2
+    stream = StringIO()
+    with redirect_stdout(stream):
+        try:
+            code = _run_online_research(days, parsed.registry_root, parsed.trial_id)
+        except Exception as exc:
+            print("Registered online XSEC research failed: " + type(exc).__name__)
+            code = 1
+    output = stream.getvalue()
+    if code == 0:
+        print(output, end="")
+    elif output.splitlines():
+        # A failure never releases preceding partial metrics or benchmark output.
+        print(output.splitlines()[-1])
+    return code
 
 
 if __name__ == "__main__":

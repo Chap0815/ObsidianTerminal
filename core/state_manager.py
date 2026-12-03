@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Dict, Optional
 
-from sqlite_safety import harden_sqlite_connection
+from sqlite_safety import open_sqlite_rw, SQLiteWritePolicyError
 from bot_utils.atomic_publish import atomic_write_bytes
 from bot_utils.runtime_threads import thread_definitely_never_started
 from core.models import Position
@@ -775,7 +775,7 @@ class StateManager:
 
     def _get_conn(self) -> sqlite3.Connection:
         """Route through ``core.database.get_connection``, which keeps a
-        thread-local cached connection with WAL + busy_timeout configured
+        thread-local cached connection with DELETE/EXTRA and busy_timeout
         (reused across calls, no per-call fd churn).
 
         Callers must NOT close this connection  it's shared. The wrapper
@@ -786,13 +786,13 @@ class StateManager:
             from core.database import get_connection
             real = get_connection()
             return _SharedConnWrapper(real)
+        except SQLiteWritePolicyError:
+            raise
         except Exception:
             # Fallback: own dedicated connection, if core.database isn't
             # importable.
-            conn = harden_sqlite_connection(sqlite3.connect(self.db_path, timeout=20.0))
+            conn = open_sqlite_rw(self.db_path, timeout=20.0)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=20000")
             return conn
 

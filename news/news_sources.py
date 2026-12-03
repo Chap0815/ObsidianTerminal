@@ -19,6 +19,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+from config.native_http_policy import HTTPClient
 import feedparser
 from dotenv import load_dotenv
 from news.http_limits import (
@@ -60,10 +61,7 @@ _MAX_SOURCE_HEADLINES = 100
 _ASCOMPLETED_BUFFER_SEC = REQUEST_CONNECT_TIMEOUT + REQUEST_READ_TIMEOUT + 4
 
 
-_SESSION = requests.Session()
-_SESSION.headers.update({"User-Agent": "ObsidianBot/1.0"})
-if _HTTP_PROXIES:
-    _SESSION.proxies.update(_HTTP_PROXIES)
+_SESSION = HTTPClient(headers={"User-Agent": "ObsidianBot/1.0"}, proxies=_HTTP_PROXIES)
 
 
 def _http_get(url, **kwargs):
@@ -80,8 +78,10 @@ def _http_get(url, **kwargs):
 #  _RSS_POOL  RSS sub-fetches (one task per feed)
 # The rss outer task runs on _NEWS_POOL and submits its feed sub-tasks to
 # _RSS_POOL, so the two never compete for the same workers.
-_NEWS_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="news")
-_RSS_POOL  = ThreadPoolExecutor(max_workers=8,  thread_name_prefix="news-rss")
+_NEWS_MAX_OUTSTANDING = 16
+_RSS_MAX_OUTSTANDING = 8
+_NEWS_POOL = ThreadPoolExecutor(max_workers=_NEWS_MAX_OUTSTANDING, thread_name_prefix="news")
+_RSS_POOL  = ThreadPoolExecutor(max_workers=_RSS_MAX_OUTSTANDING, thread_name_prefix="news-rss")
 _NEWS_SHUTDOWN_LOCK = threading.Lock()
 _NEWS_SESSION_CLOSED = False
 _NEWS_TERMINAL = False
@@ -296,7 +296,23 @@ def _submit_news_work(pool, fn, *args):
     with _NEWS_SHUTDOWN_LOCK:
         if _NEWS_TERMINAL:
             return None
+        if pool is _NEWS_POOL:
+            limit = _NEWS_MAX_OUTSTANDING
+        elif pool is _RSS_POOL:
+            limit = _RSS_MAX_OUTSTANDING
+        else:
+            return None
+        # A timed-out collector does not prove its queued/running work ended.
+        # Keep uncertain owners charged until the original finalizer retires them.
+        outstanding = 0
+        for active in _NEWS_ACTIVE_TASKS:
+            owner = active.get("pool")
+            if owner is pool or (owner is not _NEWS_POOL and owner is not _RSS_POOL):
+                outstanding += 1
+        if outstanding >= limit:
+            return None
         token = {
+            "pool": pool,
             "started": threading.Event(),
             "done": threading.Event(),
             "admission_confirmed": threading.Event(),

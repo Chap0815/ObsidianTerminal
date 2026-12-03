@@ -7,13 +7,18 @@ retention, pagination, authentication or budget uncertainty vetoes the reset.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
+import inspect
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from types import FunctionType, MethodType
+from urllib.parse import parse_qsl, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -28,6 +33,31 @@ MAX_PRIVATE_CALLS = MAX_WINDOWS + 16
 MAX_WINDOW_MS = 90 * 24 * 3600 * 1000
 TOTAL_TIMEOUT_SECONDS = 120.0
 PRIVATE_CALL_SPACING_SECONDS = 0.125  # <=16 calls/2s, below venue's20/2s
+
+# Classic Bitget's pending APIs default to three months. Never treat that
+# implicit subset as account-wide absence of old GTC/trigger orders. Twelve
+# weeks are shorter than any three calendar months. MEXC limits stay unchanged.
+BITGET_WINDOW_MS = 84 * 24 * 3600 * 1000
+BITGET_MAX_PRIVATE_CALLS = 15 * MAX_WINDOWS + 64
+BITGET_TIMEOUT_SECONDS = 1800.0
+BITGET_CALL_SPACING_SECONDS = 0.21  # also below all-position's 5/sec/UID
+_BITGET_PRODUCTS = ('USDT-FUTURES', 'COIN-FUTURES', 'USDC-FUTURES')
+_BITGET_PLANS = ('normal_plan', 'track_plan', 'profit_loss')
+_BITGET_ENDPOINTS = {
+    'privateMixGetV2MixPositionAllPosition': ('v2/mix/position/all-position', 4),
+    'privateMixGetV2MixOrderOrdersPending': ('v2/mix/order/orders-pending', 2),
+    'privateMixGetV2MixOrderOrdersPlanPending': ('v2/mix/order/orders-plan-pending', 2),
+}
+_BITGET_ROLES = (
+    ('request', 'ccxt.base.exchange', 'Exchange.request'),
+    ('fetch2', 'ccxt.base.exchange', 'Exchange.fetch2'),
+    ('fetch', 'ccxt.base.exchange', 'Exchange.fetch'),
+    ('parse_json', 'ccxt.base.exchange', 'Exchange.parse_json'),
+    ('on_rest_response', 'ccxt.base.exchange', 'Exchange.on_rest_response'),
+    ('on_json_response', 'ccxt.base.exchange', 'Exchange.on_json_response'),
+    ('sign', 'ccxt.bitget', 'bitget.sign'),
+    ('handle_errors', 'ccxt.bitget', 'bitget.handle_errors'),
+)
 
 
 class ResetVeto(ValueError):
@@ -142,10 +172,452 @@ class _NativeProbe:
         _require_empty_native(response)
 
 
+def _bitget_candidate(exchange):
+    """Select without asking a TLS proxy to create a clone."""
+    if inspect.getattr_static(exchange, 'id', None) == 'bitget':
+        return True
+    module = sys.modules.get('bot_utils.thread_exchange')
+    wrapper = None if module is None else vars(module).get('ThreadLocalExchange')
+    if type(wrapper) is type and type(exchange) is wrapper:
+        base = inspect.getattr_static(exchange, '_base', None)
+        return inspect.getattr_static(base, 'id', None) == 'bitget'
+    return False
+
+
+def _bitget_windows(start, end):
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end:
+        raise ResetVeto('invalid_epoch_clock')
+    for _ in range(MAX_WINDOWS):
+        stop = min(end, start + BITGET_WINDOW_MS)
+        yield start, stop
+        if stop == end:
+            return
+        start = stop  # shared boundary; no undocumented exclusivity assumption
+    raise ResetVeto('bitget_window_bound')
+
+
+def _strict_native_json(raw, *, quote_numbers=False):
+    if type(raw) is not str or not 0 < len(raw.encode('utf-8')) <= 65536:
+        raise ResetVeto('bitget_native_response_bound')
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ResetVeto('bitget_duplicate_native_key')
+            value[key] = item
+        return value
+    def constant(_value):
+        raise ResetVeto('bitget_nonfinite_native_value')
+    try:
+        return json.loads(raw, object_pairs_hook=unique, parse_constant=constant,
+                          **({'parse_int': str, 'parse_float': str} if quote_numbers else {}))
+    except (TypeError, ValueError, RecursionError) as error:
+        if isinstance(error, ResetVeto):
+            raise
+        raise ResetVeto('bitget_native_json_unverified') from error
+
+
+def _require_empty_bitget(response, *, positions):
+    request_time = response.get('requestTime') if type(response) is dict else None
+    if type(request_time) is str:
+        if (not 1 <= len(request_time) <= 19 or request_time[0] == '0'
+                or not all('0' <= char <= '9' for char in request_time)):
+            raise ResetVeto('bitget_native_response_unverified')
+        request_time = int(request_time)
+    if (type(response) is not dict or response.get('code') != '00000'
+            or type(response.get('code')) is not str
+            or set(response) - {'code', 'msg', 'requestTime', 'data'}
+            or type(request_time) is not int or not 0 < request_time < 2**63
+            or 'msg' in response and type(response['msg']) is not str):
+        raise ResetVeto('bitget_native_response_unverified')
+    data = response.get('data')
+    if not positions:
+        if type(data) is not dict or set(data) != {'entrustedList', 'endId'}:
+            raise ResetVeto('bitget_native_pagination_unverified')
+        if data['endId'] is not None and (type(data['endId']) is not str or data['endId'] != ''):
+            raise ResetVeto('bitget_native_pagination_unverified')
+        data = data['entrustedList']
+    if type(data) is not list:
+        raise ResetVeto('bitget_native_rows_unverified')
+    if data:
+        # Any row is a veto, including malformed/zero/unpriced position rows.
+        raise ResetVeto('native_positions_or_orders_present')
+
+
+def _bitget_sdk_aliases(sdk_class):
+    """Mirror only the original Exchange constructor's inherited aliases.
+
+    The constructor copies functions onto type(self); Entry.__get__(None)
+    yields its exact unbound_method. This does not authorize new overrides.
+    """
+    from ccxt.base.types import Entry
+    aliases = {}
+    exceptions = {'ohlcv': 'OHLCV', 'le': 'LE', 'be': 'BE', 'adl': 'ADL'}
+    for name in dir(sdk_class):
+        if name.startswith('_') or name.endswith('_') or '_' not in name:
+            continue
+        value = inspect.getattr_static(sdk_class, name)
+        if type(value) is Entry:
+            value = value.unbound_method
+        elif type(value) is not FunctionType:
+            continue
+        parts = name.split('_')
+        alias = parts[0] + ''.join(exceptions.get(part, part[:1].upper() + part[1:])
+                                  for part in parts[1:])
+        aliases[alias] = value
+    return aliases
+
+
+def _bitget_source_entries():
+    """Resolve the three original descriptors against their literal SDK API."""
+    from ccxt.abstract.bitget import ImplicitAPI
+    from ccxt.base.types import Entry
+    module = sys.modules.get('ccxt.abstract.bitget')
+    if module is None or vars(module).get('ImplicitAPI') is not ImplicitAPI:
+        raise ResetVeto('bitget_native_api_source_unverified')
+    raw = Path(module.__file__).read_bytes()
+    if len(raw) > 2 * 1024 * 1024:
+        raise ResetVeto('bitget_native_api_source_bound')
+    tree = ast.parse(raw, filename=module.__file__)
+    classes = [node for node in tree.body if type(node) is ast.ClassDef and node.name == 'ImplicitAPI']
+    if len(classes) != 1:
+        raise ResetVeto('bitget_native_api_source_unverified')
+    entries = {}
+    for node in classes[0].body:
+        if type(node) is not ast.Assign:
+            continue
+        for target in node.targets:
+            if type(target) is not ast.Name or target.id not in _BITGET_ENDPOINTS:
+                continue
+            call = node.value
+            if (type(call) is not ast.Call or type(call.func) is not ast.Name
+                    or call.func.id != 'Entry' or call.keywords or len(call.args) != 4):
+                raise ResetVeto('bitget_native_api_source_unverified')
+            path, api, method, config = (ast.literal_eval(arg) for arg in call.args)
+            expected_path, cost = _BITGET_ENDPOINTS[target.id]
+            descriptor = vars(ImplicitAPI).get(target.id)
+            if (target.id in entries or type(descriptor) is not Entry
+                    or (path, api, method, config) != (expected_path, ['private', 'mix'], 'GET', {'cost': cost})
+                    or (descriptor.path, descriptor.api, descriptor.method, descriptor.config) != (path, api, method, config)):
+                raise ResetVeto('bitget_native_api_source_unverified')
+            entries[target.id] = descriptor
+    if set(entries) != set(_BITGET_ENDPOINTS):
+        raise ResetVeto('bitget_native_api_source_unverified')
+    return ImplicitAPI, entries
+
+
+class _BitgetNativeProbe:
+    """Original Entry route + native fetch2/sign/fetch on one existing receiver.
+
+    A genuine existing nonce-selfheal closure is inspected, never removed or
+    invoked here: its maintenance/retry RPCs would exceed this probe's exact
+    per-private-read admission contract. No client or decoder flags change.
+    """
+    def __init__(self, exchange, *, monotonic=time.monotonic, sleep=time.sleep, budget=None):
+        import ccxt
+        from ccxt.base.types import Entry
+        from bot_utils.funding_schedule import _native_receiver
+        from trading.native_training_qualification import _origin
+        if ccxt.__version__ != '4.5.64':
+            raise ResetVeto('bitget_sdk_pin_unverified')
+        try:
+            receiver, local, generation = _native_receiver(exchange)
+        except Exception as error:
+            raise ResetVeto('bitget_existing_receiver_unavailable') from error
+        if ccxt.bitget not in type(receiver).__mro__:
+            raise ResetVeto('bitget_native_receiver_required')
+        self.sdk_class = ccxt.bitget
+        self.subclasses = type(receiver).__mro__[:type(receiver).__mro__.index(ccxt.bitget)]
+        self.exchange, self.receiver = exchange, receiver
+        self.local, self.generation = local, generation
+        self.pid, self.thread = os.getpid(), __import__('threading').get_ident()
+        self.monotonic, self.sleep, self.budget = monotonic, sleep, budget
+        self.credentials = tuple(inspect.getattr_static(receiver, name, None)
+                                 for name in ('apiKey', 'secret', 'password'))
+        if any(type(value) is not str or not value for value in self.credentials):
+            raise ResetVeto('bitget_native_credentials_unavailable')
+        self.scope = risk_scope(simulation=False, exchange_id='bitget', api_key_identifier=self.credentials[0])
+        urls = inspect.getattr_static(receiver, 'urls', None)
+        self.api_url = urls.get('api', {}).get('mix') if type(urls) is dict else None
+        if type(self.api_url) is not str:
+            raise ResetVeto('bitget_native_route_unverified')
+        route = urlsplit(self.api_url)
+        if (route.scheme != 'https' or not route.hostname or route.username or route.password
+                or route.path not in ('', '/') or route.query or route.fragment):
+            raise ResetVeto('bitget_native_route_unverified')
+        self.started = self._now()
+        self.last_clock = self.started
+        self.deadline = self.started + BITGET_TIMEOUT_SECONDS
+        self.calls, self.last_call = 0, None
+        self.roles, self.entries = {}, {}
+        compiled = {}
+        for name, module, qualname in _BITGET_ROLES:
+            original, binding = _origin(module, qualname, compiled)
+            self.roles[name] = (original, binding)
+        self.sdk_ctor, self.sdk_ctor_binding = _origin('ccxt.base.exchange', 'Exchange.__init__', compiled)
+        self.sdk_aliases = _bitget_sdk_aliases(self.sdk_class)
+        entry_ctor, self.entry_binding = _origin('ccxt.base.types', 'Entry.__init__', compiled)
+        self.entry_ctor = entry_ctor
+        self.selfheal_installer, self.selfheal_binding = _origin(
+            'config.exchange_config', '_install_nonce_selfheal', compiled)
+        target = getattr(receiver, 'fetch2', None)
+        self.fetch2_target = target.__func__ if type(target) is MethodType else target
+        self.native_fetch2 = self._checked_fetch2()
+        self.quote_numbers = inspect.getattr_static(receiver, 'quoteJsonNumbers', None)
+        self.json_backend = self.roles['on_json_response'][0].__globals__.get('orjson')
+        self.implicit_api, self.entries = _bitget_source_entries()
+        self._check()
+
+    def _checked_fetch2(self):
+        """Resolve only the original SDK method, or its exact native wrapper."""
+        original, binding = self.roles['fetch2']
+        actual = getattr(self.receiver, 'fetch2', None)
+        target = actual.__func__ if type(actual) is MethodType else actual
+        if target is not self.fetch2_target:
+            raise ResetVeto('bitget_native_fetch2_changed')
+        if type(actual) is MethodType:
+            native = actual
+        else:
+            installer = self.selfheal_installer
+            if (type(actual) is not FunctionType
+                    or installer.__globals__.get('_install_nonce_selfheal') is not installer
+                    or not self.selfheal_binding.matches(installer)
+                    or actual.__globals__ is not installer.__globals__
+                    or actual.__module__ != installer.__module__
+                    or actual.__qualname__ != '_install_nonce_selfheal.<locals>._fetch2_selfheal'
+                    or not any(code is actual.__code__ for code in installer.__code__.co_consts)
+                    or actual.__closure__ is None
+                    or actual.__code__.co_freevars != ('ex', 'orig_fetch2')
+                    or len(actual.__closure__) != 2
+                    or inspect.getattr_static(self.receiver, '_nonce_selfheal_installed', None) is not True):
+                raise ResetVeto('bitget_native_selfheal_origin_unverified')
+            cells = dict(zip(actual.__code__.co_freevars,
+                             (cell.cell_contents for cell in actual.__closure__)))
+            if cells['ex'] is not self.receiver:
+                raise ResetVeto('bitget_native_selfheal_receiver_unverified')
+            native = cells['orig_fetch2']
+        if (type(native) is not MethodType or native.__self__ is not self.receiver
+                or native.__func__ is not original or not binding.matches(native.__func__)):
+            raise ResetVeto('bitget_native_fetch2_unverified')
+        return native
+
+    def _now(self):
+        value = self.monotonic()
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ResetVeto('invalid_monotonic_clock')
+        return value
+
+    def _check(self):
+        import threading
+        from ccxt.base.types import Entry
+        from bot_utils.funding_schedule import _native_receiver
+        if self.pid != os.getpid() or self.thread != threading.get_ident():
+            raise ResetVeto('bitget_native_actor_changed')
+        now = self._now()
+        if now < self.last_clock or now >= self.deadline:
+            raise ResetVeto('native_scan_deadline_or_clock')
+        self.last_clock = now
+        try:
+            receiver, local, generation = _native_receiver(self.exchange)
+        except Exception as error:
+            raise ResetVeto('bitget_existing_receiver_unavailable') from error
+        if receiver is not self.receiver or local is not self.local or generation != self.generation:
+            raise ResetVeto('bitget_native_receiver_changed')
+        if self.credentials != tuple(inspect.getattr_static(receiver, name, None)
+                                     for name in ('apiKey', 'secret', 'password')):
+            raise ResetVeto('credential_scope_changed')
+        urls = inspect.getattr_static(receiver, 'urls', None)
+        if type(urls) is not dict or type(urls.get('api')) is not dict or urls['api'].get('mix') != self.api_url:
+            raise ResetVeto('bitget_native_route_changed')
+        if inspect.getattr_static(receiver, 'id', None) != 'bitget' or inspect.getattr_static(receiver, 'verbose', None) is not False:
+            raise ResetVeto('bitget_native_scope_unverified')
+        if (self.sdk_ctor.__globals__['Exchange'].__init__ is not self.sdk_ctor
+                or not self.sdk_ctor_binding.matches(self.sdk_ctor)):
+            raise ResetVeto('bitget_native_constructor_changed')
+        for cls in self.subclasses:
+            for name, value in vars(cls).items():
+                if name in {'__init__', '__module__', '__doc__', '__dict__', '__weakref__', '__annotations__'}:
+                    continue
+                if name not in self.sdk_aliases or value is not self.sdk_aliases[name]:
+                    raise ResetVeto('bitget_subclass_unverified')
+        for name, (original, binding) in self.roles.items():
+            if name == 'fetch2':
+                continue
+            actual = getattr(receiver, name, None)
+            if (type(actual) is not MethodType or actual.__self__ is not receiver
+                    or actual.__func__ is not original or not binding.matches(actual.__func__)):
+                raise ResetVeto('bitget_native_sdk_target_changed')
+        native = self._checked_fetch2()
+        if (native.__self__ is not self.native_fetch2.__self__
+                or native.__func__ is not self.native_fetch2.__func__):
+            raise ResetVeto('bitget_native_fetch2_changed')
+        if (type(self.quote_numbers) is not bool
+                or inspect.getattr_static(receiver, 'quoteJsonNumbers', None) is not self.quote_numbers
+                or self.roles['on_json_response'][0].__globals__.get('orjson') is not self.json_backend):
+            raise ResetVeto('bitget_native_decoder_policy_changed')
+        if Entry.__init__ is not self.entry_ctor or not self.entry_binding.matches(Entry.__init__):
+            raise ResetVeto('bitget_native_endpoint_origin_changed')
+        for name, descriptor in self.entries.items():
+            path, cost = _BITGET_ENDPOINTS[name]
+            function = descriptor.unbound_method
+            actual = getattr(receiver, name, None)
+            selected = inspect.getattr_static(receiver, name, None)
+            api_tree = inspect.getattr_static(receiver, 'api', None)
+            cost_value = (api_tree.get('private', {}).get('mix', {}).get('get', {}).get(path)
+                          if type(api_tree) is dict else None)
+            if (vars(self.implicit_api).get(name) is not descriptor
+                    or selected is not descriptor and selected is not function
+                    or type(cost_value) is not int or cost_value != cost
+                    or descriptor.path != path or descriptor.api != ['private', 'mix']
+                    or descriptor.method != 'GET' or descriptor.config != {'cost': cost}
+                    or type(function) is not FunctionType
+                    or function.__globals__ is not self.entry_ctor.__globals__
+                    or not any(code is function.__code__ for code in self.entry_ctor.__code__.co_consts)
+                    or function.__closure__ is None or len(function.__closure__) != 1
+                    or function.__closure__[0].cell_contents is not descriptor
+                    or type(actual) is not MethodType or actual.__self__ is not receiver
+                    or actual.__func__ is not function):
+                raise ResetVeto('bitget_native_endpoint_changed')
+        options = inspect.getattr_static(receiver, 'options', None)
+        if (type(options) is not dict or options.get('uta', False) is not False
+                or options.get('sandboxMode', False) is not False
+                or options.get('sandbox', False) is not False):
+            raise ResetVeto('bitget_classic_scope_unverified')
+        for path, _cost in _BITGET_ENDPOINTS.values():
+            specific = options.get(path, {})
+            if type(specific) is not dict:
+                raise ResetVeto('bitget_native_retry_policy_unverified')
+            retries = next((mapping[key] for mapping in (specific, options)
+                for key in ('maxRetriesOnFailure', 'defaultMaxRetriesOnFailure')
+                if mapping.get(key) is not None), 0)
+            if type(retries) is not int or retries != 0:
+                raise ResetVeto('bitget_native_retries_unverified')
+        return now
+
+    def empty(self, method, params):
+        from bot_utils.api_budget import ApiCallReservation, record_api_error, try_consume_api_call
+        if method not in _BITGET_ENDPOINTS or type(params) is not dict:
+            raise ResetVeto('bitget_native_request_unverified')
+        positions = method == 'privateMixGetV2MixPositionAllPosition'
+        fields = {'productType'} if positions else {'productType', 'startTime', 'endTime', 'limit'}
+        fields |= set() if positions else ({'status'} if method.endswith('OrdersPending') else {'planType'})
+        if set(params) != fields or params['productType'] not in _BITGET_PRODUCTS:
+            raise ResetVeto('bitget_native_subset_unverified')
+        if not positions:
+            if (type(params['startTime']) is not int or type(params['endTime']) is not int
+                    or not 0 <= params['startTime'] <= params['endTime']
+                    or params['endTime'] - params['startTime'] > BITGET_WINDOW_MS
+                    or type(params['limit']) is not int or params['limit'] != 100
+                    or 'status' in params and params['status'] not in ('live', 'partially_filled')
+                    or 'planType' in params and params['planType'] not in _BITGET_PLANS):
+                raise ResetVeto('bitget_native_window_unverified')
+        now = self._check()
+        if self.calls >= BITGET_MAX_PRIVATE_CALLS:
+            raise ResetVeto('native_call_bound')
+        if self.last_call is not None:
+            # Addition/subtraction at a large monotonic origin can round below
+            # the real minimum. Round the absolute admission boundary upward;
+            # an early wake sleeps only its true remainder, never an epsilon.
+            boundary = math.nextafter(self.last_call + BITGET_CALL_SPACING_SECONDS, math.inf)
+            if boundary >= self.deadline:
+                raise ResetVeto('native_scan_deadline_or_clock')
+            for _attempt in range(3):
+                now = self._check()
+                if now >= boundary:
+                    break
+                self.sleep(boundary - now)
+            if self._check() < boundary:
+                raise ResetVeto('native_pacing_clock_unverified')
+        timeout = inspect.getattr_static(self.receiver, 'timeout', None)
+        if (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
+                or self._check() + timeout / 1000 >= self.deadline):
+            raise ResetVeto('bitget_native_timeout_unverified')
+        reservation = (try_consume_api_call('cross_epoch_native_read', return_reservation=True)
+                       if self.budget is None else self.budget())
+        if not reservation:
+            raise ResetVeto('native_api_budget_denied')
+        if type(reservation) is not ApiCallReservation or reservation.allowed is not True:
+            raise ResetVeto('native_api_budget_unverified')
+        if self._check() + timeout / 1000 >= self.deadline:
+            raise ResetVeto('bitget_native_timeout_unverified')
+        self.calls += 1
+        self.last_call = self._check()
+        path, _cost = _BITGET_ENDPOINTS[method]
+        try:
+            descriptor = self.entries[method]
+            response = self.native_fetch2(descriptor.path, list(descriptor.api), descriptor.method,
+                                          dict(params), config=dict(descriptor.config))
+            self._check()
+            # Check native JSON/parser consistency, never persist private text.
+            raw = inspect.getattr_static(self.receiver, 'last_http_response', None)
+            decoded = _strict_native_json(raw,
+                quote_numbers=self.quote_numbers and self.json_backend is None)
+            encode = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+            if encode(decoded) != encode(response):
+                raise ResetVeto('bitget_native_parser_mismatch')
+            url = inspect.getattr_static(self.receiver, 'last_request_url', None)
+            if type(url) is not str:
+                raise ResetVeto('bitget_native_route_unverified')
+            parts = urlsplit(url)
+            origin = urlsplit(self.api_url)
+            query = parse_qsl(parts.query, keep_blank_values=True)
+            if (parts.scheme != origin.scheme or parts.netloc != origin.netloc
+                    or parts.path != '/api/' + path or parts.fragment or parts.username or parts.password
+                    or len(query) != len(params) or dict(query) != {k: str(v) for k, v in params.items()}):
+                raise ResetVeto('bitget_native_route_unverified')
+            _require_empty_bitget(response, positions=positions)
+        except Exception as error:
+            try:
+                record_api_error('cross_epoch_native_read', reservation)
+            except Exception:
+                pass
+            if isinstance(error, ResetVeto):
+                raise
+            raise ResetVeto('bitget_native_endpoint_or_retention_unverified') from error
+
+
+def _live_bitget_flat_evidence(exchange, *, epoch_ms, probe):
+    probe = _BitgetNativeProbe(exchange) if probe is None else probe
+    if type(probe) is not _BitgetNativeProbe or probe.exchange is not exchange:
+        raise ResetVeto('bitget_native_probe_unverified')
+    def current_epoch():
+        value = epoch_ms()
+        if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value < 2**63:
+            raise ResetVeto('invalid_epoch_clock')
+        return int(value)
+    def positions():
+        for product in _BITGET_PRODUCTS:
+            probe.empty('privateMixGetV2MixPositionAllPosition', {'productType': product})
+    def orders(start, stop):
+        for product in _BITGET_PRODUCTS:
+            base = dict(productType=product, startTime=start, endTime=stop, limit=100)
+            for status in ('live', 'partially_filled'):
+                probe.empty('privateMixGetV2MixOrderOrdersPending', dict(base, status=status))
+            for plan in _BITGET_PLANS:
+                probe.empty('privateMixGetV2MixOrderOrdersPlanPending', dict(base, planType=plan))
+    end = current_epoch()
+    if max(1, (end + BITGET_WINDOW_MS - 1) // BITGET_WINDOW_MS) > MAX_WINDOWS:
+        raise ResetVeto('bitget_window_bound')
+    positions()
+    last_start = 0
+    for start, stop in _bitget_windows(0, end):
+        orders(start, stop)
+        last_start = start
+    latest = current_epoch()
+    if latest < end:
+        raise ResetVeto('epoch_clock_rollback')
+    for start, stop in _bitget_windows(last_start, latest):
+        orders(start, stop)
+    positions()
+    return {'scope': probe.scope, 'observed_monotonic': probe._check()}
+
+
 def _live_flat_evidence(exchange, *, epoch_ms=None, probe=None):
     from core.clock import now_ms
 
     epoch_ms = now_ms if epoch_ms is None else epoch_ms
+    if _bitget_candidate(exchange):
+        return _live_bitget_flat_evidence(exchange, epoch_ms=epoch_ms, probe=probe)
     probe = _NativeProbe(exchange) if probe is None else probe
 
     def current_epoch():
@@ -278,7 +750,7 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
             if type(current) not in (int, float) or not math.isfinite(current) or current < 0:
                 raise ResetVeto("invalid_epoch_clock")
             slot = int(current // (1000 * CrossBot._rebalance_interval_sec(host)))
-            payload = _encode_rebalance_state(slot, [], False, risk_evidence={
+            payload = _encode_rebalance_state(slot, [], False, risk_schema=3, risk_evidence={
                 "scope": scope, "cursor": final["hwm"], "reentry_slot": None, "pending": None,
             })
             db.reset_cross_risk_epoch(

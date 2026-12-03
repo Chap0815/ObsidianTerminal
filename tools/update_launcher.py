@@ -667,33 +667,42 @@ def _external_update_python(temp_root: Path) -> tuple[str, Path | None]:
     that same interpreter makes rollback impossible on Windows, so portable
     installs use a temporary copy of the bundled runtime.
     """
-    portable = ROOT / "python" / "python.exe"
-    if portable.exists():
-        source = ROOT / "python"
-        source_manifest = _build_runtime_manifest(source)
-        expected_root = _prepare_external_runtime_root(temp_root)
-        runtime_copy = temp_root / "python"
-        if runtime_copy.exists():
-            raise RuntimeError("External update runtime target already exists")
-        _copy_runtime_tree(
-            source,
-            runtime_copy,
-            temp_root=temp_root,
-            expected_root=expected_root,
-        )
-        if _build_runtime_manifest(source) != source_manifest:
-            raise RuntimeError("Bundled update runtime changed during copy")
-        if _build_runtime_manifest(runtime_copy) != source_manifest:
-            raise RuntimeError("External update runtime failed integrity verification")
-        copied_python = runtime_copy / "python.exe"
-        _validate_external_runtime_location(temp_root, expected_root, copied_python)
-        copied_python_stat = copied_python.lstat()
-        if _is_reparse_path(copied_python, copied_python_stat) or not stat.S_ISREG(
-            copied_python_stat.st_mode
-        ):
-            raise RuntimeError("External update Python is a link or non-regular file")
-        return str(copied_python), runtime_copy
-    return _python_console(), None
+    source = ROOT / "python"
+    try:
+        source.lstat()
+    except FileNotFoundError:
+        return _python_console(), None
+    except OSError as exc:
+        raise RuntimeError(f"Cannot inspect bundled update runtime: {source}") from exc
+
+    source_manifest = _build_runtime_manifest(source)
+    console_name = os.path.normcase("python.exe")
+    if not any(os.path.normcase(name) == console_name and entry[0] == "file"
+               for name, entry in source_manifest.items()):
+        raise RuntimeError("Bundled update runtime requires a regular python.exe")
+
+    expected_root = _prepare_external_runtime_root(temp_root)
+    runtime_copy = temp_root / "python"
+    if runtime_copy.exists():
+        raise RuntimeError("External update runtime target already exists")
+    _copy_runtime_tree(
+        source,
+        runtime_copy,
+        temp_root=temp_root,
+        expected_root=expected_root,
+    )
+    if _build_runtime_manifest(source) != source_manifest:
+        raise RuntimeError("Bundled update runtime changed during copy")
+    if _build_runtime_manifest(runtime_copy) != source_manifest:
+        raise RuntimeError("External update runtime failed integrity verification")
+    copied_python = runtime_copy / "python.exe"
+    _validate_external_runtime_location(temp_root, expected_root, copied_python)
+    copied_python_stat = copied_python.lstat()
+    if _is_reparse_path(copied_python, copied_python_stat) or not stat.S_ISREG(
+        copied_python_stat.st_mode
+    ):
+        raise RuntimeError("External update Python is a link or non-regular file")
+    return str(copied_python), runtime_copy
 
 
 def _pid_alive(pid: int) -> bool:

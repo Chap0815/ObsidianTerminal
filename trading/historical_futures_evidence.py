@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 from sqlite_safety import harden_sqlite_connection
+from trading.file_paths import checked_path, io_path, logical_path, sqlite_file_uri
 
 
 MAX_OVERVIEW_PAYLOAD_BYTES = 8 * 1024 * 1024
@@ -123,12 +124,28 @@ class FundingPeriod:
     mark_price: float | None = None
     collection_cycle_hours: int | None = None
 
+    def __init__(self, symbol: str, settlement_time: datetime, rate: float,
+                 observed_time: datetime, event_id: str, mark_price: float | None = None,
+                 collection_cycle_hours: int | None = None) -> None:
+        object.__setattr__(self, 'symbol', symbol)
+        object.__setattr__(self, 'settlement_time', settlement_time)
+        object.__setattr__(self, 'rate', rate)
+        object.__setattr__(self, 'observed_time', observed_time)
+        object.__setattr__(self, 'event_id', event_id)
+        object.__setattr__(self, 'mark_price', mark_price)
+        object.__setattr__(self, 'collection_cycle_hours', collection_cycle_hours)
+
 
 @dataclass(frozen=True)
 class FundingCharge:
     cost_usdt: float
     periods: int
     rates: tuple[float, ...]
+
+    def __init__(self, cost_usdt: float, periods: int, rates: tuple[float, ...]) -> None:
+        object.__setattr__(self, 'cost_usdt', cost_usdt)
+        object.__setattr__(self, 'periods', periods)
+        object.__setattr__(self, 'rates', rates)
 
 
 class IncompleteFundingEvidence(ValueError):
@@ -550,15 +567,15 @@ def _as_utc_datetime(value, label: str) -> datetime:
 def overview_partition_fingerprint(paths: Iterable[str | Path]) -> str:
     """Hash ordered partition bytes, including relative-independent names."""
     digest = hashlib.sha256()
-    normalized = sorted(Path(path).resolve() for path in paths)
+    normalized = sorted(checked_path(path, label="overview partition") for path in paths)
     if not normalized:
         raise ValueError("at least one overview partition is required")
     for path in normalized:
-        if path.is_symlink() or not path.is_file():
+        if not io_path(path).is_file():
             raise ValueError(f"overview partition is missing or linked: {path}")
         digest.update(path.name.encode("utf-8"))
         digest.update(b"\0")
-        with path.open("rb") as handle:
+        with io_path(path).open("rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
     return digest.hexdigest()
@@ -581,7 +598,9 @@ def load_overview_snapshots(
     for path in paths:
         connection = None
         try:
-            uri = f"file:{path.as_posix()}?mode=ro&immutable=1"
+            # This reader accepts copied immutable evidence, unlike the live
+            # source connection used by freeze_replay_dataset's backup API.
+            uri = sqlite_file_uri(path, mode="ro") + "&immutable=1"
             connection = harden_sqlite_connection(sqlite3.connect(uri, uri=True))
             rows = connection.execute(
                 "SELECT event_id,exchange_time,received_time,"
@@ -697,13 +716,15 @@ def _market(
 
 def _partition_paths(source) -> list[Path]:
     if isinstance(source, (str, Path)):
-        root = Path(source).expanduser().resolve()
-        paths = sorted(root.glob("*.sqlite3")) if root.is_dir() else [root]
+        root = checked_path(source, label="overview source")
+        paths = (sorted(logical_path(path, label="overview partition") for path in io_path(root).glob("*.sqlite3"))
+                 if io_path(root).is_dir() else [root])
     else:
-        paths = sorted(Path(path).expanduser().resolve() for path in source)
+        paths = sorted(checked_path(path, label="overview partition") for path in source)
     if not paths:
         raise ValueError("no overview SQLite partitions found")
     for path in paths:
-        if path.is_symlink() or not path.is_file():
+        checked_path(path, label="overview partition")
+        if not io_path(path).is_file():
             raise ValueError(f"overview partition is missing or linked: {path}")
     return paths

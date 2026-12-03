@@ -405,8 +405,21 @@ def _build_clone(src) -> Any:
     with deep-copied auth + markets and the canonical connection hardening."""
     cls = type(src)
     cfg = _shallow_auth_cfg(src)
+    source_session = getattr(src, "session", None)
+    session_proxies = None
+    if source_session is not None:
+        from config.native_tls_policy import _validate_existing_session
+        _validate_existing_session(source_session)
+        if type(source_session.trust_env) is not bool:
+            raise ValueError("exchange session environment routing is invalid")
+        # Keep session routes separate from per-request exchange.proxies:
+        # merging them would change Requests' environment/proxy precedence.
+        session_proxies = copy.deepcopy(dict(source_session.proxies))
+        cfg["requests_trust_env"] = source_session.trust_env
     clone = cls(cfg)
     try:
+        if session_proxies is not None:
+            clone.session.proxies = session_proxies
         # Carry over timeout
         clone.timeout = getattr(src, "timeout", 10_000)
         # Use CCXT's canonical setter so symbols, currencies and reverse
@@ -469,6 +482,9 @@ def _build_clone(src) -> Any:
         )
 
         clone = _apply_ssl_workaround(clone)
+        if type(getattr(clone, '_native_tls_profile', None)) is dict and clone._native_tls_profile.get('kind') == 'research_loopback_lab_tls_v1':
+            from research_serving import bind_exchange
+            clone = bind_exchange(clone)
         clone._clock_periodic_refresh_enabled = False
         clone = _install_nonce_selfheal(clone)
         clone._clock_periodic_refresh_enabled = True

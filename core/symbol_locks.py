@@ -29,6 +29,8 @@ import portalocker
 from bot_utils.runtime_threads import thread_definitely_never_started
 
 
+from _thread import LockType as _SYMBOL_PRIMITIVE_LOCK_TYPE
+
 # Single mutex protects ALL of: _LOCKS, _REFCOUNTS, _CREATED_AT
 _MUTEX     = threading.Lock()
 _LOCKS:     Dict[str, threading.Lock] = {}
@@ -89,13 +91,18 @@ def _close_os_lock_relative(lock_name: str) -> Path:
 def _acquire_close_os_lock(lock_name: str):
     """Acquire the root-bound kernel lock that owns close exclusivity."""
     from core.paths import PROJECT_ROOT
+    from research_runtime import research_runtime_paths
     from update_barrier import (
         assert_root_bound_lock_handle,
         prepare_root_bound_lock_path,
     )
 
+    # An explicitly configured research DB/state owns its own close namespace.
+    # Revalidate the process-local root record; this conveys no trading authority.
+    research = research_runtime_paths(PROJECT_ROOT)
+    lock_root = PROJECT_ROOT if research is None else research.runtime_root
     relative = _close_os_lock_relative(lock_name)
-    path = prepare_root_bound_lock_path(PROJECT_ROOT, relative)
+    path = prepare_root_bound_lock_path(lock_root, relative)
     lease = portalocker.Lock(
         str(path),
         mode="a+b",
@@ -105,7 +112,9 @@ def _acquire_close_os_lock(lock_name: str):
     )
     handle = lease.acquire()
     try:
-        assert_root_bound_lock_handle(PROJECT_ROOT, relative, handle)
+        assert_root_bound_lock_handle(lock_root, relative, handle)
+        if research_runtime_paths(PROJECT_ROOT) is not research:
+            raise RuntimeError("close lock runtime root changed during acquisition")
     except BaseException:
         try:
             lease.release()
@@ -478,3 +487,24 @@ def gc_idle_locks() -> int:
 def lock_count() -> int:
     with _MUTEX:
         return len(_LOCKS)
+
+def is_symbol_lock_active(sym: str) -> bool:
+    """Exact-key, read-only momentary probe; False grants no lock or authority."""
+    if type(sym) is not str or not sym:
+        return True
+    mutex = _MUTEX
+    if type(mutex) is not _SYMBOL_PRIMITIVE_LOCK_TYPE or not mutex.acquire(False):
+        return True
+    try:
+        locks = _LOCKS
+        if type(locks) is not dict:
+            return True
+        if sym not in locks:
+            return False
+        lock = locks[sym]
+        if type(lock) is not _SYMBOL_PRIMITIVE_LOCK_TYPE:
+            return True
+        return lock.locked() is not False
+    finally:
+        mutex.release()
+

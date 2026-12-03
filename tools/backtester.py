@@ -999,6 +999,15 @@ def simulate_fast(
     params: dict = None,
 ) -> dict:
     p = params or {}
+    gap_policy = p.get("capture_gap_policy")
+    if gap_policy is not None and (
+        gap_policy != "segment_warmup_censor_v1" or p.get("capture_replay") is not True
+    ):
+        raise ValueError("unsupported capture gap policy")
+    censor_reason = None
+    censor_time = None
+    censor_symbols = []
+    previous_capture_time = None
     entry_cost_rate, exit_cost_rate = _round_trip_cost_rates(
         p, use_maker=use_maker, strategy=strategy
     )
@@ -1256,8 +1265,11 @@ def simulate_fast(
         raise ValueError("futures side permissions must be boolean")
     if _is_fut and not (_allow_long or _allow_short):
         raise ValueError("futures side permissions cannot disable both sides")
-    # BTC series for the relative-strength gate (#3)  first BTC/* symbol found.
-    _btc_sym = next((s for s in indexed if s.upper().startswith("BTC/")), None)
+    btc_series = []
+    if regime_on or (_is_fut and _rs_on):
+        btc_series = [
+            rows for symbol, rows in indexed.items() if symbol.upper().startswith("BTC/")
+        ]
 
     open_trades = {}
     cooldown_until = {}
@@ -1408,6 +1420,39 @@ def simulate_fast(
         symbol_entry_times[symbol] = sorted(times)
 
     for now in all_times:
+        if gap_policy is not None and open_trades:
+            # A held campaign cannot cross an unknown mark/stop/funding path.
+            # Halt the dependent portfolio rather than inventing flatness or PnL.
+            for sym, trade in open_trades.items():
+                reason = None
+                tick = indexed.get(sym, {}).get(now)
+                if (tick is None or tick.get("capture_path_observed") is not True
+                        or (previous_capture_time is not None and
+                            _to_epoch_sec(now) - _to_epoch_sec(previous_capture_time) > 150.0)):
+                    reason = "held_mark_window_unobserved"
+                elif funding_timeline is None:
+                    reason = "held_funding_window_unobserved"
+                else:
+                    from trading.historical_futures_evidence import IncompleteFundingEvidence
+                    try:
+                        _funding_cost(
+                            funding_8h, trade.get("side", "LONG"),
+                            float(trade["inv"]) * leverage,
+                            trade.get("entry_now", now), now,
+                            symbol=sym, funding_timeline=funding_timeline,
+                            entry_price=trade["buy"],
+                            mark_price_resolver=funding_mark_resolver(sym),
+                        )
+                    except IncompleteFundingEvidence:
+                        reason = "held_funding_window_unobserved"
+                if reason is not None:
+                    censor_symbols.append(sym)
+                    if censor_reason is None:
+                        censor_reason = reason
+            if censor_reason is not None:
+                censor_time = now
+                break
+        previous_capture_time = now
         # Exchange liquidation has priority over every software exit.  Update
         # excursions once here, then remove liquidated positions before the
         # runtime-equivalent daily-loss calculation.
@@ -1746,6 +1791,12 @@ def simulate_fast(
             risk_gate_counts["own_momentum_blocked_scans"] += 1
             continue
 
+        # A BTC series without a bar at this time cannot be the reference.
+        btc_tick = None
+        for series in btc_series:
+            btc_tick = series.get(now)
+            if btc_tick is not None:
+                break
         candidates = []
         for sym, tick_map in indexed.items():
             tick = tick_map.get(now)
@@ -1789,16 +1840,14 @@ def simulate_fast(
                     continue
 
             #  Macro-regime gate: don't fight BTC's trend
-            if regime_on and _btc_sym is not None:
-                _bt = indexed[_btc_sym].get(now)
-                if _bt is not None:
-                    _btrend = _bt.get("ema_ratio", 0.0)
-                    if side == "LONG" and _btrend < regime_min:
-                        entry_filter_counts["regime"] += 1
-                        continue
-                    if side == "SHORT" and _btrend > -regime_min:
-                        entry_filter_counts["regime"] += 1
-                        continue
+            if regime_on and btc_tick is not None:
+                _btrend = btc_tick.get("ema_ratio", 0.0)
+                if side == "LONG" and _btrend < regime_min:
+                    entry_filter_counts["regime"] += 1
+                    continue
+                if side == "SHORT" and _btrend > -regime_min:
+                    entry_filter_counts["regime"] += 1
+                    continue
 
             #  Ported entry filters (#2/#3/#5)  FUTURES only
             if _is_fut:
@@ -1827,8 +1876,8 @@ def simulate_fast(
                 if _vol_on and tick.get("vol_surge", 1.0) < _vol_min:
                     entry_filter_counts["volume_surge"] += 1
                     continue  # #5 weak volume  skip
-                if _rs_on and _btc_sym is not None:
-                    _btc_c = indexed[_btc_sym].get(now, {}).get("change")
+                if _rs_on and btc_tick is not None:
+                    _btc_c = btc_tick.get("change")
                     if _btc_c is not None:
                         _rs = (chg - _btc_c) if _is_long else (_btc_c - chg)
                         if _rs < _rs_min:
@@ -1896,7 +1945,11 @@ def simulate_fast(
             entry_filter_counts["positions_opened"] += 1
             next_position_id += 1
 
-    if all_times and open_trades:
+    if gap_policy is not None and open_trades and censor_reason is None:
+        censor_reason = "terminal_campaign_unresolved"
+        censor_time = all_times[-1] if all_times else None
+        censor_symbols = sorted(open_trades)
+    if gap_policy is None and all_times and open_trades:
         for sym, d in list(open_trades.items()):
             end_time = all_times[-1]
             tick = indexed.get(sym, {}).get(end_time)
@@ -1957,7 +2010,33 @@ def simulate_fast(
             total_gross += gross_p
         open_trades.clear()
 
+    censored_fragments = []
+    if gap_policy is not None:
+        censored_ids = {trade["position_id"] for trade in open_trades.values()}
+        censored_fragments = [row for row in closed_trades if row.get("position_id") in censored_ids]
+        closed_trades = [row for row in closed_trades if row.get("position_id") not in censored_ids]
+        total_costs = math.fsum(row["cost"] for row in closed_trades)
+        total_gross = math.fsum(row["gross"] for row in closed_trades)
     stats = _compute_stats(closed_trades, total_costs, total_gross)
+    if gap_policy is not None:
+        stats["capture_censoring"] = {
+            "gap_policy": gap_policy,
+            "reason": censor_reason,
+            "censored_at": censor_time,
+            "affected_symbols": sorted(censor_symbols),
+            "continuous_execution_complete": censor_reason is None,
+            "continuous_runtime_pnl_verified": False,
+            "performance_scope": "complete_campaigns_before_first_unknown_portfolio_path",
+            "dependent_portfolio_execution_halted": censor_reason is not None,
+            "censored_positions": [
+                {"position_id": trade["position_id"], "symbol": symbol,
+                 "entry_time": trade["entry_now"], "remaining_margin": trade["inv"],
+                 "net_label_eligible": False}
+                for symbol, trade in sorted(open_trades.items())
+            ],
+            "descriptive_booked_fragments": censored_fragments,
+            "promotion_eligible": False,
+        }
     stats["liquidation_count"] = liquidations
     stats["entry_filter_counts"] = entry_filter_counts
     stats["risk_gate_counts"] = risk_gate_counts
@@ -2498,7 +2577,9 @@ def simulate_trend_events(trace: dict) -> dict:
     Quotes are observed input assertions, never inferred from OHLC extrema.
     Cash, quote-currency fees and adverse fills are an explicit paper model;
     runtime SIM does not have this cash gate. No account or tick provenance is
-    certified here. Existing simulate_fast and command-line routes are unchanged.
+    certified here. V2 preserves an unknown initial entry basis through nullable
+    profit/capital/drawdown; its reference price cannot trigger a disaster stop.
+    V1 and the existing simulate_fast and command-line routes are unchanged.
     """
     import hashlib
     from bisect import bisect_right
@@ -2519,7 +2600,7 @@ def simulate_trend_events(trace: dict) -> dict:
 
     _trend_event_keys(trace, "schema_version input_kind venue market_type ordered_basket signal_params "
                       "strategy_params execution_model initial_holdings daily_bars events", "trace")
-    if (type(trace["schema_version"]) is not int or trace["schema_version"] != 1
+    if (type(trace["schema_version"]) is not int or trace["schema_version"] not in (1, 2)
             or type(trace["input_kind"]) is not str or trace["input_kind"] not in {"synthetic", "observed"}
             or trace["venue"] != "mexc" or trace["market_type"] != "spot"):
         raise ValueError("unsupported TREND event contract")
@@ -2538,6 +2619,9 @@ def simulate_trend_events(trace: dict) -> dict:
     raw = _trend_event_encode(trace)
     input_sha = hashlib.sha256(raw).hexdigest()
     data = json.loads(raw)
+    version = data["schema_version"]
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unsupported canonical TREND event contract")
     codes = _trend_event_code_hashes()
     check()
     signal = data["signal_params"]
@@ -2571,11 +2655,29 @@ def simulate_trend_events(trace: dict) -> dict:
         if sym not in data["initial_holdings"]:
             continue
         position = data["initial_holdings"][sym]
-        _trend_event_keys(position, "base_amount entry_price cost_basis_usdt", "holding")
-        for key, value in position.items():
-            _trend_event_number(value, key, positive=True)
+        fields = "base_amount entry_price cost_basis_usdt"
+        if version == 2:
+            fields += " entry_price_unverified"
+        _trend_event_keys(position, fields, "holding")
+        if version == 1:
+            for key, value in position.items():
+                _trend_event_number(value, key, positive=True)
+        else:
+            _trend_event_number(position["base_amount"], "base_amount", positive=True)
+            if type(position["entry_price_unverified"]) is not bool:
+                raise ValueError("TREND holding entry_price_unverified must be boolean")
+            if position["entry_price_unverified"]:
+                if position["cost_basis_usdt"] is not None:
+                    raise ValueError("unverified TREND holding requires unknown cost basis")
+                if position["entry_price"] is not None:
+                    _trend_event_number(position["entry_price"], "entry reference")
+            else:
+                _trend_event_number(position["entry_price"], "entry_price", positive=True)
+                _trend_event_number(position["cost_basis_usdt"], "cost_basis_usdt", positive=True)
         holdings[sym] = dict(position)
-    initial_capital = math.fsum([cash, *(pos["cost_basis_usdt"] for pos in holdings.values())])
+    initial_basis_complete = all(not pos.get("entry_price_unverified", False) for pos in holdings.values())
+    initial_capital = (math.fsum([cash, *(pos["cost_basis_usdt"] for pos in holdings.values())])
+                       if initial_basis_complete else None)
     day = 86_400_000
     daily, closed_times = {}, {}
     for sym in basket:
@@ -2676,6 +2778,8 @@ def simulate_trend_events(trace: dict) -> dict:
                             cash -= debit
                             total_fees += fee
                             holdings[sym] = {"base_amount": amount, "entry_price": fill, "cost_basis_usdt": debit}
+                            if version == 2:
+                                holdings[sym]["entry_price_unverified"] = False
                             action = {"symbol": sym, "action": "buy", "notional_usdt": notional,
                                       "fill_price": fill, "base_amount": amount, "fee_usdt": fee}
                 actions.append(action)
@@ -2689,7 +2793,8 @@ def simulate_trend_events(trace: dict) -> dict:
                     continue
                 price = prices[sym]
                 reason = None
-                if (price / position["entry_price"] - 1.0) * 100.0 <= strategy["disaster_stop_pct"]:
+                if (not position.get("entry_price_unverified", False)
+                        and (price / position["entry_price"] - 1.0) * 100.0 <= strategy["disaster_stop_pct"]):
                     reason = "disaster_stop"
                 elif event["evaluate_trend"]:
                     closes = history(sym, needed, now)
@@ -2712,7 +2817,10 @@ def simulate_trend_events(trace: dict) -> dict:
                 total_fees += fee
                 trade = {"symbol": sym, "sequence": sequence, "decision_ms": now, "reason": reason,
                          "fill_price": fill, "base_amount": position["base_amount"], "fee_usdt": fee,
-                         "net_profit_usdt": credit - position["cost_basis_usdt"]}
+                         "net_profit_usdt": (None if position.get("entry_price_unverified", False)
+                                             else credit - position["cost_basis_usdt"])}
+                if version == 2:
+                    trade["entry_cost_basis_complete"] = not position["entry_price_unverified"]
                 closed_trades.append(trade)
                 del holdings[sym]
                 actions.append({**trade, "action": "sell"})
@@ -2720,7 +2828,7 @@ def simulate_trend_events(trace: dict) -> dict:
         equity = math.fsum([cash, *(pos["base_amount"] * prices[sym] for sym, pos in holdings.items())]) if all_marked else None
         if equity is None:
             complete_equity = False
-        else:
+        elif initial_basis_complete:
             peak = max(peak, equity)
             max_dd = max(max_dd, (peak - equity) / peak * 100.0 if peak > 0 else 0.0)
         if not math.isfinite(cash) or cash < 0 or (equity is not None and not math.isfinite(equity)):
@@ -2732,30 +2840,46 @@ def simulate_trend_events(trace: dict) -> dict:
     if hashlib.sha256(_trend_event_encode(trace)).hexdigest() != input_sha or _trend_event_code_hashes() != codes:
         raise ValueError("TREND event input or code changed during replay")
     result = {
-        "schema_version": 1, "status": "NO_GO", "research_only": True,
+        "schema_version": version, "status": "NO_GO", "research_only": True,
         "input_kind": data["input_kind"], "input_sha256": input_sha, "source_sha256": codes,
         "experiment_identity_sha256": hashlib.sha256(_trend_event_encode({
-            "schema_version": 1, "input_sha256": input_sha, "source_sha256": codes,
-            "policy": "explicit_event_order_paper_portfolio_v1",
+            "schema_version": version, "input_sha256": input_sha, "source_sha256": codes,
+            "policy": ("explicit_event_order_paper_portfolio_v1" if version == 1 else
+                       "explicit_event_order_unknown_entry_basis_paper_portfolio_v2"),
         })).hexdigest(),
         "observed_trace_provenance_verified": False, "full_runtime_execution_verified": False,
         "historical_account_truth": False, "independent_oos_verified": False, "promotion_eligible": False,
         "decision_conformance": "shared_signal_voltarget_math_with_explicit_decision_events",
-        "portfolio_model": "paper_cash_quote_fee_adverse_slippage_v1",
+        "portfolio_model": ("paper_cash_quote_fee_adverse_slippage_v1" if version == 1 else
+                            "paper_cash_quote_fee_adverse_slippage_unknown_entry_basis_v2"),
         "runtime_sim_balance_parity": False, "scheduler_reconstructed": False,
         "quote_fills_venue_verified": False, "terminal_liquidation": False,
         "fee_contract": "declared_quote_currency_fee_on_each_filled_side_v1",
         "initial_capital_usdt": initial_capital, "final_cash_usdt": cash, "total_fees_usdt": total_fees,
         "final_holdings": holdings, "closed_trades": closed_trades, "frames": frames,
         "portfolio_equity_complete": complete_equity,
-        "max_drawdown_pct": max_dd if complete_equity else None,
+        "max_drawdown_pct": max_dd if complete_equity and initial_basis_complete else None,
         "limits": {"events": TREND_EVENT_MAX_EVENTS, "daily_bars": TREND_EVENT_MAX_BARS,
                    "bytes": TREND_EVENT_MAX_BYTES, "seconds": TREND_EVENT_MAX_SECONDS},
     }
+    if version == 2:
+        result["initial_cost_basis_complete"] = initial_basis_complete
     _trend_event_encode(result)
     check()
     return result
 
+
+def simulate_futrend_events(trace: dict) -> dict:
+    """Use the offline receipt adapter; keep the existing OHLC models separate."""
+    from tools.futrend_event_replay import simulate_futrend_events as replay
+
+    return replay(trace)
+
+
+def simulate_cross_events(trace: dict) -> dict:
+    """Run the offline declared CROSS receipt adapter; no authority grant."""
+    from tools.cross_event_replay import simulate_cross_events as replay
+    return replay(trace)
 
 if __name__ == "__main__":
     args = sys.argv[1:]

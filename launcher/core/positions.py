@@ -602,6 +602,7 @@ def _launcher_futures_close_funding(
     ex, symbol_full: str, row: dict, *, amount: float,
     original_amount: float, notional: float, until_time: str,
     _resolution_evidence: dict | None = None,
+    bot_name: str | None = None, exchange_order_id: str | None = None,
 ) -> float | None:
     """Resolve the complete close window before freezing realized accounting."""
     from bot_utils.futures_funding import fetch_or_estimate_funding, fetch_realized_funding
@@ -610,6 +611,21 @@ def _launcher_futures_close_funding(
     opened = row.get("opened_at") or row.get("buy_time")
     resolution = _resolution_evidence if isinstance(_resolution_evidence, dict) else {}
     resolution.clear()
+    from trading.position_cash_runtime import is_position_cash_candidate, resolve_position_cash_fragment
+    cash_size = _positive_finite(row.get("entry_contract_size"))
+    native_row = dict(row)
+    native_row.setdefault("buy_time", opened)
+    native_symbol = symbol_full.split('/')[0]
+    if is_position_cash_candidate(native_row, bot_name=bot_name, symbol=native_symbol,
+                                  contract_size=cash_size):
+        resolved = resolve_position_cash_fragment(ex, bot_name=bot_name, symbol=native_symbol,
+            row=native_row, sell_time=until_time, closed_amount=amount,
+            contract_size=cash_size, exchange_order_id=exchange_order_id)
+        if resolved is None:
+            return None
+        cost, evidence = resolved
+        resolution.update(source='private_position_payments', position_cash_evidence=evidence)
+        return cost
     full_notional = notional * original_amount / amount
     if not math.isfinite(full_notional) or full_notional <= 0:
         return None
@@ -1562,6 +1578,7 @@ def _direct_close_remaining_futures(
                 "entry_price_unverified", "entry_basis_pending_closes", "entry_basis_remaining_amount",
                 "futures_entry_client_order_id", "futures_entry_order_id",
                 "futures_entry_observed_amount", "futures_entry_requested_amount", "entry_contract_size",
+                "entry_position_identity_v1", "entry_position_submission_v1",
             ) if key in jt},
             "_state_source": "futures_state",
             "_raw_json_state": dict(jt) if jt else None,
@@ -1625,6 +1642,7 @@ def _direct_close_remaining_futures(
                     "entry_price_unverified", "entry_basis_pending_closes", "entry_basis_remaining_amount",
                     "futures_entry_client_order_id", "futures_entry_order_id",
                     "futures_entry_observed_amount", "futures_entry_requested_amount", "entry_contract_size",
+                    "entry_position_identity_v1", "entry_position_submission_v1",
                 ) if key in j},
                 "_state_source": "json",
                 "_raw_json_state": dict(j),
@@ -1634,14 +1652,21 @@ def _direct_close_remaining_futures(
         failed = ["futures_state"] if state_read_failed else []
         return {"closed": 0, "failed": failed, "total_pnl": 0.0}
 
-    # Exchange connection for current prices (same for SIM and LIVE)
-    ex = None
-    try:
-        from config.exchange_config import get_futures_exchange_connection  # type: ignore
-        ex = get_futures_exchange_connection()
-        _owned_exchanges.append(ex)
-    except Exception as e:
-        log("warn", f"Exchange nicht erreichbar  nutze gespeicherte Werte: {e}")
+    def _connect_close_exchange():
+        try:
+            from config.exchange_config import get_futures_exchange_connection  # type: ignore
+
+            exchange = get_futures_exchange_connection()
+            _owned_exchanges.append(exchange)
+            return exchange
+        except Exception as e:
+            log("warn", f"Exchange nicht erreichbar  nutze gespeicherte Werte: {e}")
+            return None
+
+    needs_sim_exchange = sim_only is True and any(
+        position.get("accounting_pending") is not True for position in symbols_to_close.values()
+    )
+    ex = None if sim_only is True else _connect_close_exchange()
 
     closed = 0
     total_pnl = 0.0
@@ -1689,7 +1714,7 @@ def _direct_close_remaining_futures(
                     "entry_basis_pending_closes", "entry_basis_remaining_amount",
                     "futures_entry_client_order_id", "futures_entry_order_id",
                     "futures_entry_observed_amount", "futures_entry_requested_amount",
-                    "entry_contract_size"):
+                    "entry_contract_size", "entry_position_identity_v1", "entry_position_submission_v1"):
             if row.get(key) is not None:
                 out[key] = row.get(key)
         return out
@@ -1721,7 +1746,7 @@ def _direct_close_remaining_futures(
             return dict(row) if isinstance(row, dict) else None
 
         def update_many(self, symbol, fields, *, expected_row=None,
-                        seed_verified_cleanup=False):
+                        seed_verified_cleanup=False, exact_expected=False):
             from bot_utils.trade_state import same_position_generation
 
             latest = _read_positions_json(trades_file)
@@ -1737,7 +1762,7 @@ def _direct_close_remaining_futures(
                 current = dict(expected)
             if not isinstance(current, dict) or not isinstance(expected, dict):
                 return False
-            if not same_position_generation(current, expected) and current != expected:
+            if (exact_expected or not same_position_generation(current, expected)) and current != expected:
                 return False
             updated = dict(current)
             updated.update(fields)
@@ -2006,7 +2031,22 @@ def _direct_close_remaining_futures(
         symbol: dict(position.get("_raw_json_state") or {})
         for symbol, position in symbols_to_close.items()
     }
-    for sym, p in symbols_to_close.items():
+    close_items = list(symbols_to_close.items())
+    if needs_sim_exchange:
+        # Frozen terminal WALs can finish before fresh positions start I/O.
+        # Legacy rows without a cutoff keep the existing connection/clock order.
+        local_replays = {
+            symbol for symbol, position in close_items
+            if position.get("accounting_pending") is True and position.get("accounting_pending_sell_time")
+        }
+        close_items.sort(key=lambda item: item[0] not in local_replays)
+    else:
+        local_replays = set()
+    for sym, p in close_items:
+        if needs_sim_exchange and sym not in local_replays:
+            # The factory may sync the venue clock. Keep it outside all symbol close locks.
+            needs_sim_exchange = False
+            ex = _connect_close_exchange()
         if _close_lock is not None:
             _cl_ctx = _close_lock(sym, timeout=2.0, bot_name=bot_name)
             _cl_got = _cl_ctx.__enter__()
@@ -2240,6 +2280,7 @@ def _direct_close_remaining_futures(
                             original_amount=_positive_finite(p.get("original_amount")) or pending_amount,
                             notional=pending_margin * pending_leverage,
                             until_time=frozen, _resolution_evidence=resolution,
+                            bot_name=bot_name, exchange_order_id=p.get("accounting_pending_exchange_order_id"),
                         )
                     except Exception:
                         exact_funding = None
@@ -2255,7 +2296,7 @@ def _direct_close_remaining_futures(
                     if funding_cs is None:
                         market = (getattr(ex, "markets", {}) or {}).get(symbol_full) or {}
                         funding_cs = _positive_finite(market.get("contractSize"))
-                    pending_retry_state["accounting_pending_funding_evidence"] = live_close_funding_evidence(
+                    pending_retry_state["accounting_pending_funding_evidence"] = resolution.get("position_cash_evidence") if resolution.get("source") == "private_position_payments" else live_close_funding_evidence(
                         bot_name=bot_name, symbol=sym, row=close_row,
                         sell_time=frozen, closed_amount=pending_amount,
                         contract_size=funding_cs, booked_cost=exact_funding,
@@ -2275,6 +2316,28 @@ def _direct_close_remaining_futures(
                     ] = pending_pnl
                     pending_retry_state["accounting_pending_funding_unverified"] = False
                     pending_retry_state["entry_funding_window_unverified"] = False
+                if not sim_only:
+                    from trading.position_cash_runtime import (
+                        is_position_cash_candidate, frozen_position_cash_fragment,
+                    )
+                    private_row = dict(pending_retry_state)
+                    private_row.setdefault('amount', pending_amount)
+                    private_size = _positive_finite(p.get('entry_contract_size'))
+                    private_evidence = private_row.get('accounting_pending_funding_evidence')
+                    if (is_position_cash_candidate(private_row, bot_name=bot_name,
+                            symbol=sym, contract_size=private_size)
+                            or type(private_evidence) is dict and private_evidence.get('schema_version') == 2):
+                        frozen_private = frozen_position_cash_fragment(private_row,
+                            bot_name=bot_name, symbol=sym, sell_time=pending_sell_time,
+                            closed_amount=pending_amount, contract_size=private_size,
+                            exchange_order_id=p.get('accounting_pending_exchange_order_id'))
+                        if frozen_private is None:
+                            failed_syms.append(sym)
+                            failed_position_updates[sym] = pending_retry_state
+                            log('error', f'{sym}: private position cash pending binding is unavailable')
+                            continue
+                        pending_funding, private_evidence = frozen_private
+                        pending_retry_state['accounting_pending_funding_evidence'] = private_evidence
                 if (
                     pending_entry is None
                     or pending_sell is None
@@ -2351,6 +2414,10 @@ def _direct_close_remaining_futures(
                     giveback_pct=pending_giveback,
                     mode_is_sim=sim_only,
                 )
+                from trading.cross_close_evidence import FIELD as cross_close_field
+
+                if cross_close_field in p:
+                    pending_kwargs["cross_close_evidence"] = p[cross_close_field]
                 if not sim_only and not manual_state.update_many(
                     sym, pending_retry_state, expected_row=_failed_futures_state(p),
                 ):
@@ -2675,6 +2742,25 @@ def _direct_close_remaining_futures(
                             failed_syms.append(sym)
                             continue
                     _filled, curr, exit_fee, exchange_order_id = evidence
+                    if not _valid_buy_time(p.get("opened_at") or p.get("buy_time")):
+                        # The venue is flat and the priced fragment is already durable.
+                        # Retain any unresolved exit intent while entry provenance is missing.
+                        kept = manual_state.update_many(
+                            sym,
+                            {
+                                "verified_flat_pending_accounting": True,
+                                "verified_flat_reason": reason,
+                                "verified_flat_at": close_row.get("verified_flat_at") or _utc_now_str(),
+                            },
+                            expected_row=close_row,
+                            exact_expected=True,
+                        )
+                        failed_syms.append(sym)
+                        if kept:
+                            log("error", f"{sym}: verified flat; entry time unavailable for accounting")
+                        else:
+                            log("error", f"{sym}: verified-flat accounting marker could not be persisted")
+                        continue
                     price_move = ((curr - entry) if pos_type == "LONG" else (entry - curr)) / entry * 100.0
                     pnl_usdt = round(
                         notional * price_move / 100.0 - entry_fee - exit_fee - funding_for_close, 2,
@@ -2733,7 +2819,9 @@ def _direct_close_remaining_futures(
                 continue
 
             # Write to DB  shows up in "Realized Profit"
-            buy_time = p.get("opened_at") or p.get("buy_time") or _utc_now_str()
+            buy_time = p.get("opened_at") or p.get("buy_time")
+            if sim_only and not buy_time:
+                buy_time = _utc_now_str()
             p = dict(p)
             manual_state.position = p
             p["opened_at"] = buy_time
@@ -2758,6 +2846,7 @@ def _direct_close_remaining_futures(
                         original_amount=original_amount, notional=notional,
                         until_time=sell_time,
                         _resolution_evidence=funding_resolution,
+                        bot_name=bot_name, exchange_order_id=exchange_order_id,
                     )
                 except Exception:
                     exact_funding = None
@@ -2808,7 +2897,7 @@ def _direct_close_remaining_futures(
                 p["entry_funding_window_unverified"] = False
                 p["accounting_pending_funding_unverified"] = False
                 from bot_utils.futures_funding import live_close_funding_evidence
-                funding_evidence = live_close_funding_evidence(
+                funding_evidence = funding_resolution.get("position_cash_evidence") if funding_resolution.get("source") == "private_position_payments" else live_close_funding_evidence(
                     bot_name=bot_name, symbol=sym, row=close_row, sell_time=sell_time,
                     closed_amount=amount, contract_size=contract_size,
                     booked_cost=funding_for_close, resolution=funding_resolution,

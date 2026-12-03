@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Mapping
 
 from sqlite_safety import harden_sqlite_connection
+from trading.experiment_registry import register_experiment_trial as register_experiment_trial
 from core.constants import MARKET_REGIME_EVIDENCE_MAX_AGE_SECONDS
 from trading.carry_sim import CarryEngine, CarryTerms
 from trading.execution_cost_model import (
@@ -33,8 +34,8 @@ from trading.execution_policy import (
     evaluate_shadow_execution_policy,
 )
 from trading.experiment_registry_contract import (
-    encode_experiment_params,
-    normalize_experiment_metadata,
+    encode_experiment_params as encode_experiment_params,
+    normalize_experiment_metadata as normalize_experiment_metadata,
 )
 from trading.expectancy_telemetry import (
     EXPECTANCY_FEATURES,
@@ -815,15 +816,14 @@ def build_expectancy_candidates(
     return sorted(labels, key=lambda row: row.candidate_time)
 
 
-def select_expectancy_schema(
+def _load_expectancy_schema_inputs(
     root: str | Path,
     *,
     bot: str,
     mode: str,
     minimum_rows: int,
-    rejection_counts: Counter | None = None,
-) -> tuple[int, tuple[str, ...], list[CandidateLabel], dict[int, int]]:
-    """Prefer the newest adequately sampled schema, without mixing versions."""
+) -> dict:
+    """Retain each schema cohort and its original reader rejection metadata."""
     required = _positive_integer(minimum_rows, "minimum_rows")
     normalized_bot = str(bot).strip().upper()
     schemas = EXPECTANCY_FEATURE_SCHEMAS.get(normalized_bot)
@@ -841,6 +841,15 @@ def select_expectancy_schema(
             rejection_counts=version_rejections,
         )
         rejections_by_version[version] = version_rejections
+    return {"schemas": dict(schemas), "labels_by_version": labels_by_version,
+            "rejections_by_version": {k: dict(v) for k, v in rejections_by_version.items()},
+            "required": required}
+
+
+def _select_expectancy_schema_from_inputs(inputs, *, rejection_counts=None):
+    required, schemas = inputs["required"], inputs["schemas"]
+    labels_by_version = inputs["labels_by_version"]
+    rejections_by_version = inputs["rejections_by_version"]
     adequate = [
         version for version, rows in labels_by_version.items()
         if len(rows) >= required
@@ -860,6 +869,16 @@ def select_expectancy_schema(
         labels_by_version[selected],
         {version: len(rows) for version, rows in labels_by_version.items()},
     )
+
+
+def select_expectancy_schema(
+    root: str | Path, *, bot: str, mode: str, minimum_rows: int,
+    rejection_counts: Counter | None = None,
+) -> tuple[int, tuple[str, ...], list[CandidateLabel], dict[int, int]]:
+    """Prefer the newest adequately sampled schema, without mixing versions."""
+    return _select_expectancy_schema_from_inputs(
+        _load_expectancy_schema_inputs(root, bot=bot, mode=mode, minimum_rows=minimum_rows),
+        rejection_counts=rejection_counts)
 
 
 def load_execution_cost_observations(
@@ -1173,22 +1192,20 @@ def _quantile(values: list[float], probability: float) -> float | None:
     return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 
 
-def build_execution_cost_report(
-    root: str | Path,
-    *,
-    bot: str | None = None,
-    mode: str | None = None,
-    minimum_samples: int = 50,
-) -> dict:
-    required = normalize_execution_cost_minimum_samples(minimum_samples)
+def _load_execution_cost_inputs(root, *, bot=None, mode=None):
     normalized_bot, normalized_mode = _normalize_execution_cost_scope(bot, mode)
     rejected = Counter()
     observations = load_execution_cost_observations(
-        root,
-        bot=normalized_bot,
-        mode=normalized_mode,
-        rejection_counts=rejected,
-    )
+        root, bot=normalized_bot, mode=normalized_mode, rejection_counts=rejected)
+    return {"scope": (normalized_bot, normalized_mode),
+            "observations": observations, "rejected": dict(rejected)}
+
+
+def _execution_cost_from_inputs(inputs, *, minimum_samples=50):
+    required = normalize_execution_cost_minimum_samples(minimum_samples)
+    normalized_bot, normalized_mode = inputs["scope"]
+    observations = inputs["observations"]
+    rejected = Counter(inputs["rejected"])
     costs = [row.total_cost_bps for row in observations]
     by_symbol = Counter(row.symbol for row in observations)
     total = len(observations) + sum(rejected.values())
@@ -1214,8 +1231,20 @@ def build_execution_cost_report(
     }
 
 
-def build_execution_policy_report(
+def build_execution_cost_report(
     root: str | Path,
+    *,
+    bot: str | None = None,
+    mode: str | None = None,
+    minimum_samples: int = 50,
+) -> dict:
+    normalize_execution_cost_minimum_samples(minimum_samples)
+    return _execution_cost_from_inputs(
+        _load_execution_cost_inputs(root, bot=bot, mode=mode), minimum_samples=minimum_samples)
+
+
+def _execution_policy_from_rows(
+    rows,
     *,
     minimum_samples: int = 50,
 ) -> dict:
@@ -1228,7 +1257,7 @@ def build_execution_policy_report(
     minimum = normalize_execution_cost_minimum_samples(minimum_samples)
     valid: list[dict] = []
     rejected = Counter()
-    for row in _venue_rows(Path(root), "execution_shadow", limit=50_000):
+    for row in rows:
         payload = row.get("payload") or {}
         flags = row.get("flags") or ()
         if "invalid_event_envelope" in flags:
@@ -1327,6 +1356,16 @@ def build_execution_policy_report(
         "changes_orders": False,
         "research_only": True,
     }
+
+
+def build_execution_policy_report(
+    root: str | Path,
+    *,
+    minimum_samples: int = 50,
+) -> dict:
+    normalize_execution_cost_minimum_samples(minimum_samples)
+    return _execution_policy_from_rows(_venue_rows(Path(root), "execution_shadow", limit=50_000),
+                                       minimum_samples=minimum_samples)
 
 
 def _venue_partition_key(path: Path) -> tuple[bool, datetime, str]:
@@ -1434,14 +1473,13 @@ def _capture_receipt_utc(value) -> datetime | None:
         return None
 
 
-def build_ofi_report(
-    root: str | Path, *, max_events: int = 5_000, max_windows: int = 500
+def _ofi_from_rows(
+    depth_rows, trade_rows, *, max_events: int = 5_000, max_windows: int = 500
 ) -> dict:
     normalized_max_events = _positive_integer(max_events, "max_events")
     normalized_max_windows = _positive_integer(max_windows, "max_windows")
-    project = Path(root)
     depth_by_market: dict[str, list[dict]] = defaultdict(list)
-    for row in _venue_rows(project, "depth", limit=normalized_max_events):
+    for row in depth_rows:
         payload = row["payload"]
         bids, asks = payload.get("bids") or [], payload.get("asks") or []
         event_time = _utc_datetime(row["exchange_time"])
@@ -1463,7 +1501,7 @@ def build_ofi_report(
         depth_by_market[row["market_id"]].append(observation)
     trades_by_market: dict[str, list[dict]] = defaultdict(list)
     earliest_trades: dict[tuple, dict] = {}
-    for row in _venue_rows(project, "trades", limit=normalized_max_events):
+    for row in trade_rows:
         if row["flags"]:
             continue
         receipt_time = _capture_receipt_utc(row["received_time"])
@@ -1572,8 +1610,17 @@ def build_ofi_report(
     }
 
 
-def build_carry_preview(
-    root: str | Path,
+def build_ofi_report(
+    root: str | Path, *, max_events: int = 5_000, max_windows: int = 500
+) -> dict:
+    normalized = _positive_integer(max_events, "max_events")
+    _positive_integer(max_windows, "max_windows")
+    return _ofi_from_rows(_venue_rows(Path(root), "depth", limit=normalized),
+                          _venue_rows(Path(root), "trades", limit=normalized),
+                          max_events=max_events, max_windows=max_windows)
+
+
+def _normalize_carry_preview_controls(
     *,
     notional_usdt: float = 100.0,
     expected_funding_periods: float = 1.0,
@@ -1583,7 +1630,7 @@ def build_carry_preview(
     entry_slippage_bps_per_leg: float = 2.0,
     exit_slippage_bps_per_leg: float = 2.0,
     limit: int = 20,
-) -> dict:
+) -> tuple:
     normalized_limit = _positive_integer(limit, "limit")
     normalized_notional = _positive_number(notional_usdt, "notional_usdt")
     normalized_periods = _positive_number(
@@ -1622,9 +1669,18 @@ def build_carry_preview(
             normalized_periods_by_market[market_id] = _positive_number(
                 periods, "expected_funding_periods_by_market"
             )
+    return (normalized_limit, normalized_notional, normalized_periods, normalized_taker_fee,
+            normalized_maker_fee, normalized_entry_slippage, normalized_exit_slippage,
+            normalized_periods_by_market)
+
+
+def _carry_preview_from_controls(overview_rows, controls):
+    (normalized_limit, normalized_notional, normalized_periods, normalized_taker_fee,
+     normalized_maker_fee, normalized_entry_slippage, normalized_exit_slippage,
+     normalized_periods_by_market) = controls
     overview = [
         row
-        for row in _venue_rows(Path(root), "overview", limit=100)
+        for row in overview_rows
         if not row["flags"]
     ]
     if not overview:
@@ -1690,6 +1746,48 @@ def build_carry_preview(
     }
 
 
+def _carry_preview_from_rows(
+    overview_rows,
+    *,
+    notional_usdt: float = 100.0,
+    expected_funding_periods: float = 1.0,
+    expected_funding_periods_by_market: Mapping[str, float] | None = None,
+    taker_fee_rate: float = 0.001,
+    maker_fee_rate: float = 0.0002,
+    entry_slippage_bps_per_leg: float = 2.0,
+    exit_slippage_bps_per_leg: float = 2.0,
+    limit: int = 20,
+) -> dict:
+    controls = _normalize_carry_preview_controls(
+        notional_usdt=notional_usdt, expected_funding_periods=expected_funding_periods,
+        expected_funding_periods_by_market=expected_funding_periods_by_market,
+        taker_fee_rate=taker_fee_rate, maker_fee_rate=maker_fee_rate,
+        entry_slippage_bps_per_leg=entry_slippage_bps_per_leg,
+        exit_slippage_bps_per_leg=exit_slippage_bps_per_leg, limit=limit)
+    return _carry_preview_from_controls(overview_rows, controls)
+
+
+def build_carry_preview(
+    root: str | Path,
+    *,
+    notional_usdt: float = 100.0,
+    expected_funding_periods: float = 1.0,
+    expected_funding_periods_by_market: Mapping[str, float] | None = None,
+    taker_fee_rate: float = 0.001,
+    maker_fee_rate: float = 0.0002,
+    entry_slippage_bps_per_leg: float = 2.0,
+    exit_slippage_bps_per_leg: float = 2.0,
+    limit: int = 20,
+) -> dict:
+    controls = _normalize_carry_preview_controls(
+        notional_usdt=notional_usdt, expected_funding_periods=expected_funding_periods,
+        expected_funding_periods_by_market=expected_funding_periods_by_market,
+        taker_fee_rate=taker_fee_rate, maker_fee_rate=maker_fee_rate,
+        entry_slippage_bps_per_leg=entry_slippage_bps_per_leg,
+        exit_slippage_bps_per_leg=exit_slippage_bps_per_leg, limit=limit)
+    return _carry_preview_from_controls(_venue_rows(Path(root), "overview", limit=100), controls)
+
+
 def _registry_status(root: Path) -> dict:
     path = root / "data" / "trading_bot.db"
     try:
@@ -1719,36 +1817,77 @@ def _registry_status(root: Path) -> dict:
     }
 
 
-def build_observation_readiness(
-    root: str | Path,
-    *,
-    bot: str,
-    mode: str,
-    minimum_observed_days: int = 30,
-    minimum_regimes: int = 2,
-) -> dict:
-    """Fail-closed coverage gate for any later strategy/OOS claim."""
+_READINESS_PREPARED_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _retain_readiness_rows(rows, charged):
+    """Bound new SQL retention by scalar bytes plus structural charges, not RSS."""
+    retained = []
+    for raw in rows:
+        row = dict(raw)
+        charge = 128
+        for value in row.values():
+            if isinstance(value, bytes):
+                charge += len(value) + 64
+            elif isinstance(value, str):
+                charge += len(value.encode("utf-8", "surrogatepass")) + 64
+            else:
+                # SQLite's remaining scalar types are NULL, int64 and float64.
+                charge += 64
+        charged[0] += charge
+        if charged[0] > _READINESS_PREPARED_MAX_BYTES:
+            raise ValueError("prepared readiness DATA exceeds 512 MiB scalar/structural retention budget (not RSS)")
+        retained.append(row)
+    return retained
+
+
+def _load_observation_readiness_inputs(root, *, bot, mode):
     project = Path(root)
-    normalized_bot = str(bot).strip().upper()
-    normalized_mode = str(mode).strip().upper()
-    if normalized_bot not in EXPECTANCY_FEATURES:
-        raise ValueError("unsupported bot")
-    if normalized_mode not in {"LIVE", "SIM"}:
-        raise ValueError("mode must be LIVE or SIM")
-    required_days = _positive_integer(
-        minimum_observed_days, "minimum_observed_days"
-    )
+    normalized_bot, normalized_mode = str(bot).strip().upper(), str(mode).strip().upper()
+    if normalized_bot not in EXPECTANCY_FEATURES or normalized_mode not in {"LIVE", "SIM"}:
+        raise ValueError("unsupported bot or mode")
+    diagnostics = Counter()
+    candidate_events = list(_candidate_events(project, normalized_bot, normalized_mode,
+        diagnostics=diagnostics, enforce_tca_causality=True).values())
+    candidate_times = sorted(event["candidate_time"] for event in candidate_events
+                             if isinstance(event.get("candidate_time"), datetime))
+    result = {"candidate_events": candidate_events, "diagnostics": dict(diagnostics),
+              "regime_available": False, "regime_rows": [],
+              "lifecycle_available": False, "lifecycle_rows": []}
+    charged = [0]
+    if candidate_times:
+        try:
+            conn = _read_connection(project / "data" / "trading_bot.db")
+        except FileNotFoundError:
+            conn = None
+        if conn is not None:
+            try:
+                result["regime_available"] = _table_exists(conn, "market_regime")
+                if result["regime_available"]:
+                    result["regime_rows"] = _retain_readiness_rows(conn.execute(
+                        """SELECT timestamp,regime FROM market_regime
+                            WHERE timestamp >= ? AND timestamp <= ?
+                              AND regime <> 'CACHED_FG' ORDER BY timestamp""",
+                        ((candidate_times[0] - timedelta(seconds=MARKET_REGIME_EVIDENCE_MAX_AGE_SECONDS))
+                          .strftime("%Y-%m-%d %H:%M:%S"),
+                         candidate_times[-1].strftime("%Y-%m-%d %H:%M:%S"))), charged)
+                if _table_exists(conn, "entry_lifecycle_events"):
+                    columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(entry_lifecycle_events)")}
+                    result["lifecycle_available"] = {"entry_id", "stage", "bot_name", "mode"} <= columns
+                    if result["lifecycle_available"]:
+                        result["lifecycle_rows"] = _retain_readiness_rows(conn.execute(
+                            "SELECT entry_id,stage FROM entry_lifecycle_events WHERE UPPER(bot_name)=? AND UPPER(mode)=?",
+                            (normalized_bot, normalized_mode)), charged)
+            finally:
+                conn.close()
+    return result
+
+
+def _observation_readiness_from_inputs(inputs, *, minimum_observed_days=30, minimum_regimes=2):
+    required_days = _positive_integer(minimum_observed_days, "minimum_observed_days")
     required_regimes = _positive_integer(minimum_regimes, "minimum_regimes")
-    diagnostics: Counter = Counter()
-    candidate_events = list(
-        _candidate_events(
-            project,
-            normalized_bot,
-            normalized_mode,
-            diagnostics=diagnostics,
-            enforce_tca_causality=True,
-        ).values()
-    )
+    diagnostics = Counter(inputs["diagnostics"])
+    candidate_events = inputs["candidate_events"]
     candidate_times = sorted(
         event["candidate_time"]
         for event in candidate_events
@@ -1798,110 +1937,67 @@ def build_observation_readiness(
         event.get("direct_regime_status") == "missing"
         for event in candidate_events
     )
-    path = project / "data" / "trading_bot.db"
     if candidate_times:
-        try:
-            conn = _read_connection(path)
-        except FileNotFoundError:
-            conn = None
-        if conn is not None:
-            try:
-                if _table_exists(conn, "market_regime"):
-                    regime_rows = conn.execute(
-                        """SELECT timestamp,regime FROM market_regime
-                            WHERE timestamp >= ? AND timestamp <= ?
-                              AND regime <> 'CACHED_FG'
-                            ORDER BY timestamp""",
-                        (
-                            (
-                                candidate_times[0]
-                                - timedelta(
-                                    seconds=MARKET_REGIME_EVIDENCE_MAX_AGE_SECONDS
-                                )
-                            ).strftime("%Y-%m-%d %H:%M:%S"),
-                            candidate_times[-1].strftime("%Y-%m-%d %H:%M:%S"),
-                        ),
-                    ).fetchall()
-                    by_timestamp: dict[datetime, str | None] = {}
-                    for row in regime_rows:
-                        timestamp = _utc_datetime(row["timestamp"])
-                        regime = str(row["regime"] or "").strip().upper()
-                        if timestamp is None:
-                            invalid_regime_rows += 1
-                            continue
-                        if regime not in {"BULL", "BEAR", "NEUTRAL"}:
-                            invalid_regime_rows += 1
-                            by_timestamp[timestamp] = None
-                            continue
-                        current = by_timestamp.get(timestamp)
-                        if current is not None and current != regime:
-                            by_timestamp[timestamp] = None
-                        elif timestamp not in by_timestamp:
-                            by_timestamp[timestamp] = regime
-                    regime_times = sorted(by_timestamp)
-                    for event in candidate_events:
-                        candidate_time = event.get("candidate_time")
-                        if not isinstance(candidate_time, datetime):
-                            continue
-                        # Only schema-legacy rows may use mutable historical
-                        # inference.  Every explicit capture outcome is final.
-                        if event.get("direct_regime_status") != "missing":
-                            continue
-                        index = bisect.bisect_right(
-                            regime_times, candidate_time
-                        ) - 1
-                        if index < 0:
-                            regime_rejections["missing_prior_regime"] += 1
-                            continue
-                        regime_time = regime_times[index]
-                        regime = by_timestamp[regime_time]
-                        if regime is None:
-                            regime_rejections[
-                                "invalid_or_ambiguous_regime_anchor"
-                            ] += 1
-                            continue
-                        age_seconds = (
-                            candidate_time - regime_time
-                        ).total_seconds()
-                        if age_seconds > MARKET_REGIME_EVIDENCE_MAX_AGE_SECONDS:
-                            regime_rejections["stale_regime_candidate"] += 1
-                            continue
-                        inferred_regimes.add(regime)
-                        inferred_regime_candidate_records += 1
-                else:
+        if inputs["regime_available"]:
+            regime_rows = inputs["regime_rows"]
+            by_timestamp: dict[datetime, str | None] = {}
+            for row in regime_rows:
+                timestamp = _utc_datetime(row["timestamp"])
+                regime = str(row["regime"] or "").strip().upper()
+                if timestamp is None:
+                    invalid_regime_rows += 1
+                    continue
+                if regime not in {"BULL", "BEAR", "NEUTRAL"}:
+                    invalid_regime_rows += 1
+                    by_timestamp[timestamp] = None
+                    continue
+                current = by_timestamp.get(timestamp)
+                if current is not None and current != regime:
+                    by_timestamp[timestamp] = None
+                elif timestamp not in by_timestamp:
+                    by_timestamp[timestamp] = regime
+            regime_times = sorted(by_timestamp)
+            for event in candidate_events:
+                candidate_time = event.get("candidate_time")
+                if not isinstance(candidate_time, datetime):
+                    continue
+                # Only schema-legacy rows may use mutable historical
+                # inference.  Every explicit capture outcome is final.
+                if event.get("direct_regime_status") != "missing":
+                    continue
+                index = bisect.bisect_right(
+                    regime_times, candidate_time
+                ) - 1
+                if index < 0:
+                    regime_rejections["missing_prior_regime"] += 1
+                    continue
+                regime_time = regime_times[index]
+                regime = by_timestamp[regime_time]
+                if regime is None:
                     regime_rejections[
-                        "missing_prior_regime"
-                    ] += inferable_regime_candidates
-                if _table_exists(conn, "entry_lifecycle_events"):
-                    lifecycle_columns = {
-                        str(row["name"])
-                        for row in conn.execute(
-                            "PRAGMA table_info(entry_lifecycle_events)"
-                        )
-                    }
-                    required_lifecycle_columns = {
-                        "entry_id", "stage", "bot_name", "mode"
-                    }
-                    if required_lifecycle_columns <= lifecycle_columns:
-                        selected_ids = {
-                            event["entry_id"] for event in candidate_events
-                        }
-                        for row in conn.execute(
-                            "SELECT entry_id,stage FROM entry_lifecycle_events "
-                            "WHERE UPPER(bot_name)=? AND UPPER(mode)=?",
-                            (normalized_bot, normalized_mode),
-                        ):
-                            entry_id = str(row["entry_id"] or "").strip()
-                            stage = str(row["stage"] or "").strip().lower()
-                            if entry_id in selected_ids and stage:
-                                lifecycle_stages[entry_id].add(stage)
-                                lifecycle_stage_counts[stage] += 1
-            finally:
-                conn.close()
+                        "invalid_or_ambiguous_regime_anchor"
+                    ] += 1
+                    continue
+                age_seconds = (
+                    candidate_time - regime_time
+                ).total_seconds()
+                if age_seconds > MARKET_REGIME_EVIDENCE_MAX_AGE_SECONDS:
+                    regime_rejections["stale_regime_candidate"] += 1
+                    continue
+                inferred_regimes.add(regime)
+                inferred_regime_candidate_records += 1
         else:
-            regime_rejections[
-                "missing_prior_regime"
-            ] += inferable_regime_candidates
+            regime_rejections["missing_prior_regime"] += inferable_regime_candidates
+        if inputs["lifecycle_available"]:
+            selected_ids = {
+                event["entry_id"] for event in candidate_events
+            }
+            for row in inputs["lifecycle_rows"]:
+                entry_id = str(row["entry_id"] or "").strip()
+                stage = str(row["stage"] or "").strip().lower()
+                if entry_id in selected_ids and stage:
+                    lifecycle_stages[entry_id].add(stage)
+                    lifecycle_stage_counts[stage] += 1
     days_ready = len(observed_days) >= required_days
     regimes_ready = len(direct_regimes) >= required_regimes
     valid_candidate_records = len(candidate_times)
@@ -2029,6 +2125,29 @@ def build_observation_readiness(
             and lifecycle_quality_ready
         ),
     }
+
+
+def build_observation_readiness(
+    root: str | Path,
+    *,
+    bot: str,
+    mode: str,
+    minimum_observed_days: int = 30,
+    minimum_regimes: int = 2,
+) -> dict:
+    """Fail-closed coverage gate for any later strategy/OOS claim."""
+    project = Path(root)
+    normalized_bot = str(bot).strip().upper()
+    normalized_mode = str(mode).strip().upper()
+    if normalized_bot not in EXPECTANCY_FEATURES:
+        raise ValueError("unsupported bot")
+    if normalized_mode not in {"LIVE", "SIM"}:
+        raise ValueError("mode must be LIVE or SIM")
+    required_days = _positive_integer(minimum_observed_days, "minimum_observed_days")
+    required_regimes = _positive_integer(minimum_regimes, "minimum_regimes")
+    return _observation_readiness_from_inputs(
+        _load_observation_readiness_inputs(project, bot=normalized_bot, mode=normalized_mode),
+        minimum_observed_days=required_days, minimum_regimes=required_regimes)
 
 
 def _empty_exit_evidence_report(*, schema_ready: bool = True) -> dict:
@@ -2449,61 +2568,3 @@ def check_promotion(
     }
 
 
-def register_experiment_trial(
-    root: str | Path,
-    *,
-    trial_id: str,
-    experiment_name: str,
-    params: dict,
-    status: str,
-) -> dict:
-    """Explicitly append one immutable research trial; never changes trading."""
-    trial_id, experiment_name, normalized_status = normalize_experiment_metadata(
-        trial_id, experiment_name, status
-    )
-    encoded = encode_experiment_params(params)
-    project = _real_project_root(root)
-    try:
-        db_path = _absolute_without_links(
-            project / "data" / "trading_bot.db",
-            label="experiment registry database",
-        )
-    except ValueError as exc:
-        raise ValueError(
-            "experiment registry database must be a real file without links"
-        ) from exc
-    if not db_path.is_file():
-        raise FileNotFoundError(db_path)
-    conn = harden_sqlite_connection(sqlite3.connect(db_path, timeout=15))
-    try:
-        conn.execute("PRAGMA busy_timeout=15000")
-        if not _table_exists(conn, "experiment_registry"):
-            raise ValueError("experiment registry is unavailable")
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            "INSERT INTO experiment_registry "
-            "(trial_id, experiment_name, params_json, status, created_at) "
-            "VALUES (?,?,?,?,?)",
-            (
-                trial_id,
-                experiment_name,
-                encoded,
-                normalized_status,
-                datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            ),
-        )
-        conn.commit()
-    except sqlite3.IntegrityError as exc:
-        conn.rollback()
-        raise ValueError("experiment trial ids are immutable and unique") from exc
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    return {
-        "trial_id": trial_id,
-        "experiment_name": experiment_name,
-        "status": normalized_status,
-        "trading_changed": False,
-    }

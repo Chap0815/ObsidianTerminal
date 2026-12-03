@@ -173,6 +173,14 @@ def new_entry_id(
     return entry_id
 
 
+def record_entry_abort_locally(entry_id: str, *, bot: str, symbol: str) -> None:
+    """Complete an entry's process-local watch after its I/O budget expires."""
+    try:
+        _record_stage(entry_id, "aborted", {"bot": bot, "symbol": symbol})
+    except Exception:
+        pass
+
+
 def emit_entry_lifecycle(
     entry_id: str,
     *,

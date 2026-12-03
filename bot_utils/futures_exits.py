@@ -7,6 +7,7 @@ verification via verify_position_closed.
 """
 from __future__ import annotations
 
+from trading.original_close_capture import invoke_native_close_leaf
 import math
 import time
 from contextlib import ExitStack
@@ -416,7 +417,7 @@ def _resolve_fill_price(ex,
             try:
                 time.sleep(_FILL_RESOLVE_DELAY_SEC * (1 + attempt))
                 try:
-                    fetched = ex.fetch_order(order_id, symbol_full)
+                    fetched = invoke_native_close_leaf('exchange.fetch_order', ex.fetch_order, (order_id, symbol_full, ))
                 except Exception:
                     _record_reserved_api_error(
                         "futures_exit_fill_fetch_order", reservation
@@ -482,7 +483,7 @@ def _resolve_fill_price(ex,
 
     try:
         try:
-            trades = ex.fetch_my_trades(symbol_full, limit=10)
+            trades = invoke_native_close_leaf('exchange.fetch_my_trades', ex.fetch_my_trades, (symbol_full, ), {'limit': 10})
         except Exception:
             _record_reserved_api_error(
                 "futures_exit_fill_fetch_trades", reservation

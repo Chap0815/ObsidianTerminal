@@ -25,6 +25,7 @@ from bot_utils.order_utils import (
 )
 from bot_utils.state_persist import is_canonical_position_symbol
 
+EMERGENCY_CLOSE_LOCK_TIMEOUT_SEC = 2.0
 _EMERGENCY_RESIDUAL_DUST_USDT = 1.0
 _SPOT_KNOWN_ORDER_STATUSES = frozenset({
     "new",
@@ -297,6 +298,10 @@ def _recover_spot_entry_basis_locked(bot, sym: str, row: dict) -> bool:
                    "spot_entry_observed_amount": gross,
                    "spot_entry_order_id": order_id_text_or_none(recovered.get("id")),
                    "entry_basis_remaining_amount": remaining}
+        from trading.spot_acquisition_basis import recovered_entry_acquisition_fields
+        if "spot_acquisition_entry_v1"in row:
+            updates.update(recovered_entry_acquisition_fields(row,bot_name=bot.BOT_NAME,
+                mode_is_sim=getattr(bot,"simulation",None),gross=gross,net=net,quote=invested,fee=entry_fee))
         if remaining <= tolerance:
             updates["verified_flat_pending_accounting"] = True
         elif (raw and row.get("accounting_already_booked") is not True
@@ -339,13 +344,15 @@ def _stage_spot_entry_basis_closes_locked(state, sym: str, row: dict, bot_name: 
         return False
     pending = normalize_pending_accounting_items(row.get("accounting_pending_partials"))
     fragments = [dict(f) for f in raw]
+    from trading.spot_acquisition_basis import recovered_fragment_allocations,allocation_record,close_journal_record
+    allocations=recovered_fragment_allocations(row,fragments)
     initial_cost = _positive_finite(row.get("spot_entry_initial_invested_usdt"))
     if initial_cost <= 0:
         return False
     full_updates = {}
     cumulative_sold = 0.0
     changed = False
-    for fragment in fragments:
+    for fragment,acquisition in zip(fragments,allocations,strict=True):
         cumulative_sold += _positive_finite(fragment.get("filled"))
         receipt_id = fragment.get("exchange_order_id") or fragment.get("client_order_id")
         if fragment.get("accounted") is True:
@@ -371,6 +378,11 @@ def _stage_spot_entry_basis_closes_locked(state, sym: str, row: dict, bot_name: 
                         "fees_usdt": entry_fee + fee, "is_partial": is_partial, "is_futures": False,
                         "exchange_order_id": fragment.get("exchange_order_id") or fragment["client_order_id"],
                         "entry_id": row.get("entry_id")}
+        if acquisition is not None:
+            trade["invested_usdt"]=float(acquisition["sold_acquisition_quote"])
+            record=allocation_record(row["entry_id"],acquisition,trade["exchange_order_id"],fragment.get("client_order_id"))
+            trade["spot_acquisition_record"]=close_journal_record(record,
+                bot_name=bot_name,symbol=sym,mode_is_sim=False)
         if is_partial:
             pending.append(trade)
         else:
@@ -384,6 +396,24 @@ def _stage_spot_entry_basis_closes_locked(state, sym: str, row: dict, bot_name: 
                             "accounting_pending_invested_usdt": trade["invested_usdt"],
                             "accounting_pending_fees_usdt": trade["fees_usdt"],
                             "accounting_pending_reason": fragment["reason"]}
+            if acquisition is not None:
+                full_updates["accounting_pending_spot_acquisition_record"]=trade["spot_acquisition_record"]
+                full_updates["spot_close_acquisition_v1"]=record
+        if acquisition is not None and(not is_partial or cumulative_sold>=original):
+            full_updates.update({
+                "amount":float(acquisition["net_base_before"]),
+                "invested_usdt":float(acquisition["acquisition_before"]),
+                "spot_acquisition_basis_v1":dict(acquisition["next_basis"],
+                    remaining_net_base_consumer=acquisition["net_base_before"],
+                    remaining_quote_acquisition=acquisition["acquisition_before"]),
+                "spot_close_acquisition_v1":record,
+                "accounting_pending_spot_acquisition_record":trade["spot_acquisition_record"],
+                "accounting_pending_mode_is_sim":False,
+                "accounting_pending_exchange_order_id":trade["exchange_order_id"],
+                "accounting_pending_sell_price":sell,
+                "accounting_pending_sell_time":fragment["sell_time"],
+                "accounting_pending_invested_usdt":trade["invested_usdt"],
+            })
         fragment["staged"] = True
         changed = True
     if not changed:
@@ -465,7 +495,8 @@ def service_spot_entry_basis(bot, sym: str, row: dict) -> bool:
                 if not _spot_accounting_retry_due(fresh):
                     return False
                 final = fresh["entry_basis_pending_closes"][-1]
-                close_row = {**fresh, "amount": final["filled"]}
+                close_row = (dict(fresh)if "spot_acquisition_entry_v1"in fresh
+                    else {**fresh,"amount":final["filled"]})
                 if not _record_spot_offline_close(bot, sym, close_row, _basis_replay=True):
                     _defer_spot_accounting_retry(bot, sym, fresh)
                     return False
@@ -1725,7 +1756,9 @@ def _persist_spot_exit_fields(state, sym: str, row: dict,
                 update_many_if_current,
             )
 
-            persisted = update_many_if_current(state, sym, updates, row)
+            from trading.original_spot_state_capture import invoke_original_spot_emergency_update
+            persisted = invoke_original_spot_emergency_update(
+                update_many_if_current,state,sym,updates,row)
             getter = getattr(state, "get", None)
             if persisted and callable(getter):
                 current = getter(sym)
@@ -1761,18 +1794,26 @@ def _remove_accounted_state(
     restore_fields: dict,
     *,
     expected_row: dict | None = None,
+    bot_name=None, mode_is_sim=None,
 ) -> bool:
+    from trading.spot_acquisition_basis import runtime_residual_record_ready,runtime_entry_marker
+    if not runtime_residual_record_ready(state,sym,expected_row,
+            bot_name=bot_name,mode_is_sim=mode_is_sim):
+        _persist_spot_exit_fields(state,sym,expected_row,restore_fields)
+        return False
+    if runtime_entry_marker(expected_row)is not None:
+        from trading.original_spot_state_capture import (
+            native_acquisition_capture_available,confirm_original_spot_acquisition_residual)
+        if native_acquisition_capture_available(state):
+            confirm_original_spot_acquisition_residual(state,sym,expected_row)
     try:
         from bot_utils.trade_state import (
             remove_with_restore_fields,
             update_many_if_current,
         )
-        ok = bool(remove_with_restore_fields(
-            state,
-            sym,
-            restore_fields,
-            expected_row=expected_row,
-        ))
+        from trading.original_spot_state_capture import invoke_original_spot_emergency_remove
+        ok = bool(invoke_original_spot_emergency_remove(
+            remove_with_restore_fields,state,sym,restore_fields,expected_row))
     except Exception:
         # A generation-guarded production cleanup must never retry through an
         # unguarded compatibility path: that could delete a replacement row.
@@ -2114,6 +2155,7 @@ def emergency_close_all_spot(*,
 
     closed_count = 0
     failed: list = []
+    combined_accounting_pending = False
     total_pnl = 0.0
     close_lock_supports_fail_open = True
     if close_lock_factory:
@@ -2140,7 +2182,7 @@ def emergency_close_all_spot(*,
             if close_lock_factory:
                 try:
                     lock_kwargs = {
-                        "timeout": 2.0,
+                        "timeout": EMERGENCY_CLOSE_LOCK_TIMEOUT_SEC,
                         "bot_name": bot_name,
                     }
                     if close_lock_supports_fail_open:
@@ -2180,6 +2222,14 @@ def emergency_close_all_spot(*,
                     continue
                 d = d_live
 
+                from trading.spot_acquisition_basis import has_unfinished_emergency_spot_accounting
+                if (
+                    d.get("verified_flat_pending_accounting") is True
+                    or has_unfinished_emergency_spot_accounting(d)
+                ):
+                    combined_accounting_pending = True
+                    failed.append(f"{sym}: combined close accounting pending")
+                    continue
                 if d.get("accounting_already_booked") is True:
                     restore_fields = {
                         "accounting_already_booked": True,
@@ -2194,7 +2244,7 @@ def emergency_close_all_spot(*,
                         ),
                     }
                     if _remove_accounted_state(
-                        state, sym, restore_fields, expected_row=d
+                        state, sym, restore_fields, expected_row=d,bot_name=bot_name,mode_is_sim=simulation
                     ):
                         closed_count += 1
                     else:
@@ -2247,17 +2297,27 @@ def emergency_close_all_spot(*,
                         failed.append(f"{sym}: partial accounting WAL is not verified durable")
                         continue
 
+                from trading.spot_acquisition_basis import runtime_entry_marker,check_runtime_acquisition
+                try:runtime_entry_marker(d,bot_name=bot_name,mode_is_sim=simulation)
+                except ValueError:
+                    failed.append(f"{sym}: acquisition policy requires repair")
+                    continue
+                if d.get("entry_fee_finalization_pending")is True:
+                    if not _persist_spot_exit_fields(state,sym,d,{"entry_price_unverified":True}):
+                        failed.append(f"{sym}: fee-pending protection transition not durable")
+                        continue
                 buy_price = _positive_finite(d.get("buy"))
                 amount = _positive_finite(d.get("amount"))
                 if not simulation and d.get("entry_price_unverified"):
                     from types import SimpleNamespace
-                    owner = SimpleNamespace(ex=ex, state=state, BOT_NAME=bot_name)
+                    owner = SimpleNamespace(ex=ex, state=state, BOT_NAME=bot_name,simulation=simulation)
                     recover_spot_entry_basis(owner, sym, d, already_locked=True)
                     buy_price = _positive_finite(d.get("buy"))
                     amount = spot_entry_close_amount(d)
                     if d.get("entry_basis_remaining_amount") == 0:
                         failed.append(f"{sym}: closed; entry-basis accounting pending")
                         continue
+                check_runtime_acquisition(d,allow_pending=True,bot_name=bot_name,mode_is_sim=simulation)
                 margin = _positive_finite(d.get("invested_usdt"))
                 symbol_pair = f"{sym}/USDT"
                 if amount <= 0:
@@ -2355,8 +2415,13 @@ def emergency_close_all_spot(*,
                 exch_oid = None
                 order = None
                 client_order_id = None
+                acquisition = None
                 if simulation and amount > 0 and fill_price > 0:
                     close_fee = sold_amount * fill_price * 0.001
+                    from trading.spot_acquisition_basis import allocate_runtime_close
+                    acquisition=allocate_runtime_close(d,sold_amount,fill_price)
+                    if acquisition is not None:
+                        booked_invested=float(acquisition["sold_acquisition_quote"])
                     profit_usdt = round(
                         sold_amount * (fill_price - buy_price)
                         - proportional_entry_fee - close_fee,
@@ -2455,6 +2520,7 @@ def emergency_close_all_spot(*,
                                     or ownership_live.get(
                                         "accounting_pending"
                                     ) is True
+                                    or ownership_live.get("verified_flat_pending_accounting") is True
                                     or has_pending_spot_partial_exit(
                                         ownership_live
                                     )
@@ -2679,6 +2745,11 @@ def emergency_close_all_spot(*,
                         )
                         booked_invested = (sold_amount * buy_price
                                            if buy_price > 0 else margin)
+                        from trading.spot_acquisition_basis import allocate_runtime_close
+                        acquisition=(None if d.get("entry_price_unverified")else
+                            allocate_runtime_close(d,sold_amount,fill_price))
+                        if acquisition is not None:
+                            booked_invested=float(acquisition['sold_acquisition_quote'])
                         try:
                             from trading.fee_utils import extract_or_estimate_with_refetch
                             close_fee = extract_or_estimate_with_refetch(
@@ -2744,6 +2815,37 @@ def emergency_close_all_spot(*,
                     )
                     if not simulation and amount > 0 else 0.0
                 )
+                earlier_unpriced = not simulation and bool(d.get("unpriced_external_partials"))
+                if earlier_unpriced:
+                    actual_fill = _positive_finite(order.get("filled")) if isinstance(order, dict) else 0.0
+                    if actual_fill <= 0:
+                        _persist_spot_exit_fields(
+                            state, sym, d, {"emergency_exit_outcome_uncertain": True},
+                        )
+                        failed.append(f"{sym}: emergency fill amount unproven")
+                        continue
+                    # Even a small unsold quantity remains an actual residual.
+                    residual_amount = (
+                        float(acquisition["residual_base_consumer"]) if acquisition is not None
+                        else float(max(Decimal(0), Decimal(str(amount)) - Decimal(str(actual_fill))))
+                    )
+                    if residual_amount == 0.0:
+                        combined_accounting_pending = True
+                        persisted = _persist_spot_exit_fields(state, sym, d, {
+                            "verified_flat_pending_accounting": True,
+                            "verified_flat_reason": f"Emergency Close ({reason})",
+                            "verified_flat_at": sell_time,
+                            "verified_flat_sell_price": fill_price,
+                            "verified_flat_exchange_order_id": exch_oid,
+                        })
+                        if persisted:
+                            failed.append(f"{sym}: combined close accounting pending")
+                        else:
+                            _persist_spot_exit_fields(
+                                state, sym, d, {"emergency_exit_outcome_uncertain": True},
+                            )
+                            failed.append(f"{sym}: combined accounting marker could not be persisted")
+                        continue
                 is_partial_close = residual_amount > 0
                 from core.spot_bot_exits import _spot_excursion_metrics
                 mfe_pct, mae_pct, giveback_pct = _spot_excursion_metrics(
@@ -2797,6 +2899,12 @@ def emergency_close_all_spot(*,
                     write_ahead["accounting_pending_partials"] = (
                         pending_partials
                     )
+                    if earlier_unpriced:
+                        # Reconciliation still needs the original entry basis.
+                        write_ahead.pop("original_amount")
+                        write_ahead.pop("initial_entry_fee")
+                        write_ahead.pop("fees_paid")
+                        write_ahead["partial_sold"] = True
                 else:
                     write_ahead = {
                         "accounting_pending": True,
@@ -2818,6 +2926,23 @@ def emergency_close_all_spot(*,
                         "accounting_pending_giveback_pct": giveback_pct,
                     }
 
+                from core.spot_bot_exits import _original_spot_acquisition_record
+                write_ahead['spot_close_acquisition_v1']=_original_spot_acquisition_record(
+                    d,acquisition,order,sold_amount,fill_price,exch_oid,client_order_id)
+                from trading.spot_acquisition_basis import close_journal_record
+                trade_row["spot_acquisition_record"]=close_journal_record(
+                    write_ahead["spot_close_acquisition_v1"],
+                    bot_name=bot_name,symbol=sym,mode_is_sim=simulation)
+                if not is_partial_close:
+                    write_ahead["accounting_pending_spot_acquisition_record"]=trade_row["spot_acquisition_record"]
+                elif pending_partials:
+                    pending_partials[-1]["spot_acquisition_record"]=trade_row["spot_acquisition_record"]
+                if acquisition is None:write_ahead.pop("spot_close_acquisition_v1",None)
+                if is_partial_close and acquisition is not None:
+                    from trading.spot_acquisition_basis import bind_consumed_remainder
+                    write_ahead['invested_usdt']=float(acquisition['residual_acquisition_quote'])
+                    write_ahead['spot_acquisition_basis_v1']=bind_consumed_remainder(
+                        acquisition,write_ahead['amount'],write_ahead['invested_usdt'])
                 state_persisted = _persist_spot_exit_fields(
                     state, sym, d, write_ahead
                 )
@@ -2939,7 +3064,7 @@ def emergency_close_all_spot(*,
                     "accounting_booked_sell_time": sell_time,
                     "accounting_booked_exchange_order_id": exch_oid,
                     "accounting_booked_reason": f"Emergency Close ({reason})",
-                }, expected_row=d)
+                }, expected_row=d,bot_name=bot_name,mode_is_sim=simulation)
                 if not removed:
                     failed.append(f"{sym}: cleanup failed after booked close")
                     log_event(
@@ -2980,7 +3105,8 @@ def emergency_close_all_spot(*,
             send_telegram(telegram_token, telegram_chat_id,
                 f" [{bot_name}] EMERGENCY CLOSE INCOMPLETE\n"
                 f"Failed: {', '.join(shown)}{extra}\n"
-                f"Close MANUALLY on the exchange!"
+                + ("Check venue positions before taking manual action."
+                   if combined_accounting_pending else "Close MANUALLY on the exchange!")
             )
         except Exception as e:
             log_event(f"Telegram failed ({type(e).__name__})", "WARN")

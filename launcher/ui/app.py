@@ -46,7 +46,7 @@ except ImportError:
     pass
 
 
-def _ui_finite_float(value, default: float = 0.0) -> float:
+def _ui_finite_float(value, default: float | None = 0.0) -> float | None:
     if isinstance(value, bool):
         return default
     try:
@@ -54,6 +54,102 @@ def _ui_finite_float(value, default: float = 0.0) -> float:
     except (TypeError, ValueError, OverflowError):
         return default
     return parsed if math.isfinite(parsed) else default
+
+
+def _ui_pnl_presentation(value, suffix: str = "", *, unavailable: str = "OFFEN") -> tuple[str, str]:
+    amount = _ui_finite_float(value, default=None)
+    if amount is None:
+        return unavailable, COLORS["warning"]
+    color = (COLORS["success"] if amount > 0 else
+             COLORS["danger"] if amount < 0 else COLORS["text_dim"])
+    return f"{amount:+.2f}{suffix}", color
+
+
+def _ui_today_presentation(bot: str, stats: dict, cache: dict) -> tuple[str, str]:
+    text, color = _ui_pnl_presentation(stats.get("today_pnl"))
+    modes = cache.get("mode_is_sim")
+    if (bot == "FUTREND" and cache.get("futrend_mode_source") == "owned_runtime"
+            and isinstance(modes, dict) and modes.get("FUTREND") is False):
+        # A midnight can occur after get_all, before this actual widget paint.
+        try:
+            from launcher.core.metrics_service import _metrics_day_bounds
+            read_day = stats.get("today_day")
+            current = type(read_day) is str and read_day == _metrics_day_bounds()[0]
+        except Exception:
+            current = False
+        if not current:
+            return "OFFEN / OFFEN POS", COLORS["warning"]
+        count = stats.get("today_cnt")
+        count_text = str(count) if type(count) is int and count >= 0 else "OFFEN"
+        return f"{text} / {count_text} POS", color
+    return text, color
+
+
+def _ui_observed_day_caption(bot: str, stats: dict, cache: dict) -> str:
+    """A visible witnessed subset; never substitute it for economic TODAY."""
+    modes = cache.get("mode_is_sim")
+    if (bot != "FUTREND" or cache.get("futrend_mode_source") != "owned_runtime"
+            or not isinstance(modes, dict) or modes.get("FUTREND") is not False):
+        return ""
+    value = stats.get("observed_day")
+    if value is None:
+        return ""
+    try:
+        from datetime import datetime, timezone
+        from launcher.core.metrics_service import _metrics_day_bounds
+        from trading.futrend_closed_consumer_adapter_v1 import validate_futrend_observed_ui_day_v1
+        from trading.funding_allocation_v3_r1 import rational
+        validate_futrend_observed_ui_day_v1(value, day=_metrics_day_bounds()[0])
+        if value["status"] == "unavailable_legacy":
+            return ""
+        if value["status"] == "no_observed_components":
+            return "Keine bezeugten Teilbeträge"
+        exact = rational(value["known_total_exact"])
+        amount = value["known_total_usdt"]
+        if exact and abs(exact) * 200 < 1:
+            number = ("+" if exact > 0 else "-") + "<0.01"
+        else:
+            number = f"{amount:+.2f}" if abs(amount) < 1e9 else f"{amount:+.8g}"
+        observed = datetime.fromtimestamp(value["worker_observed_interval_ms"][1] / 1000,
+            tz=timezone.utc).strftime("%H:%M UTC")
+        return f"Erfasste Teilbeträge: {number} USDT\nbeobachtet um {observed}"
+    except Exception:
+        return ""
+
+
+def _ui_pnl_total(stats: list[dict], key: str) -> float | None:
+    if not stats:
+        return None
+    amounts = [_ui_finite_float(row.get(key), default=None) for row in stats]
+    if any(amount is None for amount in amounts):
+        return None
+    try:
+        total = math.fsum(amounts)
+    except (OverflowError, ValueError):
+        return None
+    return total if math.isfinite(total) else None
+
+
+def _ui_position_total(stats: list[dict]) -> int | None:
+    counts = [row.get("total") for row in stats]
+    if not counts or any(type(value) is not int or value < 0 for value in counts):
+        return None
+    return sum(counts)
+
+
+def _ui_weighted_win_rate(stats: list[dict]) -> float | None:
+    count = _ui_position_total(stats)
+    if not count:
+        return None
+    terms = []
+    for row in stats:
+        if row["total"] == 0:
+            continue
+        rate = _ui_finite_float(row.get("wr"), default=None)
+        if rate is None or not 0 <= rate <= 100:
+            return None
+        terms.append(rate * (row["total"] / count))
+    return math.fsum(terms)
 
 
 def _ui_nonnegative_int(value, default: int = 0) -> int:
@@ -433,7 +529,8 @@ def _scan_active_bot_processes(
 
 
 def _error_log_path() -> str:
-    return os.path.join(PROJECT_ROOT, "error_log.txt")
+    from launcher.config.settings import _RUNTIME_ROOT
+    return os.path.join(_RUNTIME_ROOT, "error_log.txt")
 
 
 def _read_error_log_tail(
@@ -500,14 +597,17 @@ from launcher.ui.dialogs.prompt_editor import PromptEditor
 from launcher.ui.scaling import apply_scaling
 from launcher.ui.theme import force_dark_titlebar
 from launcher.ui.training_presenter import training_status_cards
+from trading.capture_quality_status import capture_runtime_quality
 
 
 def _fetch_ollama_model_names(endpoint: str, *, timeout: float) -> list[str]:
     path = str(endpoint or "").strip()
     if not path.startswith("/") or any(ord(char) < 32 for char in path):
         raise ValueError("invalid Ollama probe endpoint")
-    response = _req.get(
+    from config.native_http_policy import get
+    response = get(
         f"{OLLAMA_URL.rstrip('/')}{path}",
+        profile='ollama',
         timeout=timeout,
         stream=True,
     )
@@ -640,6 +740,7 @@ class ObsidianApp(ctk.CTk):
         self._arm_ui_dispatch_pump()
         self.tool_processes = ToolProcessRegistry()
         self._dashboard_processes = ToolProcessRegistry()
+        self._research_manager = None
         self.config = load_config()
         self._ollama_switch_lock = threading.Lock()
         self._ollama_switch_desired: str | None = None
@@ -652,6 +753,9 @@ class ObsidianApp(ctk.CTk):
         self._update_check_state: dict | None = None
 
         self.title(f"{APP_NAME} v{APP_VERSION}")
+        from research_serving import current_binding
+        if current_binding() is not None:
+            self.title(f"{APP_NAME} v{APP_VERSION} - RESEARCH LAB (keine Kontofreigabe)")
         # Resolution-adaptive scaling: shrink the 2K/4K-baseline layout so it
         # fits the real screen (1080p .. 4K, ultrawide). Override via env
         # UI_SCALE=<factor> or config UI.SCALE. Must run before geometry.
@@ -723,16 +827,22 @@ class ObsidianApp(ctk.CTk):
             with suppress(Exception):
                 psutil.cpu_percent(interval=None)
 
-        self.poller = DataPoller()
+        self.poller = DataPoller(
+            futrend_identity=self.bots["FUTREND"].current_running_identity,
+            futrend_subject=self.bots["FUTREND"].current_runtime_read_subject,
+        )
 
         self._build_ui()
         self._training_status_busy = False
+        self._training_status_after_id = None
         self.after(100, self._refresh_training_status)
         self._apply_initial_visibility()
         self._set_content_minsize()
         self._refresh_tick()
         self._pulse()
-        self.after(2500, self._check_for_updates_async)
+        serving_binding = current_binding()
+        if serving_binding is None or serving_binding.role != "gui":
+            self.after(2500, self._check_for_updates_async)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def post_ui(self, callback, *, delay_ms: int = 0) -> bool:
@@ -1205,6 +1315,13 @@ class ObsidianApp(ctk.CTk):
         self._sb_section(_c, "TOOLS")
         tools_box = ctk.CTkFrame(_c, fg_color="transparent")
         tools_box.pack(fill="x", pady=(0, 2))
+        self.research_serving_button = keyboard_button(
+            tools_box, text="Research UI (LAB)", height=26,
+            command=self._start_research_serving_gui)
+        self.research_serving_button.pack(fill="x", pady=(0, 3))
+        from research_serving import current_binding
+        if current_binding() is not None:
+            self.research_serving_button.configure(state="disabled")
 
         bt_btn = keyboard_button(
             tools_box, text=" Run Backtest", height=26, corner_radius=5,
@@ -1414,7 +1531,11 @@ class ObsidianApp(ctk.CTk):
         workspace.grid(row=1, column=1, sticky="nsew", padx=20, pady=(14, 20))
         workspace.grid_columnconfigure(0, weight=1)
         workspace.grid_rowconfigure(1, weight=1)
-        self.training_panel = TrainingStatusPanel(workspace)
+        self.training_panel = TrainingStatusPanel(
+            workspace, on_research_start=self._start_research,
+            on_research_evaluate=self._evaluate_research,
+            on_research_finish=self._research_finished,
+            on_research_cancel=self._cancel_research)
         self.training_panel.grid(row=0, column=0, sticky="ew", pady=(0, 14))
         self.training_panel.set_cards(training_status_cards(None))
         main = ctk.CTkScrollableFrame(
@@ -1438,19 +1559,160 @@ class ObsidianApp(ctk.CTk):
             self.cards[bot] = self._build_bot_card(main, bot, col)
         self._schedule_main_scrollregion()
 
+    def _start_research_serving_gui(self):
+        """Explicit LAB GUI process using the existing Research tree owner."""
+        from tkinter import filedialog
+        from research_serving import current_binding, read_lab_manifest
+        if current_binding() is not None:
+            return
+        if (getattr(self, "_ui_dispatch_closed", False)
+                or getattr(self, "_clean_shutdown_completed", False)):
+            return
+        try:
+            manager = self._research_manager
+            if manager is not None and manager.snapshot().get("active") is True:
+                raise RuntimeError("existing Research ownership is still active")
+            manifest = filedialog.askopenfilename(parent=self, title="Deklarierte LAB-Eingaben waehlen",
+                filetypes=[("LAB JSON", "*.json")])
+            if not manifest:
+                return
+            read_lab_manifest(manifest)
+            workspace = filedialog.askdirectory(parent=self, title="Research-Arbeitsbereich in B/tmp waehlen", mustexist=True)
+            if (not workspace or getattr(self, "_ui_dispatch_closed", False)
+                    or getattr(self, "_clean_shutdown_completed", False)):
+                return
+            if manager is None:
+                from research_process_manager import ResearchProcessManager
+                manager = ResearchProcessManager(PROJECT_ROOT)
+                self._research_manager = manager
+            manager.start(Path(workspace), gui_lab_manifest=Path(manifest))
+        except Exception as error:
+            self.status_text.set("Research-Oberflaeche nicht gestartet (" + type(error).__name__ + ")")
+        self._refresh_training_status()
+
+    def _start_research(self):
+        """Explicitly start SIM collection; evaluation is a separate UI action."""
+        from research_serving import current_binding
+        if current_binding() is not None:
+            self.status_text.set("LAB-Serving erteilt keine Trainingsfreigabe.")
+            return
+        if (getattr(self, "_ui_dispatch_closed", False)
+                or getattr(self, "_clean_shutdown_completed", False)):
+            return
+        try:
+            manager = self._research_manager
+            if manager is None:
+                from tkinter import filedialog
+                workspace_base = filedialog.askdirectory(
+                    parent=self, title="SIM-Research-Arbeitsbereich w\u00e4hlen",
+                    mustexist=True)
+                # A native modal picker runs a nested Tk loop. Closing the
+                # launcher during that loop must never start a detached child.
+                if (not workspace_base
+                        or getattr(self, "_ui_dispatch_closed", False)
+                        or getattr(self, "_clean_shutdown_completed", False)):
+                    return
+                from research_process_manager import ResearchProcessManager
+                manager = ResearchProcessManager(PROJECT_ROOT)
+                self._research_manager = manager
+                manager.start(Path(workspace_base))
+            elif manager.snapshot().get("active") is not True:
+                from tkinter import filedialog
+                workspace_base = filedialog.askdirectory(
+                    parent=self, title="SIM-Research-Arbeitsbereich w\u00e4hlen",
+                    mustexist=True)
+                # A native modal picker runs a nested Tk loop. Closing the
+                # launcher during that loop must never start a detached child.
+                if (not workspace_base
+                        or getattr(self, "_ui_dispatch_closed", False)
+                        or getattr(self, "_clean_shutdown_completed", False)):
+                    return
+                manager.start(Path(workspace_base))
+        except Exception as exc:
+            try:
+                self.status_text.set("Research nicht gestartet (" + type(exc).__name__ + ")")
+            except Exception:
+                pass
+        self._refresh_training_status()
+
+    def _evaluate_research(self):
+        """End this owned collection and request fitting, only after real READY."""
+        from research_serving import current_binding
+        if current_binding() is not None:
+            self.status_text.set("LAB-Serving erteilt keine Trainingsfreigabe.")
+            return
+        if (getattr(self, "_ui_dispatch_closed", False)
+                or getattr(self, "_clean_shutdown_completed", False)):
+            return
+        manager = getattr(self, "_research_manager", None)
+        if manager is None:
+            return
+        try:
+            current = manager.snapshot()
+            if current.get("active") is not True or current.get("state") != "ready":
+                return
+            manager.request(mode="fit", max_job_seconds=900)
+        except Exception as exc:
+            try:
+                self.status_text.set("Research-Auswertung nicht gestartet (" + type(exc).__name__ + ")")
+            except Exception:
+                pass
+        self._refresh_training_status()
+
+    def _cancel_research(self):
+        manager = getattr(self, "_research_manager", None)
+        if manager is None:
+            return
+        try:
+            manager.cancel()
+        except Exception as exc:
+            try:
+                self.status_text.set("Research-Abbruch nicht best\u00e4tigt (" + type(exc).__name__ + ")")
+            except Exception:
+                pass
+        self._refresh_training_status()
+
+    def _research_finished(self, _snapshot):
+        if not getattr(self, "_ui_dispatch_closed", False):
+            self.after(0, self._refresh_training_status)
+
     def _refresh_training_status(self):
         """Bounded read-only I/O off Tcl's event thread; never start training."""
+        from research_serving import current_binding
+        if current_binding() is not None:
+            self.training_panel.set_cards(training_status_cards(None))
+            return  # Serving mode has no training reader/corpus capability.
         if self._ui_dispatch_closed:
             return
-        self.after(30_000, self._refresh_training_status)
+        if getattr(self, "_training_status_after_id", None) is None:
+            def next_poll():
+                self._training_status_after_id = None
+                self._refresh_training_status()
+
+            self._training_status_after_id = self.after(5_000, next_poll)
         if self._training_status_busy:
             return
         self._training_status_busy = True
 
         def read_status():
+            research_snapshot = None
             try:
                 from trading.training_status import read_training_ui_status
                 status = read_training_ui_status(PROJECT_ROOT)
+                manager = getattr(self, "_research_manager", None)
+                if manager is not None:
+                    research_snapshot = manager.snapshot()
+                    status["research_process"] = research_snapshot
+                    review_root = manager.review_root
+                    if review_root is not None:
+                        saved = read_training_ui_status(review_root)
+                        job = saved.get("capture_training_job")
+                        if isinstance(job, dict) and job.get("unavailable") is not True:
+                            status["capture_training_job"] = job
+                        review = saved.get("original_model_review")
+                        if (isinstance(review, dict)
+                                and review.get("reason") != "model_review_missing"):
+                            status["original_model_review"] = review
             except Exception:
                 status = None
             cards = training_status_cards(status)
@@ -1458,6 +1720,8 @@ class ObsidianApp(ctk.CTk):
             def publish():
                 self._training_status_busy = False
                 self.training_panel.set_cards(cards)
+                if research_snapshot is not None:
+                    self.training_panel.set_research_state(research_snapshot)
 
             if not self.post_ui(publish):
                 # A saturated best-effort UI queue must not disable future
@@ -1614,10 +1878,20 @@ class ObsidianApp(ctk.CTk):
 
         subtitle_row = ctk.CTkFrame(name_block, fg_color="transparent")
         subtitle_row.pack(anchor="w", pady=(2, 0))
-        ctk.CTkLabel(subtitle_row, text=meta["subtitle"],
-                      font=ctk.CTkFont(FONT_BODY, 11),
-                      text_color=COLORS["text_muted"], height=18
-                      ).pack(side="left")
+        capture_label = capture_tooltip = None
+        if name == "FUTURES":
+            # Reuse the common subtitle footprint so capture evidence never
+            # adds a header row or shifts this card's metrics below its peers.
+            quality = capture_runtime_quality({}, now_monotonic=0.0, now_wall=0.0)
+            capture_label = ctk.CTkLabel(subtitle_row, text="Captures · Not assessed",
+                font=ctk.CTkFont(FONT_BODY, 11), text_color=COLORS["text_muted"], height=18)
+            capture_label.pack(side="left")
+            capture_tooltip = attach_tooltip(capture_label, quality["detail"])
+        else:
+            ctk.CTkLabel(subtitle_row, text=meta["subtitle"],
+                          font=ctk.CTkFont(FONT_BODY, 11),
+                          text_color=COLORS["text_muted"], height=18
+                          ).pack(side="left")
 
         status_row = ctk.CTkFrame(head, fg_color="transparent")
         status_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
@@ -1774,10 +2048,13 @@ class ObsidianApp(ctk.CTk):
         #  Unrealized PnL (Live-Wert offener Positionen) 
         unr_row = ctk.CTkFrame(pnl_block, fg_color="transparent")
         unr_row.pack(anchor="w", pady=(4, 0))
-        ctk.CTkLabel(unr_row, text="UNREALIZED",
+        unrealized_title = ctk.CTkLabel(unr_row, text="UNREALIZED",
                       font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-                      text_color=COLORS["text_subtle"], height=18
-                      ).pack(side="left", padx=(0, 6))
+                      text_color=COLORS["text_subtle"], height=18)
+        unrealized_title.pack(side="left", padx=(0, 6))
+        if name == "FUTREND":
+            attach_tooltip(unrealized_title,
+                "Bewertung aus dem Bot-State; keine bestaetigte aktuelle Kontozuordnung.", delay_ms=400)
         unr_var = ctk.StringVar(value="")
         unr_lbl = ctk.CTkLabel(unr_row, textvariable=unr_var,
                                 font=ctk.CTkFont(self.mono_font, 13, "bold"),
@@ -1802,7 +2079,8 @@ class ObsidianApp(ctk.CTk):
 
         open_var = ctk.StringVar(value="0")
         total_var = ctk.StringVar(value="0")
-        today_var = ctk.StringVar(value="0")
+        today_var = ctk.StringVar(value="OFFEN" if name == "FUTREND" else "0")
+        today_observed_var = ctk.StringVar(value="") if name == "FUTREND" else None
         wr_var = ctk.StringVar(value="")
 
         cells_data = [("OPEN", open_var, COLORS["text"]),
@@ -1812,10 +2090,20 @@ class ObsidianApp(ctk.CTk):
         for col_i, (label, var, col_color) in enumerate(cells_data):
             cell = ctk.CTkFrame(stats, fg_color="transparent")
             cell.grid(row=0, column=col_i, sticky="nsew", padx=3)
-            ctk.CTkLabel(cell, text=label,
+            stat_label = ctk.CTkLabel(cell, text=label,
                           font=ctk.CTkFont(self.display_font, 11, "bold"),
-                          text_color=COLORS["text_muted"], height=16
-                          ).pack()
+                          text_color=COLORS["text_muted"], height=16)
+            stat_label.pack()
+            if name == "FUTREND" and label == "TODAY":
+                attach_tooltip(stat_label,
+                    "LIVE: bezeugter Tages-Snapshot zum letzten Metricsrefresh\n"
+                    "(etwa alle 5 Sekunden), keine synchrone Kontobestaetigung.\n"
+                    "PnL / POS zeigt Tagesgewinn/-verlust und abgeschlossene Tagespositionen.\n"
+                    "POS zaehlt keine Teilverkaufsfragmente oder offenen Positionen.\n"
+                    "Beide Angaben koennen unabhaengig OFFEN sein; TOTAL bleibt der Lebenszeitwert.", delay_ms=400)
+            if name == "FUTREND" and label == "OPEN":
+                attach_tooltip(stat_label,
+                    "Anzahl aus dem Bot-State; keine bestaetigte aktuelle Kontozuordnung.", delay_ms=400)
             ctk.CTkLabel(cell, textvariable=var,
                           font=ctk.CTkFont(self.mono_font, 14, "bold"),
                           text_color=col_color, height=24
@@ -1846,6 +2134,15 @@ class ObsidianApp(ctk.CTk):
                         "Faustregel: bei 67% WR brauchst du  ~0.49.",
                         delay_ms=400)
 
+        if today_observed_var is not None:
+            # The compact TODAY cell keeps the economic figure. Its separate
+            # full-width note remains readable without a tooltip or aggregation.
+            ctk.CTkLabel(hero, textvariable=today_observed_var,
+                          font=ctk.CTkFont(FONT_BODY, 11),
+                          text_color=COLORS["text_muted"], height=34,
+                          anchor="w", justify="left", width=1
+                          ).grid(row=2, column=0, sticky="ew", pady=(4, 0))
+
         # Historical context follows the primary metrics and parameter controls.
         spark_wrap = ctk.CTkFrame(card, fg_color=COLORS["panel_alt"],
                                    border_color=COLORS["border"], border_width=1,
@@ -1867,9 +2164,12 @@ class ObsidianApp(ctk.CTk):
         sparkline = Sparkline(spark_wrap, height=30)
         sparkline.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
         attach_tooltip(sparkline,
-                        "Kumulierter realisierter PnL ueber die letzten ~30\n"
-                        "abgeschlossenen Trades. Gruen = aktuell im Plus,\n"
-                        "rot = im Minus. Aktualisiert alle 15s.",
+                        ("LIVE FUTREND: urspruengliche Trade-Werte; spaetere\n"
+                         "Settlementkorrekturen sind im Verlauf nicht enthalten."
+                         if name == "FUTREND" else
+                         "Kumulierter realisierter PnL ueber die letzten ~30\n"
+                         "abgeschlossenen Trades. Gruen = aktuell im Plus,\n"
+                         "rot = im Minus. Aktualisiert alle 15s."),
                         delay_ms=400)
         # Alias used by body_widgets visibility handling.
         spark_row = spark_wrap
@@ -1988,6 +2288,17 @@ class ObsidianApp(ctk.CTk):
                           mono_font=self.mono_font)
         bhr.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         self.bad_hours_rows[name] = bhr
+        if name == 'FUTREND':
+            # Blank is deliberate; an ordinary parameter save never chooses lag.
+            policy_box = ctk.CTkFrame(params_box, fg_color='transparent')
+            policy_box.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(4, 6))
+            ctk.CTkLabel(policy_box, text='Maximaler Rückstand bestätigter Tagesdaten (Sekunden)').pack(anchor='w')
+            policy_value = ctk.CTkEntry(policy_box, placeholder_text='Ganze Sekunden eingeben')
+            policy_value.pack(fill='x', pady=3)
+            policy_status = ctk.CTkLabel(policy_box, text='Keine neue Auswahl. Bestehende Einstellung bleibt unverändert.', wraplength=600)
+            policy_status.pack(anchor='w')
+            keyboard_button(policy_box, text='Für aktuelles LIVE-Konto übernehmen',
+                command=lambda: self._apply_futrend_coverage_policy_setup(policy_value, policy_status)).pack(anchor='w', pady=3)
 
         # Collapsing must also release the parameter row's minimum height
         # and weight, allowing the activity log to use the remaining space.
@@ -2259,6 +2570,8 @@ class ObsidianApp(ctk.CTk):
         return {
             "led":          led,
             "status":       status_var,
+            "capture_label": capture_label,
+            "capture_tooltip": capture_tooltip,
             "sparkline":    sparkline,
             "pnl_title_var": pnl_title_var,
             "pnl_var":      pnl_var,
@@ -2268,6 +2581,7 @@ class ObsidianApp(ctk.CTk):
             "open_var":     open_var,
             "total_var":    total_var,
             "today_var":    today_var,
+            "today_observed_var": today_observed_var,
             "wr_var":       wr_var,
             "payoff_var":   payoff_var,
             "payoff_lbl":   payoff_lbl,
@@ -2338,11 +2652,10 @@ class ObsidianApp(ctk.CTk):
             card.grid_rowconfigure(3, **expanded_layout)
 
     def _persist_param_collapse(self, bot: str, collapsed: bool) -> None:
-        ui_cfg = dict(self.config.get("UI", {}))
-        collapsed_map = dict(ui_cfg.get("params_collapsed", {}))
-        collapsed_map[bot] = collapsed
         self.config = save_config_merge(
-            {"UI": {"params_collapsed": dict(collapsed_map)}})
+            {"UI": {"params_collapsed": {bot: collapsed}}},
+            merge_ui_param_collapse=True,
+        )
 
     def _toggle_params_persisted(self, bot: str, body, cv, flag: dict, card,
                                  collapsed_layout: dict,
@@ -2434,11 +2747,9 @@ class ObsidianApp(ctk.CTk):
             pass
 
     def _persist_ui_prefs(self):
-        ui_cfg = dict(self.config.get("UI", {}))
-        ui_cfg.update({
-            "VISIBLE_BOTS":   [b for b in BOT_ORDER if self._visible[b]],
+        self.config = save_config_merge({
+            "UI": {"VISIBLE_BOTS": [bot for bot in BOT_ORDER if self._visible[bot]]},
         })
-        self.config = save_config_merge({"UI": ui_cfg})
 
     #  STATUSBAR 
 
@@ -2609,6 +2920,35 @@ class ObsidianApp(ctk.CTk):
             pass
 
     #  PARAMETER ACTIONS 
+
+    def _apply_futrend_coverage_policy_setup(self, entry, status):
+        """An explicit setup action, independent of ordinary parameter saving."""
+        from tkinter import messagebox
+        from config.exchange_config import get_futrend_policy_setup_scope
+        from trading.futrend_risk_day_v4 import prepare_explicit_coverage_lag_setup
+        from launcher.config.settings import _build_config_merge_expectations
+        try:
+            scope = get_futrend_policy_setup_scope()
+            seconds = entry.get()
+            value = prepare_explicit_coverage_lag_setup(seconds, scope)
+            if not messagebox.askyesno('Rückstand bestätigter Tagesdaten',
+                    'LIVE-Konto bei ' + scope['venue'] + ' (Kennung ' + scope['account_scope'][:16] +
+                    '...)\nMaximaler Rückstand: ' + seconds +
+                    ' Sekunden.\nHandelsfreigaben bleiben gesondert geprüft.\n'
+                    'Für dieses Konto beim nächsten Start übernehmen?'):
+                return
+            if get_futrend_policy_setup_scope() != scope:
+                raise ValueError('selected credential domain changed')
+            updates = {'FUTREND': {'DAY_COVERAGE_POLICY_SETUP': value}}
+            expected = _build_config_merge_expectations(self.config, updates)
+            self.config = save_config_merge(updates, expected_section_values=expected,
+                audit_source='explicit_futrend_coverage_policy_setup')
+            entry.delete(0, 'end')
+            status.configure(text='Für LIVE bei ' + scope['venue'] + ' (Kennung ' + scope['account_scope'][:16] +
+                '...) vorgemerkt. Das Konto wird beim nächsten Start geprüft.')
+        except Exception:
+            # Never forward credential/config/exception payloads to the widget.
+            status.configure(text='Nicht übernommen. Bitte ganze Sekunden eingeben und die Kontowahl erneut prüfen.')
 
     def _on_param_change(self, bot_name, key, value):
         self.config[bot_name][key] = value
@@ -2900,8 +3240,8 @@ class ObsidianApp(ctk.CTk):
         Wird einmal beim Launcher-Start aufgerufen. Pfade sind PROJECT_ROOT-relativ.
         """
         try:
-            from launcher.config.settings import PROJECT_ROOT
-            here = PROJECT_ROOT
+            from launcher.config.settings import _RUNTIME_ROOT
+            here = _RUNTIME_ROOT
             prompts_dir = os.path.join(here, "prompts")
 
             # Sind ALLE bentigten Dateien da?
@@ -2984,17 +3324,23 @@ class ObsidianApp(ctk.CTk):
         ):
             return False
         try:
-            response = _req.get(
+            from config.native_http_policy import get
+            response = get(
                 f"http://127.0.0.1:{port}/_stcore/health",
+                profile='loopback',
                 timeout=0.35,
             )
-            return response.status_code == 200
+            try:
+                return response.status_code == 200
+            finally:
+                response.close()
         except Exception:
             return False
 
     @staticmethod
     def _dashboard_status_path() -> str:
-        return os.path.join(PROJECT_ROOT, "logs", "dashboard_status.json")
+        from launcher.config.settings import _RUNTIME_ROOT
+        return os.path.join(_RUNTIME_ROOT, "logs", "dashboard_status.json")
 
     @staticmethod
     def _current_dashboard_build_id() -> str:
@@ -3236,8 +3582,13 @@ class ObsidianApp(ctk.CTk):
                     pass
             return
         try:
-            response = _req.get(f"{url}/_stcore/health", timeout=0.6)
-            if response.status_code == 200:
+            from config.native_http_policy import get
+            response = get(f"{url}/_stcore/health", profile='loopback', timeout=0.6)
+            try:
+                ready = response.status_code == 200
+            finally:
+                response.close()
+            if ready:
                 webbrowser.open(url)
                 return
         except Exception:
@@ -3930,8 +4281,10 @@ class ObsidianApp(ctk.CTk):
                 if m == new_model:
                     continue
                 try:
-                    _rq.post(
+                    from config.native_http_policy import post
+                    response = post(
                         f"{OLLAMA_URL}/api/generate",
+                        profile='ollama',
                         json={
                             "model": m,
                             "prompt": "",
@@ -3940,6 +4293,7 @@ class ObsidianApp(ctk.CTk):
                         },
                         timeout=10,
                     )
+                    response.close()
                     unloaded.append(m)
                 except Exception:
                     pass  # silent  the load step below will succeed anyway
@@ -3949,8 +4303,10 @@ class ObsidianApp(ctk.CTk):
             # cycles. The bot's own generate() calls will reset this
             # timer on each use.
             try:
-                r = _rq.post(
+                from config.native_http_policy import post
+                r = post(
                     f"{OLLAMA_URL}/api/generate",
+                    profile='ollama',
                     json={
                         "model": new_model,
                         "prompt": "hi",
@@ -3959,7 +4315,9 @@ class ObsidianApp(ctk.CTk):
                     },
                     timeout=120,   # cold-load of 14B can take 30-60s
                 )
-                if r.status_code == 200:
+                status_code = r.status_code
+                r.close()
+                if status_code == 200:
                     if not self._publish_ollama_cache_if_current(
                         new_model,
                         generation,
@@ -3970,17 +4328,17 @@ class ObsidianApp(ctk.CTk):
                                 if unloaded else "")
                     _log("system",
                           f" Ollama: {new_model} active{suffix}")
-                elif r.status_code == 404:
+                elif status_code == 404:
                     _log("warn", f" Model {new_model} not installed. "
                                   f"Run: ollama pull {new_model}")
                 else:
-                    _log("warn", f" Ollama load: HTTP {r.status_code}")
+                    _log("warn", f" Ollama load: HTTP {status_code}")
             except _rq.Timeout:
                 _log("warn", f"Ollama: {new_model} load timed out (>120s)")
             except Exception as e:
-                _log("warn", f"Ollama: load failed: {type(e).__name__}: {e}")
+                _log("warn", f"Ollama: load failed ({type(e).__name__})")
         except Exception as e:
-            _log("warn", f"Model switch crashed: {type(e).__name__}: {e}")
+            _log("warn", f"Model switch failed ({type(e).__name__})")
 
     def _show_model_selector(self):
         dlg = ctk.CTkToplevel(self)
@@ -4408,13 +4766,26 @@ class ObsidianApp(ctk.CTk):
             try:
                 cache = self.poller.get_all()
                 all_stats = cache.get("stats", {})
-                current_pnl = sum(
-                    s["pnl"] for b, s in all_stats.items()
-                    if self.config.get(b, {}).get("SIMULATION", True)
-                )
+                if cache.get("metrics_error") and cache.get("metrics_error_scope") != "bot":
+                    self.sb_balance_sim.set("Unavailable")
+                    return
+                modes = cache.get("mode_is_sim") or {}
+                sim_stats = []
+                for bot in BOT_ORDER:
+                    mode = modes.get(bot, self.config.get(bot, {}).get("SIMULATION", True))
+                    if type(mode) is not bool:
+                        self.sb_balance_sim.set("Unavailable")
+                        return
+                    if mode:
+                        sim_stats.append(all_stats.get(bot, {}))
+                current_pnl = _ui_pnl_total(sim_stats, "pnl")
+                if current_pnl is None:
+                    self.sb_balance_sim.set("Unavailable")
+                    return
                 self._vc_offset = current_pnl
             except Exception:
-                self._vc_offset = 0.0
+                self.sb_balance_sim.set("Unavailable")
+                return
             dlg.destroy()
 
         keyboard_button(row, text="Reset Display",
@@ -4630,6 +5001,32 @@ class ObsidianApp(ctk.CTk):
                 self.config.setdefault(bot, {})["SIMULATION"] = disk_sim
                 self._apply_sim_badge(bot, disk_sim)
 
+    def _refresh_capture_quality(self, cache, *, expected_run_id=None):
+        """Project the already-polled FUTURES heartbeat; no extra I/O."""
+        card = self.cards.get("FUTURES", {})
+        label = card.get("capture_label")
+        if label is None:
+            return
+        statuses = cache.get("runtime_status") if isinstance(cache, dict) else None
+        runtime = statuses.get("FUTURES") if isinstance(statuses, dict) else None
+        quality = capture_runtime_quality(runtime, now_monotonic=time.monotonic(),
+            now_wall=time.time(), expected_run_id=expected_run_id)
+        signature = (quality["summary"], quality["detail"], quality["severity"])
+        if card.get("_capture_quality_signature") == signature:
+            return
+        color = {"error": COLORS["danger"], "warning": COLORS["warning"],
+                 "success": COLORS["success"]}.get(quality["severity"], COLORS["text_muted"])
+        caption = {"unknown": "Not assessed", "stale": "Stale report",
+                   "invalid": "Invalid days", "gapped": "Usable with gaps",
+                   "no_coverage": "Missing coverage", "complete": "Valid reports"}.get(
+                       quality["state"], "Not assessed")
+        if quality["state"] == "complete" and quality["severity"] == "warning":
+            caption = "Partial coverage"
+        label.configure(text=f"Captures · {caption}", text_color=color)
+        if card.get("capture_tooltip") is not None:
+            card["capture_tooltip"].update_text(quality["detail"])
+        card["_capture_quality_signature"] = signature
+
     def _refresh(self):
         # Logs verarbeiten
         now_ts = time.time()
@@ -4716,6 +5113,9 @@ class ObsidianApp(ctk.CTk):
         for bot in BOT_ORDER:
             card = self.cards[bot]
             running = self.bots[bot].is_running()
+            if bot == "FUTURES":
+                self._refresh_capture_quality(cache,
+                    expected_run_id=getattr(self.bots[bot], "run_id", None) if running else None)
             external_rs = None if running else self._external_runtime_status(bot)
             external_running = external_rs is not None
             card["_external_running"] = external_running
@@ -4837,8 +5237,18 @@ class ObsidianApp(ctk.CTk):
                                   global_llm_online, now_ts,
                                   uses_llm=uses_llm)
             try:
-                card["pnl_title_var"].set(
-                    "REALIZED (SIM)" if _is_sim else "REALIZED (LIVE)")
+                title = "REALIZED (SIM)" if _is_sim else "REALIZED (LIVE)"
+                if bot == 'FUTREND':
+                    mode_source = cache.get('futrend_mode_source')
+                    mode_map = cache.get('mode_is_sim')
+                    shown_mode = mode_map.get('FUTREND') if isinstance(mode_map, dict) else None
+                    if mode_source == 'historical_config' and type(shown_mode) is bool:
+                        title = 'REALIZED (SIM HIST)' if shown_mode else 'REALIZED (LIVE HIST)'
+                    elif mode_source != 'owned_runtime' or type(shown_mode) is not bool:
+                        title = 'REALIZED (MODUS OFFEN)'
+                    else:
+                        title = 'REALIZED (SIM)' if shown_mode else 'REALIZED (LIVE)'
+                card["pnl_title_var"].set(title)
             except Exception:
                 pass
             rebalance_btn = card.get("rebalance_btn")
@@ -4872,8 +5282,8 @@ class ObsidianApp(ctk.CTk):
                 metrics_error = str(
                     (cache.get("metrics_error_bots") or {}).get(bot) or ""
                 ).strip()
-            stats = cache.get("stats", {}).get(bot, {"pnl": 0, "total": 0, "wr": 0,
-                                                          "today_pnl": 0, "today_cnt": 0})
+            stats = cache.get("stats", {}).get(bot, {"pnl": None, "total": None, "wr": None,
+                                                          "today_pnl": None, "today_cnt": None})
             if metrics_error:
                 card["pnl_var"].set(
                     "STATE ERR" if cache.get("metrics_error_scope") == "bot"
@@ -4882,23 +5292,28 @@ class ObsidianApp(ctk.CTk):
                 card["pnl_lbl"].configure(text_color=COLORS["warning"])
                 card["total_var"].set("--")
                 card["today_var"].set("--")
+                if card.get("today_observed_var") is not None:
+                    card["today_observed_var"].set("")
                 card["wr_var"].set("")
                 card["open_var"].set(
                     str(_ui_nonnegative_int(cache.get("open", {}).get(bot)))
                     if cache.get("metrics_error_scope") == "bot" else "--"
                 )
             else:
-                sign = "+" if stats["pnl"] >= 0 else ""
-                card["pnl_var"].set(f"{sign}{stats['pnl']:.2f}")
-                color = COLORS["success"] if stats["pnl"] > 0 else COLORS["danger"] if stats["pnl"] < 0 else COLORS["text_dim"]
-                card["pnl_lbl"].configure(text_color=color)
-                card["total_var"].set(str(stats["total"]))
-                today_pnl = _ui_finite_float(stats.get("today_pnl"))
-                card["today_var"].set(f"{today_pnl:+.2f}")
-                if stats["total"] > 0:
-                    card["wr_var"].set(f"{stats['wr']:.0f}%")
+                pnl_text, pnl_color = _ui_pnl_presentation(stats.get("pnl"))
+                card["pnl_var"].set(pnl_text)
+                card["pnl_lbl"].configure(text_color=pnl_color)
+                position_count = _ui_position_total([stats])
+                card["total_var"].set("OFFEN" if position_count is None else str(position_count))
+                today_text, _today_color = _ui_today_presentation(bot, stats, cache)
+                card["today_var"].set(today_text)
+                if card.get("today_observed_var") is not None:
+                    card["today_observed_var"].set(_ui_observed_day_caption(bot, stats, cache))
+                win_rate = _ui_finite_float(stats.get("wr"), default=None)
+                if position_count is not None and position_count > 0 and win_rate is not None:
+                    card["wr_var"].set(f"{win_rate:.0f}%")
                 else:
-                    card["wr_var"].set("")
+                    card["wr_var"].set("OFFEN" if position_count is None or win_rate is None else "")
                 card["open_var"].set(str(_ui_nonnegative_int(
                     cache.get("open", {}).get(bot))))
 
@@ -4925,6 +5340,10 @@ class ObsidianApp(ctk.CTk):
                         "State unverified" if cache.get("metrics_error_scope") == "bot"
                         else "DB read failed"
                     )
+                elif any(stats.get(key) is None for key in ("total", "wr", "payoff", "avg_win", "avg_loss")):
+                    card["payoff_var"].set("OFFEN")
+                    card["payoff_lbl"].configure(text_color=COLORS["warning"])
+                    card["payoff_detail"].set("Zuordnung offen")
                 elif stats["total"] > 0 and avg_loss == 0:
                     card["payoff_var"].set("N/A")
                     card["payoff_lbl"].configure(text_color=COLORS["text_dim"])
@@ -5129,11 +5548,14 @@ class ObsidianApp(ctk.CTk):
                 self.sb_balance_sim.set("DB ERR")
             else:
                 all_stats = cache.get("stats", {})
-                raw_pnl   = sum(_ui_finite_float(s.get("pnl"))
-                                for b, s in all_stats.items()
-                                if _cache_sim(b))
-                vc_value  = 1000.0 + raw_pnl - self._vc_offset
-                self.sb_balance_sim.set(f"{vc_value:.2f} USDT")
+                raw_pnl = _ui_pnl_total(
+                    [all_stats.get(bot, {}) for bot in BOT_ORDER if _cache_sim(bot)], "pnl")
+                offset = _ui_finite_float(self._vc_offset, default=None)
+                vc_value = None if raw_pnl is None or offset is None else 1000.0 + raw_pnl - offset
+                if vc_value is None or not math.isfinite(vc_value):
+                    self.sb_balance_sim.set("Unavailable")
+                else:
+                    self.sb_balance_sim.set(f"{vc_value:.2f} USDT")
         else:
             self.sb_balance_sim._wrap.master.pack_forget()
 
@@ -5143,18 +5565,13 @@ class ObsidianApp(ctk.CTk):
         all_stats = cache.get("stats", {})
         money_scope_live = any_live
         scoped_stats = [
-            s for b, s in all_stats.items()
-            if _cache_sim(b) != money_scope_live
+            all_stats.get(bot, {}) for bot in BOT_ORDER
+            if _cache_sim(bot) != money_scope_live
         ]
-        total       = sum(_ui_finite_float(s.get("pnl")) for s in scoped_stats)
-        total_today = sum(_ui_finite_float(s.get("today_pnl")) for s in scoped_stats)
-        total_count = sum(_ui_nonnegative_int(s.get("total")) for s in scoped_stats)
-        total_wins  = sum(
-            (_ui_finite_float(s.get("wr")) / 100.0
-             * _ui_nonnegative_int(s.get("total")))
-            for s in scoped_stats
-        )
-        avg_wr      = (total_wins / total_count * 100) if total_count > 0 else 0
+        total = _ui_pnl_total(scoped_stats, "pnl")
+        total_today = _ui_pnl_total(scoped_stats, "today_pnl")
+        total_count = _ui_position_total(scoped_stats)
+        avg_wr = _ui_weighted_win_rate(scoped_stats)
 
         try:
             self.sb_total._header_lbl.configure(text=("LIVE PnL" if money_scope_live else "SIM PnL"))
@@ -5168,23 +5585,21 @@ class ObsidianApp(ctk.CTk):
             self.sb_trades.set("--")
             self.sb_winrate.set("")
         else:
-            sign = "+" if total >= 0 else ""
-            self.sb_total.set(f"{sign}{total:.2f} USDT")
-            total_color = COLORS["success"] if total > 0 else COLORS["danger"] if total < 0 else COLORS["text_dim"]
+            total_text, total_color = _ui_pnl_presentation(total, " USDT", unavailable="Unavailable")
+            self.sb_total.set(total_text)
             self.sb_total._lbl.configure(text_color=total_color)
 
-            sign_t = "+" if total_today >= 0 else ""
-            self.sb_today.set(f"{sign_t}{total_today:.2f} USDT")
-            today_color = COLORS["success"] if total_today > 0 else COLORS["danger"] if total_today < 0 else COLORS["text_dim"]
+            today_text, today_color = _ui_pnl_presentation(total_today, " USDT", unavailable="Unavailable")
+            self.sb_today.set(today_text)
             self.sb_today._lbl.configure(text_color=today_color)
 
-            self.sb_trades.set(str(total_count))
-            if total_count > 0:
+            self.sb_trades.set("Unavailable" if total_count is None else str(total_count))
+            if total_count is not None and total_count > 0 and avg_wr is not None:
                 self.sb_winrate.set(f"{avg_wr:.0f}%")
                 wr_color = COLORS["success"] if avg_wr >= 50 else COLORS["warning"] if avg_wr >= 40 else COLORS["danger"]
                 self.sb_winrate._lbl.configure(text_color=wr_color)
             else:
-                self.sb_winrate.set("")
+                self.sb_winrate.set("Unavailable" if total_count is None or avg_wr is None else "")
 
         # Sidebar: total unrealized PnL across all bots.
         unr_cache = cache.get("unrealized", {})
@@ -5509,7 +5924,23 @@ class ObsidianApp(ctk.CTk):
             self._show_quit_no_positions_dialog()
 
     def _stop_registered_tools_for_shutdown(self) -> bool:
-        """Fail closed unless every launcher-owned tool is proven stopped."""
+        """Fail closed unless every owned research tree and tool is stopped."""
+        manager = getattr(self, "_research_manager", None)
+        if manager is not None:
+            try:
+                if manager.shutdown_complete() is not True:
+                    raise RuntimeError("research process tree cleanup is still pending")
+            except Exception as exc:
+                try:
+                    from tkinter import messagebox
+                    messagebox.showerror(
+                        "Obsidian Shutdown",
+                        "SIM-Research wird beendet. Der Launcher bleibt ge\u00f6ffnet ("
+                        + type(exc).__name__
+                        + "). Danach Update oder Schliessen erneut auswaehlen.")
+                except Exception:
+                    pass
+                return False
         try:
             registry = getattr(self, "tool_processes", None)
             if registry is not None and registry.stop_all() is not True:
@@ -5556,7 +5987,29 @@ class ObsidianApp(ctk.CTk):
         return False
 
     def _shutdown_clean(self, *, tools_stopped: bool = False):
-        """Clean shutdown after every registered tool is proven stopped."""
+        """Clean shutdown after every owned process tree is proven stopped."""
+        from research_serving import current_binding
+        if current_binding() is not None and any(
+                getattr(bot, '_research_serving_run', None) is not None
+                for bot in self.bots.values()):
+            self.status_text.set('Research-Bot zuerst sauber stoppen; Prozessbesitz bleibt erhalten.')
+            return False  # No Background/destroy can discard the sole BotProcess owner.
+        manager = getattr(self, "_research_manager", None)
+        if manager is not None:
+            try:
+                research_stopped = manager.shutdown_complete() is True
+            except Exception:
+                research_stopped = False
+            if not research_stopped:
+                # This close attempt has ended. A later explicit close repeats
+                # the original bot/position decision; never schedule a stale
+                # close after the dialog's stop barriers have been released.
+                try:
+                    self.status_text.set(
+                        "SIM-Research wird beendet. Danach erneut schliessen.")
+                except Exception:
+                    pass
+                return False
         switch_lock = getattr(self, "_ollama_switch_lock", None)
         switch_prepared = False
         if switch_lock is not None:

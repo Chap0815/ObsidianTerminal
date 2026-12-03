@@ -258,20 +258,32 @@ def safe_geometry(
 class TrainingStatusPanel(ctk.CTkFrame):
     """Compact evidence overview; all text remains visible at narrow widths."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, on_research_start=None,
+                 on_research_evaluate=None, on_research_finish=None,
+                 on_research_cancel=None):
         super().__init__(parent, fg_color=COLORS["panel_alt"], corner_radius=12,
                          border_width=1, border_color=COLORS["border"])
+        self._on_research_start = on_research_start
+        self._on_research_evaluate = on_research_evaluate
+        self._on_research_finish = on_research_finish
+        self._on_research_cancel = on_research_cancel
+        self._research_state = {"state": "idle", "active": False,
+                                "resources_closed": False, "run_id": None}
+        self._research_finish_notified = None
         self.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(self, text="Training & model readiness",
                     font=ctk.CTkFont(FONT_BODY, 13, "bold"),
                     text_color=COLORS["text"], anchor="w").grid(
                         row=0, column=0, sticky="ew", padx=14, pady=(8, 0))
         self.details_visible = False
+        action_style = dict(
+            height=26, corner_radius=6, font=ctk.CTkFont(FONT_BODY, 11, "bold"),
+            fg_color="transparent", hover_color=COLORS["panel_hover"],
+            text_color=COLORS["accent_text"], text_color_disabled=COLORS["text_muted"],
+            border_width=1, border_color=COLORS["border"],
+        )
         self.details_button = keyboard_button(
-            self, text="Details", width=90, height=26, corner_radius=6,
-            font=ctk.CTkFont(FONT_BODY, 11, "bold"), fg_color="transparent",
-            hover_color=COLORS["panel_hover"], text_color=COLORS["accent_text"],
-            border_width=1, border_color=COLORS["border"], command=self._toggle_details)
+            self, text="Details", width=90, command=self._toggle_details, **action_style)
         self.details_button.grid(row=0, column=1, sticky="e", padx=12, pady=(8, 0))
         ctk.CTkLabel(self, text="Research evidence · Bot SIM/LIVE modes are shown on each bot card",
                     font=ctk.CTkFont(FONT_BODY, 11), text_color=COLORS["text_muted"],
@@ -280,7 +292,77 @@ class TrainingStatusPanel(ctk.CTkFrame):
         self.body = ctk.CTkFrame(self, fg_color="transparent", height=1)
         self.body.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
         self.cells = []
-        for _ in range(4):
+        self.section_labels = {}
+        self._sections = ()
+        self._wide_cards = ()
+        self._layout_signature = None
+        self.body.bind("<Configure>", self._resize, add="+")
+        self.research_actions = None
+        if any(callback is not None for callback in (
+                on_research_start, on_research_evaluate, on_research_cancel)):
+            self.research_actions = ctk.CTkFrame(self, fg_color="transparent")
+            self.research_actions.grid(row=3, column=0, columnspan=2,
+                                       sticky="ew", padx=12, pady=(0, 8))
+            if on_research_start is not None:
+                self.research_start_button = keyboard_button(
+                    self.research_actions, text="Start SIM Research",
+                    command=on_research_start, **action_style)
+                self.research_start_button.pack(side="left", padx=(0, 6))
+            if on_research_evaluate is not None:
+                self.research_evaluate_button = keyboard_button(
+                    self.research_actions, text="Finish Capture & Evaluate",
+                    command=on_research_evaluate, **action_style)
+                self.research_evaluate_button.pack(side="left", padx=(0, 6))
+            if on_research_cancel is not None:
+                self.research_cancel_button = keyboard_button(
+                    self.research_actions, text="Cancel",
+                    command=on_research_cancel, **action_style)
+                self.research_cancel_button.pack(side="left")
+            self.set_research_state({})
+
+    def set_research_state(self, snapshot):
+        """Accept only bounded display facts; never retain process/path details."""
+        value = snapshot if type(snapshot) is dict else {}
+        state = value.get("state")
+        states = {"idle", "starting", "ready", "requested", "running",
+                  "cleanup_pending", "cancelling", "awaiting_exit", "completed",
+                  "failed", "cancelled", "expired", "unconfirmed"}
+        if type(state) is not str or state not in states:
+            state = "unconfirmed"
+        run_id = value.get("run_id") if type(value.get("run_id")) is str else None
+        self._research_state = {
+            "state": state, "run_id": run_id,
+            "active": value.get("active") is True,
+            "resources_closed": value.get("resources_closed") is True,
+            "error_type": (value.get("error_type")[:80]
+                           if type(value.get("error_type")) is str else None),
+        }
+        active = self._research_state["active"]
+        if self._on_research_start is not None:
+            self.research_start_button.configure(state="disabled" if active else "normal")
+        if self._on_research_evaluate is not None:
+            self.research_evaluate_button.configure(
+                state="normal" if active and state == "ready" else "disabled")
+        if self._on_research_cancel is not None:
+            self.research_cancel_button.configure(state="normal" if active else "disabled")
+        if (state == "completed" and not active
+                and self._research_state["resources_closed"] and run_id
+                and run_id != self._research_finish_notified):
+            self._research_finish_notified = run_id
+            if self._on_research_finish is not None:
+                self._on_research_finish(dict(self._research_state))
+
+    def set_cards(self, cards):
+        cards = tuple(cards)
+        changed = len(cards) != len(self.cells)
+        wide_cards = tuple(i for i, card in enumerate(cards) if card.get("layout") == "wide")
+        if wide_cards != self._wide_cards:
+            self._wide_cards = wide_cards
+            changed = True
+        while len(self.cells) > len(cards):
+            frame, _labels = self.cells.pop()
+            frame.destroy()
+        while len(self.cells) < len(cards):
             frame = ctk.CTkFrame(self.body, fg_color=COLORS["panel"], corner_radius=8)
             labels = []
             for size, weight, color in ((10, "bold", "text_muted"),
@@ -291,19 +373,32 @@ class TrainingStatusPanel(ctk.CTkFrame):
                 label.pack(fill="x", padx=10, pady=(4, 0))
                 labels.append(label)
             labels[-1].pack_configure(pady=(2, 8))
-            labels[-1].pack_forget()
+            if not self.details_visible:
+                labels[-1].pack_forget()
             labels[1].pack_configure(pady=(2, 6))
             self.cells.append((frame, labels))
-        self._layout_signature = None
-        self.body.bind("<Configure>", self._resize, add="+")
-
-    def set_cards(self, cards):
         for (_frame, labels), card in zip(self.cells, cards):
             for label, key in zip(labels, ("title", "value", "detail")):
-                label.configure(text=card[key])
+                if label.cget("text") != card[key]:
+                    label.configure(text=card[key])
+        sections = tuple((i, card["section"]) for i, card in enumerate(cards)
+                         if card.get("section") and (i == 0 or
+                            card["section"] != cards[i - 1].get("section")))
+        if sections != self._sections:
+            for label in self.section_labels.values():
+                label.destroy()
+            self.section_labels = {
+                i: ctk.CTkLabel(self.body, text=title, anchor="w", justify="left",
+                    font=ctk.CTkFont(FONT_BODY, 12, "bold"), text_color=COLORS["text"])
+                for i, title in sections}
+            self._sections = sections
+            changed = True
+        if changed:
+            self._layout_signature = None
+            self._layout_cards(self.body.winfo_width() / self._get_widget_scaling())
 
     def _toggle_details(self):
-        """Only explanatory research text folds; all four statuses stay visible."""
+        """Only explanatory text folds; every status and section stays visible."""
         self.details_visible = not self.details_visible
         for _frame, labels in self.cells:
             if self.details_visible:
@@ -313,9 +408,11 @@ class TrainingStatusPanel(ctk.CTkFrame):
         self.details_button.configure(text="Hide details" if self.details_visible else "Details")
 
     def _resize(self, event):
-        width = event.width / self._get_widget_scaling()
-        columns = 4 if width >= 800 else 2
-        wrap = max(100, int(width / columns) - 36)
+        self._layout_cards(event.width / self._get_widget_scaling())
+
+    def _layout_cards(self, width):
+        columns = 4 if width >= 800 else 2 if width >= 400 else 1
+        wrap = max(60, int(width / columns) - 36)
         signature = (columns, wrap)
         if signature == self._layout_signature:
             return
@@ -323,10 +420,23 @@ class TrainingStatusPanel(ctk.CTkFrame):
         for i in range(4):
             self.body.grid_columnconfigure(i, weight=1 if i < columns else 0,
                                            uniform="training" if i < columns else "")
+        row, column = 0, 0
         for i, (frame, labels) in enumerate(self.cells):
-            frame.grid(row=i // columns, column=i % columns, sticky="nsew", padx=4, pady=4)
+            if i in self.section_labels:
+                row += bool(column)
+                self.section_labels[i].grid(row=row, column=0, columnspan=columns,
+                                            sticky="ew", padx=6, pady=(10, 2))
+                self.section_labels[i].configure(wraplength=max(60, int(width) - 24))
+                row, column = row + 1, 0
+            span = min(2, columns) if i in self._wide_cards else 1
+            if column + span > columns:
+                row, column = row + 1, 0
+            frame.grid(row=row, column=column, columnspan=span, sticky="nsew", padx=4, pady=4)
             for label in labels:
-                label.configure(wraplength=wrap)
+                label.configure(wraplength=max(60, int(width * span / columns) - 36))
+            column += span
+            if column == columns:
+                row, column = row + 1, 0
 
 
 class Sparkline(tk.Frame):

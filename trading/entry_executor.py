@@ -16,6 +16,7 @@ from bot_utils.futures_order import (
     FuturesOrderNotSubmitted,
     _TradeRecoveryOrder,
     _exchange_id,
+    _explicit_client_order_ids,
     _explicit_order_ids,
     _order_confirmed_terminal_zero_fill,
     _order_client_id_conflicts,
@@ -316,6 +317,8 @@ def _recovered_aggregate_fill_order(order, filled, notional, fee, *, exchange, s
     """Replace fallback-leg metadata with the journal's complete execution."""
     result = dict(order)
     result.update(filled=filled, amount=filled, cost=notional)
+    # A journal aggregate cannot reconstruct missing original native legs.
+    if "entry_fill_legs" not in result:result["entry_fill_legs"] = None
     contract_size = _fill_contract_size(exchange, symbol)
     result["average"] = (
         notional / (filled * contract_size)
@@ -351,6 +354,11 @@ def _with_verified_fill_notional(order: dict, context: str, *,
         raise RuntimeError(f"{context} fill notional unavailable")
     normalized = dict(order)
     normalized["cost"] = notional
+    try:
+        from trading.original_cross_runtime_capture import record_original_cross_private_order_copy
+        record_original_cross_private_order_copy(order, normalized)
+    except Exception:
+        pass
     return normalized
 
 
@@ -490,16 +498,22 @@ def _budgeted_exchange_call(
     critical: bool = False,
     denied_exception=RuntimeError,
     response_validator: Callable[[object], bool] | None = None,
+    deadline_monotonic: float | None = None,
+    dispatch_veto: Exception | None = None,
 ):
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise denied_exception(f"deadline expired before API reservation: {endpoint}")
     try:
         reservation = (
             try_consume_api_call(
                 endpoint,
                 critical=True,
                 return_reservation=True,
+                **options,
             )
             if critical
-            else try_consume_api_call(endpoint, return_reservation=True)
+            else try_consume_api_call(endpoint, return_reservation=True, **options)
         )
     except Exception as exc:
         raise denied_exception(
@@ -507,10 +521,12 @@ def _budgeted_exchange_call(
         ) from exc
     if not reservation:
         raise denied_exception(f"API budget denied: {endpoint}")
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise denied_exception(f"deadline expired before SDK method selection: {endpoint}")
     try:
         response = call()
-    except Exception:
-        if isinstance(reservation, ApiCallReservation):
+    except Exception as error:
+        if error is not dispatch_veto and isinstance(reservation, ApiCallReservation):
             try:
                 record_api_error(endpoint, reservation)
             except Exception:
@@ -712,9 +728,17 @@ def _refresh_order(
         return True
 
     try:
+        def _fetch_original_order():
+            try:
+                from trading.original_cross_runtime_capture import invoke_original_cross_private_direct
+            except Exception:
+                return fetch_order(order_id, symbol)
+            return invoke_original_cross_private_direct(
+                'entry.reconcile.fetch_order', fetch_order, (order_id, symbol))
+
         refreshed = _budgeted_exchange_call(
             "entry_executor_fetch_order",
-            lambda: fetch_order(order_id, symbol),
+            _fetch_original_order,
             critical=True,
             response_validator=_validate_refresh_response,
         )
@@ -745,6 +769,11 @@ def _refresh_order(
             }
             merged["fee"] = fee
             merged["fees"] = [dict(fee)]
+    try:
+        from trading.original_cross_runtime_capture import record_original_cross_private_order_copy
+        record_original_cross_private_order_copy(refreshed, merged)
+    except Exception:
+        pass
     return merged
 
 
@@ -911,6 +940,9 @@ def execute_entry_order(
     config: MakerFirstConfig,
     journal=None,
     pre_submit_guard: Callable[[], bool] | None = None,
+    deadline_monotonic: float | None = None,
+    episode_prepare=None,
+    _no_send_admission=None,
 ) -> dict:
     """Execute one entry intent; unknown cancel state never falls back."""
     amount = _positive_finite_float(amount, "entry amount")
@@ -937,18 +969,51 @@ def execute_entry_order(
         raise ValueError("entry maker order cannot be reduce-only")
     maker_position_side = _requested_position_side(maker_params)
     exchange_id = _exchange_id(exchange)
+    if _no_send_admission is not None:
+        from core import futrend_episode_intent_v1 as no_send_owner
+        from trading.native_training_qualification import _origin
+        verify_journal, journal_proof = _origin(no_send_owner.__name__, 'verify_actual_no_send_journal_sources')
+        if (verify_journal is not no_send_owner.verify_actual_no_send_journal_sources
+                or not journal_proof.matches(verify_journal)):
+            raise FuturesOrderNotSubmitted('actual no-send journal source verifier differs')
+        verify_journal(_no_send_admission, journal)
+        if (verify_journal is not no_send_owner.verify_actual_no_send_journal_sources
+                or not journal_proof.matches(verify_journal)):
+            raise FuturesOrderNotSubmitted('actual no-send journal source verifier changed')
     journal = journal or _DatabaseJournal()
-    journal.create(
-        intent_id,
-        bot_name=bot_name,
-        mode=mode,
-        symbol=symbol,
-        direction="LONG" if side == "buy" else "SHORT",
-        target_amount=amount,
-        target_price=reference_price,
-        client_order_id=client_order_id,
-    )
+    is_futrend_live = bot_name == 'FUTREND' and mode == 'LIVE'
+    if is_futrend_live and (type(journal) is not _DatabaseJournal or episode_prepare is None):
+        raise ValueError('actual FUTREND LIVE episode journal required')
+    if not is_futrend_live and episode_prepare is not None:
+        raise ValueError('episode preparation requires FUTREND LIVE')
+    origin_options = {}
+    if type(journal) is _DatabaseJournal and mode == "LIVE" and bot_name in {"CROSS", "FUTREND", "FUTURES"}:
+        venue = getattr(exchange, "id", None)
+        if isinstance(venue, str) and venue.isascii() and venue.isalnum() and len(venue) <= 64:
+            origin_options["markout_venue"] = venue
+    try:
+        journal.create(
+            intent_id,
+            bot_name=bot_name,
+            mode=mode,
+            symbol=symbol,
+            direction="LONG" if side == "buy" else "SHORT",
+            target_amount=amount,
+            target_price=reference_price,
+            client_order_id=client_order_id,
+            **({'episode_prepare': episode_prepare} if is_futrend_live else {}),
+            **origin_options,
+        )
+    except Exception as journal_error:
+        if not is_futrend_live:
+            raise
+        # This invocation has not reached the first submit. A failed create
+        # does not prove whether an older intent exists or whether a commit
+        # completed before cleanup failed; neither is rewritten here.
+        raise FuturesOrderNotSubmitted('original FUTREND entry journal unavailable before submit') from journal_error
     def _require_pre_submit_guard() -> None:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise FuturesOrderNotSubmitted("entry scan deadline expired before submit")
         if pre_submit_guard is None:
             return
         try:
@@ -961,6 +1026,8 @@ def execute_entry_order(
             raise FuturesOrderNotSubmitted(
                 "entry blocked by pre-submit runtime safety gate"
             )
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise FuturesOrderNotSubmitted("entry scan deadline expired before submit")
 
     try:
         _require_pre_submit_guard()
@@ -1028,6 +1095,17 @@ def execute_entry_order(
                     )
                     raise blocked from exc
             else:
+                if _no_send_admission is not None:
+                    from core import futrend_episode_intent_v1 as no_send_owner
+                    from trading.native_training_qualification import _origin
+                    verify_journal, journal_proof = _origin(no_send_owner.__name__, 'verify_actual_no_send_journal_sources')
+                    if (verify_journal is not no_send_owner.verify_actual_no_send_journal_sources
+                            or not journal_proof.matches(verify_journal)):
+                        raise FuturesOrderNotSubmitted('actual no-send journal source verifier differs')
+                    verify_journal(_no_send_admission, journal)
+                    if (verify_journal is not no_send_owner.verify_actual_no_send_journal_sources
+                            or not journal_proof.matches(verify_journal)):
+                        raise FuturesOrderNotSubmitted('actual no-send journal source verifier changed')
                 recorder = getattr(journal, "record_tca", None)
                 if callable(recorder):
                     try:
@@ -1039,6 +1117,16 @@ def execute_entry_order(
         order = None
         try:
             _require_pre_submit_guard()
+            if _no_send_admission is not None:
+                from core import futrend_episode_intent_v1 as no_send_owner
+                from trading.native_training_qualification import _origin
+                consume, consume_proof = _origin(no_send_owner.__name__, 'consume_actual_no_send_before_order')
+                if (consume is not no_send_owner.consume_actual_no_send_before_order
+                        or not consume_proof.matches(consume)):
+                    raise FuturesOrderNotSubmitted('actual no-send Order consumer differs')
+                consume(_no_send_admission)
+                if consume is not no_send_owner.consume_actual_no_send_before_order or not consume_proof.matches(consume):
+                    raise FuturesOrderNotSubmitted('actual no-send Order consumer changed')
             order = market_order()
             if not isinstance(order, dict):
                 raise RuntimeError("market order returned no order object")
@@ -1192,6 +1280,17 @@ def execute_entry_order(
                 raise FuturesOrderNotSubmitted(
                     "maker-first order book validation failed"
                 ) from exc
+            if _no_send_admission is not None:
+                from core import futrend_episode_intent_v1 as no_send_owner
+                from trading.native_training_qualification import _origin
+                verify_journal, journal_proof = _origin(no_send_owner.__name__, 'verify_actual_no_send_journal_sources')
+                if (verify_journal is not no_send_owner.verify_actual_no_send_journal_sources
+                        or not journal_proof.matches(verify_journal)):
+                    raise FuturesOrderNotSubmitted('actual no-send journal source verifier differs')
+                verify_journal(_no_send_admission, journal)
+                if (verify_journal is not no_send_owner.verify_actual_no_send_journal_sources
+                        or not journal_proof.matches(verify_journal)):
+                    raise FuturesOrderNotSubmitted('actual no-send journal source verifier changed')
             recorder = getattr(journal, "record_tca", None)
             if callable(recorder):
                 try:
@@ -1245,18 +1344,45 @@ def execute_entry_order(
                 )
             return True
 
-        maker_order = _budgeted_exchange_call(
-            "entry_executor_create_maker",
-            lambda: exchange.create_order(
+        if _no_send_admission is not None:
+            from core import futrend_episode_intent_v1 as no_send_owner
+            from trading.native_training_qualification import _origin
+            consume, consume_proof = _origin(no_send_owner.__name__, 'consume_actual_no_send_before_order')
+            if (consume is not no_send_owner.consume_actual_no_send_before_order
+                    or not consume_proof.matches(consume)):
+                raise FuturesOrderNotSubmitted('actual no-send Order consumer differs')
+            consume(_no_send_admission)
+            if consume is not no_send_owner.consume_actual_no_send_before_order or not consume_proof.matches(consume):
+                raise FuturesOrderNotSubmitted('actual no-send Order consumer changed')
+        maker_veto = None if deadline_monotonic is None else FuturesOrderNotSubmitted(
+            "entry scan deadline expired before maker SDK submission"
+        )
+
+        def _submit_maker():
+            try:
+                create = exchange.create_order
+            except Exception as error:
+                if maker_veto is not None and time.monotonic() >= deadline_monotonic:
+                    raise maker_veto from error
+                raise
+            if maker_veto is not None and time.monotonic() >= deadline_monotonic:
+                raise maker_veto
+            return create(
                 symbol,
                 "limit",
                 side,
                 amount,
                 maker_price,
                 params=maker_params,
-            ),
+            )
+
+        maker_order = _budgeted_exchange_call(
+            "entry_executor_create_maker",
+            _submit_maker,
             denied_exception=FuturesOrderNotSubmitted,
             response_validator=_validate_maker_create_response,
+            **({"deadline_monotonic": deadline_monotonic, "dispatch_veto": maker_veto}
+               if maker_veto is not None else {}),
         )
         initial_status = _order_status(maker_order, amount)
         if initial_status == "FILLED":
@@ -1941,8 +2067,10 @@ def recover_nonterminal_order_intents(
             )
         expected_order_ids = _explicit_order_ids(order)
         expected_side = "buy" if direction == "LONG" else "sell"
+        native_response = order
 
         def _validate_startup_refresh(response: object) -> bool:
+            nonlocal native_response
             response_ids = _explicit_order_ids(response)
             if len(response_ids) > 1:
                 raise _RefreshIdentityConflict(
@@ -1987,6 +2115,7 @@ def recover_nonterminal_order_intents(
                 raise _RefreshIdentityConflict(
                     "startup refresh changed order amount"
                 )
+            native_response = response
             return True
 
         refresh_identity_error = None
@@ -2345,12 +2474,12 @@ def recover_nonterminal_order_intents(
                 intent["status"] = current
                 unresolved.append(intent)
                 continue
+            fresh_partial_notional = _recovered_fill_notional(
+                effective_order, partial_amount, exchange=exchange, symbol=str(intent["symbol"]))
             partial_fields = {
                 "exchange_order_id": _order_id(effective_order),
                 "filled_amount": partial_amount,
-                "filled_notional": _recovered_fill_notional(
-                    effective_order, partial_amount, exchange=exchange,
-                    symbol=str(intent["symbol"])) or 0.0,
+                "filled_notional": fresh_partial_notional or 0.0,
                 "fee_usdt": _fee_usdt(order),
             }
             try:
@@ -2459,6 +2588,33 @@ def recover_nonterminal_order_intents(
                         ),
                     )
                     current = "RECOVERY_REQUIRED"
+                    report_item = recovery_report.get(intent_id) if recovery_report is not None else None
+                    if (bot_name == "CROSS" and report_item is not None
+                            and report_item["evidence_state"] == "found" and not report_item["budget_denied"]
+                            and type(native_response) is dict
+                            and raw_status in {"canceled", "cancelled", "closed", "filled"}
+                            and _external_text(native_response.get("status")) == raw_status
+                            and _explicit_client_order_ids(native_response) == {lookup_client_order_id}
+                            and _explicit_order_ids(native_response) == {partial_fields["exchange_order_id"]}
+                            and native_response.get("symbol") == intent["symbol"]
+                            and native_response.get("side") == expected_side
+                            and native_response.get("reduceOnly") is False
+                            and _number(native_response.get("amount")) == target_amount
+                            and _number(native_response.get("filled")) == partial_amount
+                            and 0 < partial_amount < target_amount
+                            and partial_fields["filled_amount"] == partial_amount):
+                        # Use one native response, without merged fallback fields.
+                        native_notional = _recovered_fill_notional(native_response, partial_amount,
+                            exchange=exchange, symbol=str(intent["symbol"]))
+                        native_fee, native_fee_known = _fee_usdt_known(native_response)
+                        if (native_notional is not None and partial_fields["filled_notional"] == native_notional > 0
+                                and native_fee_known and partial_fields["fee_usdt"] == native_fee):
+                            report_item["terminal_partial"] = dict(
+                                client_order_id=lookup_client_order_id,
+                                exchange_order_id=partial_fields["exchange_order_id"],
+                                filled_amount=partial_amount, target_amount=target_amount,
+                                filled_notional=native_notional, fee_usdt=native_fee,
+                            )
             except ValueError as exc:
                 try:
                     if current != "RECOVERY_REQUIRED":

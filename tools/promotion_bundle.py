@@ -10,7 +10,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from tools.simulation_workspace import canonical_evidence_sha256
+from tools.simulation_workspace import _read_json as _read_workspace_json
+from tools.simulation_workspace import ReproducibleRun, canonical_evidence_sha256
+from trading.file_paths import checked_path
 from trading.promotion_assembly import (
     assemble_promotion_envelope,
     verify_promotion_envelope,
@@ -185,6 +187,80 @@ def load_optimizer_promotion_artifact(source: str | Path) -> dict:
     return payload
 
 
+def _read_validation_run_records(report: dict, cost_hash: str, profiles: dict) -> list[dict]:
+    root_value = report.get("run_root")
+    if (type(root_value) is not str or root_value.replace("\\", "/").startswith("//")
+            or not Path(root_value).is_absolute()):
+        raise ValueError("validation requires a local absolute source run path")
+    root = checked_path(root_value, label="validation source run")
+    manifest = _read_workspace_json(root / "run_manifest.json")
+    run_id = report["run_id"]
+    spec = manifest["run_spec"]
+    if (manifest["run_id"] != run_id or root.name != run_id
+            or canonical_evidence_sha256(spec) != run_id
+            or spec["dataset_fingerprint"] != report["dataset"]["dataset_fingerprint"]):
+        raise ValueError("validation source run identity differs")
+    config = spec["config"]
+    for key, expected in (
+        ("method", report["method"]), ("strategy_config", report["candidate_params"]),
+        ("config_evidence", report["config_evidence"]), ("cost_evidence_sha256", cost_hash),
+        ("cost_profiles", profiles),
+    ):
+        if _canonical_bytes(config[key]) != _canonical_bytes(expected):
+            raise ValueError("validation source run configuration differs")
+
+    splits = spec["splits"]
+    folds = splits["walk_forward"]
+    if (type(folds) is not list or len(folds) < 2 or type(splits["walk_forward_steps"]) is not int
+            or splits["walk_forward_steps"] != len(folds)
+            or _canonical_bytes(splits) != _canonical_bytes(report["splits"])):
+        raise ValueError("validation source run splits differ")
+    periods = [("initial_train", None, splits["initial_train"]),
+               *(("walk_forward", index, item["test"]) for index, item in enumerate(folds)),
+               ("final_holdout", None, splits["final_holdout"])]
+    evaluations = report["evaluations"]
+    if len(evaluations) != 2 * len(periods):
+        raise ValueError("validation source run task roster differs")
+
+    records = []
+    seen = set()
+    for row in evaluations:
+        task = row["task"]
+        index = task["candidate_index"]
+        if type(index) is not int or not 0 <= index < len(evaluations) or index in seen:
+            raise ValueError("validation source run task index differs")
+        seen.add(index)
+        scope, fold, bounds = periods[index % len(periods)]
+        profile = "normal" if index < len(periods) else "stressed"
+        period = row["period"]
+        if (_canonical_bytes((task["scope"], task["fold_index"], task["cost_profile"]))
+                != _canonical_bytes((scope, fold, profile))
+                or any(_canonical_bytes(period[key]) != _canonical_bytes(bounds[key])
+                       for key in ("start", "end", "timestamps"))):
+            raise ValueError("validation source run task period differs")
+        checkpoint = _read_workspace_json(root / "checkpoints" / f"{index:08d}.json")
+        saved = ReproducibleRun._verify_evidence(checkpoint, label="validation checkpoint")
+        task_params = {"strategy_config": config["strategy_config"], "scope": scope, "fold_index": fold,
+                       "cost_profile": profile, "round_trip_cost_bps": task["round_trip_cost_bps"],
+                       "period_start": period["start"], "period_end": period["end"],
+                       "period_timestamps": period["timestamps"]}
+        original = saved["record"]
+        if (saved["run_id"] != run_id or type(saved["candidate_index"]) is not int
+                or saved["candidate_index"] != index or saved["params_hash"] != canonical_evidence_sha256(task_params)
+                or type(original) is not dict):
+            raise ValueError("validation source run checkpoint binding differs")
+        # Continuation advances research-only diagnostics without changing the
+        # metrics and position evidence that promotion uses from generation zero.
+        ignored = ({"cohort_research", "cohort_continuation"}
+                   if "cohort_continuation_policy" in config and "cohort_research" in original else set())
+        if _canonical_bytes({key: value for key, value in row.items() if key not in ignored}) != _canonical_bytes(
+            {key: value for key, value in original.items() if key not in ignored}
+        ):
+            raise ValueError("validation source run checkpoint record differs")
+        records.append(original)
+    return records
+
+
 def extract_validation_fragment(report: Any) -> dict:
     if type(report) is not dict:
         raise ValueError("validation artifact must be an object")
@@ -214,6 +290,9 @@ def extract_validation_fragment(report: Any) -> dict:
         or fragment["candidate_fingerprint"] != report.get("candidate_fingerprint")
     ):
         raise ValueError("validation fragment provenance does not match its artifact")
+    from tools.futures_capture_phase2 import _snapshot_cost_evidence, build_validation_fragment_inputs
+
+    cost_evidence = _snapshot_cost_evidence(cost_evidence)
     expected_cost_hash = cost_evidence.get("evidence_sha256")
     cost_body = {
         key: value
@@ -241,11 +320,42 @@ def extract_validation_fragment(report: Any) -> dict:
         raise ValueError("validation cost profiles are invalid") from exc
     if _canonical_bytes(cost_profiles) != _canonical_bytes(rebuilt_profiles):
         raise ValueError("validation cost profiles do not match their evidence")
-    from tools.futures_capture_phase2 import build_validation_fragment_inputs
+    round_trip_by_profile = {
+        "normal": rebuilt_profiles["normal_round_trip_bps"],
+        "stressed": rebuilt_profiles["stressed_round_trip_bps"],
+    }
+    for record in evaluations:
+        task = record.get("task") if type(record) is dict else None
+        if type(task) is not dict:
+            raise ValueError("validation evaluation cost is missing its task")
+        profile = task.get("cost_profile")
+        cost = task.get("round_trip_cost_bps")
+        if (type(profile) is not str or profile not in round_trip_by_profile
+                or (type(cost) is not int and type(cost) is not float)
+                or cost != round_trip_by_profile[profile]):
+            raise ValueError("validation evaluation cost does not match its calibrated profile")
+    try:
+        evaluations = _read_validation_run_records(report, expected_cost_hash, rebuilt_profiles)
+    except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("validation fragment raw evidence differs from its source run") from exc
+    from trading.futures_capture_replay import build_capture_replay_index, load_replay_dataset
     from trading.promotion_producers import build_validation_promotion_fragment
 
     try:
-        raw_inputs = build_validation_fragment_inputs(evaluations, cost_evidence)
+        replay_dataset_root = report.get("replay_dataset_root")
+        if (
+            type(replay_dataset_root) is not str
+            or replay_dataset_root.replace("\\", "/").startswith("//")
+            or not Path(replay_dataset_root).is_absolute()
+        ):
+            raise ValueError("validation requires a local absolute replay dataset path")
+        replay = load_replay_dataset(replay_dataset_root)
+        if replay.manifest["dataset_fingerprint"] != dataset["dataset_fingerprint"]:
+            raise ValueError("validation replay dataset fingerprint differs")
+        indexed, _, _ = build_capture_replay_index(replay, min_pump=float(params.get("min_pump", 1.0)))
+        if dataset.get("indexed_symbols") != sorted(indexed) or dataset.get("symbols_indexed") != len(indexed):
+            raise ValueError("validation replay symbol roster differs")
+        raw_inputs = build_validation_fragment_inputs(evaluations, cost_evidence, replay_symbols=indexed)
         rebuilt = build_validation_promotion_fragment(
             strategy=report.get("strategy"),
             run_id=report.get("run_id"),
@@ -253,7 +363,7 @@ def extract_validation_fragment(report: Any) -> dict:
             candidate_fingerprint=report.get("candidate_fingerprint"),
             **raw_inputs,
         )
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+    except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError("validation fragment raw evidence is invalid") from exc
     if _canonical_bytes(fragment) != _canonical_bytes(rebuilt):
         raise ValueError("validation fragment does not match its raw evidence")

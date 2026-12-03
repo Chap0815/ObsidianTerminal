@@ -274,7 +274,10 @@ def log_error(bot_name: str, context: str, exc: Exception) -> None:
         )
         try:
             from core.paths import PROJECT_ROOT
-            error_log_path = str(PROJECT_ROOT / "error_log.txt")
+            from research_runtime import research_runtime_paths
+            runtime = research_runtime_paths(PROJECT_ROOT)
+            log_root = runtime.runtime_root if runtime is not None else PROJECT_ROOT
+            error_log_path = str(log_root / "error_log.txt")
         except Exception:
             error_log_path = "error_log.txt"
 

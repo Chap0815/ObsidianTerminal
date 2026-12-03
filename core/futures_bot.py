@@ -182,6 +182,8 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         self._markout_thread: Optional[threading.Thread] = None
         self._venue_recorder_thread: Optional[threading.Thread] = None
         self._venue_recorder = None
+        self._original_capture_service = None
+        self._original_capture_start_health = None
         self._markout_started_monotonic: float | None = None
         self._sim_evidence_health_cache: dict[str, Any] | None = None
         self._sim_evidence_health_last_monotonic: float | None = None
@@ -1030,6 +1032,11 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             extra["exit_recovery_health"] = exit_recovery_health
         if position_integrity_health:
             extra["position_integrity_health"] = position_integrity_health
+        if self.BOT_NAME == "FUTREND":
+            from core.original_capture_service import original_capture_health
+            extra["original_capture_health"] = read_health(
+                lambda: original_capture_health(self)
+            )
         return status, extra
 
     def _owns_markout_worker(self) -> bool:
@@ -1538,6 +1545,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         """Receive one bounded health report from the venue recorder."""
         if not isinstance(report, dict):
             return
+        from trading.capture_quality_status import capture_integrity_quality_fields
 
         payload_contract_valid = True
 
@@ -1817,6 +1825,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                     ),
                 },
                 "integrity_health": {
+                    **capture_integrity_quality_fields(raw_integrity),
                     "ok": raw_integrity.get("ok") is True,
                     "verified_once": raw_verified_once is True,
                     "sealed_days": bounded_nonnegative(
@@ -1833,6 +1842,9 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                     ),
                     "invalid_days": bounded_strings(
                         raw_integrity.get("invalid_days")
+                    ),
+                    "no_coverage_days": bounded_strings(
+                        raw_integrity.get("no_coverage_days")
                     ),
                     "invalid_day_issues": bounded_invalid_day_issues(
                         raw_integrity.get("invalid_day_issues")
@@ -2143,6 +2155,77 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 )
             if observability_health:
                 status = "degraded"
+            # This is only an opaque DAY selection context, not account truth.
+            # Never publish the exchange key or the underlying scope object.
+            futrend_day_selector = None
+            futrend_live_publisher = self.BOT_NAME == "FUTREND" and self.simulation is False
+            if futrend_live_publisher:
+                try:
+                    from trading import futures_reduce_fill_ledger as ledger, futrend_cash_batch_plan as plan
+                    from trading.futures_reduce_fill_ledger import runtime_scope
+                    from trading.futrend_cash_batch_plan import digest
+                    from trading.native_training_qualification import _origin
+                    from bot_utils.thread_exchange import ThreadLocalExchange
+                    wrapper = self.ex
+                    if type(wrapper) is not ThreadLocalExchange:
+                        raise ValueError('actual FUTREND exchange scope unavailable')
+                    wrapper_namespace = vars(wrapper)
+                    router_namespace = vars(ThreadLocalExchange)
+                    base_attrs = router_namespace.get('_BASE_ATTRS')
+                    clone_prefixes = router_namespace.get('_CLONE_PREFIXES')
+                    if (ThreadLocalExchange.__getattribute__ is not object.__getattribute__
+                            or any(name in wrapper_namespace for name in ('id', 'apiKey', '_BASE_ATTRS', '_CLONE_PREFIXES', '__getattribute__'))
+                            or any(name in vars(ThreadLocalExchange) for name in ('id', 'apiKey'))):
+                        raise ValueError('actual FUTREND exchange routing differs')
+                    if (type(base_attrs) is not frozenset or base_attrs != frozenset((
+                            'id','name','version','rateLimit','timeout','has','urls','api'))
+                            or any(type(item) is not str for item in base_attrs)
+                            or type(clone_prefixes) is not tuple or clone_prefixes != (
+                                'fetch_','create_','cancel_','edit_','load_','watch_',
+                                'set_','transfer','withdraw','deposit','contractPrivate')
+                            or any(type(item) is not str for item in clone_prefixes)):
+                        raise ValueError('actual FUTREND exchange router profile differs')
+                    base = wrapper_namespace.get('_base')
+                    base_namespace = vars(base)
+                    venue_ref = base_namespace.get('id')
+                    key_ref = base_namespace.get('apiKey')
+                    if type(venue_ref) is not str or type(key_ref) is not str:
+                        raise ValueError('actual FUTREND exchange metadata unavailable')
+                    scope_owner, scope_proof = _origin(ledger.__name__, 'runtime_scope')
+                    digest_owner, digest_proof = _origin(plan.__name__, 'digest')
+                    canonical_owner, canonical_proof = _origin(plan.__name__, 'canonical')
+                    route_owner, route_proof = _origin('bot_utils.thread_exchange', 'ThreadLocalExchange.__getattr__')
+                    if (scope_owner is not runtime_scope or scope_owner is not ledger.runtime_scope
+                            or digest_owner is not digest or digest_owner is not plan.digest
+                            or canonical_owner is not plan.canonical
+                            or ThreadLocalExchange.__dict__.get('__getattr__') is not route_owner
+                            or not scope_proof.matches(scope_owner) or not digest_proof.matches(digest_owner)
+                            or not route_proof.matches(route_owner) or not canonical_proof.matches(canonical_owner)):
+                        raise ValueError('actual FUTREND runtime scope owner differs')
+                    scope = runtime_scope(self)
+                    if (scope.get('venue') != venue_ref or scope.get('bot') != 'FUTREND'
+                            or scope.get('mode') != 'LIVE'):
+                        raise ValueError('actual FUTREND venue scope differs')
+                    futrend_day_selector = digest(scope)
+                    if (self.BOT_NAME != 'FUTREND' or self.simulation is not False
+                            or self.ex is not wrapper or vars(wrapper) is not wrapper_namespace
+                            or ThreadLocalExchange.__getattribute__ is not object.__getattribute__
+                            or any(name in wrapper_namespace for name in ('id', 'apiKey', '_BASE_ATTRS', '_CLONE_PREFIXES', '__getattribute__'))
+                            or any(name in vars(ThreadLocalExchange) for name in ('id', 'apiKey'))
+                            or vars(ThreadLocalExchange).get('_BASE_ATTRS') is not base_attrs
+                            or vars(ThreadLocalExchange).get('_CLONE_PREFIXES') is not clone_prefixes
+                            or any(type(item) is not str for item in base_attrs)
+                            or any(type(item) is not str for item in clone_prefixes)
+                            or wrapper_namespace.get('_base') is not base or vars(base) is not base_namespace
+                            or base_namespace.get('id') is not venue_ref or base_namespace.get('apiKey') is not key_ref
+                            or ledger.runtime_scope is not scope_owner or plan.digest is not digest_owner
+                            or plan.canonical is not canonical_owner
+                            or ThreadLocalExchange.__dict__.get('__getattr__') is not route_owner
+                            or not scope_proof.matches(scope_owner) or not digest_proof.matches(digest_owner)
+                            or not route_proof.matches(route_owner) or not canonical_proof.matches(canonical_owner)):
+                        raise ValueError('actual FUTREND runtime scope owner changed')
+                except Exception:
+                    futrend_day_selector = None
             published = status_writer(
                 self.LOG_DIR,
                 self.BOT_NAME,
@@ -2150,6 +2233,8 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 self.simulation,
                 threads=threads,
                 extra={
+                    **({"futrend_day_scope_sha256": futrend_day_selector}
+                       if futrend_live_publisher else {}),
                     "open_positions": (
                         None
                         if state_rows is None
@@ -2160,6 +2245,10 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                     **self._entry_admission_runtime_fields(),
                     **observability,
                     **strategy_health,
+                    # Preserve the early bounded-JSON position while keeping
+                    # optional observability fields from overriding the owner.
+                    **({"futrend_day_scope_sha256": futrend_day_selector}
+                       if futrend_live_publisher else {}),
                     **(
                         {"observability_health": observability_health}
                         if observability_health else {}
@@ -2268,6 +2357,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
     #  Run 
 
     def run(self) -> None:
+        from core.version import APP_VERSION
         from core.logger import (log_event, log_separator, log_struct,
                                   set_structured_log_dir, load_j)
         from core.database import (init_db, get_futures_state,
@@ -2276,6 +2366,25 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         from trading.risk_manager import validate_config_or_die
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
         from core.logger import send_telegram
+
+        if not self.simulation:
+            # Keep unresolved flat receipts on disk if TradeState would drop them.
+            # Check the same snapshot that will be used by the startup constructor.
+            trades_raw = load_j(self.DB_FILE, preserve_corrupt=True)
+            pending_flat = {
+                symbol: row for symbol, row in trades_raw.items()
+                if isinstance(row, dict) and row.get("verified_flat_pending_accounting") is True
+            } if isinstance(trades_raw, dict) else {}
+            if pending_flat:
+                from bot_utils.state_persist import validate_futures_state
+
+                _, rejected = validate_futures_state(pending_flat)
+                if rejected:
+                    error = "Verified-flat futures accounting could not be restored; state and claims retained"
+                    write_runtime_status(
+                        self.LOG_DIR, self.BOT_NAME, "failed", self.simulation,
+                        extra={"phase": "state_recovery", "error": error})
+                    raise ValueError(error)
 
         init_db()
         set_metrics_sim_mode(self.simulation)   # pin SIM/LIVE metrics namespace
@@ -2298,7 +2407,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         #  Banner 
         log_separator("", color=self.BOT_COLOR)
         log_event(
-            f"{self.BOT_NAME}-Bot v2 started (dual-thread architecture)",
+            f"{self.BOT_NAME}-Bot v{APP_VERSION} started",
             "START"
         )
         log_event(
@@ -2418,6 +2527,25 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 extra={"phase": "exchange_connect"})
             sys.exit(1)
 
+        # Apply deliberate configuration only after the actual host connected.
+        # Setup rejection does not prevent protection/recovery from starting;
+        # the unchanged Riskreader continues to enforce DAY and policy debt.
+        if (self.BOT_NAME == 'FUTREND' and self.simulation is False
+                and type(self.cfg) is dict and self.cfg.get('DAY_COVERAGE_POLICY_SETUP') is not None):
+            try:
+                from trading.futrend_risk_day_v4 import apply_explicit_coverage_lag_setup
+                from trading.native_training_qualification import _origin
+                setup, setup_proof = _origin('trading.futrend_risk_day_v4', 'apply_explicit_coverage_lag_setup')
+                if setup is not apply_explicit_coverage_lag_setup or not setup_proof.matches(setup):
+                    raise ValueError('original coverage policy setup differs')
+                setup_status = setup(self)
+                if not setup_proof.matches(setup):
+                    raise ValueError('original coverage policy setup changed')
+                if setup_status == 'setup_scope_mismatch':
+                    log_event('FUTREND coverage policy setup belongs to another credential domain; not applied', 'WARN')
+            except Exception as policy_error:
+                log_event('FUTREND coverage policy setup unavailable (' + type(policy_error).__name__ + ')', 'WARN')
+
         #  Init shared infrastructure 
         self.ticker_cache = TickerCache(
             pool_size=self.TICKER_POOL_SIZE,
@@ -2448,7 +2576,8 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 self._log_error("live-start telegram alert", e)
 
         #  Load state 
-        trades_raw = load_j(self.DB_FILE, preserve_corrupt=True)
+        if self.simulation:
+            trades_raw = load_j(self.DB_FILE, preserve_corrupt=True)
         from trading.cooldown_utils import load_cooldown_state
         self.cool = load_cooldown_state(self.COOLDOWN_FILE)
         if not self.cool.source_valid:
@@ -2477,8 +2606,17 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         # Claims registry is for REAL-account coexistence only  a SIM bot
         # holds nothing real and must not claim coins away from a LIVE bot.
         # bot_name=None disables the registry writes for SIM (TradeState guards).
-        self.state = TradeState(self.DB_FILE, trades_raw, is_futures=True,
-                                bot_name=(self.BOT_NAME if not self.simulation else None))
+        if self.BOT_NAME == "FUTREND" and self.simulation is False:
+            from trading.futures_reduce_fill_ledger import runtime_scope
+            self.state = TradeState(
+                self.DB_FILE, trades_raw, is_futures=True, bot_name=self.BOT_NAME,
+                carrier_context_bot_name=self.BOT_NAME,
+                carrier_context_mode_is_sim=self.simulation,
+                carrier_runtime_scope=runtime_scope(self),
+            )
+        else:
+            self.state = TradeState(self.DB_FILE, trades_raw, is_futures=True,
+                                    bot_name=(self.BOT_NAME if not self.simulation else None))
         if self.state.init_rejected:
             r = self.state.init_rejected
             log_event(
@@ -2488,132 +2626,137 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 "WARN"
             )
 
-        if self.simulation:
-            self._recover_simulated_entry_tca_pending()
-
-        #  Stale-state cleanup 
-        # SCOPED to THIS bot: futures_state is shared with the CROSS bot, so an
-        # unscoped read here made the FUTURES startup delete the CROSS bot's
-        # live dashboard rows (and vice versa)  they look "stale" because the
-        # other bot's symbols aren't in this bot's state. Only clean our own.
         try:
-            self._cleanup_stale_futures_dashboard_state(
-                get_futures_state,
-                remove_futures_state,
-                log_event,
-            )
-        except Exception as e:
-            self._log_error("startup-cleanup", e)
+            if self.BOT_NAME == "FUTREND":
+                from core.original_capture_service import start_original_capture
+                start_original_capture(self)
+            if self.simulation:
+                self._recover_simulated_entry_tca_pending()
 
-        #  Startup reconciliation (in mixin) 
-        if not self.simulation:
-            startup_recovery_cutoff = now_utc().strftime("%Y-%m-%d %H:%M:%S")
-            recovery_ok, recovery_generation = self._refresh_entry_recovery_barrier(
-                log_event,
-                context="startup",
-            )
-            reconciliation_ok = self._startup_reconciliation()
-            if reconciliation_ok:
-                recovery_ok = self._finalize_qualified_zero_fill_recoveries(
+            #  Stale-state cleanup 
+            # SCOPED to THIS bot: futures_state is shared with the CROSS bot, so an
+            # unscoped read here made the FUTURES startup delete the CROSS bot's
+            # live dashboard rows (and vice versa)  they look "stale" because the
+            # other bot's symbols aren't in this bot's state. Only clean our own.
+            try:
+                self._cleanup_stale_futures_dashboard_state(
+                    get_futures_state,
+                    remove_futures_state,
                     log_event,
+                )
+            except Exception as e:
+                self._log_error("startup-cleanup", e)
+
+            #  Startup reconciliation (in mixin) 
+            if not self.simulation:
+                startup_recovery_cutoff = now_utc().strftime("%Y-%m-%d %H:%M:%S")
+                recovery_ok, recovery_generation = self._refresh_entry_recovery_barrier(
+                    log_event,
+                    context="startup",
+                )
+                reconciliation_ok = self._startup_reconciliation()
+                if reconciliation_ok:
+                    recovery_ok = self._finalize_qualified_zero_fill_recoveries(
+                        log_event,
+                        reconciliation_ok=reconciliation_ok,
+                    )
+                    self._finalize_interrupted_candidates(
+                        log_event,
+                        reconciliation_ok=reconciliation_ok,
+                        startup_cutoff=startup_recovery_cutoff,
+                    )
+                self._complete_entry_recovery_barrier(
+                    recovery_generation,
+                    recovery_ok=recovery_ok,
                     reconciliation_ok=reconciliation_ok,
                 )
-                self._finalize_interrupted_candidates(
-                    log_event,
-                    reconciliation_ok=reconciliation_ok,
-                    startup_cutoff=startup_recovery_cutoff,
+
+            # Register every shutdown handler before worker threads start.  The
+            # Windows launcher uses CTRL_BREAK_EVENT, so silently missing SIGBREAK
+            # would turn a requested graceful close into an unhandled termination.
+            signal.signal(signal.SIGINT, self._shutdown_handler)
+            signal.signal(signal.SIGTERM, self._shutdown_handler)
+            if hasattr(signal, "SIGBREAK"):
+                signal.signal(signal.SIGBREAK, self._shutdown_handler)
+            atexit.register(self._shutdown_handler)
+
+            #  Start threads 
+            self._monitor_thread = threading.Thread(
+                target=self._monitor_loop, daemon=True,
+                name=f"{self.BOT_NAME}Monitor",
+            )
+            self._scan_thread = threading.Thread(
+                target=self._scan_loop, daemon=True,
+                name=f"{self.BOT_NAME}Scan",
+            )
+            self._reconcile_thread = threading.Thread(
+                target=self._reconcile_loop, daemon=True,
+                name=f"{self.BOT_NAME}Reconcile",
+            )
+            if self._owns_markout_worker():
+                from trading.execution_quality import run_tca_markout_worker
+
+                self._markout_thread = threading.Thread(
+                    target=run_tca_markout_worker,
+                    args=(self.ex, self._shutdown_event),
+                    kwargs={
+                        "poll_interval_seconds": self.MARKOUT_POLL_INTERVAL_SEC,
+                        "limit": 25,
+                        "max_overdue_seconds": self.MARKOUT_MAX_OVERDUE_SEC,
+                        "health_callback": self._record_markout_worker_health,
+                        "worker_family": "futures",
+                        "sim_swap_venue": self.ex.id,
+                        "live_swap_venue": self.ex.id,
+                    },
+                    daemon=True,
+                    name=f"{self.BOT_NAME}Markouts",
                 )
-            self._complete_entry_recovery_barrier(
-                recovery_generation,
-                recovery_ok=recovery_ok,
-                reconciliation_ok=reconciliation_ok,
-            )
+            if self._venue_recorder_requested():
+                from core.paths import DATA_DIR
+                from trading.venue_recorder import VenueRecorder
 
-        # Register every shutdown handler before worker threads start.  The
-        # Windows launcher uses CTRL_BREAK_EVENT, so silently missing SIGBREAK
-        # would turn a requested graceful close into an unhandled termination.
-        signal.signal(signal.SIGINT, self._shutdown_handler)
-        signal.signal(signal.SIGTERM, self._shutdown_handler)
-        if hasattr(signal, "SIGBREAK"):
-            signal.signal(signal.SIGBREAK, self._shutdown_handler)
-        atexit.register(self._shutdown_handler)
-
-        #  Start threads 
-        self._monitor_thread = threading.Thread(
-            target=self._monitor_loop, daemon=True,
-            name=f"{self.BOT_NAME}Monitor",
-        )
-        self._scan_thread = threading.Thread(
-            target=self._scan_loop, daemon=True,
-            name=f"{self.BOT_NAME}Scan",
-        )
-        self._reconcile_thread = threading.Thread(
-            target=self._reconcile_loop, daemon=True,
-            name=f"{self.BOT_NAME}Reconcile",
-        )
-        if self._owns_markout_worker():
-            from trading.execution_quality import run_tca_markout_worker
-
-            self._markout_thread = threading.Thread(
-                target=run_tca_markout_worker,
-                args=(self.ex, self._shutdown_event),
-                kwargs={
-                    "poll_interval_seconds": self.MARKOUT_POLL_INTERVAL_SEC,
-                    "limit": 25,
-                    "max_overdue_seconds": self.MARKOUT_MAX_OVERDUE_SEC,
-                    "health_callback": self._record_markout_worker_health,
-                    "worker_family": "futures",
-                },
-                daemon=True,
-                name=f"{self.BOT_NAME}Markouts",
-            )
-        if self._venue_recorder_requested():
-            from core.paths import DATA_DIR
-            from trading.venue_recorder import VenueRecorder
-
-            recorder = VenueRecorder(
-                self.ex,
-                DATA_DIR / "venue_native",
-                max_symbols=int(self.C("VENUE_RECORDER_MAX_SYMBOLS", 8)),
-                depth_levels=int(self.C("VENUE_RECORDER_DEPTH_LEVELS", 20)),
-                micro_interval_seconds=float(
-                    self.C("VENUE_RECORDER_MICRO_INTERVAL_SECONDS", 6.0)
-                ),
-                overview_interval_seconds=float(
-                    self.C("VENUE_RECORDER_OVERVIEW_INTERVAL_SECONDS", 60.0)
-                ),
-                retention_days=int(
-                    self.C("VENUE_RECORDER_RETENTION_DAYS", 30)
-                ),
-                max_storage_gib=float(
-                    self.C("VENUE_RECORDER_MAX_STORAGE_GIB", 150.0)
-                ),
-                log_event=log_event,
-                l2_mode=str(self.C("VENUE_L2_MODE", "disabled")),
-                l2_sample_interval_seconds=float(
-                    self.C("VENUE_L2_SAMPLE_INTERVAL_SECONDS", 1.0)
-                ),
-                l2_stale_after_ms=int(
-                    self.C("VENUE_L2_STALE_AFTER_MS", 5_000)
-                ),
-                health_callback=self._record_venue_recorder_health,
-            )
-            self._venue_recorder = recorder
-            self._venue_health_stale_sec = max(
-                self.VENUE_HEALTH_MIN_STALE_SEC,
-                recorder.micro_interval * 3.0,
-            )
-            self._venue_recorder_thread = threading.Thread(
-                target=recorder.run,
-                args=(self._shutdown_event,),
-                daemon=True,
-                name="FUTURESVenueRecorder",
-            )
-        if self._markout_thread is not None:
-            self._markout_started_monotonic = time.monotonic()
-        if self._venue_recorder_thread is not None:
-            self._venue_started_monotonic = time.monotonic()
-        try:
+                recorder = VenueRecorder(
+                    self.ex,
+                    DATA_DIR / "venue_native",
+                    max_symbols=int(self.C("VENUE_RECORDER_MAX_SYMBOLS", 8)),
+                    depth_levels=int(self.C("VENUE_RECORDER_DEPTH_LEVELS", 20)),
+                    micro_interval_seconds=float(
+                        self.C("VENUE_RECORDER_MICRO_INTERVAL_SECONDS", 6.0)
+                    ),
+                    overview_interval_seconds=float(
+                        self.C("VENUE_RECORDER_OVERVIEW_INTERVAL_SECONDS", 60.0)
+                    ),
+                    retention_days=int(
+                        self.C("VENUE_RECORDER_RETENTION_DAYS", 30)
+                    ),
+                    max_storage_gib=float(
+                        self.C("VENUE_RECORDER_MAX_STORAGE_GIB", 150.0)
+                    ),
+                    log_event=log_event,
+                    l2_mode=str(self.C("VENUE_L2_MODE", "disabled")),
+                    l2_sample_interval_seconds=float(
+                        self.C("VENUE_L2_SAMPLE_INTERVAL_SECONDS", 1.0)
+                    ),
+                    l2_stale_after_ms=int(
+                        self.C("VENUE_L2_STALE_AFTER_MS", 5_000)
+                    ),
+                    health_callback=self._record_venue_recorder_health,
+                )
+                self._venue_recorder = recorder
+                self._venue_health_stale_sec = max(
+                    self.VENUE_HEALTH_MIN_STALE_SEC,
+                    recorder.micro_interval * 3.0,
+                )
+                self._venue_recorder_thread = threading.Thread(
+                    target=recorder.run,
+                    args=(self._shutdown_event,),
+                    daemon=True,
+                    name="FUTURESVenueRecorder",
+                )
+            if self._markout_thread is not None:
+                self._markout_started_monotonic = time.monotonic()
+            if self._venue_recorder_thread is not None:
+                self._venue_started_monotonic = time.monotonic()
             start_threads_or_shutdown(
                 (
                     thread
@@ -2672,6 +2815,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                                 simulation=self.simulation, state=self.state,
                                 last_sent=self._last_hourly_status,
                                 safe_mode_active=self.safe_mode.is_active(),
+                                settlement_host=self,
                             )
                         except Exception:
                             pass
@@ -2683,6 +2827,18 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                     self._shutdown_event.wait(timeout=2)
             except KeyboardInterrupt:
                 self._shutdown_handler(signum="KeyboardInterrupt")
+        except KeyboardInterrupt:
+            # Startup, including the optional observer launch, is inside this
+            # protected scope too. Honor the received interrupt before waiting
+            # for a terminal shutdown action in the finally barrier.
+            try:
+                self._shutdown_handler(signum="KeyboardInterrupt")
+            except Exception as exc:
+                try:
+                    silent_log(f"{self.BOT_NAME} startup interrupt shutdown", exc)
+                except Exception:
+                    pass
+            raise
         finally:
             self._shutdown_event.set()
             self._reconcile_wakeup_event.set()
@@ -2718,6 +2874,13 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 state_flush = getattr(self.state, "finalize_pending", None)
                 if callable(state_flush):
                     resource_closers["trade_state_persistence"] = state_flush
+                if self.BOT_NAME == "FUTREND":
+                    from core.original_capture_service import OriginalCaptureService
+                    capture_service = getattr(self, "_original_capture_service", None)
+                    if type(capture_service) is OriginalCaptureService and capture_service.owner is self:
+                        resource_closers["original_capture_resources"] = (
+                            lambda service=capture_service: service.shutdown_resources(timeout=0.)
+                        )
                 venue_recorder = getattr(self, "_venue_recorder", None)
                 if venue_recorder is not None:
                     resource_closers["venue_recorder_resources"] = (
@@ -2731,9 +2894,13 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                             timeout=0.0
                         )
                     )
+                shutdown_status_writer = write_runtime_status
+                if self.BOT_NAME == "FUTREND":
+                    from core.original_capture_service import capture_shutdown_status_writer
+                    shutdown_status_writer = capture_shutdown_status_writer(self, write_runtime_status)
                 wait_for_runtime_shutdown(
                     self,
-                    write_runtime_status,
+                    shutdown_status_writer,
                     log_event,
                     resource_closers=resource_closers,
                 )
@@ -2770,6 +2937,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         raw_ex = None
         wrapped_ex = None
         connected = False
+        market_startup_primary = None
 
         def _cleanup_failed_connection() -> None:
             target = wrapped_ex if wrapped_ex is not None else raw_ex
@@ -2812,7 +2980,9 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                             "futures load_markets API budget exhausted"
                         )
                     try:
-                        raw_ex.load_markets()
+                        from trading.original_futures_market_capture import observe_original_futures_catalog
+                        with observe_original_futures_catalog(self,raw_ex):
+                            raw_ex.load_markets()
                         if hasattr(raw_ex, "markets"):
                             market_snapshot = raw_ex.markets
                             if (
@@ -2987,9 +3157,19 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             log_event(f"Futures connection failed: {e}", "WARN")
             self._log_error("Connection", e)
             return False
+        except BaseException as market_startup_control:
+            market_startup_primary = market_startup_control
+            raise
         finally:
-            if not connected:
-                _cleanup_failed_connection()
+            try:
+                if not connected:
+                    _cleanup_failed_connection()
+            except BaseException as original_cleanup_control:
+                market_startup_primary = original_cleanup_control
+                raise
+            finally:
+                from trading.original_futures_market_capture import finish_original_futures_startup_market
+                finish_original_futures_startup_market(self,primary=market_startup_primary)
 
     #  Shutdown 
 

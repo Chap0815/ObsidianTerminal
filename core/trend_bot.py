@@ -19,6 +19,8 @@ brake and daily-loss protection run on the existing fast monitor cadence.
 from __future__ import annotations
 
 import math
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 import time as _time
 from typing import Optional, Tuple, Dict, List
 
@@ -39,6 +41,14 @@ from trading.trend_signal import (is_in_trend, params_from_cfg, TrendParams,
                                    has_full_history, bars_required)
 from trading.vol_target import (realized_vol, vol_target_multiplier,
                                 basket_median_vol)
+
+
+class _TrendDailyWork:
+    def __init__(self, executor: ThreadPoolExecutor):
+        self.executor = executor
+        self.future: Future | None = None
+        self.last_attempt: float | None = None
+        self.last_completed: float | None = None
 
 
 class TrendBot(SpotBot):
@@ -118,6 +128,8 @@ class TrendBot(SpotBot):
 
     def _get_daily_closes(self, sym: str, need: int) -> List[float]:
         """Daily closes for `sym`, cached ~1h (signal only moves on new bars)."""
+        from trading.spot_upstream_capture import begin_trend_daily,remember_daily_hit,remember_daily_return,observe_public_call
+        upstream_daily=begin_trend_daily(self,sym,need)
         cache_now = _time.monotonic()
         cache = getattr(self, "_dc_cache", None)
         if cache is None:
@@ -140,6 +152,7 @@ class TrendBot(SpotBot):
             # The latest completed daily candle changes at UTC midnight even
             # when this process's monotonic cache TTL has not expired yet.
             if ent[2] == current_bucket:
+                remember_daily_hit(upstream_daily,self,ent)
                 return ent[1]
         try:
             reservation = try_consume_api_call(
@@ -152,9 +165,10 @@ class TrendBot(SpotBot):
             return []
         try:
             try:
-                bars = self.ex.fetch_ohlcv(
-                    f"{sym}/USDT", "1d", limit=need + 6
-                )
+                with observe_public_call(upstream_daily,self.ex,"fetch_ohlcv") as upstream_call:
+                    bars = self.ex.fetch_ohlcv(
+                        f"{sym}/USDT", "1d", limit=need + 6
+                    )
                 if not isinstance(bars, list):
                     raise TypeError("trend OHLCV returned no candle list")
                 if any(
@@ -196,6 +210,7 @@ class TrendBot(SpotBot):
             self._log_error(f"trend fetch_ohlcv {sym}", e)
             return []
         cache[sym] = (cache_now, closes, current_time_ms // 86_400_000)
+        remember_daily_return(upstream_daily,self,cache[sym],bars,closes,current_time_ms,upstream_call)
         return closes
 
     def _current_price(self, sym: str) -> float:
@@ -294,6 +309,8 @@ class TrendBot(SpotBot):
                 self._log_error(f"trend pending accounting retry {sym}", exc)
                 _defer_spot_accounting_retry(self, sym, d)
             return True
+        if d.get("verified_flat_pending_accounting") is True:
+            return True
         if d.get("claim_conflict"):
             try:
                 from core.logger import log_event
@@ -330,7 +347,11 @@ class TrendBot(SpotBot):
         if not has_full_history(closes, p):
             self._warn_short_history(sym, len(closes), need)
             return held, 0, {}
-        return is_in_trend(closes, p, currently_held=held)
+        from trading.spot_upstream_capture import begin_trend_computation,record_trend_signal
+        upstream_signal=begin_trend_computation(self,'signal')
+        _trend_result=is_in_trend(closes,p,currently_held=held)
+        record_trend_signal(upstream_signal,self,sym,closes,p,held,_trend_result)
+        return _trend_result
 
     def _warn_short_history(self, sym: str, got: int, need: int) -> None:
         from core.logger import log_event
@@ -352,7 +373,8 @@ class TrendBot(SpotBot):
         while not self._shutdown_event.is_set():
             interval = self._check_interval_sec()
             try:
-                self._trend_buy_pass()
+                from trading.original_trend_worker_capture import invoke_original_trend_worker_entry
+                invoke_original_trend_worker_entry(self, self._trend_buy_pass)
             except Exception as e:
                 log_event(f"Trend scan error: {e}", "WARN")
                 self._log_error("trend scan", e)
@@ -396,10 +418,17 @@ class TrendBot(SpotBot):
             _lb = int(float(self.C("TREND_VOL_TARGET_LOOKBACK", 30)))
             _need = max(bars_required(p), _lb + 1)
             for _s in universe:
-                _v = realized_vol(self._get_daily_closes(_s, _need), _lb)
+                from trading.spot_upstream_capture import begin_trend_computation,record_trend_vol,record_trend_basket
+                _vol_closes=self._get_daily_closes(_s,_need)
+                upstream_vol=begin_trend_computation(self,'vol')
+                _v=realized_vol(_vol_closes,_lb)
+                record_trend_vol(upstream_vol,self,_s,_vol_closes,_lb,_v)
                 if _v:
                     vols[_s] = _v
+            from trading.spot_upstream_capture import begin_trend_computation,record_trend_basket
+            upstream_basket=begin_trend_computation(self,'basket')
             med = basket_median_vol(list(vols.values()))
+            record_trend_basket(upstream_basket,self,universe,vols,med)
             if med is None:
                 seen = getattr(self, "_vol_target_warned", False)
                 if not seen:
@@ -502,16 +531,24 @@ class TrendBot(SpotBot):
                 direction="BUY",
             )
             from trading.expectancy_telemetry import expectancy_feature_value
+            from trading.original_spot_runtime_capture import (
+                begin_original_spot_features,finish_original_spot_features,invoke_original_spot_admission,
+            )
+            spot_feature_pending=begin_original_spot_features(self,entry_id=entry_id,symbol=f"{sym}/USDT",
+                raw_features={"trend_votes":votes,"realized_vol":vols.get(sym)},
+                producer_inputs={"vol_target_enabled":vt_on,"basket_median_vol":med})
+            from trading.spot_upstream_capture import begin_trend_computation,record_trend_size
+            upstream_size=begin_trend_computation(self,'size')
+            raw_size_multiplier=(vol_target_multiplier(vols.get(sym),med) if vt_on else 1.0)
+            record_trend_size(upstream_size,self,sym,vt_on,vols.get(sym),med,raw_size_multiplier)
 
             expectancy_features = {
                 "trend_votes": expectancy_feature_value(votes),
                 "realized_vol": expectancy_feature_value(vols.get(sym)),
-                "size_multiplier": float(
-                    vol_target_multiplier(vols.get(sym), med)
-                    if vt_on
-                    else 1.0
-                ),
+                "size_multiplier": float(raw_size_multiplier),
             }
+            spot_feature_observation=finish_original_spot_features(self,spot_feature_pending,
+                features=expectancy_features,raw_size_multiplier=raw_size_multiplier)
             if not regime_refresh_attempted:
                 regime_refresh_attempted = True
                 try:
@@ -546,22 +583,33 @@ class TrendBot(SpotBot):
                 expectancy_mode = normalize_gate_mode(
                     self.C("NET_EXPECTANCY_MODE", "shadow")
                 )
-                admission = evaluate_entry_admission(
-                    exchange=self.ex,
-                    intent_id=entry_id,
-                    bot_name=self.BOT_NAME,
-                    symbol=f"{sym}/USDT",
-                    side="LONG",
-                    requested_notional=coin_size,
-                    portfolio_mode=portfolio_mode,
-                    expectancy_mode=expectancy_mode,
-                    account_type="spot",
-                    features=expectancy_features,
-                    limits=portfolio_limits_from_config(
-                        self.C, max_net_default=100.0,
-                        max_beta_default=100.0,
-                    ),
+                from trading.entry_model_pin import (
+                    prepare_entry_model_context, entry_model_decision_scope, entry_model_protocol_ready,
                 )
+                try:
+                    model_context = prepare_entry_model_context(self, entry_id=entry_id,
+                        symbol=f"{sym}/USDT", direction="LONG", execution_mode=entry_mode)
+                except (ValueError, TypeError):
+                    emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=sym,
+                        stage="blocked", mode=entry_mode, reason="entry_model_pin_unavailable")
+                    continue
+                with entry_model_decision_scope(model_context):
+                    admission = invoke_original_spot_admission(self,spot_feature_observation,evaluate_entry_admission,
+                        exchange=self.ex,
+                        intent_id=entry_id,
+                        bot_name=self.BOT_NAME,
+                        symbol=f"{sym}/USDT",
+                        side="LONG",
+                        requested_notional=coin_size,
+                        portfolio_mode=portfolio_mode,
+                        expectancy_mode=expectancy_mode,
+                        account_type="spot",
+                        features=expectancy_features,
+                        limits=portfolio_limits_from_config(
+                            self.C, max_net_default=100.0,
+                            max_beta_default=100.0,
+                        ),
+                    )
                 log_struct(
                     "entry_admission",
                     bot=self.BOT_NAME,
@@ -577,6 +625,10 @@ class TrendBot(SpotBot):
                     expected_net_bps=admission.expectancy.expected_net_bps,
                     model_version=admission.expectancy.model_version,
                 )
+                if not entry_model_protocol_ready(model_context):
+                    emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=sym,
+                        stage="blocked", mode=entry_mode, reason="entry_model_pin_unavailable")
+                    continue
                 if not admission.allowed:
                     emit_entry_lifecycle(
                         entry_id,
@@ -587,6 +639,16 @@ class TrendBot(SpotBot):
                         reason="entry_admission",
                     )
                     continue
+
+            if self.simulation and getattr(getattr(self,'_entry_model_pin_session',None),'source',None)=='active':
+                # Explicit DEV research only; no simulated trade/risk outcome is replaced.
+                try:
+                    from trading.entry_model_pin import evaluate_original_spot_sim_shadow_entry
+                    sim_model_context=evaluate_original_spot_sim_shadow_entry(self,entry_id=entry_id,
+                        symbol=f'{sym}/USDT',features=expectancy_features)
+                except Exception as sim_model_error:
+                    try:self._log_error('SIM entry model research',sim_model_error)
+                    except Exception:pass
             if self._is_in_cooldown(sym):
                 emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=sym,
                                      stage="blocked", mode=entry_mode,
@@ -619,7 +681,7 @@ class TrendBot(SpotBot):
                     )
                     continue
             _trend_claimed = not self.simulation
-            from core.spot_bot_scan import SpotBuyOutcomeUnknown
+            from core.spot_bot_scan import SpotBuyOutcomeUnknown, _note_spot_order_unknown
 
             blocked_by_cooldown = False
             try:
@@ -645,6 +707,7 @@ class TrendBot(SpotBot):
                     mode=entry_mode,
                     reason=type(_buy_exc).__name__,
                 )
+                _note_spot_order_unknown(self, sym, _buy_exc)
                 raise
             except Exception as _buy_exc:
                 emit_entry_lifecycle(
@@ -861,7 +924,9 @@ class TrendBot(SpotBot):
         # patch it in place with the corrected NET amount + fees instead of a
         # second full add. Fall back to add() if the provisional didn't land.
         from core.logger import _date as _utc_now_str
+        from trading.spot_acquisition_basis import entry_policy_marker,final_entry_acquisition
         fields = {
+            "spot_acquisition_entry_v1": entry_policy_marker(entry_id,self.BOT_NAME,self.simulation,finalized=basis_verified),
             "buy": fill_price,
             "highest": fill_price,
             "invested_usdt": invested_usdt,
@@ -871,6 +936,7 @@ class TrendBot(SpotBot):
             "be_active": False,
             "break_even": False,
             "initial_entry_fee": entry_fee,
+            "spot_acquisition_basis_v1": final_entry_acquisition(entry_id,invested_usdt,gross_amount,amount,entry_fee,verified=basis_verified),
             "fees_paid": entry_fee,
             "strategy": "trend",
             "entry_votes": votes,
@@ -885,7 +951,10 @@ class TrendBot(SpotBot):
 
         create_fields = dict(fields)
         create_fields["buy_time"] = _utc_now_str()
-        return promote_position_generation(
+        from trading.original_spot_state_capture import invoke_original_spot_state_promotion
+        return invoke_original_spot_state_promotion(
+            self,
+            promote_position_generation,
             self.state,
             sym,
             fields,
@@ -902,60 +971,61 @@ class TrendBot(SpotBot):
         interval = self._monitor_interval_sec()
         log_event(f"Trend safety monitor started (every {interval}s)",
                   "INFO")
-        last_trend_check = None
-        last_trend_attempt = None
-        last_killswitch_check = None
-        while not self._shutdown_event.is_set():
-            interval = self._monitor_interval_sec()
-            now = None
-            evaluate_trend = False
-            try:
-                current = _time.monotonic()
-                if isinstance(current, bool) or not math.isfinite(current):
-                    raise ValueError("invalid monotonic scheduler clock")
-                now = current
-                trend_interval = self._check_interval_sec()
-                evaluate_trend = (
-                    last_trend_check is None or now < last_trend_check
-                    or now - last_trend_check >= trend_interval
-                )
-                # Unknown daily evidence must not consume the strategy slot,
-                # but retrying every fast safety tick would waste API budget.
-                if (evaluate_trend and last_trend_attempt is not None
-                        and now >= last_trend_attempt
-                        and now - last_trend_attempt < 60.0):
-                    evaluate_trend = False
-            except Exception as e:
-                self._log_error("trend candle scheduler", e)
-            if (now is None or last_killswitch_check is None
-                    or now < last_killswitch_check or now - last_killswitch_check >= 60):
-                try:
-                    self._trend_killswitch()
-                    last_killswitch_check = now
-                except Exception as e:
-                    self._log_error("trend killswitch", e)
-            try:
-                if evaluate_trend:
-                    last_trend_attempt = now
-                completed = self._trend_exit_pass(evaluate_trend=evaluate_trend)
-                if evaluate_trend and completed is True:
-                    last_trend_check = now
-            except Exception as e:
-                self._log_error("trend safety monitor", e)
-            if self._shutdown_event.wait(timeout=interval):
-                return
-
-    def _trend_exit_pass(self, *, evaluate_trend: bool = True) -> bool:
-        from core.logger import log_event
-        p = None
-        completed = True
-        if evaluate_trend:
-            try:
-                p = self._trend_params()
-            except Exception as e:
+        # Keep the monitor alive at shutdown until its read-only worker exits.
+        # The original finalizer uses that liveness to retain exchange resources.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="trend-daily") as executor:
+            daily = _TrendDailyWork(executor)
+            last_killswitch_check = None
+            while not self._shutdown_event.is_set():
+                interval = self._monitor_interval_sec()
+                now = None
                 evaluate_trend = False
-                completed = False
-                self._log_error("trend signal parameters", e)
+                try:
+                    current = _time.monotonic()
+                    if isinstance(current, bool) or not math.isfinite(current):
+                        raise ValueError("invalid monotonic scheduler clock")
+                    now = current
+                    trend_interval = self._check_interval_sec()
+                    evaluate_trend = daily.future is None and (
+                        daily.last_completed is None or now < daily.last_completed
+                        or now - daily.last_completed >= trend_interval
+                    )
+                    # Unknown daily evidence must not consume the strategy slot,
+                    # but retrying every fast safety tick would waste API budget.
+                    if (evaluate_trend and daily.last_attempt is not None
+                            and now >= daily.last_attempt
+                            and now - daily.last_attempt < 60.0):
+                        evaluate_trend = False
+                except Exception as e:
+                    self._log_error("trend candle scheduler", e)
+                if (now is None or last_killswitch_check is None
+                        or now < last_killswitch_check or now - last_killswitch_check >= 60):
+                    try:
+                        self._trend_killswitch()
+                        last_killswitch_check = now
+                    except Exception as e:
+                        self._log_error("trend killswitch", e)
+                try:
+                    from trading.original_trend_worker_capture import invoke_original_trend_worker_safety
+                    invoke_original_trend_worker_safety(
+                        self, self._trend_exit_pass, evaluate_trend=evaluate_trend,
+                        daily_work=daily, now=now,
+                    )
+                except Exception as e:
+                    self._log_error("trend safety monitor", e)
+                if self._shutdown_event.wait(timeout=interval):
+                    if daily.future is not None:
+                        daily.future.cancel()
+                    return
+
+    def _trend_exit_pass(
+        self, *, evaluate_trend: bool = True,
+        daily_work: _TrendDailyWork | None = None, now: float | None = None,
+    ) -> bool:
+        from core.logger import log_event
+        completed = True
+        daily_candidates = []
+        collect_daily = evaluate_trend or (daily_work is not None and daily_work.future is not None)
         try:
             raw_disaster = self.C("INITIAL_STOP_LOSS", -30.0)
         except Exception as e:
@@ -968,7 +1038,10 @@ class TrendBot(SpotBot):
             if self._shutdown_event.is_set():
                 return False
             try:
-                result = self._trend_exit_one(sym, p, disaster, evaluate_trend=evaluate_trend)
+                result = self._trend_exit_one(
+                    sym, None, disaster, evaluate_trend=collect_daily,
+                    daily_candidates=daily_candidates,
+                )
                 if result is not True:
                     completed = False
             except Exception as e:
@@ -978,9 +1051,114 @@ class TrendBot(SpotBot):
                     "WARN",
                 )
                 self._log_error(f"trend exit {sym}", e)
+        if daily_work is not None:
+            self._complete_trend_daily_work(daily_work, disaster, daily_candidates)
+            if evaluate_trend and daily_work.future is None and not self._shutdown_event.is_set():
+                daily_work.last_attempt = now
+                self._start_trend_daily_work(daily_work, daily_candidates, completed)
+            return completed
+        if not evaluate_trend:
+            return completed
+        try:
+            p = self._trend_params()
+        except Exception as e:
+            self._log_error("trend signal parameters", e)
+            return False
+        for sym, row, price in daily_candidates:
+            try:
+                if not self._trend_daily_exit(sym, row, price, p, disaster=disaster):
+                    completed = False
+            except Exception as e:
+                completed = False
+                log_event(f"Trend exit {sym} failed: {type(e).__name__}", "WARN")
+                self._log_error(f"trend exit {sym}", e)
         return completed
 
-    def _trend_exit_one(self, sym: str, p, disaster: float, *, evaluate_trend: bool = True) -> bool:
+    def _start_trend_daily_work(self, work: _TrendDailyWork, candidates, completed) -> None:
+        published = Event()
+        admitted = False
+
+        def collect():
+            published.wait()
+            if admitted:
+                return self._collect_trend_daily_signals(candidates, completed)
+            return None, (), False
+
+        # submit can enqueue before starting its first thread. An orphan job
+        # from a failed submit must never issue I/O on a subsequent retry.
+        try:
+            work.future = work.executor.submit(collect)
+            admitted = True
+        finally:
+            published.set()
+
+    def _collect_trend_daily_signals(self, candidates, completed):
+        """Read daily inputs and compute signals without placing orders."""
+        from core.clock import now_ms
+        from core.database import close_thread_local_conn
+
+        if self._shutdown_event.is_set():
+            return None, (), False
+        try:
+            day = int(now_ms()) // 86_400_000
+            try:
+                params = self._trend_params()
+            except Exception as e:
+                self._log_error("trend signal parameters", e)
+                return day, (), False
+            signals = []
+            for sym, row, price in candidates:
+                if self._shutdown_event.is_set():
+                    return day, (), False
+                try:
+                    signal = self._evaluate(sym, held=True, p=params)
+                    signals.append((sym, row, price, signal))
+                except Exception as e:
+                    completed = False
+                    self._log_error(f"trend signal {sym}", e)
+            return day, signals, completed
+        finally:
+            try:
+                if close_thread_local_conn() is not True:
+                    self._log_error("trend daily database cleanup", RuntimeError("connection still open"))
+            finally:
+                close_clone = getattr(getattr(self, "ex", None), "close_current_thread_clone", None)
+                if callable(close_clone) and close_clone() is not True:
+                    self._log_error("trend daily exchange cleanup", RuntimeError("clone still open"))
+
+    def _complete_trend_daily_work(
+        self, work: _TrendDailyWork, disaster: float, current_candidates,
+    ) -> None:
+        from core.clock import now_ms
+
+        if work.future is None or not work.future.done():
+            return
+        future = work.future
+        work.future = None
+        day, signals, completed = future.result()
+        if self._shutdown_event.is_set() or int(now_ms()) // 86_400_000 != day:
+            return
+        protected = {sym for sym, _row, _price in current_candidates}
+        for sym, row, price, signal in signals:
+            try:
+                if sym not in protected:
+                    if self.state.get(sym) is not None:
+                        completed = False
+                    continue
+                if not self._trend_daily_exit(
+                    sym, row, price, None, disaster=disaster, signal=signal, signal_day=day,
+                ):
+                    completed = False
+            except Exception as e:
+                completed = False
+                self._log_error(f"trend exit {sym}", e)
+        if completed:
+            work.last_completed = work.last_attempt
+
+    def _trend_exit_one(
+        self, sym: str, p, disaster: float, *, evaluate_trend: bool = True,
+        daily_candidates: list[tuple[str, dict, float]] | None = None,
+    ) -> bool:
         from core.logger import log_event
         from bot_utils.trade_state import same_position_generation
 
@@ -1008,28 +1186,80 @@ class TrendBot(SpotBot):
             self._note_spot_price_unavailable(sym, log_event)
             return False
         self._clear_spot_price_unavailable(sym, log_event)
-        buy = float(d.get("buy", 0) or 0)
-
-        # Disaster brake: hard stop far below entry (flash-crash / gap
-        # protection). The trend exit normally fires well before this; pure
-        # last-resort safety so an overnight gap can't run unbounded.
-        if (not d.get("entry_price_unverified") and curr > 0 and buy > 0
-                and (curr / buy - 1.0) * 100.0 <= disaster):
-            log_event(f" Trend disaster-stop {sym}: "
-                      f"{(curr/buy-1)*100:.1f}% <= {disaster:.0f}%", "WARN")
-            self._execute_full_exit(sym, d, curr, "Disaster stop")
+        if TrendBot._trend_disaster_exit(self, sym, d, curr, disaster):
             return not bool(self.state.get(sym))
 
         if not evaluate_trend:
             return True
-        in_trend, votes, detail = self._evaluate(sym, held=True, p=p)
-        if not detail or curr <= 0:
+        if daily_candidates is not None:
+            # Finish protection for every position before a daily fetch can wait.
+            daily_candidates.append((sym, d, curr))
+            return True
+        return TrendBot._trend_daily_exit(self, sym, d, curr, p)
+
+    def _trend_disaster_exit(self, sym: str, row: dict, price: float, disaster: float) -> bool:
+        from core.logger import log_event
+
+        buy = float(row.get("buy", 0) or 0)
+        if row.get("entry_price_unverified") or price <= 0 or buy <= 0:
+            return False
+        loss_pct = (price / buy - 1.0) * 100.0
+        if not (loss_pct <= disaster):
+            return False
+        log_event(f" Trend disaster-stop {sym}: {loss_pct:.1f}% <= {disaster:.0f}%", "WARN")
+        self._execute_full_exit(sym, row, price, "Disaster stop")
+        return True
+
+    def _trend_daily_exit_current(self, sym: str, row: dict) -> dict | None:
+        from bot_utils.trade_state import same_position_generation
+
+        fresh = self.state.get(sym)
+        if (
+            not self._shutdown_event.is_set()
+            and isinstance(fresh, dict)
+            and (same_position_generation(fresh, row) or fresh == row)
+            and not any(fresh.get(key) for key in (
+                "accounting_pending", "accounting_already_booked",
+                "verified_flat_pending_accounting", "claim_conflict", "claim_registry_pending",
+            ))
+        ):
+            return fresh
+        return None
+
+    def _trend_daily_exit(
+        self, sym: str, row: dict, price: float, p, *, disaster: float | None = None,
+        signal: tuple | None = None, signal_day: int | None = None,
+    ) -> bool:
+        from core.clock import now_ms
+        from core.logger import log_event
+
+        if self._shutdown_event.is_set() or TrendBot._trend_daily_exit_current(self, sym, row) is None:
+            return False
+        in_trend, votes, detail = self._evaluate(sym, held=True, p=p) if signal is None else signal
+        if self._shutdown_event.is_set() or not detail:
             return False
         if in_trend:
             return True
-        log_event(f" Trend EXIT {sym}  out of trend ({votes}/3 votes)",
-                  "INFO")
-        self._execute_full_exit(sym, d, curr, f"Trend exit ({votes}/3 votes)")
+        current = TrendBot._trend_daily_exit_current(self, sym, row)
+        if current is None:
+            return False
+        if disaster is not None:
+            # A deferred daily signal can outlive the first protection quote.
+            # Refresh before selling and keep disaster priority at that price.
+            price = self._get_current_price(sym, {}, position=current)
+            current = TrendBot._trend_daily_exit_current(self, sym, row)
+            if current is None:
+                return False
+            if price <= 0:
+                self._note_spot_price_unavailable(sym, log_event)
+                return False
+            self._clear_spot_price_unavailable(sym, log_event)
+            if TrendBot._trend_disaster_exit(self, sym, current, price, disaster):
+                return not bool(self.state.get(sym))
+        if signal_day is not None and int(now_ms()) // 86_400_000 != signal_day:
+            return False
+        log_event(f" Trend EXIT {sym}  out of trend ({votes}/3 votes)", "INFO")
+        self._execute_full_exit(sym, current, price, f"Trend exit ({votes}/3 votes)")
         return not bool(self.state.get(sym))
 
     def _trend_killswitch(self):

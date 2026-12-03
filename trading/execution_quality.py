@@ -544,6 +544,8 @@ def process_due_tca_markouts(
     limit: int = 25,
     lock_state_callback: Callable[[str], None] | None = None,
     worker_family: str | None = None,
+    sim_swap_venue: str | None = None,
+    live_swap_venue: str | None = None,
 ) -> int:
     """Measure persisted post-fill markouts; failed reads remain retryable."""
     from core.database import (
@@ -645,6 +647,10 @@ def process_due_tca_markouts(
             list_kwargs = {"limit": row_limit}
             if producer_bots is not None:
                 list_kwargs["producer_bots"] = producer_bots
+            if sim_swap_venue is not None:
+                list_kwargs["sim_swap_venue"] = sim_swap_venue
+            if live_swap_venue is not None:
+                list_kwargs["live_swap_venue"] = live_swap_venue
             due_rows = list(list_due_execution_markouts(**list_kwargs))
         except Exception as exc:
             _report_lock_state("queue_error")
@@ -994,6 +1000,8 @@ def run_tca_markout_worker(
     max_overdue_seconds: float = 30.0,
     health_callback: Callable[[dict], None] | None = None,
     worker_family: str | None = None,
+    sim_swap_venue: str | None = None,
+    live_swap_venue: str | None = None,
 ) -> None:
     """Poll restart-safe LIVE/SIM markouts near their due timestamps.
 
@@ -1091,10 +1099,16 @@ def run_tca_markout_worker(
     errors_total = 0
     last_completed_wall_ts = None
 
+    summary_kwargs = {}
+    if producer_bots is not None:
+        summary_kwargs["producer_bots"] = producer_bots
+    if sim_swap_venue is not None:
+        summary_kwargs["sim_swap_venue"] = sim_swap_venue
+    if live_swap_venue is not None:
+        summary_kwargs["live_swap_venue"] = live_swap_venue
+
     def _due_summary() -> dict:
-        if producer_bots is None:
-            return execution_markout_due_summary()
-        return execution_markout_due_summary(producer_bots=producer_bots)
+        return execution_markout_due_summary(**summary_kwargs)
 
     try:
         while not shutdown_event.is_set():
@@ -1133,6 +1147,10 @@ def run_tca_markout_worker(
                     }
                     if family is not None:
                         process_kwargs["worker_family"] = family
+                    if sim_swap_venue is not None:
+                        process_kwargs["sim_swap_venue"] = sim_swap_venue
+                    if live_swap_venue is not None:
+                        process_kwargs["live_swap_venue"] = live_swap_venue
                     completed_batch = process_due_tca_markouts(
                         exchange, **process_kwargs
                     )

@@ -9,6 +9,7 @@ Extracted from main_bot_futures.py:
 """
 from __future__ import annotations
 
+from trading.original_close_capture import invoke_native_close_leaf, observe_native_close_call
 import threading
 import time
 import os
@@ -84,7 +85,7 @@ def _funding_position_type(value) -> str | None:
 def _funding_row_matches_symbol(ex, symbol_full: str, row: dict) -> bool:
     expected = {_funding_symbol_key(symbol_full)}
     try:
-        market = ex.market(symbol_full)
+        market = invoke_native_close_leaf('exchange.market', ex.market, (symbol_full, ))
     except Exception:
         market = None
     if isinstance(market, dict):
@@ -116,6 +117,9 @@ def funding_amount_is_plausible(
     return abs(funding) <= max(0.25, notional * 0.20)
 
 
+from trading.original_futures_public_capture import _carry_original_futures_oi_point, _finish_original_futures_oi_history
+
+
 def _validated_oi_history(history) -> list[tuple[float, float]]:
     if not isinstance(history, list):
         return []
@@ -127,7 +131,9 @@ def _validated_oi_history(history) -> list[tuple[float, float]]:
         value = _finite_float_or_none(row[1])
         if timestamp is None or timestamp < 0.0 or value is None or value <= 0.0:
             continue
-        valid.append((timestamp, value))
+        point=(timestamp,value)
+        valid.append(point)
+        _carry_original_futures_oi_point(row,point)
     return valid
 
 
@@ -156,6 +162,19 @@ def _maybe_sweep_oi_history(now_mono: float) -> None:
 
 #  Combined entry point 
 
+def _guard_open_funding_worker(worker_binding):
+    """Verify the actual thread-local request and all SQL TLS at each SDK edge."""
+    if worker_binding is None:
+        return
+    from trading.futrend_cash_worker import require_current_worker_request
+    from trading.futrend_cash_sources import _require_idle_thread_database
+    if type(worker_binding) is not tuple or len(worker_binding) != 2:
+        raise ValueError('actual OPEN funding worker binding required')
+    host, binding = worker_binding
+    require_current_worker_request(host, binding)
+    _require_idle_thread_database()
+
+
 def fetch_or_estimate_funding(ex,
                                 symbol_full: str,
                                 since_time_str: str,
@@ -163,7 +182,8 @@ def fetch_or_estimate_funding(ex,
                                 pos_type: str,
                                 fallback_state_value: float = 0.0,
                                 until_time_str: str | None = None,
-                                *, _resolution_evidence: dict | None = None) -> Optional[float]:
+                                *, _resolution_evidence: dict | None = None,
+                                _open_worker_binding=None) -> Optional[float]:
     """Best-effort funding amount paid since trade open, in USDT.
 
     Strategy:
@@ -201,6 +221,7 @@ def fetch_or_estimate_funding(ex,
         notional_usdt=normalized_notional,
         _history_evidence=history_evidence,
         _expected_position_type=normalized_position_type,
+        _open_worker_binding=_open_worker_binding,
     )
     if realized is not None:
         if realized != 0.0 or history_evidence.get("has_matching_events") is True:
@@ -217,6 +238,7 @@ def fetch_or_estimate_funding(ex,
             fallback_state_value,
             until_time_str=until_time_str,
             _model_evidence=model_evidence,
+            _open_worker_binding=_open_worker_binding,
         )
         if isinstance(_resolution_evidence, dict) and model_evidence:
             _resolution_evidence.update(model_evidence, source="public_current_rate_schedule")
@@ -242,6 +264,7 @@ def fetch_or_estimate_funding(ex,
         fallback_state_value=0.0,
         until_time_str=until_time_str,
         _model_evidence=model_evidence,
+        _open_worker_binding=_open_worker_binding,
     )
     if isinstance(_resolution_evidence, dict) and model_evidence:
         _resolution_evidence.update(model_evidence, source="public_current_rate_schedule")
@@ -261,7 +284,8 @@ def fetch_realized_funding(ex,
                              notional_usdt: float | None = None,
                              *,
                              _history_evidence: dict | None = None,
-                             _expected_position_type: str | None = None) -> Optional[float]:
+                             _expected_position_type: str | None = None,
+                             _open_worker_binding=None) -> Optional[float]:
     """Fetch sum of funding payments from exchange API.
 
     Returns:
@@ -287,8 +311,10 @@ def fetch_realized_funding(ex,
 
     try:
         fn = getattr(ex, "fetch_funding_history", None)
+        fn_role = 'exchange.fetch_funding_history'
         if not callable(fn):
             fn = getattr(ex, "fetch_funding_payments", None)
+            fn_role = 'exchange.fetch_funding_payments'
             if not callable(fn):
                 return None
     except Exception:
@@ -298,6 +324,10 @@ def fetch_realized_funding(ex,
     # native params. Freeze one query window and page explicitly; never infer
     # an oldest/newest ordering from the adapter's unchanged resultList.
     native_mexc = getattr(ex, "id", None) == "mexc"
+    if (native_mexc and _expected_position_type is not None
+            and (type(_expected_position_type) is not str
+                 or _expected_position_type not in {"LONG", "SHORT"})):
+        return None
     native_until = until_ms
     if native_mexc and native_until is None:
         try:
@@ -329,7 +359,11 @@ def fetch_realized_funding(ex,
         if not isinstance(reservation, ApiCallReservation):
             return
         try:
-            record_api_error("fetch_funding_history", reservation)
+            if _open_worker_binding is None:
+                record_api_error("fetch_funding_history", reservation)
+            else:
+                observe_native_close_call('service.record_api_error', record_api_error,
+                    ("fetch_funding_history", reservation), {})
         except Exception:
             pass
 
@@ -337,10 +371,14 @@ def fetch_realized_funding(ex,
         # Atomic budget gate. If exhausted, return None and let the caller fall
         # back to state/estimates instead of returning a partial sum.
         try:
-            reservation = try_consume_api_call(
-                "fetch_funding_history",
-                return_reservation=True,
-            )
+            if _open_worker_binding is None:
+                reservation = try_consume_api_call(
+                    "fetch_funding_history",
+                    return_reservation=True,
+                )
+            else:
+                reservation = observe_native_close_call('service.try_consume_api_call',
+                    try_consume_api_call, ("fetch_funding_history",), {'return_reservation': True})
         except Exception:
             return None
         if not reservation:
@@ -352,9 +390,19 @@ def fetch_realized_funding(ex,
                                  "end_time": native_until}
                 if _expected_position_type in {"LONG", "SHORT"}:
                     native_params["position_type"] = 1 if _expected_position_type == "LONG" else 2
+                if _open_worker_binding is not None:
+                    native_params["maxRetriesOnFailure"] = 0
                 options["params"] = native_params
-            page = fn(symbol_full, since=next_since,
-                      limit=_FUNDING_HISTORY_PAGE_LIMIT, **options)
+            _guard_open_funding_worker(_open_worker_binding)
+            if _open_worker_binding is not None and getattr(fn, '__self__', None) is not _open_worker_binding[1].client:
+                raise ValueError('legacy funding SDK receiver is not the worker clone')
+            if _open_worker_binding is not None:
+                from trading.futrend_open_funding_native_origin import before_native_open_funding, after_native_open_funding
+                native = before_native_open_funding(_open_worker_binding[0], _open_worker_binding[1], 'fetch_funding_history', fn)
+            page = invoke_native_close_leaf(fn_role, fn, (symbol_full, ), {'since': next_since, 'limit': _FUNDING_HISTORY_PAGE_LIMIT, **options})
+            if _open_worker_binding is not None:
+                after_native_open_funding(_open_worker_binding[0], _open_worker_binding[1], 'fetch_funding_history', fn, native)
+            _guard_open_funding_worker(_open_worker_binding)
         except Exception:
             _record_page_error(reservation)
             return None
@@ -396,9 +444,16 @@ def fetch_realized_funding(ex,
                 side = side.upper() if isinstance(side, str) else None
                 if getattr(ex, "id", None) == "mexc":
                     native_side = info.get("positionType")
-                    side = {1: "LONG", 2: "SHORT"}.get(native_side) if type(native_side) is int else None
+                    # CCXT quotes JSON numeric tokens when orjson is absent.
+                    side = ({1: "LONG", 2: "SHORT", "1": "LONG", "2": "SHORT"}.get(native_side)
+                            if type(native_side) in (int, str) else None)
                 if side not in {"LONG", "SHORT"}:
                     position_side_verified = False
+                    if native_mexc:
+                        # An in-window MEXC payment without a native side cannot
+                        # be attributed to the requested position direction.
+                        unverifiable_row = True
+                        continue
                 elif side != _expected_position_type:
                     continue
             # MEXC's pinned adapter parses the numeric id as a float, which can
@@ -536,7 +591,8 @@ def estimate_funding_paid(ex,
                             pos_type: str = "LONG",
                             fallback_state_value: float = 0.0,
                             until_time_str: str | None = None,
-                            *, _model_evidence: dict | None = None) -> Optional[float]:
+                            *, _model_evidence: dict | None = None,
+                            _open_worker_binding=None) -> Optional[float]:
     """Estimate funding when history API returns empty.
 
     Requires the SDK's explicit interval and settlement timestamp. Unknown
@@ -584,11 +640,36 @@ def estimate_funding_paid(ex,
     schedule = None
     try:
         from config.exchange_config import safe_fetch_funding_rate
-        fr = safe_fetch_funding_rate(
-            ex,
-            symbol_full,
-            endpoint="estimate_funding_rate",
-        )
+        _guard_open_funding_worker(_open_worker_binding)
+        if _open_worker_binding is not None:
+            if ex is not _open_worker_binding[1].client or type(ex.options) is not dict:
+                raise ValueError('legacy funding rate receiver/options differ')
+            # Pinned MEXC fetch_funding_rate makes one funding_rate/{symbol} leaf.
+            # No hidden SDK retry may escape the original one-call reservation.
+            method_options = ex.options.get('funding_rate/{symbol}', {})
+            if type(method_options) is not dict:
+                raise ValueError('legacy funding rate retry options unavailable')
+            retry = None
+            for options in (method_options, ex.options):
+                for key in ('maxRetriesOnFailure', 'defaultMaxRetriesOnFailure'):
+                    if options.get(key) is not None:
+                        retry = options[key]
+                        break
+                if retry is not None:
+                    break
+            if retry is not None and (type(retry) is not int or retry != 0):
+                raise ValueError('legacy funding rate hidden SDK retries are unavailable')
+        if _open_worker_binding is None:
+            fr = safe_fetch_funding_rate(
+                ex,
+                symbol_full,
+                endpoint="estimate_funding_rate",
+                require_schedule=True,
+            )
+        else:
+            fr = safe_fetch_funding_rate(ex, symbol_full, endpoint="estimate_funding_rate",
+                require_schedule=True, _open_worker_binding=_open_worker_binding)
+        _guard_open_funding_worker(_open_worker_binding)
         if isinstance(fr, dict):
             schedule = _verified_funding_schedule(fr)
             parsed_rate = _finite_float_or_none(fr.get("fundingRate"))
@@ -610,6 +691,17 @@ def estimate_funding_paid(ex,
             "interval_sec": schedule[0], "anchor_sec": schedule[1],
             "modeled_settlements": n_settlements,
         }
+        joined_source = fr.get("publicCurrentScheduleObservation")
+        if type(joined_source) is dict:
+            # The numerical model and its main subject digest bind BOTH real
+            # public reads. This is not historical/private payment authority.
+            from trading.original_persistence_receipts import digest
+            joined_sha256 = digest(joined_source)
+            payload["public_current_schedule_sha256"] = joined_sha256
+            _model_evidence.update(
+                public_current_schedule_observation=joined_source,
+                public_current_schedule_sha256=joined_sha256,
+            )
         _model_evidence.update(
             modeled_settlements=n_settlements,
             source_sha256=hashlib.sha256(json.dumps(
@@ -618,11 +710,6 @@ def estimate_funding_paid(ex,
         )
     if n_settlements == 0:
         return 0.0
-    # Epsilon comparison  exchanges occasionally return microscopic rates
-    # like 1e-13; below 1e-9 is effectively zero.
-    if abs(funding_rate_dec) < 1e-9:
-        return 0.0
-
     raw = notional * funding_rate_dec * n_settlements
     if normalized_position_type == "LONG":
         return raw
@@ -799,10 +886,26 @@ def allocate_private_funding_remaining(total: float, row: dict) -> float | None:
     return value - previous if value is not None else None
 
 
+def fetch_position_realized_funding(ex, symbol_full: str, *, position_id,
+                                    position_type: str, since_ms: int, until_ms: int,
+                                    max_pages: int = 10) -> dict | None:
+    """Collect a native PID-filtered source, without certifying campaign ownership.
+
+    Legacy ``fetch_realized_funding`` and its numeric/fallback contracts stay
+    separate. A complete source here still needs original entry/lots and an
+    explicit allocation contract before it can qualify any accounting label.
+    """
+    from trading.position_funding import collect_position_funding
+    return collect_position_funding(ex, symbol_full, position_id=position_id,
+        position_type=position_type, since_ms=since_ms, until_ms=until_ms,
+        max_pages=max_pages, consume_call=try_consume_api_call,
+        record_error=record_api_error, invoke_leaf=invoke_native_close_leaf)
+
+
 #  Current funding rate + OI snapshot 
 
 def get_funding_info(
-    ex, symbol_full: str
+    ex, symbol_full: str, *, deadline_monotonic=None
 ) -> Tuple[float, float, Optional[float]]:
     """Return (funding_rate_pct, open_interest_usdt_millions, oi_24h_change_pct).
 
@@ -820,33 +923,57 @@ def get_funding_info(
     if now is None or now < 0.0:
         return 0.0, 0.0, None
 
+    from config.exchange_config import FuturesScanFundingDeadlineExpired, _check_candidate_funding_deadline
+
+    _check_candidate_funding_deadline(deadline_monotonic)
     # Funding rate (current 8h period)
     rate = 0.0
     try:
         from config.exchange_config import safe_fetch_funding_rate
-        funding = safe_fetch_funding_rate(
-            ex,
-            symbol_full,
-            endpoint="fetch_funding_rate",
-        )
+        funding = (safe_fetch_funding_rate(ex, symbol_full, endpoint="fetch_funding_rate")
+                   if deadline_monotonic is None else safe_fetch_funding_rate(
+                       ex, symbol_full, endpoint="fetch_funding_rate", deadline_monotonic=deadline_monotonic,
+                   ))
         if isinstance(funding, dict):
             parsed_rate = _finite_float_or_none(funding.get("fundingRate"))
             scaled_rate = (
                 parsed_rate * 100 if parsed_rate is not None else 0.0
             )
             rate = scaled_rate if math.isfinite(scaled_rate) else 0.0
+    except FuturesScanFundingDeadlineExpired:
+        raise
     except Exception:
         pass
+
+    _check_candidate_funding_deadline(deadline_monotonic)
+    # Binance UM current OI is amount-only. Replace that unusable request
+    # with one bounded native quote-history request; preserve all other
+    # venue/class policy and the original local-monotonic cache below.
+    from config.exchange_config import (
+        binance_um_oi_history_applicable, safe_fetch_binance_oi_quote_history,
+    )
+    if binance_um_oi_history_applicable(ex):
+        history_read = (safe_fetch_binance_oi_quote_history(ex, symbol_full)
+                        if deadline_monotonic is None else safe_fetch_binance_oi_quote_history(
+                            ex, symbol_full, deadline_monotonic=deadline_monotonic,
+                        ))
+        _check_candidate_funding_deadline(deadline_monotonic)
+        if type(history_read) is not dict:
+            return rate, 0.0, None
+        selection = history_read['selection']
+        current_millions = selection['current_millions']
+        oi_change = selection['change_pct']
+        return (rate, current_millions if current_millions is not None else 0.0,
+                oi_change)
 
     # Open Interest (current)
     oi_usdt = 0.0
     try:
         from config.exchange_config import safe_fetch_open_interest
-        oi = safe_fetch_open_interest(
-            ex,
-            symbol_full,
-            endpoint="fetch_open_interest",
-        )
+        oi = (safe_fetch_open_interest(ex, symbol_full, endpoint="fetch_open_interest")
+              if deadline_monotonic is None else safe_fetch_open_interest(
+                  ex, symbol_full, endpoint="fetch_open_interest", deadline_monotonic=deadline_monotonic,
+              ))
         if isinstance(oi, dict):
             # CCXT separates contract/base quantity
             # (openInterestAmount) from quote-currency money value
@@ -876,12 +1003,16 @@ def get_funding_info(
                         break
                 if parsed_oi is not None:
                     oi_usdt = parsed_oi / 1_000_000
+    except FuturesScanFundingDeadlineExpired:
+        raise
     except Exception:
         pass
 
+    _check_candidate_funding_deadline(deadline_monotonic)
     # OI 24h change  compute from cached history
     oi_change: Optional[float] = None
     with _OI_LOCK:
+        _check_candidate_funding_deadline(deadline_monotonic)
         # Only touch _OI_HISTORY when we have a real reading, so we don't
         # leave empty lists hanging.
         if oi_usdt > 0:
@@ -896,13 +1027,22 @@ def get_funding_info(
                     change = (oi_usdt - oi_old) / oi_old * 100
                     if math.isfinite(change):
                         oi_change = change
-            history.append((now, oi_usdt))
-            pruned = [(ts, v) for ts, v in history if (now - ts) <= _OI_HISTORY_MAX_AGE]
+            source_point=(now,oi_usdt)
+            history.append(source_point)
+            _carry_original_futures_oi_point(None,source_point)
+            pruned=[]
+            for source_row in history:
+                ts,v=source_row
+                if (now-ts)<=_OI_HISTORY_MAX_AGE:
+                    source_point=(ts,v)
+                    pruned.append(source_point)
+                    _carry_original_futures_oi_point(source_row,source_point)
             if pruned:
                 _OI_HISTORY[symbol_full] = pruned
             else:
                 _OI_HISTORY.pop(symbol_full, None)
         # Periodically sweep symbols whose newest data is past retention.
         _maybe_sweep_oi_history(now)
+        _finish_original_futures_oi_history(_OI_HISTORY.get(symbol_full))
 
     return rate, oi_usdt, oi_change

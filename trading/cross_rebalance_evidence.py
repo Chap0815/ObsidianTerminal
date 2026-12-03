@@ -53,9 +53,9 @@ def validate_risk_evidence(value: object) -> dict:
         _nonnegative_int(value["reentry_slot"], "reentry slot")
     pending = value["pending"]
     if pending is not None:
-        if not isinstance(pending, dict) or set(pending) != {
+        if not isinstance(pending, dict) or set(pending) not in (set((
             "id", "kind", "slot", "through", "target_sha256",
-        }:
+        )), set(("id","kind","slot","through","target_sha256","plan_sha256","journal_revision"))):
             raise ValueError("invalid pending risk intent shape")
         if not isinstance(pending["id"], str) or re.fullmatch(r"[0-9a-f]{32}", pending["id"]) is None:
             raise ValueError("invalid pending operation id")
@@ -67,6 +67,11 @@ def validate_risk_evidence(value: object) -> dict:
             raise ValueError("pending cursor precedes committed evidence")
         if not isinstance(pending["target_sha256"], str) or re.fullmatch(r"[0-9a-f]{64}", pending["target_sha256"]) is None:
             raise ValueError("invalid pending target digest")
+        if "plan_sha256" in pending:
+            if (type(pending["plan_sha256"]) is not str
+                    or re.fullmatch(r"[0-9a-f]{64}",pending["plan_sha256"]) is None):
+                raise ValueError("invalid pending plan digest")
+            _nonnegative_int(pending["journal_revision"],"pending journal revision")
     # Return a copy so mutable caller dictionaries cannot change authority.
     return {**value, "pending": None if pending is None else dict(pending)}
 
@@ -75,7 +80,10 @@ def read_empty_cross_state_evidence() -> dict[str, str | None]:
     """Read both canonical mode files without TradeState's registry writes."""
     from core.paths import PROJECT_ROOT, LOG_DIR_CROSS
 
-    root = PROJECT_ROOT.resolve()
+    from research_runtime import research_runtime_paths
+
+    research = research_runtime_paths(PROJECT_ROOT)
+    root = PROJECT_ROOT.resolve() if research is None else research.runtime_root
     evidence = {}
     for name in ("trades.json", "trades.sim.json"):
         path = LOG_DIR_CROSS / name
@@ -104,6 +112,8 @@ def read_empty_cross_state_evidence() -> dict[str, str | None]:
         if type(parsed) is not dict or parsed:
             raise ValueError("CROSS state or recovery accounting is not empty")
         evidence[name] = hashlib.sha256(raw).hexdigest()
+    if research_runtime_paths(PROJECT_ROOT) is not research:
+        raise RuntimeError("CROSS state runtime root changed during observation")
     return evidence
 
 
@@ -123,8 +133,10 @@ def cross_epoch_local_blockers(conn, *, simulation: bool) -> tuple[str, ...]:
          "AND COALESCE(status,'')!='FINALIZED' LIMIT 1"),
         ("reservations", f"SELECT 1 FROM portfolio_reservations WHERE UPPER(TRIM(bot_name)) IN ({marks}) "
          "AND COALESCE(status,'') NOT IN ('CONSUMED','RELEASED','EXPIRED') LIMIT 1"),
+        ("cross_operation", "SELECT 1 FROM cross_rebalance_operations WHERE phase IN "
+         "('CLOSES','OPEN_READY','APPLYING','READY_COMMIT') AND ? IS NOT NULL LIMIT 1"),
     )
-    return tuple(name for name, query in checks if conn.execute(query, names).fetchone() is not None)
+    return tuple(name for name, query in checks if conn.execute(query, names if name!='cross_operation' else (simulation,)).fetchone() is not None)
 
 
 @dataclass(frozen=True)

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import portalocker
 
-from sqlite_safety import harden_sqlite_connection
+from sqlite_safety import open_sqlite_rw, verify_sqlite_rw_policy, SQLiteMigrationRequired
 from bot_utils.api_budget import (
     ApiCallReservation,
     record_api_error,
@@ -305,7 +305,7 @@ class SealedCapturePartitionError(RuntimeError):
 
 
 class SQLitePartitionWriter:
-    """Deduplicated daily SQLite-WAL chunks; one file per stream and UTC day."""
+    """Deduplicated daily DELETE/EXTRA SQLite chunks per stream and UTC day."""
 
     def __init__(
         self,
@@ -462,109 +462,7 @@ class SQLitePartitionWriter:
         if not sidecar_data:
             return
 
-        connection = None
-        primary_error = None
-        try:
-            connection = sqlite3.connect(
-                f"{path.resolve().as_uri()}?mode=rw",
-                uri=True,
-                timeout=15.0,
-            )
-            with self._lock:
-                self._setup_connection_candidate = connection
-                try:
-                    self._setup_connections.append(connection)
-                except BaseException as primary_exc:
-                    try:
-                        connection.close()
-                    except BaseException as close_error:
-                        try:
-                            primary_exc.add_note(
-                                "SQLite checkpoint candidate cleanup failed: "
-                                f"{type(close_error).__name__}: {close_error}"
-                            )
-                        except BaseException:
-                            pass
-                    else:
-                        self._discard_setup_connection(connection)
-                    raise
-                self._setup_connection_candidate = None
-            harden_sqlite_connection(connection, close_on_failure=False)
-            journal_mode = connection.execute(
-                "PRAGMA journal_mode"
-            ).fetchone()
-            if (
-                journal_mode is None
-                or str(journal_mode[0]).strip().lower() != "wal"
-            ):
-                raise RuntimeError(
-                    "capture restart WAL mode is unavailable"
-                )
-            connection.execute("PRAGMA busy_timeout=15000")
-            busy_timeout = connection.execute(
-                "PRAGMA busy_timeout"
-            ).fetchone()
-            if busy_timeout is None or int(busy_timeout[0]) != 15_000:
-                raise RuntimeError(
-                    "capture restart WAL busy timeout is unavailable"
-                )
-            connection.execute("PRAGMA synchronous=FULL")
-            synchronous = connection.execute(
-                "PRAGMA synchronous"
-            ).fetchone()
-            if synchronous is None or int(synchronous[0]) != 2:
-                raise RuntimeError(
-                    "capture restart FULL synchronous mode is unavailable"
-                )
-            result = connection.execute(
-                "PRAGMA wal_checkpoint(TRUNCATE)"
-            ).fetchone()
-            if (
-                not isinstance(result, tuple)
-                or len(result) != 3
-                or any(type(value) is not int for value in result)
-                or any(value < 0 for value in result)
-            ):
-                raise RuntimeError("capture WAL checkpoint result is invalid")
-            if result[0] != 0:
-                raise RuntimeError("capture WAL checkpoint remained busy")
-            if result[1:] != (0, 0):
-                raise RuntimeError("capture WAL checkpoint result is invalid")
-        except BaseException as exc:
-            primary_error = exc
-            raise
-        finally:
-            if connection is not None:
-                try:
-                    connection.close()
-                except BaseException as close_error:
-                    if primary_error is None:
-                        raise
-                    try:
-                        primary_error.add_note(
-                            "restart WAL connection close failed: "
-                            f"{type(close_error).__name__}: {close_error}"
-                        )
-                    except BaseException:
-                        pass
-                else:
-                    with self._lock:
-                        self._discard_setup_connection(connection)
-        for sidecar, label in ((wal, "WAL"), (shm, "SHM")):
-            try:
-                sidecar_stat = sidecar.lstat()
-            except FileNotFoundError:
-                continue
-            if self._stat_is_linklike(sidecar_stat) or not stat.S_ISREG(
-                sidecar_stat.st_mode
-            ):
-                raise RuntimeError(
-                    f"capture {label} is not a regular file"
-                )
-            if sidecar_stat.st_size:
-                raise RuntimeError(
-                    f"capture {label} checkpoint did not quiesce"
-                )
+        raise SQLiteMigrationRequired('existing capture WAL requires separate migration')
 
     @contextmanager
     def _partition_guards(self, days) -> object:
@@ -983,52 +881,40 @@ class SQLitePartitionWriter:
         self._assert_scoped_path(path)
         connection = self._connections.get(path)
         if connection is not None:
+            try:
+                verify_sqlite_rw_policy(connection)
+            except BaseException as primary:
+                self._connections.pop(path, None)
+                self._setup_connection_candidate = connection
+                try:
+                    if not any(candidate is connection for candidate in self._setup_connections):
+                        self._setup_connections.append(connection)
+                except BaseException as cleanup:
+                    primary.add_note('SQLite cache quarantine: ' + type(cleanup).__name__)
+                else:
+                    self._setup_connection_candidate = None
+                try:
+                    connection.close()
+                except BaseException as cleanup:
+                    primary.add_note('SQLite cached policy cleanup: ' + type(cleanup).__name__)
+                else:
+                    self._discard_setup_connection(connection)
+                raise
             return connection
         path.parent.mkdir(parents=True, exist_ok=True)
         self._assert_scoped_path(path)
         # Writes are serialized by ``_lock`` but the recorder's REST and L2
         # workers legitimately share this connection across two threads.
-        connection = sqlite3.connect(path, timeout=15.0, check_same_thread=False)
-        self._setup_connection_candidate = connection
+        connection = None
+        def retain(handle):
+            nonlocal connection
+            connection = handle
+            self._setup_connection_candidate = handle
+            self._setup_connections.append(handle)
+            self._setup_connection_candidate = None
         try:
-            self._setup_connections.append(connection)
-        except BaseException as primary_exc:
-            try:
-                connection.close()
-            except BaseException as cleanup_exc:
-                try:
-                    primary_exc.add_note(
-                        "SQLite candidate cleanup failed: "
-                        f"{type(cleanup_exc).__name__}: {cleanup_exc}"
-                    )
-                except BaseException:
-                    pass
-            else:
-                self._discard_setup_connection(connection)
-            raise
-        self._setup_connection_candidate = None
-        try:
-            harden_sqlite_connection(connection, close_on_failure=False)
-            journal_mode = connection.execute(
-                "PRAGMA journal_mode=WAL"
-            ).fetchone()
-            if (
-                journal_mode is None
-                or str(journal_mode[0]).strip().lower() != "wal"
-            ):
-                raise RuntimeError("capture WAL mode is unavailable")
-            # Capture evidence favours durability over peak insert throughput.
-            # In WAL mode FULL syncs the WAL before a commit is acknowledged,
-            # so abrupt host/power loss cannot silently discard an already
-            # reported successful sample.
-            connection.execute("PRAGMA synchronous=FULL")
-            synchronous = connection.execute(
-                "PRAGMA synchronous"
-            ).fetchone()
-            if synchronous is None or int(synchronous[0]) != 2:
-                raise RuntimeError(
-                    "capture FULL synchronous mode is unavailable"
-                )
+            connection = open_sqlite_rw(path, timeout=15.0, check_same_thread=False,
+                on_open=retain, close_on_failure=False)
             connection.execute("PRAGMA busy_timeout=15000")
             busy_timeout = connection.execute(
                 "PRAGMA busy_timeout"
@@ -1115,6 +1001,8 @@ class SQLitePartitionWriter:
                 self._verify_trade_identity_partition(connection, path)
             self._connections[path] = connection
         except BaseException as primary_exc:
+            if connection is None:
+                raise
             if self._connections.get(path) is connection:
                 self._connections.pop(path, None)
             try:

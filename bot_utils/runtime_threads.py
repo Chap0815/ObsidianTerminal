@@ -163,6 +163,7 @@ class _RuntimeShutdownFinalizationState:
         self.retry_thread: threading.Thread | None = None
         self.retry_start_uncertain = False
         self.complete = False
+        self.position_action_terminal = False
         self.closed_resources: set[str] = set()
         self.resource_closers: dict[str, object] = {}
         self.required_resources: set[str] = set()
@@ -438,7 +439,8 @@ def wait_for_runtime_shutdown(
     """
     interval = max(0.01, float(_SHUTDOWN_RETRY_INTERVAL_SEC))
     timeout = max(interval, float(_SHUTDOWN_RETRY_TIMEOUT_SEC))
-    deadline = time.monotonic() + timeout
+    deadline = None
+    state = _shutdown_finalization_state(owner)
     first_pass = True
     pause_before_retry = False
     interrupt_pending = False
@@ -464,10 +466,17 @@ def wait_for_runtime_shutdown(
                 _quiet=quiet,
             ):
                 return True
-            if time.monotonic() >= deadline:
-                _report_shutdown_timeout(
-                    owner, _shutdown_finalization_state(owner), timeout,
-                )
+            with state.lock:
+                position_action_terminal = state.position_action_terminal
+            if not position_action_terminal:
+                deadline = None
+                continue
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + timeout
+            elif now >= deadline:
+                # A deferred signal can run as finalization releases its gate.
+                # Recheck under that gate before exiting on a stale snapshot.
                 with _shutdown_transition_gate(owner):
                     threads = owner._runtime_threads()
                     closed = getattr(owner, "_emergency_closed", False) is True
@@ -483,8 +492,10 @@ def wait_for_runtime_shutdown(
                         if callable(count):
                             remaining = count()
                             terminal = type(remaining) is int and remaining == 0
-                    if terminal:
-                        return False
+                if terminal:
+                    _report_shutdown_timeout(owner, state, timeout)
+                    return False
+                deadline = None
         except KeyboardInterrupt:
             # Handle the request inside the protected loop: the handler and
             # retry sleep can themselves raise while a close is still active.
@@ -600,6 +611,25 @@ def finalize_runtime_shutdown(
 
                         _reopen_close_latch()
 
+        accounting_recovery_pending = False
+        recover_accounting = getattr(owner, "_recover_shutdown_accounting", None)
+        if (teardown_allowed and not emergency_closed and not positions_preserved
+                and callable(recover_accounting)):
+            try:
+                accounting_recovery_pending = recover_accounting() is not True
+                emergency_closed = getattr(owner, "_emergency_closed", False) is True
+                if emergency_closed:
+                    observed_open_positions = 0
+                    position_action_reason = None
+            except Exception as exc:
+                accounting_recovery_pending = True
+                if not _quiet:
+                    _report_shutdown_error(owner, "Shutdown accounting recovery", exc)
+        state.position_action_terminal = (
+            teardown_allowed and not accounting_recovery_pending
+            and emergency_closed != positions_preserved
+        )
+
         for raw_name, result in (resource_results or {}).items():
             name = str(raw_name)
             state.required_resources.add(name)
@@ -627,12 +657,17 @@ def finalize_runtime_shutdown(
             for name in state.required_resources
             if name == "trade_state_persistence"
         }
+        capture_resources = {
+            name for name in state.required_resources
+            if name == "original_capture_resources"
+        }
         regular_resources = sorted(
             state.required_resources
             - deferred_resources
             - llm_resources
             - expectancy_resources
             - trade_state_resources
+            - capture_resources
         )
 
         def _close_registered_resource(name: str) -> None:
@@ -641,7 +676,7 @@ def finalize_runtime_shutdown(
                 return
             closer_registered = name in state.resource_closers
             closer = state.resource_closers.get(name)
-            if not teardown_allowed:
+            if not teardown_allowed or accounting_recovery_pending:
                 resources[name] = False
                 return
             if not callable(closer):
@@ -660,7 +695,11 @@ def finalize_runtime_shutdown(
                 if not _quiet:
                     _report_shutdown_error(owner, f"{name} shutdown", exc)
             else:
-                confirmed = result is None or result is True
+                confirmed = result is True or (
+                    name != "original_capture_resources"
+                    and not (name == "trade_state_persistence" and capture_resources)
+                    and result is None
+                )
                 resources[name] = confirmed
                 if not confirmed:
                     # Explicit False is a pending, retryable close. Invalid
@@ -723,6 +762,29 @@ def finalize_runtime_shutdown(
             if exchange_closed:
                 state.exchange_closed = True
 
+        # Keep the receipt sink open through every producer and exchange
+        # callback, including a later emergency-close retry or state flush.
+        for name in sorted(capture_resources):
+            prerequisites_closed = (
+                teardown_allowed
+                and emergency_closed != positions_preserved
+                and resources.get("trade_state_persistence") is True
+                and resources.get("exchange") is True
+                and all(
+                    resources.get(other) is True
+                    for other in (
+                        regular_resources
+                        + sorted(llm_resources)
+                        + sorted(expectancy_resources)
+                        + sorted(trade_state_resources)
+                    )
+                )
+            )
+            if name not in state.closed_resources and not prerequisites_closed:
+                resources[name] = False
+                continue
+            _close_registered_resource(name)
+
         # Logger queues are the terminal sink for errors emitted by every
         # other closer and by exchange teardown. Flush them only after those
         # producers converge; otherwise an early successful flush would be
@@ -738,6 +800,7 @@ def finalize_runtime_shutdown(
                         + sorted(llm_resources)
                         + sorted(expectancy_resources)
                         + sorted(trade_state_resources)
+                        + sorted(capture_resources)
                     )
                 )
             )

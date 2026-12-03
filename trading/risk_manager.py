@@ -768,7 +768,7 @@ def own_momentum_blocked(bot_name: str, mode_is_sim=None) -> tuple:
         return True, "Own-momentum history unavailable - pausing new entries"
 
 
-def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True) -> tuple:
+def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True, *, settlement_host=None, _no_send_admission=None) -> tuple:
     try:
         killed, reason = check_kill_switches(
             bot_name, exchange=exchange, simulation=simulation)
@@ -781,7 +781,21 @@ def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True) -> tupl
             "Kill-switch evaluation unavailable",
         )
 
-    pnl = get_today_pnl(bot_name, mode_is_sim=simulation)
+    if bot_name == 'FUTREND' and simulation is False:
+        try:
+            from trading.futrend_risk_day_v4 import read_actual_futrend_risk_day
+            if (settlement_host is None or getattr(settlement_host, 'BOT_NAME', None) != bot_name
+                    or getattr(settlement_host, 'simulation', None) is not False
+                    or (exchange is not None and getattr(settlement_host, 'ex', None) is not exchange)):
+                raise ValueError('actual FUTREND LIVE risk host required')
+            pnl = read_actual_futrend_risk_day(settlement_host,
+                **({'_no_send_admission': _no_send_admission} if _no_send_admission is not None else {}))
+        except Exception:
+            return True, 'Qualified daily settlement unavailable'
+        if pnl['qualified'] is not True:
+            return True, 'Daily settlement incomplete; new entries blocked'
+    else:
+        pnl = get_today_pnl(bot_name, mode_is_sim=simulation)
     if pnl["is_paused"]:
         return True, f"Bot paused today (P&L: {pnl['total_profit']:.2f} USDT)"
 

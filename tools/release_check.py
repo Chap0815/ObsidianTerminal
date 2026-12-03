@@ -50,6 +50,7 @@ FORBIDDEN_DIRS = {
     "backups",
     "data",
     "logs",
+    "llm_slots",
     "optimizer_results",
     "research_kitraining",
     "research_run2",
@@ -89,6 +90,7 @@ FORBIDDEN_NAMES = {
     ".gitignore",
     "AGENTS.md",
     "PROJECT_MEMORY.md",
+    "PROJEKT.md",
     "TODO.md",
     "README_GITHUB.md",
     "cooldown.json",
@@ -669,7 +671,9 @@ _PLACEHOLDER_VALUES = {
 }
 
 
-def _embedded_secret_reason(text: str) -> str | None:
+def _embedded_secret_reason(text: str, *, python_source: bool = False) -> str | None:
+    if python_source:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
     upper = text.upper()
     if any(marker in upper for marker in _PRIVATE_KEY_MARKERS):
         return "embedded private key"
@@ -679,7 +683,9 @@ def _embedded_secret_reason(text: str) -> str | None:
         return "embedded bearer token"
     if _PROVIDER_TOKEN_RE.search(text):
         return "embedded provider token"
-    for match in _GENERIC_SECRET_ASSIGN_RE.finditer(text):
+    matches = _GENERIC_SECRET_ASSIGN_RE.finditer(text)
+    python_names = None
+    for match in matches:
         value = (match.group(2) or "").strip().strip("'\"")
         lower = value.lower()
         if lower in _PLACEHOLDER_VALUES:
@@ -690,6 +696,25 @@ def _embedded_secret_reason(text: str) -> str | None:
             continue
         if "***" in value:
             continue
+        if python_source:
+            if python_names is None:
+                import io
+                import tokenize
+
+                # A bare Python name is a reference, not a credential
+                # literal. Names inside strings or comments are not tokens.
+                try:
+                    python_names = {
+                        token.start for token in tokenize.generate_tokens(io.StringIO(text).readline)
+                        if token.type == tokenize.NAME
+                    }
+                except (tokenize.TokenError, IndentationError):
+                    python_names = set()
+            offset = match.start(2)
+            line = text.count("\n", 0, offset) + 1
+            column = offset - text.rfind("\n", 0, offset) - 1
+            if (line, column) in python_names:
+                continue
         return f"embedded {match.group(1)}"
     return None
 
@@ -1126,7 +1151,9 @@ def check_release(
                 continue
             if _has_mojibake(text):
                 errors.append(f"mojibake marker found in release text file: {rel}")
-            secret_reason = _embedded_secret_reason(text)
+            secret_reason = _embedded_secret_reason(
+                text, python_source=path.suffix.lower() in {".py", ".pyw"}
+            )
             if secret_reason:
                 errors.append(f"{secret_reason} found in release text file: {rel}")
 

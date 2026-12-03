@@ -25,6 +25,7 @@ MAX_CONSUMED_REGIME_PROJECTION_BYTES = 4 * 1024 * 1024
 POLICY_FILES = (
     "trading/funding_forward_generation.py", "trading/settled_funding_model.py",
     "trading/historical_futures_evidence.py", "trading/execution_cost_model.py",
+    "trading/file_paths.py",
     "trading/sim_evidence_availability.py", "trading/sim_trade_fragment_availability.py",
     "trading/candidate_feature_evidence.py", "trading/funding_evidence.py",
     "trading/funding_forward_corpus.py", "trading/profit_research_runner.py",

@@ -31,8 +31,10 @@ from dotenv import load_dotenv
 # which directory the user starts from.
 from bot_utils.atomic_publish import _sync_directory as _sync_legacy_directory
 from bot_utils.runtime_threads import thread_definitely_never_started
-from core.paths import ENV_FILE
-load_dotenv(str(ENV_FILE))
+from core.paths import ENV_FILE, PROJECT_ROOT
+from research_runtime import research_runtime_paths
+if research_runtime_paths(PROJECT_ROOT) is None:
+    load_dotenv(str(ENV_FILE))
 
 try:
     from core.constants import (
@@ -2141,7 +2143,8 @@ def _telegram_worker() -> None:
                     retry_after = None
                     r = None
                     try:
-                        r = requests.post(
+                        from config.native_http_policy import post
+                        r = post(
                             f"https://api.telegram.org/bot{token}/sendMessage",
                             data={"chat_id": chat_id, "text": msg},
                             proxies=_TG_PROXIES,
