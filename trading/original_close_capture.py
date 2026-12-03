@@ -1324,6 +1324,8 @@ class NativeCloseSession:
                     tag = 'FuturesOrderDeadlineExpired'
                 if self.family == 'startup' and type(error) is TypeError:
                     tag = 'TypeError'
+                if tag is None:
+                    raise ValueError('unsupported original close error type')
                 status = 'raised'
             self._prepare(value)
             after = self.pool.snapshot((args, kwargs, value))

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 BOT_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LAUNCHER_SIMULATION_ENV = "OBSIDIAN_LAUNCHER_SIMULATION"
 if BOT_PROJECT_ROOT not in sys.path:
     sys.path.insert(0, BOT_PROJECT_ROOT)
 
@@ -114,7 +115,7 @@ def bot_instance_guard(bot_name: str) -> Iterator[None]:
             lock.release()
 
 
-def guard_pre_start(bot_name: str) -> None:
+def guard_pre_start(bot_name: str) -> bool | None:
     """Run the same pre-start safety gate for direct CLI/service starts.
 
     The launcher already runs this before spawning a bot. Direct entrypoints
@@ -129,13 +130,20 @@ def guard_pre_start(bot_name: str) -> None:
         run_pre_start_checks,
     )
 
-    issues = run_pre_start_checks(bot_name)
-    if not issues:
-        return
     launcher_prechecked = os.environ.get("OBSIDIAN_LAUNCHER_PRESTART_OK") == "1"
-    if launcher_prechecked and not has_errors(issues):
-        return
+    requested_mode = os.environ.get(LAUNCHER_SIMULATION_ENV) if launcher_prechecked else None
+    expected_simulation = None
+    if requested_mode is None:
+        issues = run_pre_start_checks(bot_name)
+    else:
+        if requested_mode not in {"0", "1"}:
+            raise SystemExit(f"{bot_name}: invalid launcher SIM/LIVE start request")
+        expected_simulation = requested_mode == "1"
+        issues = run_pre_start_checks(bot_name, expected_simulation=expected_simulation)
+    if not issues or (launcher_prechecked and not has_errors(issues)):
+        return expected_simulation
     for line in format_issues(issues):
         print(f"Pre-start: {line}", file=sys.stderr, flush=True)
     if has_errors(issues):
         raise SystemExit(1)
+    return expected_simulation

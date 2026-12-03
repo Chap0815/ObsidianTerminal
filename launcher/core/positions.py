@@ -45,6 +45,7 @@ from bot_utils.trade_state import (
     validated_pending_partial_accounting_item,
 )
 from launcher.config.settings import BOT_META, PROJECT_ROOT
+from sqlite_safety import SQLiteMigrationRequired
 
 
 def _utc_now_str() -> str:
@@ -919,6 +920,8 @@ def mode_switch_blockers(bot_name: str) -> list[str]:
             ).fetchone()
             if rows and int(rows["n"] if hasattr(rows, "keys") else rows[0]) > 0:
                 blockers.append(f"{label} futures_state")
+    except SQLiteMigrationRequired:
+        blockers.append("SQLite storage migration required")
     except Exception:
         blockers.append("state DB unavailable")
     return sorted(set(blockers))

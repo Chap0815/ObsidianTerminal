@@ -119,8 +119,10 @@ class TrendFuturesLauncher(TrendFuturesBot):
 
 def run_bot():
     with bot_instance_guard("FUTREND"):
-        guard_pre_start("FUTREND")
-        TrendFuturesLauncher(simulation=read_simulation_flag("FUTREND")).run()
+        simulation = guard_pre_start("FUTREND")
+        if simulation is None:
+            simulation = read_simulation_flag("FUTREND")
+        TrendFuturesLauncher(simulation=simulation).run()
 
 
 if __name__ == "__main__":

@@ -595,7 +595,7 @@ from launcher.ui.components.widgets import (
 from launcher.ui.cadence import PeriodicGate
 from launcher.ui.dialogs.prompt_editor import PromptEditor
 from launcher.ui.scaling import apply_scaling
-from launcher.ui.theme import force_dark_titlebar
+from launcher.ui.theme import force_dark_titlebar, simulation_badge_style
 from launcher.ui.training_presenter import training_status_cards
 from trading.capture_quality_status import capture_runtime_quality
 
@@ -1993,17 +1993,15 @@ class ObsidianApp(ctk.CTk):
                 delay_ms=400
             )
 
-        # SIM/LIVE Badge  cyan im SIM-Mode wie React-Mockup
+        # SIM/LIVE badge
         is_sim = self.config[name].get("SIMULATION", True)
         sim_btn = keyboard_button(
-            head, text="SIM" if is_sim else "LIVE",
+            head,
             width=68, height=30, corner_radius=6,
             font=ctk.CTkFont(FONT_BODY, 12, "bold"),
-            fg_color="#1b1730" if is_sim else "#2d0f0c",       # indigo-tint / red-tint
-            hover_color="#241f40" if is_sim else "#3d1410",
-            text_color="#b07ae0" if is_sim else "#e88a6a",     # violet (paper) / warm rose
             border_width=0,
-            command=lambda n=name: self._toggle_simulation(n)
+            command=lambda n=name: self._toggle_simulation(n),
+            **simulation_badge_style(is_sim),
         )
         sim_btn.grid(row=0, column=1, sticky="ne", padx=(12, 0))
         attach_tooltip(
@@ -4857,12 +4855,7 @@ class ObsidianApp(ctk.CTk):
         try:
             if not btn.winfo_exists():
                 return
-            btn.configure(
-                text="  SIM  " if is_sim else "  LIVE  ",
-                fg_color="#1b1730" if is_sim else "#2d0f0c",
-                hover_color="#241f40" if is_sim else "#3d1410",
-                text_color="#b07ae0" if is_sim else "#e88a6a",
-            )
+            btn.configure(**simulation_badge_style(is_sim))
         except Exception:
             pass
 
@@ -5988,6 +5981,8 @@ class ObsidianApp(ctk.CTk):
 
     def _shutdown_clean(self, *, tools_stopped: bool = False):
         """Clean shutdown after every owned process tree is proven stopped."""
+        if getattr(self, "_poller_shutdown_waiting", False):
+            return False
         from research_serving import current_binding
         if current_binding() is not None and any(
                 getattr(bot, '_research_serving_run', None) is not None
@@ -6126,7 +6121,11 @@ class ObsidianApp(ctk.CTk):
             if self.streamlit is dashboard:
                 self.streamlit = None
         try:
-            poller_stopped = self.poller.stop()
+            if isinstance(self, tk.Misc) and not tools_stopped:
+                from launcher.ui.dialogs.shutdown import wait_for_data_poller_shutdown
+                poller_stopped = wait_for_data_poller_shutdown(self)
+            else:
+                poller_stopped = self.poller.stop()
         except Exception:
             poller_stopped = False
         if poller_stopped is False:

@@ -3724,8 +3724,11 @@ class _NativeTrace:
         self.pre_dispatch_aborted = False
         self.regime_pre_deadline = None
         self.regime_post_deadline = None
+        self.spread_book_pre_deadline = None
+        self.spread_book_bound = None
         self.ohlcv_scan_deadline = None
         self.ohlcv_post_aborted = False
+
     def __enter__(self):
         owner=self.owner
         if owner is None or not owner.get('active')or owner.get('closed'):return self
@@ -3751,7 +3754,22 @@ class _NativeTrace:
             deadline = self.regime_pre_deadline
             if deadline is None:
                 deadline = self.ohlcv_scan_deadline
-            if deadline is not None and time.monotonic() >= deadline:
+            book_deadline = self.spread_book_pre_deadline
+            if book_deadline is not None and time.monotonic() >= book_deadline:
+                bound = self.spread_book_bound
+                if type(bound) is MethodType:
+                    try:
+                        receiver = functions['native.receiver'][0](self.exchange)[0]
+                        if (bound.__self__ is receiver
+                                and inspect.getattr_static(receiver, 'id', None) == 'binanceusdm'
+                                and inspect.getattr_static(receiver, 'fetch_order_book', None) is bound.__func__):
+                            from trading.native_training_qualification import _origin
+                            original, _ = _origin('ccxt.binance', 'binance.fetch_order_book', compiled=compiled)
+                            self.pre_dispatch_aborted = bound.__func__ is original
+                    except Exception:
+                        # Let normal PRE report the original alias or source failure.
+                        pass
+            if self.pre_dispatch_aborted or (deadline is not None and time.monotonic() >= deadline):
                 self.pre_dispatch_aborted = True
                 return self
             try:tick=_diag_start(self.diagnostic,'pre_heads')
@@ -4007,6 +4025,8 @@ class _NativeTrace:
         self.ohlcv_scan_deadline = None
         self.scan_dispatch_veto = None
         self.regime_post_deadline = None
+        self.spread_book_pre_deadline = None
+        self.spread_book_bound = None
         if state is None:
             if self.pre_dispatch_aborted:
                 try:
@@ -4014,6 +4034,8 @@ class _NativeTrace:
                         from trading.market_filters import MarketRegimeDeadlineExpired
                         if type(primary) is MarketRegimeDeadlineExpired:
                             self.owner['losses'].add('original_market_regime_scan_deadline_before_dispatch')
+                        elif self.method == 'fetch_order_book' and type(primary) is OriginalFuturesSpreadBookDeadlineExpired:
+                            self.owner['losses'].add('original_spread_book_scan_deadline_before_dispatch')
                         elif self.method == 'fetch_ohlcv' and type(primary) is OriginalFuturesOhlcvDeadlineExpired:
                             self.owner['losses'].add('original_ohlcv_scan_deadline_before_dispatch')
                         else:
@@ -4422,6 +4444,15 @@ class _PublicCallScope:
                 if (regime is not None and regime.f_locals.get('exchange') is self.exchange
                         and regime.f_locals.get('deadline_monotonic') is root['deadline']):
                     self.manager.inner.regime_pre_deadline = root['deadline']
+            if (self.task is None and self.method == 'fetch_order_book'
+                    and self.exchange is root.get('exchange') and _actual_head(frame, root['roles']['entry'])):
+                local = frame.f_locals
+                deadline = root['deadline']
+                if (root['host_ref']() is local.get('self') and self.bound is not None
+                        and local.get('original_book_fetch') is self.bound
+                        and local.get('deadline_monotonic') is deadline):
+                    self.manager.inner.spread_book_pre_deadline = deadline
+                    self.manager.inner.spread_book_bound = self.bound
             task = self.task
             if (task is not None and task is _TASK.get() and self.method == 'fetch_ohlcv'
                     and frame is caller and _actual_head(frame, task['caller'])):

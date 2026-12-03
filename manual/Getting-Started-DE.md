@@ -50,14 +50,21 @@ Prüfe vor dem Start alle Modusanzeigen: Sie müssen für den ersten Test **SIM*
 
 Lege vor dem ersten Start von **CROSS** auf einer neuen, leeren SIM-Datenbank eine Risikoepoche für die konfigurierte Börse an. Starte den Launcher zunächst zur Initialisierung der Datenbank und schließe danach Launcher, Dashboard, Bots und TradingBot-Werkzeuge. Führe im Projektordner in PowerShell die Diagnose aus.
 
+Die folgenden Befehle wählen bei einer Installation per Windows-Installer das mitgelieferte Python und bei einer Installation aus dem Quellrepo die virtuelle Umgebung des Projekts.
+
 ```powershell
-.\.venv\Scripts\python.exe -m tools.reset_cross_risk_epoch --mode SIM
+$crossPython = if (Test-Path -LiteralPath '.\python\python.exe' -PathType Leaf) {
+    '.\python\python.exe'
+} else {
+    '.\.venv\Scripts\python.exe'
+}
+& $crossPython -B .\tools\reset_cross_risk_epoch.py --mode SIM
 ```
 
 Fahre fort, wenn die Diagnose `eligible_new_epoch` meldet und `old_sha256` mit dem unten angegebenen Hash für eine leere Risikoepoche übereinstimmt.
 
 ```powershell
-.\.venv\Scripts\python.exe -m tools.reset_cross_risk_epoch --mode SIM --reset-epoch --expected-old-sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --reason "Erste CROSS-SIM-Risikoepoche"
+& $crossPython -B .\tools\reset_cross_risk_epoch.py --mode SIM --reset-epoch --expected-old-sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --reason "Erste CROSS-SIM-Risikoepoche"
 ```
 
 Öffne nach `new_epoch_committed` den Launcher erneut. Bei einer bestehenden Risikoepoche, offenen Positionen oder einem `veto` behältst du die vorhandenen Daten und klärst zuerst die Ursache.

@@ -1377,7 +1377,7 @@ def run_phase2(
             plans=[(identity, _json_safe(controls)) for identity, controls in plans],
             baseline={"strategy_config": normalized_config},
             split_policy={"specification": _json_safe(splits.specification),
-                          "cost_calibration_as_of": str(splits.initial_train[-1]),
+                          "cost_calibration_as_of": profiles["calibration_scope"]["calibration_as_of"],
                           "independent_holdout_verified": False},
             resume=resume)
     mandatory_calls = 0

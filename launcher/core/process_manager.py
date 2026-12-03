@@ -47,6 +47,7 @@ from bot_utils.shutdown_control import (
     publish_shutdown_request,
 )
 from bot_utils.runtime_threads import thread_definitely_never_started
+from bots._bootstrap import LAUNCHER_SIMULATION_ENV
 from launcher.config.settings import (
     PROJECT_ROOT,
     _get_python_exe,
@@ -694,6 +695,7 @@ class BotProcess:
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
             env["PYTHONLEGACYWINDOWSSTDIO"] = "0"
+            env.pop(LAUNCHER_SIMULATION_ENV, None)
             # Tag the subprocess so api_budget can record per-bot API calls.
             # Without this, api_rate_global rows would show bot_name='unknown'
             # for any module that reaches api_budget via a non-bot thread
@@ -724,6 +726,14 @@ class BotProcess:
                             text=True, bufsize=-1, encoding="utf-8", errors="replace", **kw),
                             _get_python_exe())
                 else:
+                    if (self.bot_name and isinstance(current_config_snapshot, Mapping)
+                            and "SIMULATION" in current_config_snapshot):
+                        from bot_utils.sim_flag import _to_bool as parse_runtime_simulation
+
+                        simulation = parse_runtime_simulation(current_config_snapshot["SIMULATION"])
+                        if simulation is None:
+                            raise ValueError("invalid launcher SIM/LIVE start request")
+                        env[LAUNCHER_SIMULATION_ENV] = "1" if simulation else "0"
                     control_path = prepare_shutdown_control(
                         PROJECT_ROOT,
                         self.bot_name or "BOT",

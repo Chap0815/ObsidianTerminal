@@ -77,8 +77,10 @@ class AggressiveBot(SpotBot):
 def run_bot():
     """Entry point  -  kept for backward compat with launcher scripts."""
     with bot_instance_guard("SPOT"):
-        guard_pre_start("SPOT")
-        AggressiveBot(simulation=read_simulation_flag("SPOT")).run()
+        simulation = guard_pre_start("SPOT")
+        if simulation is None:
+            simulation = read_simulation_flag("SPOT")
+        AggressiveBot(simulation=simulation).run()
 
 
 if __name__ == "__main__":

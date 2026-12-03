@@ -77,8 +77,10 @@ class BalancedBot(TrendBot):
 def run_bot():
     """Entry point  -  kept for backward compat with launcher scripts."""
     with bot_instance_guard("TREND"):
-        guard_pre_start("TREND")
-        BalancedBot(simulation=read_simulation_flag("TREND")).run()
+        simulation = guard_pre_start("TREND")
+        if simulation is None:
+            simulation = read_simulation_flag("TREND")
+        BalancedBot(simulation=simulation).run()
 
 
 if __name__ == "__main__":

@@ -2704,16 +2704,29 @@ def _verify_updated_tree() -> None:
         raise RuntimeError(f"Update-Smoke fehlgeschlagen fuer bot_utils.pnl_view: {exc}") from exc
 
 
+def _manifest_file_stat(root: Path, path: Path) -> os.stat_result | None:
+    path, root = _root_bound_absolute(path, root, label="manifest file")
+    _assert_existing_directory_chain(root, path.parent, label="manifest directory")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if _path_is_reparse(path) or not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f"manifest file is a link, reparse point, or non-file: {path}")
+    return info
+
+
 def _rewrite_manifest_file_from_index(rel: str) -> bool:
     path = ROOT / rel
     if _is_protected_file(path):
         return False
     try:
-        if path.exists():
+        if _manifest_file_stat(ROOT, path) is not None:
             path.unlink()
         path.parent.mkdir(parents=True, exist_ok=True)
+        _manifest_file_stat(ROOT, path)
         result = _run([_git(), "checkout-index", "-f", "--", rel], check=False)
-        return result.returncode == 0 and path.is_file()
+        return result.returncode == 0 and _manifest_file_stat(ROOT, path) is not None
     except Exception:
         return False
 
@@ -2725,7 +2738,8 @@ def _verify_deploy_manifest_hashes_at(
     required_paths: tuple[str, ...] = (),
 ) -> None:
     manifest_path = root / "DEPLOY_MANIFEST.json"
-    if not manifest_path.exists():
+    manifest_info = _manifest_file_stat(root, manifest_path)
+    if manifest_info is None:
         raise RuntimeError("Update unvollstaendig, DEPLOY_MANIFEST.json fehlt")
     try:
         manifest = _read_bounded_json_file(
@@ -2734,6 +2748,11 @@ def _verify_deploy_manifest_hashes_at(
             "deploy manifest",
             encoding="utf-8-sig",
         )
+        current_info = _manifest_file_stat(root, manifest_path)
+        if current_info is None or (
+            _file_snapshot_signature(current_info) != _file_snapshot_signature(manifest_info)
+        ):
+            raise RuntimeError("deploy manifest changed during verification")
     except Exception as exc:
         raise RuntimeError(f"Update-Manifest konnte nicht gelesen werden: {exc}") from exc
     files = manifest.get("files")
@@ -2742,6 +2761,21 @@ def _verify_deploy_manifest_hashes_at(
 
     problems: list[str] = []
     manifest_targets: dict[str, str] = {}
+
+    def verify_file(path: Path, expected_bytes: int, expected_hash: str) -> str | None:
+        before = _manifest_file_stat(root, path)
+        if before is None:
+            return "fehlt"
+        if before.st_size != expected_bytes:
+            return "Byte-Laenge weicht ab"
+        actual_hash = _sha256(path)
+        after = _manifest_file_stat(root, path)
+        if after is None or _file_snapshot_signature(after) != _file_snapshot_signature(before):
+            raise RuntimeError("file changed during manifest verification")
+        if actual_hash != expected_hash:
+            return "Hash weicht ab"
+        return None
+
     for item in files:
         if not isinstance(item, dict):
             problems.append("<invalid item>")
@@ -2771,32 +2805,17 @@ def _verify_deploy_manifest_hashes_at(
             problems.append(f"{rel}: manifest Byte-Laenge fehlt/ungueltig")
             continue
         path = root / rel
-        if not path.is_file():
-            if not (
-                repair_from_index
+        try:
+            problem = verify_file(path, expected_bytes, expected_hash)
+            if (
+                problem is not None
+                and repair_from_index
                 and root == ROOT
                 and _rewrite_manifest_file_from_index(rel)
             ):
-                problems.append(f"{rel}: fehlt")
-                continue
-        try:
-            byte_mismatch = path.stat().st_size != expected_bytes
-            hash_mismatch = (not byte_mismatch and _sha256(path) != expected_hash)
-            if byte_mismatch or hash_mismatch:
-                if (
-                    repair_from_index
-                    and root == ROOT
-                    and _rewrite_manifest_file_from_index(rel)
-                ):
-                    byte_mismatch = path.stat().st_size != expected_bytes
-                    hash_mismatch = (
-                        not byte_mismatch and _sha256(path) != expected_hash
-                    )
-            if byte_mismatch:
-                problems.append(f"{rel}: Byte-Laenge weicht ab")
-                continue
-            if hash_mismatch:
-                problems.append(f"{rel}: Hash weicht ab")
+                problem = verify_file(path, expected_bytes, expected_hash)
+            if problem is not None:
+                problems.append(f"{rel}: {problem}")
         except Exception as exc:
             problems.append(f"{rel}: {exc}")
     if problems:

@@ -10,6 +10,8 @@ Every function takes the running :class:`ObsidianApp` as its first arg
 from __future__ import annotations
 
 import threading
+import time
+import tkinter as tk
 from contextlib import ExitStack
 
 import customtkinter as ctk
@@ -28,6 +30,50 @@ from launcher.ui.components.widgets import (
 from launcher.ui.concurrency import CriticalWorkerRegistry
 from launcher.ui.logging_panel import log_to_card
 from launcher.ui.theme import force_dark_titlebar
+
+
+def wait_for_data_poller_shutdown(app) -> bool:
+    """Keep Quit responsive while the exact data reader finishes its request."""
+    if app.poller.stop(timeout=0.0) is True:
+        return True
+
+    # Exchange and SQLite reads can run for longer than the usual two-second
+    # stop probe. Keep the stop request set throughout this single attempt.
+    deadline = time.monotonic() + 45.0
+    app._poller_shutdown_waiting = True
+    dialog = None
+    try:
+        dialog = ctk.CTkToplevel(app)
+        dialog.title("Quitting")
+        dialog.transient(app)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+        safe_geometry(dialog, 420, 120, parent=app)
+        ctk.CTkLabel(dialog, text="Waiting for the data poller to stop…").pack(
+            padx=20, pady=30
+        )
+        dialog.grab_set()
+        done = tk.BooleanVar(master=dialog, value=False)
+        stopped = False
+
+        def check():
+            nonlocal stopped
+            try:
+                stopped = app.poller.stop(timeout=0.0) is True
+            except Exception:
+                done.set(True)
+                return
+            if stopped or time.monotonic() >= deadline:
+                done.set(True)
+            else:
+                dialog.after(100, check)
+
+        dialog.after(100, check)
+        dialog.wait_variable(done)
+        return stopped
+    finally:
+        app._poller_shutdown_waiting = False
+        if dialog is not None:
+            dialog.destroy()
 
 
 class _DialogRefreshGate:
@@ -1138,7 +1184,7 @@ def _quick_close_bool_or_none(value) -> bool | None:
     return None
 
 
-def _quick_close_is_live(app, name: str) -> bool:
+def _quick_close_is_live(app, name: str, *, allow_config: bool = True) -> bool:
     """Fail closed to LIVE when the launcher cannot prove SIM mode."""
     try:
         runtime_sim = app._runtime_sim_for_running_bot(name)
@@ -1155,6 +1201,8 @@ def _quick_close_is_live(app, name: str) -> bool:
             return True if parsed is None else not parsed
     except Exception:
         pass
+    if not allow_config:
+        return True
     try:
         parsed = _quick_close_bool_or_none(app.config[name].get("SIMULATION"))
         return True if parsed is None else not parsed
@@ -1362,20 +1410,23 @@ def show_quit_with_positions_dialog(app, open_summary: dict) -> None:
                   text_color=COLORS["text"], justify="left"
                   ).pack(padx=24, pady=(0, 12), anchor="w")
 
-    any_live = any("LIVE" in _summary_modes(data)
-                   for data in open_summary.values())
+    any_live = any(_summary_modes(data) - {"SIM"} for data in open_summary.values())
     if not any_live:
+        # Graceful quit reaches every running bot, including bots whose
+        # positions were absent from the summary when it was collected.
         any_live = any(
-            not app.config[b].get("SIMULATION", True)
-            for b, data in open_summary.items()
-            if not _summary_modes(data)
+            _quick_close_is_live(app, name, allow_config=False)
+            for name, bot in app.bots.items()
+            if bot.is_running() or (
+                name in open_summary and not _summary_modes(open_summary[name])
+            )
         )
     warn_text = (
-        " LIVE MODE detected. 'Close All' will place real market orders\n"
+        " LIVE orders possible. 'Close All' can place real market orders\n"
         "    on the exchange. Slippage applies."
         if any_live else
-        "All affected bots are in SIMULATION mode. Closing only updates\n"
-        "the database  no real orders are sent."
+        "The current snapshot shows SIMULATION. Positions are checked\n"
+        "again after stopping. Closing any LIVE position sends a real order."
     )
     ctk.CTkLabel(body, text=warn_text,
                   font=ctk.CTkFont(FONT_BODY, 10, "bold"),

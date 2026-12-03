@@ -91,8 +91,10 @@ class CrossMomentumBot(CrossBot):
 
 def run_bot():
     with bot_instance_guard("CROSS"):
-        guard_pre_start("CROSS")
-        CrossMomentumBot(simulation=read_simulation_flag("CROSS")).run()
+        simulation = guard_pre_start("CROSS")
+        if simulation is None:
+            simulation = read_simulation_flag("CROSS")
+        CrossMomentumBot(simulation=simulation).run()
 
 
 if __name__ == "__main__":
