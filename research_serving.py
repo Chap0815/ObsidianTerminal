@@ -1,7 +1,7 @@
 """Explicit, process-owned GUI/flat-FUTREND LAB serving; never financial authority.
 
-Only the private serving bootstrap activates this module. Ordinary application
-imports and environment variables cannot select it. Paths remain research DATA;
+Only the private serving bootstrap activates this module. A DEV profile alone
+does not activate serving. Paths remain research DATA;
 source/update ownership stays with the original installation.
 """
 from __future__ import annotations
@@ -18,7 +18,8 @@ import time
 from urllib.parse import urlsplit
 
 _SOURCE = Path(__file__).resolve().parent
-_BRAIN = Path('C:/Users/Home/Desktop/Codex Brain/Training Terminal')
+LAB_PROFILE_ENV = 'OBSIDIAN_RESEARCH_LAB_PROFILE'
+_DEV_PROFILE = 'research_lab_dev.json'
 _ACTIVE = None
 _ATTEMPTED = False
 _SPAWN_DIAG_RESERVED = False
@@ -84,11 +85,65 @@ def _json(raw):
                       parse_constant=lambda _value: (_ for _ in ()).throw(ValueError('finite DATA required')))
 
 
+@dataclass(frozen=True, slots=True)
+class _LabProfile:
+    path: Path
+    brain: Path
+    public_directory: str
+
+
+def lab_profile_selected():
+    """Offer the LAB action only for an explicitly selected local DEV profile."""
+    if not os.environ.get(LAB_PROFILE_ENV):
+        return False
+    try:
+        _load_lab_profile()
+    except (OSError, ValueError, RecursionError):
+        return False
+    return True
+
+
+def _lab_directory(path):
+    from research_runtime import _resolve_without_reparse
+    resolved = _resolve_without_reparse(path)
+    if not resolved.is_dir():
+        raise ValueError('real LAB directory required')
+    return resolved
+
+
+def _load_lab_profile():
+    path = Path(os.environ.get(LAB_PROFILE_ENV, ''))
+    if path.name != _DEV_PROFILE or path.parent.name != 'tools':
+        raise ValueError('explicit DEV LAB profile required')
+    path, raw = _raw(path, 4096)
+    value = _json(raw)
+    _shape(value, {'source', 'public_directory'})
+    if any(type(item) is not str for item in value.values()):
+        raise ValueError('explicit DEV LAB paths required')
+    if (_lab_directory(Path(value['source'])) != _SOURCE
+            or _lab_directory(Path(__file__).absolute().parent) != _SOURCE):
+        raise ValueError('DEV LAB profile does not belong to this product source')
+    brain = path.parent.parent
+    if brain.is_relative_to(_SOURCE) or _SOURCE.is_relative_to(brain):
+        raise ValueError('DEV LAB workspace must remain disjoint from product source')
+    public_directory = value['public_directory']
+    if re.fullmatch(r'[A-Za-z0-9_-]+', public_directory) is None:
+        raise ValueError('one declared LAB public input directory required')
+    return _LabProfile(path, brain, public_directory)
+
+
 def read_lab_manifest(path, *, expected_sha256=None):
     """Read only declared LAB/public inputs; never a live credential/config file."""
+    return _read_lab_manifest(path, _load_lab_profile(), expected_sha256)
+
+
+def _read_lab_manifest(path, profile, expected_sha256, workspace_base=None):
     from research_runtime import _resolve_without_reparse
+    temporary = _lab_directory(profile.brain / 'tmp')
+    if workspace_base is not None and not _lab_directory(workspace_base).is_relative_to(temporary):
+        raise ValueError('Research serving workspace must remain in B/tmp')
     resolved = _resolve_without_reparse(Path(path))
-    if not resolved.is_relative_to((_BRAIN / 'tmp').resolve(strict=True)):
+    if not resolved.is_relative_to(temporary):
         raise ValueError('explicit LAB manifest must belong to the B temporary workspace')
     resolved, raw = _raw(resolved, 4096)
     if expected_sha256 is not None and (
@@ -96,32 +151,32 @@ def read_lab_manifest(path, *, expected_sha256=None):
         raise ValueError('serving LAB publication changed')
     value = _json(raw)
     _shape(value, {'schema_version', 'profile', 'port', 'ca', 'public_inputs', 'source_snapshot'})
-    profile = value['profile']
+    manifest_profile = value['profile']
     if (type(value['schema_version']) is not int or value['schema_version'] != 1
-            or type(profile) is not str or profile not in ('mexc_startup_v1', 'mexc_inventory_v1')
+            or type(manifest_profile) is not str or manifest_profile not in ('mexc_startup_v1', 'mexc_inventory_v1')
             or type(value['port']) is not int or not 1024 <= value['port'] <= 65535):
         raise ValueError('exact startup-only loopback LAB profile required')
     _shape(value['ca'], {'path', 'sha256'})
     if type(value['ca']['path']) is not str or type(value['ca']['sha256']) is not str:
         raise ValueError('native CA pin required')
     ca_path = _resolve_without_reparse(Path(value['ca']['path']))
-    if not ca_path.is_relative_to((_BRAIN / 'tmp').resolve(strict=True)):
+    if not ca_path.is_relative_to(temporary):
         raise ValueError('LAB CA must belong to the B temporary workspace')
     ca_path, pem = _raw(ca_path, 2 * 1024 * 1024)
     if hashlib.sha256(pem).hexdigest() != value['ca']['sha256']:
         raise ValueError('LAB CA bytes changed')
     _shape(value['public_inputs'], _PUBLIC)
-    public_root = (_BRAIN / 'artifacts' / 'STARTUP_MEXC_PUBLIC465_20261116').resolve(strict=True)
+    public_root = _lab_directory(profile.brain / 'artifacts' / profile.public_directory)
     for name, expected in _PUBLIC.items():
         item = value['public_inputs'][name]
-        inventory_currency = profile == 'mexc_inventory_v1' and name == 'currency'
+        inventory_currency = manifest_profile == 'mexc_inventory_v1' and name == 'currency'
         if inventory_currency:
             expected = _INVENTORY_CURRENCY_SHA256
         _shape(item, {'path', 'sha256'})
         if type(item['path']) is not str or type(item['sha256']) is not str or item['sha256'] != expected:
             raise ValueError('original declared public input pin required')
         public_path = _resolve_without_reparse(Path(item['path']))
-        declared_directory = (public_path.is_relative_to((_BRAIN / 'tmp').resolve(strict=True))
+        declared_directory = (public_path.is_relative_to(temporary)
                               if inventory_currency else public_path.parent == public_root)
         if not declared_directory:
             raise ValueError('original declared public input directory required')
@@ -129,11 +184,11 @@ def read_lab_manifest(path, *, expected_sha256=None):
         if hashlib.sha256(body).hexdigest() != expected:
             raise ValueError('declared public input changed')
     _shape(value['source_snapshot'], {'path', 'bytes', 'sha256'})
-    _verify_source_snapshot(value['source_snapshot'])
+    _verify_source_snapshot(value['source_snapshot'], profile)
     return value, pem, raw
 
 
-def _verify_source_snapshot(reference):
+def _verify_source_snapshot(reference, profile):
     """Fresh code inventory proof only; explicitly no release/build authority."""
     from research_runtime import _resolve_without_reparse
     if (type(reference['path']) is not str or type(reference['bytes']) is not int
@@ -142,7 +197,7 @@ def _verify_source_snapshot(reference):
             or any(c not in '0123456789abcdef' for c in reference['sha256'])):
         raise ValueError('closed Research source reference required')
     snapshot_path = _resolve_without_reparse(Path(reference['path']))
-    if not any(snapshot_path.is_relative_to((_BRAIN / directory).resolve(strict=True))
+    if not any(snapshot_path.is_relative_to(_lab_directory(profile.brain / directory))
                for directory in ('artifacts', 'tmp')):
         raise ValueError('Research source reference must remain in B')
     snapshot_path, raw = _raw(snapshot_path, 2 * 1024 * 1024)
@@ -175,7 +230,7 @@ def _verify_source_snapshot(reference):
     seen, total = set(), 0
     # Existing snapshots include fixed tooling sources outside the repository.
     # They remain source DATA, never arbitrary config/state/account inputs.
-    tooling = Path('C:/Users/Home/Desktop/Codex Brain/Training Terminal/tools').resolve(strict=True)
+    tooling = _lab_directory(profile.brain / 'tools')
     root = _SOURCE.resolve(strict=True)
     stdlib = Path(os.__file__).resolve(strict=True).parent
     native = Path(sys._base_executable).resolve(strict=True).parent / 'DLLs'
@@ -255,7 +310,7 @@ def verify_source_admission():
     if binding is None:
         raise RuntimeError('explicit own-PID LAB serving context required')
     manifest = _json(binding.lab_manifest)
-    return _verify_source_snapshot(manifest['source_snapshot'])
+    return _verify_source_snapshot(manifest['source_snapshot'], binding.lab_profile)
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +322,7 @@ class _ServingBinding:
     port: int
     pem: bytes
     lab_manifest: bytes
+    lab_profile: _LabProfile
 
 
 def current_binding():
@@ -336,8 +392,9 @@ def activate(role, run_id, request_id, manifest_path, *, lab_sha256):
     runtime = research_runtime_paths(_SOURCE)
     if runtime is None:
         raise RuntimeError('own research runtime must be configured first')
-    value, pem, raw = read_lab_manifest(manifest_path, expected_sha256=lab_sha256)
-    _ACTIVE = _ServingBinding(runtime, role, _identity(run_id), _identity(request_id), value['port'], pem, raw)
+    profile = _load_lab_profile()
+    value, pem, raw = _read_lab_manifest(manifest_path, profile, lab_sha256, runtime.runtime_root)
+    _ACTIVE = _ServingBinding(runtime, role, _identity(run_id), _identity(request_id), value['port'], pem, raw, profile)
     # Remove inherited real credential aliases before any application import.
     for name in tuple(os.environ):
         upper = name.upper()
@@ -546,7 +603,8 @@ def bot_child_main(runtime_root, run_id, request_id, gate_handle, read_handle, w
                     and binding.runtime is record and binding.run_id == run_id
                     and binding.request_id == request_id
                     and record.runtime_root.name == 'bot_' + run_id
-                    and record.runtime_root.is_relative_to((_BRAIN / 'tmp').resolve(strict=True))):
+                    and _lab_directory(record.runtime_root).is_relative_to(
+                        _lab_directory(binding.lab_profile.brain / 'tmp'))):
                 _write_serving_start_failure(record.runtime_root, primary, stage, {
                     'research_serving.py', 'launcher/main.py', 'bots/main_bot_trendfut.py',
                     'bots/_bootstrap.py', 'core/database.py', 'core/pre_start_check.py',
@@ -618,7 +676,9 @@ def spawn_bot(owner, snapshot, environment, popen_kwargs, executable):
         owner._research_serving_run = run
         resource.__init__()
         stage = 'spawn'
-        kwargs = dict(popen_kwargs, env=environment, cwd=_SOURCE)
+        child_environment = environment.copy()
+        child_environment[LAB_PROFILE_ENV] = str(binding.lab_profile.path)
+        kwargs = dict(popen_kwargs, env=child_environment, cwd=_SOURCE)
         proc = run.spawn.spawn(executable, _SOURCE / 'research_worker.py', root,
                                owner.run_id, run.request_id, kwargs)
         owner.proc = proc
@@ -633,10 +693,9 @@ def spawn_bot(owner, snapshot, environment, popen_kwargs, executable):
         # One primitive note in this original GUI's retained namespace only.
         # This never changes the original exception or resource/cleanup owner.
         try:
-            from research_runtime import _resolve_without_reparse
             if current_binding() is binding and _SPAWN_DIAG_RESERVED is False:
-                destination = _resolve_without_reparse(binding.runtime.runtime_root)
-                if not destination.is_relative_to((_BRAIN / 'tmp').resolve(strict=True)):
+                destination = _lab_directory(binding.runtime.runtime_root)
+                if not destination.is_relative_to(_lab_directory(binding.lab_profile.brain / 'tmp')):
                     raise ValueError('diagnostic namespace is not isolated')
                 _SPAWN_DIAG_RESERVED = True
                 _write_serving_start_failure(destination, primary, stage, {

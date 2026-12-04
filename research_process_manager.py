@@ -43,6 +43,7 @@ class ResearchProcessManager:
         from research_runtime import _resolve_without_reparse, _validate_runtime_root
         from research_control_protocol import decode_frame
         from research_control_transport import PipeReader, PipeWriter
+        from research_serving import LAB_PROFILE_ENV
 
         if gui_lab_manifest is None and gui_lab_sha256 is not None:
             raise ValueError('a serving LAB digest requires a selected manifest')
@@ -55,14 +56,10 @@ class ResearchProcessManager:
             if not base.is_dir() or source == base or source in base.parents or base in source.parents:
                 raise ValueError('workspace must be an existing real directory disjoint from source')
             if gui_lab_manifest is not None:
-                from research_serving import read_lab_manifest
-                serving_workspace = _resolve_without_reparse(
-                    Path('C:/Users/Home/Desktop/Codex Brain/Training Terminal/tmp')
-                )
-                if not base.is_relative_to(serving_workspace):
-                    raise ValueError('Research serving workspace must remain in B/tmp')
+                from research_serving import _load_lab_profile, _read_lab_manifest
+                lab_profile = _load_lab_profile()
                 gui_lab_manifest = _resolve_without_reparse(Path(gui_lab_manifest))
-                _, _, lab_raw = read_lab_manifest(gui_lab_manifest, expected_sha256=gui_lab_sha256)
+                _, _, lab_raw = _read_lab_manifest(gui_lab_manifest, lab_profile, gui_lab_sha256, base)
                 gui_lab_sha256 = hashlib.sha256(lab_raw).hexdigest()
             if _resolve_without_reparse(base) != base or not base.is_dir():
                 raise ValueError('workspace changed before allocation')
@@ -102,9 +99,11 @@ class ResearchProcessManager:
             self._startup_deadline = time.monotonic_ns() + 180_000_000_000
             self._decode = decode_frame
             env = os.environ.copy()
+            env.pop(LAB_PROFILE_ENV, None)
             env.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
             executable = sys.executable
             if gui_lab_manifest is not None:
+                env[LAB_PROFILE_ENV] = str(lab_profile.path)
                 from launcher.config.settings import _get_python_exe
                 executable = _get_python_exe()  # Console pipe semantics, hidden by CREATE_NO_WINDOW.
             try:

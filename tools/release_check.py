@@ -121,15 +121,25 @@ RELEASE_METADATA_MAX_BYTES = 4 * 1024 * 1024
 RELEASE_TEXT_MAX_BYTES = 4 * 1024 * 1024
 RELEASE_TEXT_SUFFIXES = {
     ".bat",
+    ".cmd",
     ".iss",
     ".json",
     ".md",
+    ".ps1",
     ".py",
     ".pyw",
     ".txt",
     ".vbs",
+    ".yaml",
+    ".yml",
 }
 RELEASE_TEXT_REL_PATHS = {"config/github_known_hosts"}
+WORKSTATION_PATH_SOURCE_SUFFIXES = {".bat", ".cmd", ".iss", ".ps1", ".py", ".pyw", ".vbs"}
+_WORKSTATION_USER_PATH = re.compile(
+    r"\b[A-Z]:[/\\]+Users[/\\]+(?!Public[/\\])[^\r\n\"'/\\]+[/\\]+"
+    r"(?:Desktop|AppData)(?=[/\\\"'\r\n]|$)",
+    re.IGNORECASE,
+)
 RUNTIME_MODULE_ROOTS = ("bot_utils", "bots", "core", "trading", "launcher")
 REFERENCE_OPTIONAL_RELEASE_PATHS = {"UPDATE_SETUP.md", "update.bat"}
 
@@ -1151,6 +1161,12 @@ def check_release(
                 continue
             if _has_mojibake(text):
                 errors.append(f"mojibake marker found in release text file: {rel}")
+            if (
+                (path.suffix.lower() in WORKSTATION_PATH_SOURCE_SUFFIXES
+                 or rel_posix.startswith(".github/workflows/"))
+                and _WORKSTATION_USER_PATH.search(text)
+            ):
+                errors.append(f"workstation-specific user path in release source: {rel}")
             secret_reason = _embedded_secret_reason(
                 text, python_source=path.suffix.lower() in {".py", ".pyw"}
             )
