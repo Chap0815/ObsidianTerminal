@@ -1,8 +1,8 @@
 {
-  "build_id": "a5c66fce9e5f6877",
-  "created_at": "2026-12-04 15:21:36",
+  "build_id": "71fd68d6bb3bda97",
+  "created_at": "2026-12-04 15:45:24",
   "source": "update_deploy_manifest.py",
-  "file_count": 501,
+  "file_count": 499,
   "files": [
     {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
@@ -781,8 +781,8 @@
     },
     {
       "path": "launcher/ui/app.py",
-      "sha256": "5c9647d2878736bb0b2d5ef1ebb5f6ca008bc3785ba662f94b6034145aa0961b",
-      "bytes": 286765
+      "sha256": "23901b61f3c254151135cf8ed37ffa828bb365ed20373499226ba803eb23c9b3",
+      "bytes": 286809
     },
     {
       "path": "launcher/ui/cadence.py",
@@ -1041,8 +1041,8 @@
     },
     {
       "path": "research_process_manager.py",
-      "sha256": "3ab226bf85ed35b9f6df4767b2c4bfeef3c7e883e5622475d7dfdd8f03beb5a9",
-      "bytes": 25127
+      "sha256": "316296c97d26d625568dfb1969675df40ebb1fb6217e0d922badb732a875514a",
+      "bytes": 25043
     },
     {
       "path": "research_runtime.py",
@@ -1051,8 +1051,8 @@
     },
     {
       "path": "research_serving.py",
-      "sha256": "db0fafdf64b9a85cd398dcfa0e4b365e5350b7eeab9988ed2ca5530aba12bec3",
-      "bytes": 50881
+      "sha256": "f58f8dfcb061d0087adf45545810d51d4cf779031f2b839059d9e61632f4beb3",
+      "bytes": 53197
     },
     {
       "path": "research_training.py",
@@ -1235,11 +1235,6 @@
       "bytes": 161489
     },
     {
-      "path": "tools/original_fetch_replay.py",
-      "sha256": "c137beeee188402333e56617e867c72fe06646bcd95b59d73a2df3bd8d5b911b",
-      "bytes": 23178
-    },
-    {
       "path": "tools/original_futrend_train.py",
       "sha256": "abfb291a55deef6d9eacaf12b7a65b1d21da80ece5244b3570479c20838c0701",
       "bytes": 18013
@@ -1248,11 +1243,6 @@
       "path": "tools/original_recovery_graph_replay.py",
       "sha256": "eb150d6f21d4aaee362f1f4899849818ef2b25ecf2edf0f1a23d884ad1a6b9ec",
       "bytes": 1163
-    },
-    {
-      "path": "tools/original_service_port_replay.py",
-      "sha256": "9ca7bc48bda960fd102c635590bd555141c47f140b6396d6f0af68e2a03e55b1",
-      "bytes": 4055
     },
     {
       "path": "tools/profit_research.py",
@@ -1266,13 +1256,13 @@
     },
     {
       "path": "tools/release_check.py",
-      "sha256": "a1f1fee8c7740a4d6f99f3ca6f5b89f25685d4317ecf21a89c094ce6fd276daf",
-      "bytes": 46156
+      "sha256": "d0c93e6e74f6be41ac188b00c144eff0c3ea63e733e72785dc90207c16c24afe",
+      "bytes": 46783
     },
     {
       "path": "tools/release_requirements.py",
-      "sha256": "2f4bd4f704c06e6f2d562af5937f0cb7c4fe3d2b8598cfb1ddf3e326fdd56800",
-      "bytes": 29968
+      "sha256": "2aad6fb92ead6dbc057dd925d1c08068928f5d7e6508007fcd141af881e3376c",
+      "bytes": 29713
     },
     {
       "path": "tools/reset_cross_risk_epoch.py",

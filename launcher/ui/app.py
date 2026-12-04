@@ -1315,13 +1315,12 @@ class ObsidianApp(ctk.CTk):
         self._sb_section(_c, "TOOLS")
         tools_box = ctk.CTkFrame(_c, fg_color="transparent")
         tools_box.pack(fill="x", pady=(0, 2))
-        self.research_serving_button = keyboard_button(
-            tools_box, text="Research UI (LAB)", height=26,
-            command=self._start_research_serving_gui)
-        self.research_serving_button.pack(fill="x", pady=(0, 3))
-        from research_serving import current_binding
-        if current_binding() is not None:
-            self.research_serving_button.configure(state="disabled")
+        from research_serving import current_binding, lab_profile_selected
+        if current_binding() is None and lab_profile_selected():
+            self.research_serving_button = keyboard_button(
+                tools_box, text="Research UI (LAB)", height=26,
+                command=self._start_research_serving_gui)
+            self.research_serving_button.pack(fill="x", pady=(0, 3))
 
         bt_btn = keyboard_button(
             tools_box, text=" Run Backtest", height=26, corner_radius=5,
@@ -1563,8 +1562,8 @@ class ObsidianApp(ctk.CTk):
         """Explicit LAB GUI process using the existing Research tree owner."""
         from hashlib import sha256
         from tkinter import filedialog
-        from research_serving import current_binding, read_lab_manifest
-        if current_binding() is not None:
+        from research_serving import current_binding, lab_profile_selected, read_lab_manifest
+        if current_binding() is not None or not lab_profile_selected():
             return
         if (getattr(self, "_ui_dispatch_closed", False)
                 or getattr(self, "_clean_shutdown_completed", False)):
