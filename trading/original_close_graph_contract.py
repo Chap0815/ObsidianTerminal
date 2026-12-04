@@ -40,18 +40,25 @@ request_position_funding request_position_activity request_protective_positions
 PHYSICAL_STATE_SERVICES = frozenset({
     'state.physical_initialize', 'state.physical_reporting',
     'state.physical_observation', 'state.physical_checkpoint', 'state.physical_zero_terminal'})
-PROTECTIVE_ORDER_CLOCKS = frozenset({
-    'clock.protective_before_submit', 'clock.protective_preflight_failed',
-    'clock.protective_before_budget', 'clock.protective_budget_failed', 'clock.protective_budget_denied',
-    'clock.protective_resolve_failed', 'clock.protective_method_resolved',
-})
-PROTECTIVE_CLOSE_CLOCKS = PROTECTIVE_ORDER_CLOCKS | {'clock.protective_close_monotonic'}
+PROTECTIVE_ORDER_CLOCKS = frozenset({
+
+    'clock.protective_before_submit', 'clock.protective_preflight_failed',
+
+    'clock.protective_before_budget', 'clock.protective_budget_failed', 'clock.protective_budget_denied',
+
+    'clock.protective_resolve_failed', 'clock.protective_method_resolved',
+
+})
+
+PROTECTIVE_CLOSE_CLOCKS = PROTECTIVE_ORDER_CLOCKS | {'clock.protective_close_monotonic'}
+
 CLOSE_GRAPH_SERVICES = frozenset({*PHYSICAL_STATE_SERVICES, ROOT_SERVICE, 'host._close_inner', 'policy.close_inner',
     'host.C', 'host._log_error', 'host._maybe_blacklist_bad_symbol', 'state.get',
     'context.factory', 'context.enter', 'context.exit', 'resolve.host.state', 'resolve.host.ex',
     'source.uuid4', 'source.public_funding_interval_response',
     'source.bitget_public_funding_rate_response',
-    'clock.availability_time_interval_ms', 'clock.monotonic_ns', *PROTECTIVE_CLOSE_CLOCKS,
+    'clock.availability_time_interval_ms', 'clock.monotonic_ns', *PROTECTIVE_CLOSE_CLOCKS,
+
     *EXCHANGE_SERVICES,
     *('service.' + name for name in SERVICE_ATTRIBUTES),
     *('resolve.service.' + name for name in SERVICE_ATTRIBUTES)})
@@ -239,14 +246,22 @@ def document_parts(snapshot, *, after=False):
     return nodes, args, kwargs, (node['items'][2] if after else None)
 
 
-def close_event_uses_mark_deadline(event):
-    """Identify the deadline operand in a validated close-family event."""
-    if event['request']['service'] not in (ROOT_SERVICE, 'host._close_inner', 'policy.close_inner'):
-        return False
-    nodes, _, kwargs, _ = document_parts(event['document_before'])
-    return any(name == 'protective_mark_deadline' for name, _ in nodes[kwargs['document']]['items'])
-
-
+def close_event_uses_mark_deadline(event):
+
+    """Identify the deadline operand in a validated close-family event."""
+
+    if event['request']['service'] not in (ROOT_SERVICE, 'host._close_inner', 'policy.close_inner'):
+
+        return False
+
+    nodes, _, kwargs, _ = document_parts(event['document_before'])
+
+    return any(name == 'protective_mark_deadline' for name, _ in nodes[kwargs['document']]['items'])
+
+
+
+
+
 def protective_deadline(event):
     before = event['document_before']
     _, _, kwargs, _ = document_parts(before)
@@ -288,9 +303,12 @@ def validate_protective_order_budget(root, event, parent):
         from trading.original_service_dto import validate_service_response_packet
         after = event['document_after']
         value = document_parts(after, after=True)[3]
-        packet = validate_service_response_packet(
-            'service.try_consume_api_call', document_plain_value(after, value), options)
-        if packet['ledger_endpoint'] != endpoint:
+        packet = validate_service_response_packet(
+
+            'service.try_consume_api_call', document_plain_value(after, value), options)
+
+        if packet['ledger_endpoint'] != endpoint:
+
             raise ValueError('protective order reservation has a different SQL ledger endpoint')
 
 
@@ -671,22 +689,38 @@ def validate_close_graph_event(value, *, _family=None):
                 raise ValueError('invalid MEXC Entry source profile')
         _python(manifest['python'])
         loaded_sha = digest(manifest)
-    elif (value['request'].get('service') in PROTECTIVE_CLOSE_CLOCKS
-          or value['request'].get('service') == 'clock.mexc_fair_price_final_monotonic'):
-        fair_clock = value['request']['service'] == 'clock.mexc_fair_price_final_monotonic'
-        _shape(manifest, ('schema_version', 'kind', 'binding_kind', 'callable_role',
-                         'python', 'source_authority_verified'), 'native protective Close clock manifest')
-        if ((not fair_clock and _family is not None)
-                or (fair_clock and (_family is None or _family['name'] != 'monitor_row'))
-                or value['scope']['mode'] != 'LIVE' or value['scope']['venue'] != 'mexc'
-                or type(manifest['schema_version']) is not int or manifest['schema_version'] != 1
-                or manifest['kind'] != 'native_protective_close_clock_source_v1'
-                or manifest['binding_kind'] != 'function'
-                or manifest['callable_role'] != {'module': 'time', 'qualname': 'monotonic'}
-                or manifest['source_authority_verified'] is not False):
-            raise ValueError('invalid native protective Close clock identity')
-        _python(manifest['python'])
-        loaded_sha = digest(manifest)
+    elif (value['request'].get('service') in PROTECTIVE_CLOSE_CLOCKS
+
+          or value['request'].get('service') == 'clock.mexc_fair_price_final_monotonic'):
+
+        fair_clock = value['request']['service'] == 'clock.mexc_fair_price_final_monotonic'
+
+        _shape(manifest, ('schema_version', 'kind', 'binding_kind', 'callable_role',
+
+                         'python', 'source_authority_verified'), 'native protective Close clock manifest')
+
+        if ((not fair_clock and _family is not None)
+
+                or (fair_clock and (_family is None or _family['name'] != 'monitor_row'))
+
+                or value['scope']['mode'] != 'LIVE' or value['scope']['venue'] != 'mexc'
+
+                or type(manifest['schema_version']) is not int or manifest['schema_version'] != 1
+
+                or manifest['kind'] != 'native_protective_close_clock_source_v1'
+
+                or manifest['binding_kind'] != 'function'
+
+                or manifest['callable_role'] != {'module': 'time', 'qualname': 'monotonic'}
+
+                or manifest['source_authority_verified'] is not False):
+
+            raise ValueError('invalid native protective Close clock identity')
+
+        _python(manifest['python'])
+
+        loaded_sha = digest(manifest)
+
     elif value['request'].get('service') == 'clock.monotonic_ns':
         _shape(manifest, ('schema_version', 'kind', 'binding_kind', 'callable_role',
                          'python', 'source_authority_verified'), 'native position clock manifest')
@@ -814,7 +848,8 @@ def validate_close_graph_event(value, *, _family=None):
         if receiver is None or receiver['kind'] != 'state' or value['scope']['mode'] != 'LIVE':
             raise ValueError('physical CAS requires its actual FUTREND LIVE State receiver')
         _physical_state_operands(service, before, args, kwargs, value)
-    if (service in PROTECTIVE_CLOSE_CLOCKS or service in ('clock.availability_time_interval_ms', 'clock.monotonic_ns')) and (
+    if (service in PROTECTIVE_CLOSE_CLOCKS or service in ('clock.availability_time_interval_ms', 'clock.monotonic_ns')) and (
+
             operands or keyword_items):
         raise ValueError('original position cash clock takes no arguments')
     if service in ('service.resolve_position_cash_fragment', 'service.frozen_position_cash_fragment',
@@ -900,42 +935,78 @@ def validate_close_graph_event(value, *, _family=None):
     if not ((upper is None and kind is None) or
             (type(upper) is int and 0 < upper < 2**63 and kind == CLOCK_KIND and mono is not None)):
         raise ValueError('invalid original close upper-bound observation')
-    if 'fair_dispatch' in extra_fields:
-        packet = value['fair_dispatch']
-        _shape(packet, ('sample_monotonic', 'deadline_monotonic', 'original_timeout', 'effective_timeout'),
-               'Fair-Price dispatch')
-        sample, deadline, original, effective = (packet[key] for key in (
-            'sample_monotonic', 'deadline_monotonic', 'original_timeout', 'effective_timeout'))
-        if (_family is None or _family['name'] != 'monitor_row' or value['phase'] != 'completion'
-                or service != 'exchange.fetch_mexc_fair_price' or value['scope']['mode'] != 'LIVE'
-                or value['scope']['venue'] != 'mexc' or type(sample) is not float
-                or not 0 <= sample < 2**63 / 1_000_000_000 or type(deadline) is not float
-                or not 0 < deadline < 2**63 / 1_000_000_000 or type(original) not in (int, float)
-                or not math.isfinite(original) or original <= 0):
-            raise ValueError('invalid native Fair-Price dispatch operands')
-        remaining_ms = int((deadline - sample) * 1_000)
-        if remaining_ms <= 0:
-            if effective is not None or value.get('outcome') != {'status':'raised','error_tag':'TimeoutError'}:
-                raise ValueError('expired Fair-Price dispatch must preserve the actual local timeout')
-        else:
-            expected_timeout = min(original, remaining_ms)
-            if type(effective) is not type(expected_timeout) or effective != expected_timeout:
-                raise ValueError('Fair-Price dispatch differs from the actual SDK timeout bound')
-    if 'protective_dispatch' in extra_fields:
-        packet = value['protective_dispatch']
-        _shape(packet, ('sample_monotonic', 'deadline_monotonic', 'sdk_attempted'), 'protective dispatch')
-        sample, deadline, attempted = (packet[name] for name in (
-            'sample_monotonic', 'deadline_monotonic', 'sdk_attempted'))
-        options = document_plain_value(before, kwargs)
-        params = options.get('params')
-        if (_family is not None or value['phase'] != 'completion' or service != 'exchange.create_order'
-                or value['scope']['mode'] != 'LIVE' or value['scope']['venue'] != 'mexc'
-                or type(params) is not dict or params.get('reduceOnly') is not True
-                or type(sample) is not float or not math.isfinite(sample) or sample < 0
-                or type(deadline) is not float or not math.isfinite(deadline) or deadline <= 0
-                or type(attempted) is not bool or attempted != (sample < deadline)
-                or (value.get('outcome') == {'status':'raised','error_tag':'FuturesOrderDeadlineExpired'}) == attempted):
-            raise ValueError('invalid native protective SDK dispatch decision')
+    if 'fair_dispatch' in extra_fields:
+
+        packet = value['fair_dispatch']
+
+        _shape(packet, ('sample_monotonic', 'deadline_monotonic', 'original_timeout', 'effective_timeout'),
+
+               'Fair-Price dispatch')
+
+        sample, deadline, original, effective = (packet[key] for key in (
+
+            'sample_monotonic', 'deadline_monotonic', 'original_timeout', 'effective_timeout'))
+
+        if (_family is None or _family['name'] != 'monitor_row' or value['phase'] != 'completion'
+
+                or service != 'exchange.fetch_mexc_fair_price' or value['scope']['mode'] != 'LIVE'
+
+                or value['scope']['venue'] != 'mexc' or type(sample) is not float
+
+                or not 0 <= sample < 2**63 / 1_000_000_000 or type(deadline) is not float
+
+                or not 0 < deadline < 2**63 / 1_000_000_000 or type(original) not in (int, float)
+
+                or not math.isfinite(original) or original <= 0):
+
+            raise ValueError('invalid native Fair-Price dispatch operands')
+
+        remaining_ms = int((deadline - sample) * 1_000)
+
+        if remaining_ms <= 0:
+
+            if effective is not None or value.get('outcome') != {'status':'raised','error_tag':'TimeoutError'}:
+
+                raise ValueError('expired Fair-Price dispatch must preserve the actual local timeout')
+
+        else:
+
+            expected_timeout = min(original, remaining_ms)
+
+            if type(effective) is not type(expected_timeout) or effective != expected_timeout:
+
+                raise ValueError('Fair-Price dispatch differs from the actual SDK timeout bound')
+
+    if 'protective_dispatch' in extra_fields:
+
+        packet = value['protective_dispatch']
+
+        _shape(packet, ('sample_monotonic', 'deadline_monotonic', 'sdk_attempted'), 'protective dispatch')
+
+        sample, deadline, attempted = (packet[name] for name in (
+
+            'sample_monotonic', 'deadline_monotonic', 'sdk_attempted'))
+
+        options = document_plain_value(before, kwargs)
+
+        params = options.get('params')
+
+        if (_family is not None or value['phase'] != 'completion' or service != 'exchange.create_order'
+
+                or value['scope']['mode'] != 'LIVE' or value['scope']['venue'] != 'mexc'
+
+                or type(params) is not dict or params.get('reduceOnly') is not True
+
+                or type(sample) is not float or not math.isfinite(sample) or sample < 0
+
+                or type(deadline) is not float or not math.isfinite(deadline) or deadline <= 0
+
+                or type(attempted) is not bool or attempted != (sample < deadline)
+
+                or (value.get('outcome') == {'status':'raised','error_tag':'FuturesOrderDeadlineExpired'}) == attempted):
+
+            raise ValueError('invalid native protective SDK dispatch decision')
+
     for name in ('leaf_capture_failures', 'graph_capture_failures'):
         if type(value[name]) is not int or not 0 <= value[name] <= MAX_GRAPH_RECORDS:
             raise ValueError('invalid original close scoped failure count')
@@ -984,9 +1055,12 @@ def validate_close_graph_event(value, *, _family=None):
             raise ValueError('original close raised outcome needs its actual opaque exception')
         if status.startswith('unsupported_') and result is not None:
             raise ValueError('unsupported original close value must remain unavailable')
-        if service in PROTECTIVE_CLOSE_CLOCKS and status == 'returned':
-            if type(result) is not float or not math.isfinite(result) or result < 0:
-                raise ValueError('invalid native protective Close clock sample')
+        if service in PROTECTIVE_CLOSE_CLOCKS and status == 'returned':
+
+            if type(result) is not float or not math.isfinite(result) or result < 0:
+
+                raise ValueError('invalid native protective Close clock sample')
+
         if service == 'source.uuid4' and status == 'returned':
             view = document_plain_value(after, result)
             _shape(view, ('uuid',), 'UUID view')

@@ -3,7 +3,7 @@ dashboard.py  Obsidian Trading Terminal
 Comprehensive analytics for Spot + Futures bots
 
 Tabs:
-  Overview  KPIs, equity curve, drawdown, live positions
+  Overview  KPIs, realized PnL, drawdown, live positions
   Trades  Filterable trade journal with analytics
   Positions  Live spot & futures positions (with liquidation info)
   Performance  Sharpe, Sortino, Profit Factor, heatmaps, hour/weekday grids
@@ -298,6 +298,8 @@ def _mode_badge(mode: str) -> str:
         color, label = "#22c55e", "LIVE"
     elif mode == "LEGACY":
         color, label = "#94a3b8", "LEGACY"
+    elif mode == "UNKNOWN":
+        color, label = "#94a3b8", "UNKNOWN"
     else:
         color, label = "#f59e0b", "SIM"
     return (
@@ -934,7 +936,16 @@ def load_all_trades() -> pd.DataFrame:
                 "entry_id", "is_win", "hour_of_day", "day_of_week", "rsi_1h", "rsi_4h",
                 "rsi_15m", "adx", "atr_pct",
             )
-            projection = ", ".join('"' + name + '"' for name in wanted_columns if name in available)
+            # Classify the persisted SQLite value before pandas can coerce
+            # mixed NULL/integer or malformed numeric values to one dtype.
+            explicit_mode_sql = (
+                "CASE WHEN is_sim IS NULL THEN NULL "
+                "WHEN typeof(is_sim) = 'integer' AND is_sim = 0 THEN 'LIVE' "
+                "WHEN typeof(is_sim) = 'integer' AND is_sim = 1 THEN 'SIM' "
+                "ELSE 'UNKNOWN' END AS stored_mode"
+            )
+            projection = ", ".join(explicit_mode_sql if name == "is_sim" else f'"{name}"'
+                                   for name in wanted_columns if name in available)
             if not projection or "sell_time" not in available:
                 raise ValueError("trades schema unavailable")
             df = pd.read_sql_query(
@@ -978,14 +989,15 @@ def load_all_trades() -> pd.DataFrame:
         df["base_bot"] = df["bot_name"].map(_base_bot_name)
         # Tag closed trades by row evidence, not current bot_config. Historical
         # raw bot names cannot be safely relabelled after SIM/LIVE mode changes.
-        if "is_sim" in df.columns:
-            row_modes = df["is_sim"].map(
-                lambda v: None if pd.isna(v) else ("SIM" if int(v) == 1 else "LIVE")
-            )
-            fallback_modes = df.apply(_mode_for_historical_row, axis=1)
+        fallback_modes = df.apply(_mode_for_historical_row, axis=1)
+        df["mode"] = fallback_modes
+        if "stored_mode" in df:
+            row_modes = df.pop("stored_mode")
+            named_bot = df["base_bot"].isin(ALL_BOTS)
+            conflicting = (named_bot & fallback_modes.isin(("LIVE", "SIM"))
+                           & row_modes.notna() & row_modes.ne(fallback_modes))
+            row_modes = row_modes.mask(conflicting, "UNKNOWN")
             df["mode"] = row_modes.where(row_modes.notna(), fallback_modes)
-        else:
-            df["mode"] = df.apply(_mode_for_historical_row, axis=1)
         return _trade_snapshot_frame("ok", frame=df)
     except Exception as exc:
         return _trade_snapshot_frame("error", error=exc)
@@ -1014,6 +1026,9 @@ def load_futures_live() -> pd.DataFrame:
                     continue
                 for sym, d in state.items():
                     if not isinstance(d, dict):
+                        failure = (bot, mode, "invalid position row")
+                        if failure not in state_errors:
+                            state_errors.append(failure)
                         continue
                     if str(d.get("state", "OPEN")).upper() == "CLOSED":
                         continue
@@ -1192,8 +1207,10 @@ def load_open_spot_trades() -> list:
             state_age_warning = not is_state_file_fresh(path)
             try:
                 trades = _read_dashboard_state_json(path)
+                invalid_row = False
                 for sym, d in trades.items():
                     if not isinstance(d, dict):
+                        invalid_row = True
                         continue
                     if str(d.get("state", "OPEN")).upper() == "CLOSED":
                         continue
@@ -1209,6 +1226,9 @@ def load_open_spot_trades() -> list:
                             "_state_source": "json_state",
                         }
                     )
+                if invalid_row:
+                    rows.append({"bot": bot, "mode": mode, "symbol": "",
+                                 "state_error": "invalid position row", "state_is_stale": True})
             except Exception as exc:
                 rows.append(
                     {
@@ -1372,7 +1392,7 @@ def _position_keys(df: pd.DataFrame) -> pd.Series:
         return df[name].fillna("").astype(str) if name in df else pd.Series("", index=df.index)
     entry = col("entry_id").str.strip()
     return pd.Series(np.where(entry != "", "entry_id|" + col("bot_name") + "|" + col("mode") + "|" + entry,
-                              "legacy|" + col("bot_name") + "|" + col("symbol") + "|" + col("buy_time")), index=df.index)
+                              "legacy|" + col("bot_name") + "|" + col("mode") + "|" + col("symbol") + "|" + col("buy_time")), index=df.index)
 
 
 def _positions_for_view(view: pd.DataFrame, history: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -1503,6 +1523,10 @@ def build_pnl_snapshot(
         for _, row in trades_df.iterrows():
             bot = _base_bot_name(row.get("base_bot") or row.get("bot_name", ""))
             mode = str(row.get("mode") or _mode_for_historical_row(row)).upper()
+            if mode == "UNKNOWN":
+                for candidate in ("LIVE", "SIM"):
+                    unknown(targets(bot, candidate), "historical trade mode unverified", realized=True)
+                continue
             mode = mode if mode in modes else "LEGACY"
             groups = targets(bot, mode)
             value = _finite_float_or_none(row.get("profit_usdt"))
@@ -1518,6 +1542,8 @@ def build_pnl_snapshot(
             if "mode" not in frame:
                 frame["mode"] = frame.apply(_mode_for_historical_row, axis=1)
             for (bot, mode), rows in frame.groupby(["base_bot", "mode"]):
+                if mode == "UNKNOWN":
+                    continue
                 groups = targets(_base_bot_name(bot), str(mode).upper())
                 if groups:
                     position_count = len(aggregate_positions(rows))
@@ -2016,12 +2042,14 @@ if selected_view == "Overview":
         )
 
     #  Per-Bot Summary
-    _section("Performance by bot & mode")
-    bot_cols = st.columns(min(3, len(ALL_BOTS)))
+    visible_bots = [bot for bot in ALL_BOTS if bot in selected_bots]
+    if visible_bots:
+        _section("Performance by bot & mode")
+    bot_cols = st.columns(min(3, len(visible_bots))) if visible_bots else ()
     bot_trade_col = (
         "base_bot" if not trades.empty and "base_bot" in trades.columns else "bot_name"
     )
-    for idx, bot in enumerate(ALL_BOTS):
+    for idx, bot in enumerate(visible_bots):
         configured_mode = BOT_MODES.get(bot, "SIM")
         mode_buckets = pnl_snapshot.get("bot_modes", {}).get(bot, {}) or {}
 
@@ -2087,9 +2115,9 @@ if selected_view == "Overview":
             st.markdown(bot_card_html, unsafe_allow_html=True)
 
     #  Equity Curve + Drawdown
-    _section("Equity Curve & Drawdown")
+    _section("LIVE Realized PnL & Drawdown")
     if live_trades.empty:
-        st.info("No trades yet  equity curve will appear once the bots make trades.")
+        st.info("No LIVE fills in the selected period.")
     else:
         eq_df = live_trades.sort_values("sell_time").copy()
         eq_df["cum_pnl"] = eq_df["profit_usdt"].cumsum()
@@ -2100,7 +2128,7 @@ if selected_view == "Overview":
 
         fig = go.Figure()
 
-        # Equity main
+        # Cumulative realized PnL
         fig.add_trace(
             go.Scatter(
                 x=eq_df["sell_time"],
@@ -2109,7 +2137,7 @@ if selected_view == "Overview":
                 line=dict(color="#b07ae0", width=2.5),
                 fill="tozeroy",
                 fillcolor="rgba(79,180,192,0.08)",
-                name="Equity",
+                name="Cumulative realized PnL",
             )
         )
 
@@ -2120,7 +2148,7 @@ if selected_view == "Overview":
                 y=eq_df["peak"],
                 mode="lines",
                 line=dict(color="rgba(106,92,192,0.4)", width=1, dash="dot"),
-                name="Peak",
+                name="Realized PnL peak",
             )
         )
 
@@ -2142,7 +2170,7 @@ if selected_view == "Overview":
                         hovertemplate=(
                             "<b>" + bot + "</b><br>"
                             "%{x|%Y-%m-%d %H:%M}<br>"
-                            "Equity: %{y:.2f} USDT<extra></extra>"
+                            "Realized PnL: %{y:.2f} USDT<extra></extra>"
                         ),
                     )
                 )
@@ -2173,12 +2201,12 @@ if selected_view == "Overview":
                     fill="tozeroy",
                     line=dict(color="#ef4444", width=1.5),
                     fillcolor="rgba(239,68,68,0.15)",
-                    name="Drawdown",
+                    name="Realized PnL drawdown",
                 )
             )
             fig_dd.update_layout(
                 title=dict(
-                    text="Drawdown over time",
+                    text="Realized PnL drawdown",
                     font=dict(size=12, color="#a39db8"),
                     x=0.01,
                 ),
@@ -3136,8 +3164,8 @@ if selected_view == "Bots":
         },
     )
 
-    #  Per-Bot Equity Curve
-    _section("LIVE Per-Bot Equity Curves")
+    #  Per-Bot Realized PnL
+    _section("LIVE Realized PnL by Bot")
     if not bot_scope.empty:
         fig_be = go.Figure()
         for bot in ALL_BOTS:
@@ -3154,7 +3182,7 @@ if selected_view == "Bots":
                     line=dict(color=BOT_ACCENTS[bot], width=2.2),
                     name=bot,
                     hovertemplate=f"<b>{bot}</b><br>%{{x|%Y-%m-%d %H:%M}}<br>"
-                    "Equity: %{y:.2f} USDT<extra></extra>",
+                    "Realized PnL: %{y:.2f} USDT<extra></extra>",
                 )
             )
         fig_be.update_layout(

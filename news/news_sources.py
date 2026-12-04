@@ -17,8 +17,11 @@ import calendar
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import requests
+from urllib3.util import Timeout
 from config.native_http_policy import HTTPClient
 import feedparser
 from dotenv import load_dotenv
@@ -26,6 +29,11 @@ from news.http_limits import (
     read_bounded_json_response,
     read_bounded_response,
     require_success,
+)
+from news.news_brain_core import (
+    _freshness_prefix as _freshness_prefix,
+    cryptopanic_age_minutes,
+    headline_with_time,
 )
 from news.rss_parser import parse_rss_bytes
 from shared_limits import read_loopback_proxy_port
@@ -59,18 +67,58 @@ _MAX_SOURCE_HEADLINES = 100
 
 # as_completed timeout must be GREATER than per-request worst case.
 _ASCOMPLETED_BUFFER_SEC = REQUEST_CONNECT_TIMEOUT + REQUEST_READ_TIMEOUT + 4
+_NEWS_DEADLINE = ContextVar("news_scan_deadline", default=None)
 
 
 _SESSION = HTTPClient(headers={"User-Agent": "ObsidianBot/1.0"}, proxies=_HTTP_PROXIES)
+
+
+def _remaining_news_time(limit: float) -> float:
+    deadline = _NEWS_DEADLINE.get()
+    if deadline is None:
+        return limit
+    return max(0.0, min(limit, deadline - time.monotonic()))
+
+
+def _check_news_deadline() -> None:
+    if _remaining_news_time(1.0) <= 0:
+        raise TimeoutError("news scan deadline expired")
+
+
+@contextmanager
+def _news_lock(lock):
+    if _NEWS_DEADLINE.get() is None:
+        with lock:
+            yield True
+        return
+    remaining = _remaining_news_time(threading.TIMEOUT_MAX)
+    acquired = remaining > 0 and lock.acquire(timeout=remaining)
+    try:
+        yield acquired and _remaining_news_time(1.0) > 0
+    finally:
+        if acquired:
+            lock.release()
 
 
 def _http_get(url, **kwargs):
     """Shared session GET. Default timeout splits connect/read."""
     kwargs.setdefault("timeout", REQUEST_TIMEOUT)
     kwargs.setdefault("stream", True)
+    if _NEWS_DEADLINE.get() is not None:
+        connect, read = kwargs["timeout"]
+        remaining = _remaining_news_time(connect + read)
+        if remaining <= 0:
+            raise TimeoutError("news scan deadline expired")
+        kwargs["timeout"] = Timeout(total=remaining, connect=min(connect, remaining), read=min(read, remaining))
     response = _SESSION.get(url, **kwargs)
     require_success(response)
     return response
+
+
+def _read_news_json(response):
+    if _NEWS_DEADLINE.get() is None:
+        return read_bounded_json_response(response)
+    return read_bounded_json_response(response, check_deadline=_check_news_deadline)
 
 
 # Two independent pools so nesting can't exhaust one:
@@ -100,9 +148,13 @@ def _complete_news_task(token) -> None:
 def _run_owned_news_task(token, fn, args):
     token["thread"] = threading.current_thread()
     token["started"].set()
+    deadline_token = _NEWS_DEADLINE.set(token.get("deadline"))
     try:
+        if _remaining_news_time(1.0) <= 0:
+            return []
         return fn(*args)
     finally:
+        _NEWS_DEADLINE.reset(deadline_token)
         token["done"].set()
         _complete_news_task(token)
 
@@ -293,8 +345,8 @@ def shutdown_news_resources(timeout: float = 1.0) -> bool:
 
 def _submit_news_work(pool, fn, *args):
     """Serialize task admission against terminal resource shutdown."""
-    with _NEWS_SHUTDOWN_LOCK:
-        if _NEWS_TERMINAL:
+    with _news_lock(_NEWS_SHUTDOWN_LOCK) as acquired:
+        if not acquired or _NEWS_TERMINAL:
             return None
         if pool is _NEWS_POOL:
             limit = _NEWS_MAX_OUTSTANDING
@@ -313,6 +365,7 @@ def _submit_news_work(pool, fn, *args):
             return None
         token = {
             "pool": pool,
+            "deadline": _NEWS_DEADLINE.get(),
             "started": threading.Event(),
             "done": threading.Event(),
             "admission_confirmed": threading.Event(),
@@ -359,8 +412,10 @@ _CACHE_MAX_KEYS      = 500
 
 def _cache_get(symbol: str):
     """OrderedDict + move_to_end so hot keys stay at the back."""
-    now = time.monotonic()
-    with _cache_lock:
+    with _news_lock(_cache_lock) as acquired:
+        if not acquired:
+            return None
+        now = time.monotonic()
         entry = _news_cache.get(symbol)
         if entry and entry["expires"] > now:
             _news_cache.move_to_end(symbol)
@@ -372,8 +427,10 @@ def _cache_get(symbol: str):
 
 def _cache_set(symbol: str, value: list):
     """O(1) eviction via OrderedDict.popitem(last=False)."""
-    now = time.monotonic()
-    with _cache_lock:
+    with _news_lock(_cache_lock) as acquired:
+        if not acquired:
+            return
+        now = time.monotonic()
         if symbol in _news_cache:
             del _news_cache[symbol]
         _news_cache[symbol] = {"value": value, "expires": now + CACHE_TTL}
@@ -481,33 +538,20 @@ def _symbol_matches(symbol: str, text: str) -> bool:
     return False
 
 
-def _freshness_prefix(age_minutes: float) -> str:
-    """Future-dated entries (negative age) get NO prefix."""
-    if type(age_minutes) not in (int, float):
-        return ""
-    if age_minutes < 0:
-        return ""
-    if age_minutes < 60:
-        return "[BREAKING] "
-    if age_minutes < 360:
-        return "[FRESH] "
-    return ""
-
-
-def _utc_age_minutes_from_struct_time(pp) -> float:
+def _utc_age_minutes_from_struct_time(pp) -> float | None:
     if type(pp) is not time.struct_time:
-        return 0.0
+        return None
     try:
         epoch_utc = calendar.timegm(pp)
         return (time.time() - epoch_utc) / 60.0
     except (TypeError, ValueError, OverflowError):
-        return 0.0
+        return None
 
 
 def _dedupe_key(headline: str) -> str:
     if type(headline) is not str or not headline:
         return ""
-    h = re.sub(r"^\[(BREAKING|FRESH)\]\s*", "", headline)
+    h = re.sub(r"^\[(BREAKING|FRESH|TIME UNKNOWN)\]\s*", "", headline)
     h = re.sub(r"[^a-z0-9\s]", "", h.lower())
     h = re.sub(r"\s+", " ", h).strip()
     return h[:120]
@@ -527,14 +571,15 @@ def _clean_headlines(value) -> list[str]:
 
 
 def _dedupe(headlines: list) -> list:
-    seen = set()
-    out = []
+    selected = {}
     for h in _clean_headlines(headlines):
         key = _dedupe_key(h)
-        if key and key not in seen:
-            seen.add(key)
-            out.append(h)
-    return out
+        if not key:
+            continue
+        previous = selected.get(key)
+        if previous is None or (previous.startswith("[TIME UNKNOWN] ") and not h.startswith("[TIME UNKNOWN] ")):
+            selected[key] = h
+    return list(selected.values())
 
 
 def _safe_fetch(name: str, fn, *args, **kwargs) -> list:
@@ -562,6 +607,9 @@ def _sanitised_url(url: str) -> str:
 def _gather_futures(futs_map: dict, timeout: float) -> list:
     """Collect results from a futurelabel map. Returns a flat list of items."""
     if type(futs_map) is not dict or type(timeout) not in (int, float):
+        return []
+    timeout = _remaining_news_time(timeout)
+    if timeout <= 0:
         return []
     out: list = []
     completed: set = set()
@@ -624,7 +672,7 @@ def _fetch_cryptopanic(symbol: str) -> list:
         ) from None
 
     try:
-        data = read_bounded_json_response(r)
+        data = _read_news_json(r)
     except (TypeError, ValueError):
         return []
     if type(data) is not dict:
@@ -643,24 +691,10 @@ def _fetch_cryptopanic(symbol: str) -> list:
         title = str.strip(title)
         if not title:
             continue
-        pub = p.get("published_at")
-        if type(pub) is not str or not pub:
-            pub = p.get("created_at")
-        if type(pub) is not str:
-            pub = ""
-        prefix = ""
-        if pub:
-            try:
-                pub_str = str.replace(pub, "Z", "+00:00")
-                pub_dt = _dt.fromisoformat(pub_str)
-                if pub_dt.tzinfo is None:
-                    pub_dt = pub_dt.replace(tzinfo=_tz.utc)
-                age_min = (now_utc - pub_dt).total_seconds() / 60.0
-                if age_min >= 0:
-                    prefix = _freshness_prefix(age_min)
-            except (ValueError, TypeError, OverflowError):
-                pass
-        out.append(prefix + title)
+        headline = headline_with_time(title, cryptopanic_age_minutes(p, now_utc))
+        if headline is None:
+            continue
+        out.append(headline)
         if len(out) >= 6:
             break
     return out
@@ -670,7 +704,7 @@ def _fetch_reddit(symbol: str) -> list:
     url = "https://www.reddit.com/r/cryptocurrency/hot.json?limit=50"
     r = _http_get(url)
     require_success(r)
-    data = read_bounded_json_response(r)
+    data = _read_news_json(r)
     if type(data) is not dict:
         return []
     listing = data.get("data")
@@ -694,17 +728,18 @@ def _fetch_reddit(symbol: str) -> list:
         if not title:
             continue
         if _symbol_matches(symbol, title):
-            created = pd.get("created_utc", 0)
-            if type(created) not in (int, float, str):
-                created = 0
-            prefix = ""
-            try:
-                age_min = (now_ts - float(created)) / 60.0
-                if age_min >= 0:
-                    prefix = _freshness_prefix(age_min)
-            except (TypeError, ValueError):
-                pass
-            found.append(prefix + title)
+            created = pd.get("created_utc")
+            age_min = None
+            if type(created) in (int, float, str):
+                try:
+                    epoch = float(created)
+                    if math.isfinite(epoch) and epoch > 0:
+                        age_min = (now_ts - epoch) / 60.0
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            headline = headline_with_time(title, age_min)
+            if headline is not None:
+                found.append(headline)
     return found[:5]
 
 
@@ -728,7 +763,8 @@ def _fetch_one_rss(url: str, symbol: str) -> list:
             stream=True,
         )
         require_success(r)
-        feed = parse_rss_bytes(read_bounded_response(r))
+        read_options = {} if _NEWS_DEADLINE.get() is None else {"check_deadline": _check_news_deadline}
+        feed = parse_rss_bytes(read_bounded_response(r, **read_options))
     except Exception:
         return []
     entries = getattr(feed, "entries", None)
@@ -749,12 +785,9 @@ def _fetch_one_rss(url: str, symbol: str) -> list:
         pp = entry.get("published_parsed")
         if type(pp) is not time.struct_time:
             pp = entry.get("updated_parsed")
-        prefix = ""
-        if type(pp) is time.struct_time:
-            age_min = _utc_age_minutes_from_struct_time(pp)
-            if age_min > 0:
-                prefix = _freshness_prefix(age_min)
-        found.append(prefix + title)
+        headline = headline_with_time(title, _utc_age_minutes_from_struct_time(pp))
+        if headline is not None:
+            found.append(headline)
     return found
 
 
@@ -774,7 +807,7 @@ def _fetch_coingecko_trending() -> list:
     url = "https://api.coingecko.com/api/v3/search/trending"
     r = _http_get(url)
     require_success(r)
-    data = read_bounded_json_response(r)
+    data = _read_news_json(r)
     if type(data) is not dict:
         return []
     coins = data.get("coins")
@@ -814,7 +847,7 @@ def _fetch_coingecko_global_status() -> list:
     url = "https://api.coingecko.com/api/v3/global"
     r = _http_get(url)
     require_success(r)
-    payload = read_bounded_json_response(r)
+    payload = _read_news_json(r)
     if type(payload) is not dict:
         return []
     data = payload.get("data")
@@ -875,7 +908,7 @@ def _fetch_fear_greed_history() -> list:
             # limit=2 fetches today and yesterday for comparison.
             r = _http_get("https://pro-api.coinmarketcap.com/v3/fear-and-greed/historical?limit=2", headers=headers)
             require_success(r)
-            payload = read_bounded_json_response(r)
+            payload = _read_news_json(r)
             data = payload.get("data") if type(payload) is dict else None
 
             if type(data) is list and data and type(data[0]) is dict:
@@ -905,7 +938,7 @@ def _fetch_fear_greed_history() -> list:
     try:
         r = _http_get("https://api.coinybubble.com/v1/latest")
         require_success(r)
-        d = read_bounded_json_response(r)
+        d = _read_news_json(r)
         if type(d) is not dict:
             return []
         val = _fear_greed_value(d.get("actual_value"))
@@ -926,8 +959,10 @@ def _fetch_fear_greed_history() -> list:
 def fetch_general_market_news() -> list:
     """Fetch general market headlines (single-flight: only one thread fetches
     at a time, the rest wait for the shared cached result)."""
-    now = time.monotonic()
-    with _cache_lock:
+    with _news_lock(_cache_lock) as acquired:
+        if not acquired:
+            return []
+        now = time.monotonic()
         if _general_cache["expires"] > now and _general_cache["value"]:
             return list(_general_cache["value"])
         i_will_fetch = _general_inflight.is_set()
@@ -935,8 +970,13 @@ def fetch_general_market_news() -> list:
             _general_inflight.clear()
 
     if not i_will_fetch:
-        _general_inflight.wait(timeout=_ASCOMPLETED_BUFFER_SEC + 1.0)
-        with _cache_lock:
+        remaining = _remaining_news_time(_ASCOMPLETED_BUFFER_SEC + 1.0)
+        if remaining <= 0:
+            return []
+        _general_inflight.wait(timeout=remaining)
+        with _news_lock(_cache_lock) as acquired:
+            if not acquired:
+                return []
             if _general_cache["expires"] > time.monotonic() and _general_cache["value"]:
                 return list(_general_cache["value"])
             if _general_inflight.is_set():
@@ -959,9 +999,10 @@ def fetch_general_market_news() -> list:
         results = _gather_futures(futs, _ASCOMPLETED_BUFFER_SEC)
 
         if results:
-            with _cache_lock:
-                _general_cache["value"]   = results
-                _general_cache["expires"] = now + CACHE_TTL
+            with _news_lock(_cache_lock) as acquired:
+                if acquired:
+                    _general_cache["value"]   = results
+                    _general_cache["expires"] = now + CACHE_TTL
         return results
     finally:
         _general_inflight.set()
@@ -970,7 +1011,7 @@ def fetch_general_market_news() -> list:
 def fetch_symbol_news(symbol: str, max_items: int = 8) -> list:
     max_items = _validated_max_items(max_items)
     sym_up = _normalised_symbol(symbol)
-    if sym_up is None:
+    if sym_up is None or _remaining_news_time(1.0) <= 0:
         return []
     cached = _cache_get(sym_up)
     if cached is not None:
@@ -995,16 +1036,36 @@ def fetch_symbol_news(symbol: str, max_items: int = 8) -> list:
 
 
 def get_combined_news_text(symbol: str, include_general: bool = True,
-                            max_items: int = 6) -> str:
+                            max_items: int = 6, *, deadline_monotonic: float | None = None) -> str:
+    """Use one absolute budget for symbol, general, and nested RSS waits."""
+    if deadline_monotonic is not None:
+        if type(deadline_monotonic) not in (int, float):
+            return ""
+        try:
+            deadline_monotonic = float(deadline_monotonic)
+        except (TypeError, ValueError, OverflowError):
+            return ""
+        if not math.isfinite(deadline_monotonic):
+            return ""
+    token = _NEWS_DEADLINE.set(deadline_monotonic)
+    try:
+        return _collect_combined_news_text(symbol, include_general, max_items)
+    finally:
+        _NEWS_DEADLINE.reset(token)
+
+
+def _collect_combined_news_text(symbol: str, include_general: bool, max_items: int) -> str:
     max_items = _validated_max_items(max_items)
     sym_up = _normalised_symbol(symbol)
     if sym_up is None:
         return "Keine spezifischen News fuer dieses Symbol verfuegbar."
     headlines = fetch_symbol_news(sym_up, max_items=max_items)
-    if include_general:
+    if include_general and _remaining_news_time(1.0) > 0:
         general = fetch_general_market_news()
         if general:
             headlines = general[:2] + headlines
+    if _remaining_news_time(1.0) <= 0:
+        return ""
     if not headlines:
         return "Keine spezifischen News fuer dieses Symbol verfuegbar."
     return " | ".join(headlines[:max_items + 2])

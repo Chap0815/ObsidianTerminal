@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from itertools import chain, islice
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 from bot_utils.atomic_publish import atomic_create_bytes, atomic_write_bytes
 from bot_utils.atomic_publish import _sync_directory as _sync_status_directory
@@ -35,6 +36,20 @@ _STATUS_TEMP_CLEANUP_MAX_ERRORS = 16
 _STATUS_PUBLISH_SEQUENCE_MAX = (1 << 63) - 1
 _STATUS_PUBLISH_COUNTER_MAX_BYTES = 32
 _CLOCK_OFFSET_MAX_AGE_SECONDS = 6.0 * 60.0 * 60.0
+_DEGRADATION_TTL_SECONDS = 120.0
+_ANONYMOUS_DEGRADATION_RUN = uuid4().hex
+_FUTURES_HEALTH_SOURCES = (
+    "thread_health", "state_snapshot_health", "strategy_health", "ticker_health",
+    "markout_health", "sim_evidence_health", "venue_health", "private_api_health",
+    "entry_recovery_health", "exit_recovery_health", "position_integrity_health", "observability_health",
+)
+_SPOT_HEALTH_SOURCES = (
+    "thread_health", "state_snapshot_health", "price_feed_health", "markout_health",
+    "sim_evidence_health", "position_integrity_health", "observability_health",
+)
+_DEGRADATION_SOURCES = (
+    "clock_health", *dict.fromkeys((*_FUTURES_HEALTH_SOURCES, *_SPOT_HEALTH_SOURCES)), "runtime_health",
+)
 _BUILD_ID_CHARS = 16
 _BUILD_CREATED_AT_MAX_CHARS = 128
 _BUILD_SOURCE_MAX_CHARS = 64
@@ -167,7 +182,7 @@ def _reject_json_constant(value: str):
     raise ValueError(f"non-standard runtime-status JSON constant: {value}")
 
 
-def _read_json(path: Path) -> dict:
+def _read_json_snapshot(path: Path, *, require_access: bool = False) -> dict:
     try:
         with path.open("rb") as fh:
             raw = fh.read(_STATUS_JSON_MAX_BYTES + 1)
@@ -179,8 +194,18 @@ def _read_json(path: Path) -> dict:
             parse_constant=_reject_json_constant,
         )
         return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        if require_access:
+            raise
+        return {}
     except Exception:
         return {}
+
+
+def _read_json(path: Path) -> dict:
+    return _read_json_snapshot(path)
 
 
 def _validated_build_id(value: Any) -> str | None:
@@ -432,13 +457,9 @@ def _status_publish_sequence(data: Mapping[str, Any]) -> int:
     return raw
 
 
-def _next_status_publish_sequence(path: Path, lock_handle: Any) -> int:
+def _next_status_publish_sequence(previous: Mapping[str, Any], lock_handle: Any) -> int:
     """Reserve one durable generation while the path publish lock is held."""
-    fallback = path.with_name("runtime_status.fallback.json")
-    highest = max(
-        _status_publish_sequence(_read_json(path)),
-        _status_publish_sequence(_read_json(fallback)),
-    )
+    highest = _status_publish_sequence(previous)
     file_methods = ("seek", "read", "truncate", "write", "flush", "fileno")
     if all(callable(getattr(lock_handle, name, None)) for name in file_methods):
         lock_handle.seek(0)
@@ -570,6 +591,171 @@ def _write_fallback_status(path: Path, payload: Mapping[str, Any]) -> bool:
         return False
 
 
+def _read_latest_runtime_status(path: Path, *, require_access: bool = False) -> tuple[dict, Path | None]:
+    fallback_path = path.with_name("runtime_status.fallback.json")
+    if require_access:
+        primary = _read_json_snapshot(path, require_access=True)
+        fallback = _read_json_snapshot(fallback_path, require_access=True)
+    else:
+        primary = _read_json(path)
+        fallback = _read_json(fallback_path)
+    if not fallback:
+        return primary, path if primary else None
+    if not primary:
+        return fallback, fallback_path
+    primary_sequence = _status_publish_sequence(primary)
+    fallback_sequence = _status_publish_sequence(fallback)
+    if fallback_sequence > primary_sequence:
+        return fallback, fallback_path
+    if primary_sequence > fallback_sequence:
+        return primary, path
+    if _status_freshness(fallback) > _status_freshness(primary):
+        return fallback, fallback_path
+    return primary, path
+
+
+def _degradation_reason(value: Any) -> str | None:
+    if (
+        type(value) is str and 0 < len(value) <= 96 and value.isascii()
+        and all(character.isalnum() or character in "_.-" for character in value)
+    ):
+        return value
+    return None
+
+
+def _degradation_event(record: Any, run_id: str) -> dict | None:
+    if not isinstance(record, dict):
+        return None
+    source = record.get("source")
+    reason = _degradation_reason(record.get("reason"))
+    observed_at = record.get("observed_at")
+    if (
+        source not in _DEGRADATION_SOURCES or reason is None or record.get("run_id") != run_id
+        or type(observed_at) is not str or not 0 < len(observed_at) <= 32
+    ):
+        return None
+    return {"source": source, "reason": reason, "observed_at": observed_at, "run_id": run_id}
+
+
+def _normalize_runtime_extra(extra: Mapping[str, Any]) -> dict:
+    """Reserve the shared JSON budget for health decisions before diagnostics."""
+    evidence = {}
+    if "runtime_health_snapshot" in extra:
+        family = extra["runtime_health_snapshot"]
+        evidence["runtime_health_snapshot"] = family if type(family) is str else None
+    for source in _DEGRADATION_SOURCES:
+        if source == "clock_health" or source not in extra:
+            continue
+        health = extra[source]
+        if not isinstance(health, Mapping):
+            evidence[source] = None
+            continue
+        fields = {}
+        for name in ("ok", "runtime_ok", "reason", "error_type"):
+            if name in health:
+                value = health[name]
+                expected_type = bool if name in {"ok", "runtime_ok"} else str
+                fields[name] = value if type(value) is expected_type else None
+        evidence[source] = fields or ({"ok": None} if health else {})
+
+    budget = [_STATUS_NORMALIZATION_MAX_NODES]
+    normalized = _strict_json_value(evidence, _budget=budget)
+    diagnostics = _strict_json_value(extra, _budget=budget)
+    if isinstance(diagnostics, dict):
+        for name, value in diagnostics.items():
+            if name in normalized:
+                owned = normalized[name]
+                if isinstance(owned, dict) and isinstance(value, dict):
+                    for key, item in value.items():
+                        if len(owned) >= _STATUS_MAX_CONTAINER_ITEMS:
+                            break
+                        owned.setdefault(key, item)
+            elif len(normalized) < _STATUS_MAX_CONTAINER_ITEMS:
+                normalized[name] = value
+    return normalized
+
+
+def _runtime_health_observations(payload: Mapping[str, Any]) -> dict[str, dict]:
+    bot = payload["bot"]
+    family = payload.get("runtime_health_snapshot")
+    complete_sources = ()
+    if family == "futures" and bot in {"FUTURES", "CROSS", "FUTREND"}:
+        complete_sources = _FUTURES_HEALTH_SOURCES
+    elif family == "spot" and bot in {"SPOT", "TREND"}:
+        complete_sources = _SPOT_HEALTH_SOURCES
+    observations = {}
+    for source in _DEGRADATION_SOURCES:
+        health = payload.get(source)
+        if source in payload and not isinstance(health, dict):
+            continue
+        if not health:
+            if source not in complete_sources:
+                continue
+            if source == "sim_evidence_health" and family == "spot" and payload.get("state_snapshot_health"):
+                continue
+            health = {"ok": True}
+        ok = (
+            health.get("runtime_ok", health.get("ok"))
+            if source in {"sim_evidence_health", "position_integrity_health"}
+            else health.get("ok")
+        )
+        if type(ok) is bool:
+            observations[source] = {
+                "ok": ok,
+                "reason": _degradation_reason(health.get("reason"))
+                or _degradation_reason(health.get("error_type"))
+                or f"{source}_unavailable",
+            }
+    observations.setdefault("clock_health", {"ok": False, "reason": "clock_health_unavailable"})
+    threads = payload["threads"]
+    if isinstance(threads, dict) and any(value is False for value in threads.values()):
+        observations["thread_health"] = {"ok": False, "reason": "runtime_thread_unavailable"}
+    if payload["status"].lower() == "degraded" and not any(
+        source != "clock_health" and item["ok"] is False for source, item in observations.items()
+    ):
+        observations["runtime_health"] = {"ok": False, "reason": "runtime_degraded"}
+    elif payload["status"].lower() == "ready" and complete_sources:
+        observations.setdefault("runtime_health", {"ok": True})
+    return observations
+
+
+def _merge_runtime_degradations(payload: dict, previous: dict) -> None:
+    run_id = payload["run_id"]
+    now = payload["monotonic_ts"]
+    same_run = payload["pid"] > 0 and all(
+        previous.get(key) == payload[key] for key in ("bot", "pid", "run_id", "simulation", "degradation_run_token")
+    )
+    last_degraded = _degradation_event(previous.get("last_degraded"), run_id) if same_run else None
+    previous_active = previous.get("active_degradations") if same_run else None
+    active = {}
+    if isinstance(previous_active, dict):
+        for source in _DEGRADATION_SOURCES:
+            record = previous_active.get(source)
+            event = _degradation_event(record, run_id)
+            if event is None or event["source"] != source:
+                continue
+            last_seen = _positive_finite_timestamp(record.get("last_seen_monotonic"))
+            if last_seen is not None and 0 <= now - last_seen < _DEGRADATION_TTL_SECONDS:
+                active[source] = {**event, "last_seen_monotonic": last_seen}
+    if payload["status"].lower() in {"ready", "degraded"}:
+        for source, health in _runtime_health_observations(payload).items():
+            if health["ok"]:
+                active.pop(source, None)
+                continue
+            event = active.get(source)
+            if event is None or event["reason"] != health["reason"]:
+                event = {
+                    "source": source, "reason": health["reason"],
+                    "observed_at": payload["updated_at"], "run_id": run_id,
+                }
+                last_degraded = event
+            active[source] = {**event, "last_seen_monotonic": now}
+        if payload["status"].lower() == "ready" and active:
+            payload["status"] = "degraded"
+    payload["active_degradations"] = active
+    payload["last_degraded"] = last_degraded
+
+
 def write_runtime_status(log_dir: str | os.PathLike[str],
                          bot_name: str,
                          status: str,
@@ -648,22 +834,21 @@ def write_runtime_status(log_dir: str | os.PathLike[str],
                 threads if threads is not None else {}
             ),
             "clock_health": {},
+            "degradation_run_token": "" if status_run_id else _ANONYMOUS_DEGRADATION_RUN,
+            "active_degradations": {},
+            "last_degraded": None,
         }
         if extra is not None:
-            normalized_extra = _strict_json_value(extra)
-            for key, value in (
-                normalized_extra.items()
-                if isinstance(normalized_extra, Mapping)
-                else ()
-            ):
-                if isinstance(key, str) and key not in payload:
+            for key, value in _normalize_runtime_extra(extra).items():
+                if key not in payload:
                     payload[key] = value
 
         with _runtime_status_path_lock(path) as acquired:
             if not acquired:
                 return False
+            previous, _ = _read_latest_runtime_status(path, require_access=True)
             payload["publish_seq"] = _next_status_publish_sequence(
-                path,
+                previous,
                 acquired,
             )
             # Freshness must follow the serialized publication order. Sampling
@@ -673,11 +858,7 @@ def write_runtime_status(log_dir: str | os.PathLike[str],
             payload["wall_ts"] = time.time()
             payload["monotonic_ts"] = time.monotonic()
             payload["clock_health"] = _clock_health()
-            if (
-                payload["status"].lower() == "ready"
-                and payload["clock_health"].get("ok") is not True
-            ):
-                payload["status"] = "degraded"
+            _merge_runtime_degradations(payload, previous)
             encoded = json.dumps(
                 payload,
                 indent=2,
@@ -736,22 +917,7 @@ def read_runtime_status_with_path(
     log_dir: str | os.PathLike[str],
 ) -> tuple[dict, Path | None]:
     primary_path = runtime_status_path(log_dir)
-    fallback_path = runtime_status_fallback_path(log_dir)
     with _runtime_status_path_lock(primary_path) as acquired:
         if not acquired:
             return {}, None
-        primary = _read_json(primary_path)
-        fallback = _read_json(fallback_path)
-        if not fallback:
-            return primary, primary_path if primary else None
-        if not primary:
-            return fallback, fallback_path
-        primary_sequence = _status_publish_sequence(primary)
-        fallback_sequence = _status_publish_sequence(fallback)
-        if fallback_sequence > primary_sequence:
-            return fallback, fallback_path
-        if primary_sequence > fallback_sequence:
-            return primary, primary_path
-        if _status_freshness(fallback) > _status_freshness(primary):
-            return fallback, fallback_path
-        return primary, primary_path
+        return _read_latest_runtime_status(primary_path)

@@ -293,34 +293,128 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         with scan_scope as scope:
             result=function(deadline_monotonic=deadline)
             operations=tuple(scope['operations'])
+            child_nodes=tuple(body for _,body,_ in scope['nodes'] if body['entry_id'] is not None)
         if not binding.matches(native):raise ValueError('original FUTURES scan POST changed')
         scan_scope.retain_timed_out_ticker_clone()
+        if operations:
+            # Transfer bounded ownership before inspecting the DAG. A later
+            # reader can retry selection even if this scan's handoff stops.
+            roster = tuple(getattr(self, '_market_producer_emissions', {}).values())
+            for operation in operations:
+                operation._futures_market_producer_emissions = roster
+        try:
+            self._handoff_scan_market_producers(operations, child_nodes)
+        except Exception:
+            # A failed handoff must keep the service's evidence for retry.
+            self._failures += 1
         return result,operations
 
-    def retain_market_producer(self,observation):
+    def _sweep_market_producers(self):
+        retained = getattr(self, '_market_producer_emissions', {})
+        reclaimable = getattr(self, '_market_producer_reclaimable', set())
+        for identity in tuple(reclaimable):
+            _, result, _ = retained[identity]
+            if self.backend.delivery_for(result['record_id']) is not None:
+                del retained[identity]
+                reclaimable.remove(identity)
+
+    def _handoff_scan_market_producers(self, operations, child_nodes):
+        """Transfer the original tokens, then retire detached writer-confirmed pairs."""
+        from trading.original_futures_market_capture import _market_reference_dependencies
+
+        retained = getattr(self, '_market_producer_emissions', {})
+        if not retained:
+            return
+
+        def parent_roster(pending, children):
+            selected = set()
+            parents = {}
+            while pending:
+                identity = pending.pop()
+                if identity in selected:
+                    continue
+                selected.add(identity)
+                if identity in children:
+                    pending.extend(ref['observation_id']
+                                   for ref in _market_reference_dependencies(children[identity]))
+                else:
+                    emission = retained[identity]
+                    pending.extend(emission[2])
+                    parents[identity] = emission
+            return parents
+
+        data = getattr(self, '_market_source_data', {})
+        cache_nodes = [data[key]['node'] for key in ('catalog', 'regime') if key in data]
+        cache_nodes.extend(point['node'] for key in ('clone_points', 'ticker_points')
+                           for point in data.get(key, ()))
+        pinned = parent_roster([node[1]['observation_id'] for node in cache_nodes], {})
+        children = {body['observation_id']: body for body in child_nodes}
+        for operation in operations:
+            roots = [body['observation_id'] for body in child_nodes
+                     if body['phase'] == 'entry_link'
+                     and body['invocation_id'] == operation.context.invocation_id
+                     and body['context_request_sha256'] == operation.context.request_sha256]
+            parents = parent_roster(roots, children)
+            operation._futures_market_producer_emissions = tuple(parents.values())
+        self._market_producer_reclaimable = set(retained).difference(pinned)
+        self._sweep_market_producers()
+
+    def retain_market_producer(self,observation,*,deadline_monotonic=None):
         """Actual existing anchor emission, retaining genuine native delivery."""
         self._host()
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise TimeoutError('original market producer deadline expired')
+        from trading.original_futures_market_capture import _market_reference_dependencies
         from trading.original_futures_runtime_capture import inspect_original_futures_observation
-        facts=inspect_original_futures_observation(observation).to_native()
+        if deadline_monotonic is None:
+            facts=inspect_original_futures_observation(observation).to_native()
+        else:
+            from trading.native_training_qualification import original_quote_source_deadline
+            with original_quote_source_deadline(deadline_monotonic):
+                facts=inspect_original_futures_observation(observation).to_native()
+            if time.monotonic() >= deadline_monotonic:
+                raise TimeoutError('original market producer deadline expired')
         if(facts['kind']!='original_futures_market_source_observation_v1'or facts['entry_id']is not None
                 or facts['scope']!=self.scope or getattr(self,'_market_sources_enabled',False)is not True):
             raise ValueError('own original FUTURES parent market producer required')
         retained=getattr(self,'_market_producer_emissions',None)
-        if retained is None:retained=[];self._market_producer_emissions=retained
-        if len(retained)>=512:raise ValueError('bounded original market producer retention required')
-        if self.start()is not True:return None
-        result=enqueue_original_futures_observation(self._anchor,observation).to_native()
+        if retained is None:retained={};self._market_producer_emissions=retained
+        identity = facts['observation_id']
+        if identity in retained:
+            existing, result, _ = retained[identity]
+            if existing is not observation:
+                raise ValueError('original market producer identity changed')
+            return result
+        if len(retained) >= 512:
+            if deadline_monotonic is None:
+                self._sweep_market_producers()
+            if len(retained) >= 512:
+                raise ValueError('bounded original market producer retention required')
+        dependencies = tuple(ref['observation_id'] for ref in _market_reference_dependencies(facts))
+        options = {}
+        if deadline_monotonic is None:
+            if self.start()is not True:return None
+        else:
+            # Opening a writer thread on the quote path has no bounded start
+            # contract. A quote may use only the already launched owner.
+            if self._stopping or not self.writer._start_succeeded or self.writer._close_requested:
+                return None
+            options['deadline_monotonic'] = deadline_monotonic
+        result=enqueue_original_futures_observation(self._anchor,observation,**options).to_native()
         if result['accepted']is not True:
             self._failures+=1
             return None
-        retained.append((observation,result))
+        retained[identity] = (observation, result, dependencies)
         return result
 
     def market_producer_references(self):
-        self._host();context=self._public_anchor_context
+        self._host()
+        return self._market_producer_references(getattr(self, '_market_producer_emissions', {}).values())
+
+    def _market_producer_references(self, emissions):
+        context=self._public_anchor_context
         return tuple(self._receipt_reference(result['record_id'],context,observation,
-            self.backend.delivery_for(result['record_id']))for observation,result in
-            getattr(self,'_market_producer_emissions',()))
+            self.backend.delivery_for(result['record_id']))for observation,result,_ in emissions)
 
     def market_references_for(self,operation):
         """Select the genuine bounded DAG for one captured original Entry.
@@ -333,7 +427,10 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         from trading.original_futures_market_capture import _market_reference_dependencies
         from trading.original_persistence_receipts import digest
         child=self.receipt_references(operation)
-        references=(*self.market_producer_references(),*child['observations'])
+        emissions = getattr(operation, '_futures_market_producer_emissions', None)
+        parent_refs = (self.market_producer_references() if emissions is None
+                       else self._market_producer_references(emissions))
+        references=(*parent_refs,*child['observations'])
         records={};links=[]
         for reference in references:
             try:body=inspect_original_futures_observation(reference.observation).to_native()
@@ -359,4 +456,9 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             selected[identity]=reference
             if len(selected)>128:raise ValueError('bounded selected original market receipt DAG required')
             pending.extend(_market_reference_dependencies(body))
+        if emissions is not None:
+            selected_ids = {reference.record_id for reference in selected.values()}
+            operation._futures_market_producer_emissions = tuple(
+                emission for emission in emissions if emission[1]['record_id'] in selected_ids
+            )
         return tuple(selected.values())

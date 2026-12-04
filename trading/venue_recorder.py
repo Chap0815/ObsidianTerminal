@@ -1964,6 +1964,10 @@ class SQLitePartitionWriter:
             return False
 
 
+class _RestCaptureStopped(Exception):
+    """The recorder owner stopped before starting another REST request."""
+
+
 class VenueRecorder:
     """Exchange-neutral overview, REST microstructure, and shadow L2 capture."""
 
@@ -2215,6 +2219,15 @@ class VenueRecorder:
         )
         return base.upper() in NONCRYPTO_BASES
 
+    def _has_active_capture_market(self, markets: dict) -> bool:
+        for symbol in markets:
+            market = self._market_row(markets, symbol)
+            quote = market.get("quote")
+            if (market.get("swap") is True and type(quote) is str and quote == "USDT"
+                    and market.get("active") is not False and not self._is_noncrypto_swap(symbol)):
+                return True
+        return False
+
     def _priority_symbols(self, *, commit: bool = True) -> list[str]:
         try:
             if self._priority_loader is None:
@@ -2393,6 +2406,17 @@ class VenueRecorder:
         if not reservation:
             raise RuntimeError(f"API budget denied: {endpoint}")
         return reservation
+
+    def _check_rest_stop(self) -> None:
+        run = getattr(self, "_run_state", None)
+        if run is not None and run.get("thread") is threading.current_thread():
+            requested = run.get("shutdown_requested")
+            if requested is not None and requested():
+                raise _RestCaptureStopped
+
+    def _reserve_rest_request(self, endpoint: str):
+        self._check_rest_stop()
+        return self._require_api_budget(endpoint)
 
     def _record_api_failure(self, endpoint: str, reservation) -> None:
         if not isinstance(reservation, ApiCallReservation):
@@ -2578,7 +2602,8 @@ class VenueRecorder:
         if not callable(loader):
             return
         endpoint = "venue_recorder_refresh_market_metadata"
-        reservation = self._require_api_budget(endpoint)
+        reservation = self._reserve_rest_request(endpoint)
+        self._check_rest_stop()
         try:
             markets = loader(reload=True)
             if not isinstance(markets, dict) or not markets:
@@ -2598,8 +2623,9 @@ class VenueRecorder:
     def capture_overview(self) -> int:
         self._refresh_missing_market_metadata()
         endpoint = "venue_recorder_fetch_tickers"
-        reservation = self._require_api_budget(endpoint)
+        reservation = self._reserve_rest_request(endpoint)
         started = _capture_now_ms()
+        self._check_rest_stop()
         try:
             tickers = self.exchange.fetch_tickers()
         except Exception:
@@ -2679,6 +2705,16 @@ class VenueRecorder:
         metadata_catalog_consistent = self._metadata_index_consistent(
             markets, markets_by_id
         )
+        if invalid_tickers_payload:
+            missing_ticker_sample = bool(self._universe)
+        else:
+            missing_ticker_sample = (
+                not ticker_rows
+                and (
+                    (bool(self._universe) and not metadata_catalog_consistent)
+                    or self._has_active_capture_market(markets)
+                )
+            )
 
         def _strict_unknown_raw(symbol, ticker):
             exchange_id = getattr(self.exchange, "id", None)
@@ -2866,10 +2902,14 @@ class VenueRecorder:
             and self._market_row(markets, symbol).get("active") is not False
             and symbol not in stale_ticker_symbols
         ]
-        priority_universe = self._priority_symbols(commit=False)
-        next_universe = list(
-            dict.fromkeys((*priority_universe, *volume_universe))
-        )[: self.max_symbols]
+        if missing_ticker_sample:
+            priority_universe = self._last_priority_symbols
+            next_universe = self._universe
+        else:
+            priority_universe = self._priority_symbols(commit=False)
+            next_universe = list(
+                dict.fromkeys((*priority_universe, *volume_universe))
+            )[: self.max_symbols]
         markets_payload = {}
         for _volume, symbol, ticker in candidates:
             info = ticker.get("info") if isinstance(ticker, dict) else None
@@ -2960,6 +3000,8 @@ class VenueRecorder:
                 "capture_priority": symbol in priority_universe,
             }
         overview_flags = sorted(ticker_clock_flags)
+        if missing_ticker_sample and not invalid_tickers_payload:
+            overview_flags.append("empty_tickers_payload")
         if invalid_tickers_payload:
             overview_flags.append("invalid_tickers_payload")
         if invalid_ticker_identity:
@@ -2984,7 +3026,8 @@ class VenueRecorder:
             "scope": "registered_usdt_swaps",
             "metadata_coverage_complete": (
                 False if unknown_count else
-                None if invalid_ticker_identity or invalid_tickers_payload else True
+                None if (invalid_ticker_identity or invalid_tickers_payload
+                         or missing_ticker_sample) else True
             ),
             "unknown_market_count": unknown_count,
             "unknown_market_ids": unknown_ids,
@@ -3006,6 +3049,9 @@ class VenueRecorder:
             health_details=coverage,
             event_universe=next_universe,
         )
+        if missing_ticker_sample:
+            problem = "invalid" if invalid_tickers_payload else "empty"
+            raise RuntimeError(f"{problem} ticker reply for the active capture universe")
         # Publish refresh demand only after the coverage observation is durable.
         self._metadata_refresh_needed = bool(observed_unknown_ids)
         self._metadata_observed_unknown_ids = observed_unknown_ids
@@ -3035,8 +3081,9 @@ class VenueRecorder:
 
     def capture_microstructure(self, symbol: str) -> tuple[Path, Path]:
         book_endpoint = "venue_recorder_fetch_order_book"
-        book_reservation = self._require_api_budget(book_endpoint)
+        book_reservation = self._reserve_rest_request(book_endpoint)
         started_book = _capture_now_ms()
+        self._check_rest_stop()
         try:
             book = self.exchange.fetch_order_book(
                 symbol,
@@ -3124,8 +3171,9 @@ class VenueRecorder:
             health_stream="depth",
         )
         trades_endpoint = "venue_recorder_fetch_trades"
-        trades_reservation = self._require_api_budget(trades_endpoint)
+        trades_reservation = self._reserve_rest_request(trades_endpoint)
         started_trades = _capture_now_ms()
+        self._check_rest_stop()
         try:
             trades = self.exchange.fetch_trades(symbol, limit=100)
         except Exception:
@@ -3889,6 +3937,7 @@ class VenueRecorder:
         run_state = {
             "done": threading.Event(),
             "thread": threading.current_thread(),
+            "shutdown_requested": shutdown_requested,
         }
         run_state_lock = getattr(self, "_run_state_lock", None)
         if run_state_lock is None:
@@ -4340,6 +4389,8 @@ class VenueRecorder:
                     if now >= next_overview or not self._universe:
                         try:
                             self.capture_overview()
+                        except _RestCaptureStopped:
+                            break
                         except Exception as exc:
                             overview_error = exc
                             overview_errors_total += 1
@@ -4360,7 +4411,7 @@ class VenueRecorder:
                             overview_captures_total += 1
                             last_overview_error = ""
                             next_overview = now + self.overview_interval
-                            if l2_started:
+                            if l2_started and not shutdown_requested():
                                 try:
                                     updated = self._l2_collector.update_symbols(
                                         self._universe
@@ -4375,11 +4426,15 @@ class VenueRecorder:
                                 else:
                                     note_l2_success()
                     micro_error = None
+                    if shutdown_requested():
+                        break
                     if self._universe:
                         symbol = self._universe[self._cursor % len(self._universe)]
                         self._cursor += 1
                         try:
                             self.capture_microstructure(symbol)
+                        except _RestCaptureStopped:
+                            break
                         except Exception as exc:
                             micro_error = exc
                             microstructure_errors_total += 1
@@ -4774,6 +4829,7 @@ class VenueRecorder:
             # finalization may now close the shared writer without a reopen.
             with run_state_lock:
                 self._run_admission_closed = True
+                run_state.pop("shutdown_requested")
                 run_state["done"].set()
             self.shutdown_resources(
                 timeout=max(15.0, self._INTEGRITY_STOP_TIMEOUT_SEC)

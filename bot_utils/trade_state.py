@@ -145,19 +145,19 @@ def _row_is_proven_flat_pending_accounting(row: dict) -> bool:
     )
 
 
+def state_row_is_accounting_remainder(row: dict) -> bool:
+    """Return whether the persisted close or booking proves a flat remainder."""
+    return (row.get("accounting_already_booked") is True
+            or _row_is_proven_flat_pending_accounting(row))
+
+
 def _rows_exposure_count(rows) -> int:
     if not isinstance(rows, dict):
         return 0
     return sum(
         1
         for row in rows.values()
-        if not (
-            isinstance(row, dict)
-            and (
-                row.get("accounting_already_booked") is True
-                or _row_is_proven_flat_pending_accounting(row)
-            )
-        )
+        if not (isinstance(row, dict) and state_row_is_accounting_remainder(row))
     )
 
 
@@ -540,8 +540,8 @@ def _normalize_position_row_fields(
         try:
             if not is_futures:
                 raise ValueError('local non-submit checkpoint requires futures')
-            from trading.futures_physical_close_pending import validate_locally_unsent_full_checkpoint
-            validate_locally_unsent_full_checkpoint(normalized[unsent_field],
+            from trading.futures_physical_close_pending import validate_locally_unsent_checkpoint
+            validate_locally_unsent_checkpoint(normalized[unsent_field],
                 row=normalized, runtime_scope=carrier_runtime_scope)
         except (TypeError, ValueError, OverflowError, KeyError):
             return None, 'invalid local non-submit checkpoint'
@@ -3231,6 +3231,18 @@ class TradeState:
         return self._clear_futrend_physical_intent(
             sym, expected_row, expected_carrier_revision, runtime_scope,
             clear_locally_unsent_full_intent, {'client_order_id': client_order_id}, 'locally_unsent',
+        )
+
+    def clear_futrend_locally_unsent_partial_intent(self, sym: str, *, expected_row: dict,
+            expected_carrier_revision: int, client_order_id: str, runtime_scope: dict) -> bool:
+        """Undo this process's proven unsubmitted partial intent through the original CAS."""
+        if type(client_order_id) is not str or not client_order_id:
+            return False
+        from trading.futures_physical_close_pending import clear_locally_unsent_intent
+
+        return self._clear_futrend_physical_intent(
+            sym, expected_row, expected_carrier_revision, runtime_scope,
+            clear_locally_unsent_intent, {'client_order_id': client_order_id, 'kind': 'partial'}, 'locally_unsent',
         )
 
     def _clear_futrend_physical_intent(self, sym, expected_row, expected_carrier_revision,

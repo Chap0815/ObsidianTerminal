@@ -7,6 +7,7 @@ official updater routing must be qualified separately before apply is exposed.
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal, InvalidOperation
 import base64
 import hashlib
 import json
@@ -24,11 +25,20 @@ from trading.file_paths import checked_path, io_path, sqlite_file_uri
 
 MAX_TARGETS = 32
 MAX_PLAN_BYTES = 256 * 1024
-MAX_SCHEMA_OBJECTS = 512
+# A freshly initialized 5.1 finance database has over 1,000 schema objects.
+MAX_SCHEMA_OBJECTS = 2048
 MAX_ROWS = 2_000_000
 _PENDING_CLEANUP = []
 _VENUE = re.compile(r'data/venue_native/(?:[A-Za-z0-9_-]+/){1,4}(\d{4}-\d{2}-\d{2})\.sqlite3\Z')
 _RECEIPT = re.compile(r'data/original_receipts/(?:SPOT|TREND|FUTURES|FUTREND|CROSS)/(?:LIVE|SIM)/[a-z0-9_-]+/receipt-([0-9a-f]{32})\.sqlite\Z')
+_DEFAULT_NUMBER = re.compile(rb'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
+_DEFAULT_STRING = re.compile(rb"'(?:[^']|'')*'")
+_DEFAULT_HEX = re.compile(rb"(?:0[xX][0-9a-fA-F]{1,16}|[xX]'(?:[0-9a-fA-F]{2})*')")
+_SCHEMA_TOKEN = re.compile(
+    rb"(?P<space>\s+|--[^\r\n]*|/\*.*?\*/)|(?P<literal>'(?:[^']|'')*')|"
+    rb'(?P<identifier>"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[\w\x80-\xff$]+)|.',
+    re.DOTALL,
+)
 
 
 class SQLiteStoragePlanError(RuntimeError):
@@ -427,13 +437,379 @@ def _logical(connection, budget):
     return dict(schema_sha256=schema_digest.hexdigest(), logical_sha256=digest.hexdigest(), rows=counts)
 
 
+def _sqlite_default_literal(raw):
+    if raw is None:
+        return None
+    value = raw.strip()
+    if value.startswith(b'('):
+        body_and_closing = value.lstrip(b'( \t\r\n\v\f')
+        body = body_and_closing.rstrip(b') \t\r\n\v\f')
+        if value[:len(value)-len(body_and_closing)].count(b'(') != body_and_closing[len(body):].count(b')'):
+            return None
+        value = body
+    if _DEFAULT_NUMBER.fullmatch(value):
+        try:
+            return Decimal(value.decode('ascii'))
+        except InvalidOperation:
+            return None
+    if _DEFAULT_STRING.fullmatch(value):
+        return value[1:-1].replace(b"''", b"'")
+    if _DEFAULT_HEX.fullmatch(value) or value.upper() in (
+            b'TRUE', b'FALSE', b'CURRENT_DATE', b'CURRENT_TIME', b'CURRENT_TIMESTAMP'):
+        return value.upper()
+    return None
+
+
+def _schema_tokens(sql):
+    for match in _SCHEMA_TOKEN.finditer(sql):
+        token = match[0]
+        if match.lastgroup == 'space':
+            continue
+        if match.lastgroup == 'identifier':
+            quote = token[:1]
+            if quote in (b'"', b'`', b'['):
+                token = token[1:-1].replace(quote + quote, quote)
+            yield ('identifier', token.lower())
+        else:
+            yield ('literal' if match.lastgroup == 'literal' else 'punctuation', token)
+
+
+def _finance_table_declarations(sql, table):
+    """Accept the original declaration grammar, not extra table constraints."""
+    tokens = tuple(_schema_tokens(sql))
+    opening, closing, separator = (('punctuation', token) for token in (b'(', b')', b','))
+    if tokens[:4] != tuple(_schema_tokens(b'CREATE TABLE '+_quoted(table).encode('utf8')+b'(')):
+        return ()
+    if tokens[-1:] != (closing,):
+        return ()
+    depth, start, declarations = 0, 4, []
+    for index in range(4, len(tokens)-1):
+        token = tokens[index]
+        if token == opening:
+            depth += 1
+        elif token == closing:
+            depth -= 1
+        elif token == separator and not depth:
+            declarations.append(tokens[start:index])
+            start = index+1
+    return (*declarations, tokens[start:-1]) if not depth else ()
+
+
+def _finance_table_shape_matches(sql, table, columns, key):
+    declarations = _finance_table_declarations(sql, table)
+    if len(declarations) != len(columns)+int(table != 'trades'):
+        return False
+    for actual, (name, (kind, not_null, _, hidden, default)) in zip(declarations, columns.items()):
+        if hidden or kind not in ('', 'TEXT', 'REAL', 'INTEGER', 'BLOB', 'NUMERIC'):
+            return False
+        prefix = (_quoted(name)+' '+kind).encode('utf8')
+        if table == 'trades' and name == 'id':
+            prefix += b' PRIMARY KEY AUTOINCREMENT'
+        if not_null:
+            prefix += b' NOT NULL'
+        allowed = (prefix,) if default is None else (prefix+b' DEFAULT '+default, prefix+b' DEFAULT ('+default+b')')
+        if all(actual != tuple(_schema_tokens(declaration)) for declaration in allowed):
+            return False
+    if table == 'trades':
+        return True
+    constraint = 'PRIMARY KEY ('+','.join(_quoted(name) for name in key)+')'
+    return declarations[-1] == tuple(_schema_tokens(constraint.encode('utf8')))
+
+
+def _finance_sideobjects():
+    """Original writer-side objects, including the optional generation owners."""
+    from core import futrend_allocation_prefix_epoch_v1 as prefix
+    from core import futrend_cash_day_v4 as day
+    from core.futrend_cash_publication_sql_v1 import _claim_epoch_bump_sql
+
+    indexes = (
+        ('idx_trades_dedup', 'trades', "CREATE UNIQUE INDEX idx_trades_dedup ON trades"
+         "(bot_name,symbol,buy_time,sell_time,is_partial,COALESCE(is_futures,0),"
+         "COALESCE(exchange_order_id,''),COALESCE(entry_id,''))"),
+        ('idx_trades_bot_partial', 'trades', 'CREATE INDEX idx_trades_bot_partial ON trades(bot_name,is_partial,sell_time)'),
+        ('idx_trades_futures', 'trades', 'CREATE INDEX idx_trades_futures ON trades(is_futures,sell_time)'),
+        ('idx_trades_mode', 'trades', 'CREATE INDEX idx_trades_mode ON trades(is_sim,sell_time)'),
+        ('idx_futrend_native_anchor_trade_order_v1', 'trades', 'CREATE INDEX idx_futrend_native_anchor_trade_order_v1'
+         ' ON trades(exchange_order_id,bot_name,COALESCE(is_sim,0),COALESCE(is_futures,0),entry_id,id)'),
+        ('idx_futrend_trade_receipt_entry_v1', 'trades', 'CREATE INDEX idx_futrend_trade_receipt_entry_v1 ON trades(entry_id,id)'),
+        ('idx_futures_state_opened', 'futures_state', 'CREATE INDEX idx_futures_state_opened ON futures_state(opened_at)'),
+        ('idx_bot_open_opened', 'bot_open_positions', 'CREATE INDEX idx_bot_open_opened ON bot_open_positions(opened_at)'),
+    )
+    records = [('index', *row) for row in indexes]
+    records.extend(row for row in day.day_coverage_schema_records_v1() if row[2] in ('trades', 'bot_open_positions'))
+    for operation, aliases in (('INSERT', ('NEW',)), ('UPDATE', ('OLD', 'NEW')), ('DELETE', ('OLD',))):
+        name = 'futrend_prefix_epoch_0_'+operation.lower()
+        body = ''.join(prefix._bump_subject_sql(prefix._subject_expression('trades', alias), False) for alias in aliases)
+        records.append(('trigger', name, 'trades', f'CREATE TRIGGER {name} AFTER {operation} ON trades BEGIN {body}END'))
+        name = 'futrend_publication_claim_'+operation.lower()+'_v4'
+        body = ''.join(_claim_epoch_bump_sql(alias) for alias in aliases)
+        records.append(('trigger', name, 'bot_open_positions',
+                        f'CREATE TRIGGER {name} AFTER {operation} ON bot_open_positions BEGIN {body}END'))
+    name = 'futrend_prefix_replace_0_insert'
+    records.append(('trigger', name, 'trades', f'CREATE TRIGGER {name} BEFORE INSERT ON trades BEGIN '
+                    +prefix._bump_replaced_old_subjects_sql('trades')+'END'))
+    allowed = {tuple(part.encode('utf8') for part in row[:3]): tuple(_schema_tokens(row[3].encode('utf8')))
+               for row in records}
+    for table in (b'futures_state', b'bot_open_positions'):
+        allowed[(b'index', b'sqlite_autoindex_'+table+b'_1', table)] = None
+    trigger_owners = (
+        (b'futrend_day_dirty_', day.DAY_EPOCH),
+        (b'futrend_publication_claim_', 'futrend_cash_publication_claim_epochs_v4'),
+        (b'futrend_prefix_', prefix.EPOCH_TABLE),
+    )
+    return allowed, trigger_owners
+
+
+def _finance_trigger_owner_records():
+    """Build reference records from the released owners in private memory."""
+    from core import futrend_allocation_prefix_epoch_v1 as prefix
+    from core import futrend_cash_day_v4 as day
+    from core import futrend_cash_publication_sql_v1 as publication
+    from sqlite_safety import open_sqlite_schema_reference
+
+    targets = (day.DAY_EPOCH, day.DAY_CHANGES, prefix.EPOCH_TABLE, publication.CLAIM_EPOCHS)
+    handles, primary = _Handles(), None
+    try:
+        reference = handles.own(open_sqlite_schema_reference())
+        reference.execute('BEGIN')
+        # The prefix builder attaches original triggers to these parent tables.
+        # Only its own target DDL is read back. The stubs are never written.
+        for table in prefix.DIRECT_TABLES + prefix.PLAN_TABLES:
+            reference.execute('CREATE TABLE '+_quoted(table)+' (schema_reference INTEGER)')
+        prefix._create_prefix_epoch_schema(reference)
+        for _, _, owner, sql in day.day_coverage_schema_records_v1():
+            if owner in (day.DAY_EPOCH, day.DAY_CHANGES):
+                reference.execute(sql)
+        target_name = publication.CLAIM_EPOCHS.encode('utf8')
+        for sql in publication._schema():
+            # Canonical CREATE clauses name the object owner before its body.
+            tokens = tuple(_schema_tokens(sql.encode('utf8')))
+            table = ('identifier', target_name)
+            if tokens[1][1] == b'table':
+                owner = tokens[2]
+            else:
+                owner = tokens[tokens.index(('identifier', b'on'))+1]
+            if owner == table:
+                reference.execute(sql)
+        reference.text_factory = bytes
+        return {target.encode('utf8'): _finance_object_records(reference.execute(
+            'SELECT type,name,tbl_name,sql FROM main.sqlite_schema WHERE tbl_name=?', (target,)))
+                for target in targets}
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        handles.close(primary)
+
+
+def _finance_object_records(rows):
+    return {(kind, name, owner): None if sql is None else tuple(_schema_tokens(sql))
+            for kind, name, owner, sql in rows}
+
+
+def _trigger_write_targets(tokens):
+    """Read mutation targets in an already approved trigger definition."""
+    identifier = lambda name: ('identifier', name)
+    start = tokens.index(identifier(b'begin')) + 1
+    end_statement = ('punctuation', b';')
+    targets = set()
+    for end in range(start, len(tokens)):
+        if tokens[end] != end_statement:
+            continue
+        statement = tokens[start:end]
+        start = end+1
+        if not statement or statement[0] == identifier(b'select'):
+            continue
+        if statement[0] in (identifier(b'insert'), identifier(b'replace')):
+            index = statement.index(identifier(b'into'))+1
+        elif statement[0] == identifier(b'update'):
+            index = 3 if statement[1:2] == (identifier(b'or'),) else 1
+        elif statement[0] == identifier(b'delete') and statement[1:2] == (identifier(b'from'),):
+            index = 2
+        else:
+            raise SQLiteStoragePlanError('unregistered finance trigger write statement')
+        if statement[index:index+2] == (identifier(b'main'), ('punctuation', b'.')):
+            index += 2
+        if index >= len(statement) or statement[index][0] != 'identifier':
+            raise SQLiteStoragePlanError('unregistered finance trigger write target')
+        targets.add(statement[index][1])
+    if tokens[start:] != (identifier(b'end'),):
+        raise SQLiteStoragePlanError('unterminated finance trigger body')
+    return targets
+
+
+def _finance_write_closure(triggers, registry):
+    pending = set().union(*(_trigger_write_targets(trigger) for trigger in triggers))
+    visited = set()
+    while pending:
+        target = pending.pop()
+        if target in visited:
+            continue
+        records = registry.get(target)
+        if not records or (b'table', target, target) not in records:
+            raise SQLiteStoragePlanError('finance trigger target has no registered owner schema')
+        visited.add(target)
+        for (kind, _, _), tokens in records.items():
+            if kind == b'trigger':
+                pending.update(_trigger_write_targets(tokens)-visited)
+    return visited
+
+
+def _finance_trigger_owners_match(connection, budget, tables, sideobjects, active_triggers):
+    registry = _finance_trigger_owner_records()
+    all_triggers = (tokens for (kind, _, _), tokens in sideobjects.items() if kind == b'trigger')
+    if _finance_write_closure(all_triggers, registry) != registry.keys():
+        raise SQLiteStoragePlanError('finance trigger target registry differs from its write closure')
+    targets = _finance_write_closure((sideobjects[key] for key in active_triggers), registry)
+    if targets != registry.keys() & {table.encode('utf8') for table in tables}:
+        return False
+    for target in targets:
+        records = _query(connection, budget, '''SELECT type,name,tbl_name,sql
+            FROM main.sqlite_schema WHERE tbl_name=?''', (target.decode('utf8'),)).fetchmany(len(registry[target])+1)
+        if (len(records) != len(registry[target]) or any(sql is not None and len(sql)>65536
+                for _, _, _, sql in records) or _finance_object_records(records) != registry[target]):
+            return False
+    day_epoch = b'futrend_day_source_epoch_v1'
+    if day_epoch in targets:
+        epoch = _query(connection, budget,
+            'SELECT singleton,revision FROM main.'+_quoted(day_epoch.decode('ascii'))).fetchmany(2)
+        if len(epoch) != 1 or epoch[0][0] != 1 or type(epoch[0][1]) is not int or epoch[0][1] < 0:
+            return False
+    return _finance_inbound_keys_match(connection, budget, targets)
+
+
+def _finance_inbound_keys_match(connection, budget, owner_targets):
+    # Registered dependents reference either the immutable trade id or the
+    # original prefix entry id. External constraints can block either writer.
+    supported = {table: (b'trades', b'trade_id', b'id', delete) for table, delete in (
+        (b'sim_trade_fragment_availability', b'CASCADE'),
+        (b'futrend_position_cash_events_v1', b'NO ACTION'),
+        (b'futrend_trade_receipt_intents_v1', b'NO ACTION'),
+        (b'futrend_trade_receipt_facts_v1', b'NO ACTION'),
+        (b'futrend_cash_publication_trade_bindings_v4', b'NO ACTION'),
+    )}
+    supported[b'futrend_allocation_prefix_plan_dependencies_v1'] = (
+        b'futrend_allocation_prefix_epochs_v1', b'entry_id', b'entry_id', b'NO ACTION')
+    targets = tuple(sorted(owner_targets | {b'trades', b'futures_state', b'bot_open_positions'}))
+    rows = _query(connection, budget, '''SELECT m.name, fk.seq, lower(fk.[table]),
+        fk.[from], fk.[to], fk.on_update, fk.on_delete, fk.[match]
+        FROM main.sqlite_schema m JOIN pragma_foreign_key_list(m.name, 'main') fk
+        WHERE m.type='table' AND lower(fk.[table]) IN ('''+','.join('?' for _ in targets)+')',
+        tuple(target.decode('utf8') for target in targets))
+    for name, sequence, target, source, column, update, delete, match in rows:
+        if ((sequence, update, match) != (0, b'NO ACTION', b'NONE')
+                or (target, source, column, delete) != supported.pop(name, None)):
+            return False
+    return True
+
+
+def _finance_schema_matches(connection, budget, tables):
+    # Stable declarations in core.database._run_migrations. Columns added by
+    # separate ALTERs (such as entry_id and state) may be absent on older WALs.
+    profiles = {
+        'trades': (
+            ('id',),
+            {'bot_name': 'TEXT', 'symbol': 'TEXT', 'buy_price': 'REAL', 'sell_price': 'REAL',
+             'buy_time': 'TEXT', 'sell_time': 'TEXT', 'profit_pct': 'REAL',
+             'profit_usdt': 'REAL', 'invested_usdt': 'REAL', 'reason': 'TEXT', 'is_win': 'INTEGER'},
+            {'id': 'INTEGER', 'rsi_15m': 'REAL', 'rsi_1h': 'REAL', 'rsi_4h': 'REAL',
+             'change_pct': 'REAL', 'hour_of_day': 'INTEGER', 'day_of_week': 'INTEGER',
+             'is_partial': 'INTEGER', 'btc_trend': 'REAL', 'fear_greed': 'INTEGER'},
+            {'is_futures': 'INTEGER', 'position_type': 'TEXT', 'leverage': 'REAL',
+             'liquidation_price': 'REAL', 'funding_paid': 'REAL', 'funding_evidence_json': 'TEXT',
+             'fees_usdt': 'REAL', 'mfe_pct': 'REAL', 'mae_pct': 'REAL', 'giveback_pct': 'REAL',
+             'is_sim': 'INTEGER', 'mode_source': 'TEXT', 'entry_quality_score': 'REAL',
+             'entry_quality_label': 'TEXT', 'entry_quality_reasons': 'TEXT', 'entry_id': 'TEXT',
+             'spot_acquisition_record_json': 'TEXT', 'cross_terminal_close_json': 'TEXT',
+             'exchange_order_id': 'TEXT'},
+        ),
+        'futures_state': (
+            ('symbol', 'bot_name'),
+            {'symbol': 'TEXT', 'bot_name': 'TEXT', 'position_type': 'TEXT', 'entry_price': 'REAL',
+             'current_price': 'REAL', 'leverage': 'REAL', 'margin_usdt': 'REAL',
+             'position_size_usdt': 'REAL', 'unrealized_pnl': 'REAL', 'unrealized_pct': 'REAL',
+             'liquidation_price': 'REAL', 'liq_distance_pct': 'REAL', 'opened_at': 'TEXT',
+             'last_update': 'TEXT'},
+            {'funding_paid': 'REAL'}, {'entry_id': 'TEXT'},
+        ),
+        'bot_open_positions': (
+            ('bot_name', 'symbol'),
+            {'bot_name': 'TEXT', 'symbol': 'TEXT', 'buy_price': 'REAL', 'buy_time': 'TEXT',
+             'amount': 'REAL', 'invested_usdt': 'REAL', 'opened_at': 'TEXT'},
+            {'position_type': 'TEXT', 'leverage': 'REAL', 'rsi_15m': 'REAL', 'rsi_1h': 'REAL',
+             'rsi_4h': 'REAL', 'change_pct': 'REAL', 'btc_trend': 'REAL', 'fear_greed': 'INTEGER',
+             'extra_json': 'TEXT'}, {'state': 'TEXT'},
+        ),
+    }
+    writer_defaults = {
+        'trades': {'is_partial': 0, 'is_futures': 0, 'funding_paid': 0, 'fees_usdt': 0},
+        'futures_state': {'funding_paid': 0},
+        'bot_open_positions': {'position_type': b'SPOT', 'leverage': 1, 'state': b'OPEN'},
+    }
+    sideobjects, trigger_owners = _finance_sideobjects()
+    expected_triggers = {item for item in sideobjects if item[0] == b'trigger'
+                         and any(item[1].startswith(prefix) and owner in tables
+                                 for prefix, owner in trigger_owners)}
+    actual_triggers = set()
+    for table, (key, required_not_null, required_nullable, additive) in profiles.items():
+        schema = _query(connection, budget, '''SELECT type,name,tbl_name,
+            CASE WHEN length(CAST(sql AS BLOB)) <= 65536 THEN sql END, sql IS NULL
+            FROM main.sqlite_schema WHERE tbl_name=?''', (table,)).fetchmany(MAX_SCHEMA_OBJECTS+1)
+        declarations = []
+        for kind, name, owner, sql, implicit in schema:
+            if sql is None and not implicit:
+                return False
+            if kind == b'table':
+                declarations.append(sql)
+            elif (kind, name, owner) not in sideobjects:
+                return False
+            elif (None if sql is None else tuple(_schema_tokens(sql))) != sideobjects[(kind, name, owner)]:
+                return False
+            elif kind == b'trigger':
+                actual_triggers.add((kind, name, owner))
+        if len(declarations) != 1 or _query(connection, budget,
+                'PRAGMA main.foreign_key_list('+_quoted(table)+')').fetchone() is not None:
+            return False
+        columns = {name.decode('utf8'): (kind.decode('utf8').upper(), not_null, pk, hidden, default)
+                   for _, name, kind, not_null, default, pk, hidden in _query(
+                       connection, budget, 'PRAGMA main.table_xinfo(' + _quoted(table) + ')')}
+        actual_key = tuple(name for _, name in sorted((row[2], name) for name, row in columns.items() if row[2]))
+        if actual_key != key or not _finance_table_shape_matches(declarations[0], table, columns, key):
+            return False
+        declared = required_not_null | required_nullable | additive
+        for name, kind in declared.items():
+            if name in additive and name not in columns:
+                continue
+            row = columns.get(name)
+            if row is None or row[0] != kind or row[3] or row[1] != int(name in required_not_null):
+                return False
+            if name in writer_defaults[table]:
+                if _sqlite_default_literal(row[4]) != writer_defaults[table][name]:
+                    return False
+            elif row[4] is not None:
+                return False
+        # Original INSERTs omit extension columns. A new NOT NULL obligation
+        # is compatible only when SQLite supplies a known non-null default.
+        for name in columns.keys() - declared.keys():
+            _, not_null, _, hidden, default = columns[name]
+            if default is None or default.strip().upper() == b'NULL':
+                if not_null:
+                    return False
+            elif _sqlite_default_literal(default) is None:
+                return False
+    return (actual_triggers == expected_triggers
+            and _finance_trigger_owners_match(connection, budget, tables, sideobjects, actual_triggers))
+
+
 def _registered_schema(connection, budget, path, family, identity):
     tables = {row[0].decode('utf8') for row in _query(connection, budget,
         "SELECT name FROM sqlite_master WHERE type='table'").fetchmany(MAX_SCHEMA_OBJECTS + 1)}
-    required = {'finance': {'trades', 'futures_state', 'open_positions'},
+    required = {'finance': {'trades', 'futures_state', 'bot_open_positions'},
                 'registry': {'experiment_registry'}, 'venue': {'venue_events'}}
     if family != 'receipts':
-        if not required[family] <= tables:
+        has_finance_schema = family in ('finance', 'registry') and bool(required['finance'] & tables)
+        if (not required[family] <= tables
+                or has_finance_schema and not _finance_schema_matches(connection, budget, tables)):
             raise SQLiteStoragePlanError('target does not have its registered application schema')
         return
     from core.original_receipt_segments import _HEADER, _HEADER_SQL

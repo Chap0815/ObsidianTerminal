@@ -279,13 +279,20 @@ def invoke_native_close_leaf(role, native_function, args, kwargs=None, *, before
     raise ValueError('deadline-bound native call needs original live execution')
 
 
-def replay_protective_create_clock():
-    session = _CLOSE.get()
-    if session is None or getattr(session, 'protective_create_execution', False) is not True:
-        return None
-    return _active().protective_create_clock()
-
-
+def replay_protective_create_clock():
+
+    session = _CLOSE.get()
+
+    if session is None or getattr(session, 'protective_create_execution', False) is not True:
+
+        return None
+
+    return _active().protective_create_clock()
+
+
+
+
+
 def observe_native_close_call(role, native_function, args, kwargs=None):
     """Internal helpers always execute; their observations cannot replace them."""
     options = {} if kwargs is None else kwargs
@@ -504,7 +511,8 @@ class _PositionClockBinding:
         self.sha256 = digest(self.manifest)
 
     def matches(self, function):
-        original = time.monotonic if self.protective_close else time.monotonic_ns
+        original = time.monotonic if self.protective_close else time.monotonic_ns
+
         return function is self.function and function is original
 
 
@@ -1046,8 +1054,10 @@ class NativeCloseSession:
             _public_funding_response_target(self.host, function, args, kwargs)
         if service == 'clock.monotonic_ns' and binding is None:
             bound = freeze_position_clock_target(function)
-        elif service == 'clock.mexc_fair_price_final_monotonic' and self.family == 'monitor_row' and binding is None:
-            bound = _PositionClockBinding(function, protective_close=True)
+        elif service == 'clock.mexc_fair_price_final_monotonic' and self.family == 'monitor_row' and binding is None:
+
+            bound = _PositionClockBinding(function, protective_close=True)
+
         elif service in PROTECTIVE_CLOSE_CLOCKS and binding is None:
             from trading.original_close_graph_contract import ROOT_SERVICE, protective_deadline
             parent = current_port(self.invocation)
@@ -1361,7 +1371,8 @@ class NativeCloseSession:
             self._last_bitget_rate=(request_event,validated)
         _count(self.invocation.recorder, 'port_finished')
 
-    def invoke(self, service, function, args, kwargs, *, external=False, graph_role='call',
+    def invoke(self, service, function, args, kwargs, *, external=False, graph_role='call',
+
                before_native=None):
         from trading.original_service_port_capture import _PORT
         port = None

@@ -5,6 +5,7 @@ arbitrary hostile Python.  JSON facts remain data and never reconstruct handles.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from types import CodeType, FunctionType, ModuleType, MappingProxyType, BuiltinFunctionType
 from uuid import uuid4
 from weakref import WeakKeyDictionary
@@ -58,6 +60,7 @@ _ORIGIN_INDEX_MAX_NODES_TOTAL = 32768
 # Optional code-traversal DATA only; source bytes and bindings stay fresh.
 _ORIGIN_CODE_PREFIXES = OrderedDict()
 _ORIGIN_SOURCE_COMPILES_LOCK = threading.RLock()
+_ORIGINAL_QUOTE_SOURCE_DEADLINE = ContextVar('original_quote_source_deadline', default=None)
 _MAX_LIVE = 128
 _MAX_FACTS = 512 * 1024
 _TRAINER = 'trading.original_futrend_training'
@@ -183,9 +186,31 @@ def _resolve(module_name, path):
     return module, value
 
 
+@contextmanager
+def original_quote_source_deadline(deadline_monotonic):
+    if deadline_monotonic is None:
+        yield
+        return
+    current = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    deadline = deadline_monotonic if current is None else min(current, deadline_monotonic)
+    token = _ORIGINAL_QUOTE_SOURCE_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _ORIGINAL_QUOTE_SOURCE_DEADLINE.reset(token)
+
+
+def _require_quote_source_time(deadline):
+    if time.monotonic() >= deadline:
+        raise TimeoutError('original quote source proof deadline expired')
+
+
 def _origin(module_name, path, compiled=None):
     """Match loaded Python code to its defining source without executing it."""
     from trading.loaded_code_identity import freeze_function
+    deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    if deadline is not None:
+        _require_quote_source_time(deadline)
     module, function = _resolve(module_name, path)
     qualname = path.removesuffix('.__wrapped__')
     if (type(function) is not FunctionType or function.__module__ != module_name
@@ -201,6 +226,8 @@ def _origin(module_name, path, compiled=None):
     cache = {} if compiled is None else compiled
     # Read and hash actual bytes on EVERY call, including a caller-provided
     # PRE dictionary hit. mtime/size and previous loaded identity are not proof.
+    if deadline is not None:
+        _require_quote_source_time(deadline)
     with source_path.open('rb') as source_stream:
         read_limit = 2 * 1024 * 1024 + 1
         read_size = read_limit
@@ -245,9 +272,13 @@ def _origin(module_name, path, compiled=None):
                                     and metadata.st_mode & 0o170000 == 0o100000
                                     and type(metadata.st_size) is int and metadata.st_size >= 0):
                                 read_size = min(read_limit, metadata.st_size + 1)
+        if deadline is not None:
+            _require_quote_source_time(deadline)
         raw = source_stream.read(read_size)
         if read_size < read_limit and len(raw) == read_size:
             # A full first read has not proved EOF; include growth within budget.
+            if deadline is not None:
+                _require_quote_source_time(deadline)
             raw += source_stream.read(read_limit - len(raw))
     if len(raw) > 2 * 1024 * 1024:
         raise ValueError('native training source exceeds bounded profile budget')
@@ -257,7 +288,17 @@ def _origin(module_name, path, compiled=None):
             or _origin_source_check.__defaults__ is not None
             or _origin_source_check.__kwdefaults__ is not None):
         raise ValueError('native training source checker changed')
-    return _origin_source_check(module_name, path, module, function, source_path, raw, cache, freeze_function)
+    if deadline is None:
+        return _origin_source_check(module_name, path, module, function, source_path, raw, cache, freeze_function)
+    # The compile cache, occurrence index and FrozenFunction's prefix cache
+    # share this RLock. Acquire it before any of them can wait indefinitely.
+    from trading.original_persistence_receipts import receipt_admission_lock
+    with receipt_admission_lock(_ORIGIN_SOURCE_COMPILES_LOCK, deadline) as acquired:
+        if not acquired:
+            raise TimeoutError('original quote source proof deadline expired')
+        result = _origin_source_check(module_name, path, module, function, source_path, raw, cache, freeze_function)
+    _require_quote_source_time(deadline)
+    return result
 
 
 def _origin_source_compile(source_path, raw, cache):
@@ -382,6 +423,9 @@ def _origin_source_check(module_name, path, module, function, source_path, raw, 
             or source_compile.__kwdefaults__ is not None or source_compile.__closure__ is not None):
         raise ValueError('native training source compile helper changed')
     source_key, source_code = source_compile(source_path, raw, cache)
+    deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    if deadline is not None:
+        _require_quote_source_time(deadline)
     source_root = cache[source_path]
     loaded_check = _ORIGIN_LOADED_CHECK
     if (type(loaded_check) is not FunctionType
@@ -415,6 +459,9 @@ def _origin_loaded_check(module_name, path, module, function, source_path,
             or source_occurrences.__kwdefaults__ is not None or source_occurrences.__closure__ is not None):
         raise ValueError('native training source occurrence helper changed')
     matches = source_occurrences(source_key, source_root, qualname)
+    deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    if deadline is not None:
+        _require_quote_source_time(deadline)
     if len(matches) != 1 or matches[0].co_freevars:
         raise ValueError('native training source has no unique closed function body')
     source_function = FunctionType(matches[0], vars(module), function.__name__, function.__defaults__)

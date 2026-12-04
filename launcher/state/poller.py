@@ -456,6 +456,29 @@ class _ErrorLogCounter:
         return self._cached_count
 
 
+def _live_wallet_modes(modes):
+    live = [BOT_META[bot] for bot in BOT_ORDER if modes.get(bot) is False]
+    return (any(not meta.get("is_futures") for meta in live),
+            any(meta.get("is_futures") for meta in live))
+
+
+def _discard_stale_wallet_values(data):
+    modes = data.get("mode_is_sim")
+    if not isinstance(modes, dict):
+        return
+    unknown = [BOT_META[bot] for bot in BOT_ORDER if modes.get(bot) is None]
+    if unknown:
+        data["balance_paper"] = "OFFEN"
+    live_spot, live_futures = _live_wallet_modes(modes)
+    if any(not (live_futures if meta.get("is_futures") else live_spot) for meta in unknown):
+        data.update(balance_live="", balance_live_free="")
+    for wallet, active in (("spot", live_spot), ("futures", live_futures)):
+        flag = f"live_{wallet}_active"
+        if data.get(flag, False) != active:
+            data.update({flag: active, f"balance_live_{wallet}": "", f"{wallet}_equity": None,
+                         "balance_live": "", "balance_live_free": ""})
+
+
 class DataPoller:
     """Background-thread cache for everything the UI shows."""
 
@@ -467,6 +490,7 @@ class DataPoller:
         self._last_futrend_subject = None
         self._published_futrend_binding = None
         self._runtime_futrend_binding = None
+        self._published_futrend_wallet_scope = None
         self.cache: dict = {
             "market":   None,
             "exchange": {"active": False, "label": ""},
@@ -490,6 +514,7 @@ class DataPoller:
             "error_count": 0,
             "balance_paper": "",
             "balance_live":  "",
+            "balance_live_free": "",
             "balance_live_spot":  "",
             "balance_live_futures": "",
             "live_spot_active":    False,
@@ -1277,6 +1302,7 @@ class DataPoller:
 
                 # Balance query: paper always; live only if at least one
                 # bot is in LIVE mode.
+                live_spot, live_futures = _live_wallet_modes(mode_is_sim)
                 if cadence_now >= self._balance_next:
                     try:
                         # 1. Virtual Capital (paper)  ONLY SIM bots count.
@@ -1306,16 +1332,6 @@ class DataPoller:
                         #  only Spot bots LIVE  Spot wallet
                         #  only Futures bot LIVE  Futures wallet
                         #  both LIVE  sum of both wallets
-                        live_spot = False
-                        live_futures = False
-                        for _b in BOT_ORDER:
-                            if mode_is_sim.get(_b, True):
-                                continue
-                            if BOT_META.get(_b, {}).get("is_futures"):
-                                live_futures = True
-                            else:
-                                live_spot = True
-
                         if live_spot or live_futures:
                             # Use equity_utils for the real wallet equity
                             # (free + position margin + unrealized PnL).
@@ -1417,12 +1433,8 @@ class DataPoller:
                                         spot_equity = compute_spot_equity(ex_spot)
                                     else:
                                         _f = _read_usdt(ex_spot)
-                                        spot_equity = {
-                                            "free": _f, "in_positions": 0.0,
-                                            "unrealized": 0.0, "equity": _f,
-                                            "open_count": 0,
-                                            "source": "free-only (legacy)",
-                                        }
+                                        if _f is not None:
+                                            spot_equity = {"free": _f, "equity": None, "source": "free-only"}
                                     if spot_equity is None:
                                         self._discard_exchange(
                                             "_equity_spot_exchange"
@@ -1436,10 +1448,12 @@ class DataPoller:
                                             "spot equity: returned None "
                                             "(API unreachable or balance schema unknown)",
                                         )
-                                    else:
+                                    elif spot_equity["equity"] is not None:
                                         self._set_availability(
                                             "spot_equity", True, ""
                                         )
+                                    else:
+                                        self._set_availability("spot_equity", False, "only free USDT was read")
                                 except Exception as _e_spot:
                                     self._discard_exchange(
                                         "_equity_spot_exchange"
@@ -1469,12 +1483,8 @@ class DataPoller:
                                         futures_equity = compute_futures_equity(ex_fut)
                                     else:
                                         _f = _read_usdt(ex_fut)
-                                        futures_equity = {
-                                            "free": _f, "in_positions": 0.0,
-                                            "unrealized": 0.0, "equity": _f,
-                                            "open_count": 0,
-                                            "source": "free-only (legacy)",
-                                        }
+                                        if _f is not None:
+                                            futures_equity = {"free": _f, "equity": None, "source": "free-only"}
                                     if futures_equity is None:
                                         self._discard_exchange(
                                             "_equity_futures_exchange"
@@ -1485,10 +1495,12 @@ class DataPoller:
                                             "futures equity: returned None "
                                             "(API unreachable or balance schema unknown)",
                                         )
-                                    else:
+                                    elif futures_equity["equity"] is not None:
                                         self._set_availability(
                                             "futures_equity", True, ""
                                         )
+                                    else:
+                                        self._set_availability("futures_equity", False, "only free USDT was read")
                                 except Exception as _e_fut:
                                     self._discard_exchange(
                                         "_equity_futures_exchange"
@@ -1528,7 +1540,7 @@ class DataPoller:
                             new_data["spot_equity"]    = spot_equity
                             new_data["futures_equity"] = futures_equity
 
-                            # Headline "Available Capital".
+                            # A combined equity value requires both active wallets.
                             #
                             # IMPORTANT: if BOTH equity computations failed
                             # (network error, API glitch), spot_eq_val and
@@ -1558,12 +1570,22 @@ class DataPoller:
                             else:
                                 # At least one required side failed.
                                 new_data["balance_live"] = ""
+                            required_free = [
+                                finite_float_or_none((wallet or {}).get("free"))
+                                for active, wallet in ((live_spot, spot_equity), (live_futures, futures_equity))
+                                if active
+                            ]
+                            new_data["balance_live_free"] = (
+                                f"{sum(required_free):.2f} USDT"
+                                if required_free and all(value is not None for value in required_free) else ""
+                            )
                         else:
                             self._discard_exchange("_equity_spot_exchange")
                             self._discard_exchange(
                                 "_equity_futures_exchange"
                             )
                             new_data["balance_live"]  = ""
+                            new_data["balance_live_free"] = ""
                             new_data["balance_live_spot"]  = ""
                             new_data["balance_live_futures"] = ""
                             new_data["live_spot_active"]    = False
@@ -1578,18 +1600,9 @@ class DataPoller:
                         # currently LIVE independently of API availability.
                         self._discard_exchange("_equity_spot_exchange")
                         self._discard_exchange("_equity_futures_exchange")
-                        live_spot = any(
-                            not mode_is_sim.get(bot, True)
-                            and not BOT_META.get(bot, {}).get("is_futures")
-                            for bot in BOT_ORDER
-                        )
-                        live_futures = any(
-                            not mode_is_sim.get(bot, True)
-                            and bool(BOT_META.get(bot, {}).get("is_futures"))
-                            for bot in BOT_ORDER
-                        )
                         new_data.update({
                             "balance_live": "API Error",
+                            "balance_live_free": "",
                             "balance_live_spot": "",
                             "balance_live_futures": "",
                             "live_spot_active": live_spot,
@@ -1600,6 +1613,7 @@ class DataPoller:
                     self._balance_next = cadence_now + 15.0
                 else:
                     new_data["balance_live"]  = self.cache.get("balance_live",  "")
+                    new_data["balance_live_free"] = self.cache.get("balance_live_free", "")
                     new_data["balance_paper"] = self.cache.get("balance_paper", "")
                     new_data["balance_live_spot"]  = self.cache.get("balance_live_spot",  "")
                     new_data["balance_live_futures"] = self.cache.get("balance_live_futures", "")
@@ -1661,13 +1675,17 @@ class DataPoller:
                         stopped_modes['FUTREND'] = None
                         new_data['mode_is_sim'] = stopped_modes
                         new_data['futrend_mode_source'] = 'unknown'
+                    _discard_stale_wallet_values(new_data)
                     self.cache.update(new_data)
                     published_stats = new_data.get('stats', {})
                     published_row = published_stats.get('FUTREND', {}) if isinstance(published_stats, dict) else {}
                     published_modes = new_data.get('mode_is_sim', {})
+                    published_live = isinstance(published_modes, dict) and published_modes.get('FUTREND') is False
+                    self._published_futrend_wallet_scope = ((futrend_subject, futrend_status_identity)
+                        if published_live and futrend_status_identity is not None else None)
                     self._published_futrend_subject = futrend_subject
                     self._published_futrend_binding = (futrend_binding
-                        if isinstance(published_modes, dict) and published_modes.get('FUTREND') is False
+                        if published_live
                         and isinstance(published_row, dict) and (published_row.get('today_pnl') is not None
                             or published_row.get('today_cnt') is not None or published_row.get('observed_day') is not None)
                         else None)
@@ -1772,19 +1790,25 @@ class DataPoller:
                 modes = result.get('mode_is_sim', {})
                 stats = result.get('stats', {})
                 row = stats.get('FUTREND', {}) if isinstance(stats, dict) else {}
-                if (isinstance(modes, dict) and modes.get('FUTREND') is False
-                        and isinstance(row, dict) and (row.get('today_pnl') is not None
-                            or row.get('today_cnt') is not None or row.get('observed_day') is not None)):
+                has_day = isinstance(row, dict) and (row.get('today_pnl') is not None
+                    or row.get('today_cnt') is not None or row.get('observed_day') is not None)
+                owned_runtime = result.get('futrend_mode_source') == 'owned_runtime'
+                if isinstance(modes, dict) and modes.get('FUTREND') is False and (owned_runtime or has_day):
                     statuses = result.get('runtime_status', {})
                     status = statuses.get('FUTREND') if isinstance(statuses, dict) else None
+                    fresh_subject = self._futrend_read_subject()
+                    identity = self._futrend_status_identity(status, fresh_subject)
+                    wallet_scope = getattr(self, '_published_futrend_wallet_scope', None)
+                    wallet_current = (has_day or not owned_runtime or (wallet_scope is not None
+                        and wallet_scope[0] is fresh_subject and fresh_subject is not False
+                        and identity == wallet_scope[1]))
                     binding = self._published_futrend_binding
                     subject = getattr(self, '_published_futrend_subject', None)
-                    fresh_subject = self._futrend_read_subject()
-                    subject_ok = (fresh_subject is subject and subject is not False)
-                    if (not subject_ok or type(binding) is not tuple or len(binding) != 3
-                            or self._futrend_status_identity(status, subject) != binding[:2]
-                            or getattr(self, '_runtime_futrend_binding', None) != binding
-                            or not isinstance(status, dict) or status.get('simulation') is not False):
+                    day_current = (not has_day or (fresh_subject is subject and subject is not False
+                        and type(binding) is tuple and len(binding) == 3 and identity == binding[:2]
+                        and getattr(self, '_runtime_futrend_binding', None) == binding))
+                    if (not wallet_current or not day_current or not isinstance(status, dict)
+                            or status.get('simulation') is not False):
                         result['stats'] = self._unknown_futrend_stats(stats)
                         safe_modes = dict(modes)
                         safe_modes['FUTREND'] = None
@@ -1792,10 +1816,11 @@ class DataPoller:
                         result['futrend_mode_source'] = 'unknown'
                         self._published_futrend_binding = None
                         self._published_futrend_subject = None
+                        self._published_futrend_wallet_scope = None
                         self._last_futrend_binding = None
                         self._last_futrend_subject = None
                         self._metrics_next = 0.0
-                    else:
+                    elif has_day:
                         selected_stats = dict(stats)
                         selected_row = dict(row)
                         selected_row['observed_day'] = self._validated_futrend_observed_day(row.get('observed_day'))
@@ -1804,6 +1829,7 @@ class DataPoller:
                                 today_available_by_ms=None, today_source_epoch=None, today_day=None)
                         selected_stats['FUTREND'] = selected_row
                         result['stats'] = selected_stats
+            _discard_stale_wallet_values(result)
             return result
 
     def stop(self, *, timeout: float = 2.0) -> bool:

@@ -613,6 +613,8 @@ def _close_single_position(**kw):
     while we waited, bail without re-booking.
     """
     from core.symbol_locks import close_lock
+    from bot_utils.shutdown_control import is_approved_close_generation
+    authorized = kw.pop("authorized_close_generations", None)
     sym = kw.get("sym")
     state = kw.get("state")
     bot_name = kw.get("bot_name")
@@ -620,6 +622,8 @@ def _close_single_position(**kw):
         return (sym, "failed", 0.0, "simulation mode invalid")
     if not _valid_emergency_base_symbol(sym):
         return (sym, "failed", 0.0, "symbol invalid")
+    if authorized is not None and not is_approved_close_generation(sym, kw.get("d"), authorized):
+        return (sym, "failed", 0.0, "close generation was not confirmed")
     if _emergency_fragment_is_blocked(bot_name, sym):
         return (
             sym,
@@ -634,10 +638,12 @@ def _close_single_position(**kw):
                     sym,
                     timeout=15.0,
                     bot_name=bot_name,
-                    fail_open=True,
+                    fail_open=authorized is None,
                 )
             )
         except Exception:
+            if authorized is not None:
+                return (sym, "failed", 0.0, "close lock unavailable")
             return _flatten_without_accounting(**kw)
         if _emergency_fragment_is_blocked(bot_name, sym):
             return (
@@ -647,6 +653,8 @@ def _close_single_position(**kw):
                 "close fragment recovery blocked; physical close not repeated",
             )
         if got is not True:
+            if authorized is not None:
+                return (sym, "failed", 0.0, "close lock held")
             return _flatten_without_accounting(**kw)
         if got and state is not None:
             try:
@@ -691,6 +699,8 @@ def _close_single_position(**kw):
                 return (sym, "failed", 0.0, "managed state unavailable")
             if not isinstance(live, dict):
                 return (sym, "failed", 0.0, "managed state unavailable")
+            if authorized is not None and not is_approved_close_generation(sym, live, authorized):
+                return (sym, "failed", 0.0, "current close generation was not confirmed")
             if live.get("accounting_pending") or live.get(
                 "accounting_already_booked"
             ) or live.get("verified_flat_pending_accounting"):
@@ -1789,6 +1799,7 @@ def emergency_close_all_futures(*,
                                   reduce_only_params: Callable,
                                   error_logger: Optional[Callable] = None,
                                   max_parallel: int = _MAX_PARALLEL_CLOSES,
+                                  authorized_close_generations: frozenset[str] | None = None,
                                   ) -> dict:
     """Close ALL open futures positions cleanly on shutdown.
 
@@ -1849,6 +1860,10 @@ def emergency_close_all_futures(*,
     if not snapshot:
         safe_log_event("Emergency close: no open positions", "INFO")
         return {"closed_count": 0, "failed_count": 0, "failed": []}
+    if bot_name == "FUTREND" and simulation is False and authorized_close_generations is not None:
+        safe_log_event("FUTREND LIVE launcher close requires the native FUTREND position owner", "ERROR")
+        failed = [f"{_emergency_symbol_label(sym)}: native FUTREND close required" for sym in snapshot]
+        return {"closed_count": 0, "failed_count": len(failed), "failed": failed}
 
     parallel_limit = (
         min(max_parallel, _MAX_PARALLEL_CLOSES)
@@ -1884,6 +1899,8 @@ def emergency_close_all_futures(*,
         reduce_only_params=reduce_only_params,
         error_logger=error_logger,
     )
+    if authorized_close_generations is not None:
+        worker_kwargs_common["authorized_close_generations"] = authorized_close_generations
 
     try:
         ex_pool = ThreadPoolExecutor(

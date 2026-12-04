@@ -219,7 +219,8 @@ def extract_or_estimate_with_refetch(ex, order: dict, symbol_full: str,
                                       taker_rate: Optional[float] = None,
                                       base_override: str = "",
                                       max_attempts: int = 2,
-                                      retry_delay: float = 0.4) -> float:
+                                      retry_delay: float = 0.4, *,
+                                      booked_fill: Optional[float] = None) -> float:
     """
     Wenn `extract_fee_usdt(order) == 0`, ldt das Order via `fetch_order(id)`
     neu bevor geschtzt wird. Bitget liefert bei Market-Orders erste Response
@@ -234,19 +235,25 @@ def extract_or_estimate_with_refetch(ex, order: dict, symbol_full: str,
         base_override: e.g. "BTC"
         max_attempts: re-fetches versucht
         retry_delay: Sekunden zwischen Re-Fetches
+        booked_fill: Bind exit fees and the fallback estimate to this fill.
 
     Returns:
         Fee in USDT (real when extractable, otherwise estimated).
     """
     import time as _time
 
-    real, known = extract_fee_usdt_known(order, base_override)
-    if known and (real != 0 or isinstance(order, FinalSpotTradeFeeOrder)):
-        return real
-    if _has_negative_fee_evidence(order):
-        return real if known else 0.0
-
-    estimate_filled = _first_positive_order_value(order, "filled", "amount")
+    if booked_fill is None:
+        estimate_filled = _first_positive_order_value(order, "filled", "amount")
+    else:
+        estimate_filled = _safe_positive_float(booked_fill)
+        if estimate_filled == 0.0:
+            return 0.0
+    if booked_fill is None or _first_positive_order_value(order, "filled") == estimate_filled:
+        real, known = extract_fee_usdt_known(order, base_override)
+        if known and (real != 0 or isinstance(order, FinalSpotTradeFeeOrder)):
+            return real
+        if _has_negative_fee_evidence(order):
+            return real if known else 0.0
 
     # Re-fetch once the exchange has had time to attach fee details.
     order_id = (
@@ -290,9 +297,7 @@ def extract_or_estimate_with_refetch(ex, order: dict, symbol_full: str,
                         "spot fee quote refetch returned invalid order id"
                     )
                 refreshed_order_ids = set(raw_order_ids)
-                if len(refreshed_order_ids) > 1 or (
-                    refreshed_order_ids and refreshed_order_ids != {order_id}
-                ):
+                if (refreshed_order_ids or booked_fill is not None) and refreshed_order_ids != {order_id}:
                     raise ValueError(
                         "spot fee quote refetch changed order id"
                     )
@@ -300,11 +305,13 @@ def extract_or_estimate_with_refetch(ex, order: dict, symbol_full: str,
                     raise ValueError(
                         "spot fee quote refetch changed order symbol"
                     )
-                refreshed_filled = _first_positive_order_value(
-                    refreshed, "filled", "amount"
-                )
-                if refreshed_filled > 0:
-                    estimate_filled = refreshed_filled
+                if booked_fill is not None:
+                    if _first_positive_order_value(refreshed, "filled") != estimate_filled:
+                        continue  # Fees belong to a different or unproven fill amount.
+                else:
+                    refreshed_filled = _first_positive_order_value(refreshed, "filled", "amount")
+                    if refreshed_filled > 0:
+                        estimate_filled = refreshed_filled
                 real, known = extract_fee_usdt_known(
                     refreshed, base_override
                 )

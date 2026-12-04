@@ -856,7 +856,7 @@ def _order_landed(o: dict) -> bool:
 
 
 def _order_confirmed_terminal_zero_fill(order: dict) -> bool:
-    """True only for explicit terminal status plus explicit zero fill."""
+    """Require explicit terminal zero fill without contradictory execution data."""
     if type(order) not in (dict, _TradeRecoveryOrder):
         return False
     if _normalize_order_status(dict.get(order, "status")) not in (
@@ -872,6 +872,19 @@ def _order_confirmed_terminal_zero_fill(order: dict) -> bool:
     info = dict.get(order, "info")
     if info is not None and type(info) is not dict:
         return False
+    for source in (order, info):
+        if source is None:
+            continue
+        for key in ("trades", "fills"):
+            related = dict.get(source, key)
+            if related is not None and (type(related) not in (list, tuple) or related):
+                return False
+    raw_remaining = dict.get(order, "remaining")
+    if raw_remaining is not None and not (type(raw_remaining) is str and raw_remaining == ""):
+        remaining = _finite_order_telemetry_value(raw_remaining)
+        amount = _finite_order_telemetry_value(dict.get(order, "amount"))
+        if remaining is None or amount is None or remaining != amount:
+            return False
     if type(info) is dict:
         for key in (
             "baseVolume",
@@ -1642,7 +1655,8 @@ def create_order_with_retry(ex,
                               log_struct=None,
                               abort_on_shutdown: bool = True, *,
                               submission_deadline: float | None = None,
-                              entry_deadline_monotonic: float | None = None) -> dict:
+                              entry_deadline_monotonic: float | None = None,
+                              return_terminal_zero_fill: bool = False) -> dict:
     """Place a market order without blindly re-firing ambiguous entries.
 
     Reduce-only orders may retry with bounded exponential backoff because they
@@ -1669,6 +1683,7 @@ def create_order_with_retry(ex,
     order_params = _normalize_order_params(params)
     if order_params is None:
         raise ValueError(f"invalid order params for {action_label}: {params!r}")
+    supplied_client_id = order_params.get("clientOrderId")
     order_position_side = _requested_position_side(order_params)
     exchange_id = _exchange_id(ex)
     # Idempotency for EVERY caller: ensure a clientOrderId so the lost-response
@@ -1686,6 +1701,10 @@ def create_order_with_retry(ex,
         raw_reduce is True
         or str(raw_reduce).strip().lower() in ("1", "true", "yes")
     )
+    if (type(return_terminal_zero_fill) is not bool
+            or (return_terminal_zero_fill and (not reduce_only or attempts_limit != 1
+                                               or not supplied_client_id))):
+        raise ValueError("terminal zero-fill response requires one reduce-only attempt with clientOrderId")
     budget_options = {}
     if submission_deadline is not None:
         if (type(submission_deadline) is not float or not math.isfinite(submission_deadline)
@@ -1901,6 +1920,11 @@ def create_order_with_retry(ex,
                 and not _order_response_has_fill_evidence(order)
             ):
                 _record_create_error()
+                # Only the fresh, request-checked SDK response can close the
+                # caller's intent without later fill recovery.
+                if (return_terminal_zero_fill and len(_explicit_order_ids(order)) == 1
+                        and _order_confirmed_terminal_zero_fill(order)):
+                    return order
                 raise _InvalidOrderResponse(
                     f"{action_label}: exchange returned terminal order state "
                     f"{order_state}; not treating it as placed"
@@ -2866,6 +2890,7 @@ def fetch_open_position(
     expected_position_side: Optional[str] = None,
     _api_endpoint_prefix: str = "fetch_positions:",
     _api_critical: bool = False,
+    _deadline_monotonic: Optional[float] = None,
 ) -> Tuple[Optional[dict], bool]:
     """Return the open exchange position for ``symbol_full``.
 
@@ -2881,6 +2906,7 @@ def fetch_open_position(
 
     The private endpoint options let reconciliation use its dedicated critical
     API-budget namespace while reusing this exact position-selection contract.
+    Close verification shares its deadline across both position reads.
     """
     if (
         not isinstance(symbol_full, str)
@@ -2904,14 +2930,20 @@ def fetch_open_position(
         if not expected_side:
             return None, True
 
+    deadline_options = {} if _deadline_monotonic is None else {"deadline_monotonic": _deadline_monotonic}
     try:
+        if _deadline_monotonic is not None and time.monotonic() >= _deadline_monotonic:
+            return None, True
         scoped_raw = safe_fetch_positions(
             ex,
             [symbol_full],
             endpoint=f"{_api_endpoint_prefix}scoped",
             critical=_api_critical,
             raise_on_budget_denied=True,
+            **deadline_options,
         )
+        if _deadline_monotonic is not None and time.monotonic() >= _deadline_monotonic:
+            return None, True
         if scoped_raw is None:
             positions = None
         else:
@@ -2922,7 +2954,7 @@ def fetch_open_position(
         scoped_unavailable = False
         if positions is not None:
             for candidate in positions:
-                if candidate["symbol"] != symbol_full:
+                if not explicit_trade_symbol_matches(candidate, symbol_full):
                     continue
                 scoped_contracts = _position_contracts_abs(candidate)
                 if scoped_contracts is None:
@@ -2940,12 +2972,17 @@ def fetch_open_position(
                 if observed_side == expected_side:
                     scoped_has_symbol = True
         if positions is None or not scoped_has_symbol:
+            if _deadline_monotonic is not None and time.monotonic() >= _deadline_monotonic:
+                return None, True
             global_raw = safe_fetch_positions(
                 ex,
                 endpoint=f"{_api_endpoint_prefix}global",
                 critical=_api_critical,
                 raise_on_budget_denied=True,
+                **deadline_options,
             )
+            if _deadline_monotonic is not None and time.monotonic() >= _deadline_monotonic:
+                return None, True
             if global_raw is None:
                 return None, True
             positions = _validated_position_rows(global_raw)
@@ -2959,7 +2996,7 @@ def fetch_open_position(
     matching: list[dict] = []
     unknown_matching_leg = False
     for pos in positions:
-        if pos["symbol"] != symbol_full:
+        if not explicit_trade_symbol_matches(pos, symbol_full):
             continue
         contracts = _position_contracts_abs(pos)
         if contracts is None:
@@ -2976,6 +3013,8 @@ def fetch_open_position(
                 matching.append(pos)
     if unknown_matching_leg or len(matching) > 1:
         return None, True
+    if _deadline_monotonic is not None and time.monotonic() >= _deadline_monotonic:
+        return None, True
     if matching:
         return matching[0], False
     return None, False
@@ -2990,7 +3029,8 @@ def verify_position_closed(
 ) -> Tuple[bool, float]:
     """Confirm via fetch_positions that contracts == 0 after a close.
 
-    The ``timeout`` parameter is enforced via a monotonic deadline.
+    One monotonic deadline covers both reads and any retry. If a synchronous
+    SDK call returns late, its result cannot verify either flatness or size.
 
     Returns (closed, remaining_contracts).
     remaining_contracts == -1.0 indicates verification itself failed
@@ -3026,16 +3066,19 @@ def verify_position_closed(
     # Do at most 2 attempts within the window, with a small gap. If both
     # exceed the deadline, report "not verified" so the caller keeps state.
     last_remaining = -1.0
-    attempts = 0
-    while attempts < 2 and (attempts == 0 or time.monotonic() < deadline):
-        attempts += 1
+    for attempt in range(2):
+        if time.monotonic() >= deadline:
+            return False, -1.0
         try:
             pos, unavailable = fetch_open_position(
                 ex,
                 symbol_full,
                 expected_position_side=expected_position_side,
                 _api_critical=True,
+                _deadline_monotonic=deadline,
             )
+            if time.monotonic() >= deadline:
+                return False, -1.0
             if unavailable:
                 pass
             elif pos is None:
@@ -3049,15 +3092,19 @@ def verify_position_closed(
         except Exception:
             pass
 
-        if attempts >= 2:
+        if attempt == 1:
             break
         # Small backoff between retries, capped by remaining deadline
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            return False, -1.0
+        delay = min(0.5, max(0.05, remaining / 2))
+        if delay >= remaining:
             break
-        time.sleep(min(0.5, remaining, max(0.05, remaining / 2)))
+        time.sleep(delay)
 
-    # Deadline exhausted
+    if time.monotonic() >= deadline:
+        return False, -1.0
     if last_remaining > 0:
         return False, last_remaining
     return False, -1.0

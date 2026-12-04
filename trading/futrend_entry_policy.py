@@ -73,50 +73,94 @@ def _entry_position_observation(host, services, full, order, amount, expected_cl
         return None
 
 
-def _attach_entry_position_identity(host, entry_basis, observation, *, entry_id, contract_size):
-    if observation is None:
-        return
-    try:
-        from trading.original_position_identity import build_entry_position_identity
-
-        identity = build_entry_position_identity(
-            observation, entry_id=entry_id, venue=getattr(host.ex, 'id', None),
-            contract_size=contract_size,
-            submission_observation=entry_basis.get('entry_position_submission_v1'),
-            fill_observation=_entry_position_clock_sample(),
-        )
-        entry_basis['entry_position_identity_v1'] = identity
-    except Exception:
-        pass  # Identity evidence is optional for managing an already-filled position.
-
-
-def recovered_futrend_entry_basis(host, services, full, order, client_order_id, requested_amount, amount, *,
-                                  entry_id, contract_size, submission_observation, provisional, lookup_status):
-    """Entry operands for an already selected order after a submit exception."""
-    basis = {
-        'futures_entry_client_order_id': client_order_id,
-        'futures_entry_order_id': order.get('id') or order.get('orderId'),
-        'futures_entry_requested_amount': requested_amount,
-        'futures_entry_observed_amount': amount,
-    }
-    if submission_observation is not None:
-        basis['entry_position_submission_v1'] = submission_observation
-    if (not provisional and not lookup_status.get('unavailable')
-            and lookup_status.get('budget_denied') is not True
-            and lookup_status.get('result') == 'found'
-            and lookup_status.get('sources') == {'mexc_exact': 'found'}
-            and lookup_status.get('mexc_exact_entry_envelope') is True
-            and order.get('_bot_recovery_conflict') is not True):
-        observation = _entry_position_observation(
-            host, services, full, order, amount, client_order_id,
-            source='mexc_exact_cid_lookup',
-        )
-        _attach_entry_position_identity(
-            host, basis, observation, entry_id=entry_id, contract_size=contract_size,
-        )
-    return basis
-
-
+def _attach_entry_position_identity(host, entry_basis, observation, *, entry_id, contract_size):
+
+    if observation is None:
+
+        return
+
+    try:
+
+        from trading.original_position_identity import build_entry_position_identity
+
+
+
+        identity = build_entry_position_identity(
+
+            observation, entry_id=entry_id, venue=getattr(host.ex, 'id', None),
+
+            contract_size=contract_size,
+
+            submission_observation=entry_basis.get('entry_position_submission_v1'),
+
+            fill_observation=_entry_position_clock_sample(),
+
+        )
+
+        entry_basis['entry_position_identity_v1'] = identity
+
+    except Exception:
+
+        pass  # Identity evidence is optional for managing an already-filled position.
+
+
+
+
+
+def recovered_futrend_entry_basis(host, services, full, order, client_order_id, requested_amount, amount, *,
+
+                                  entry_id, contract_size, submission_observation, provisional, lookup_status):
+
+    """Entry operands for an already selected order after a submit exception."""
+
+    basis = {
+
+        'futures_entry_client_order_id': client_order_id,
+
+        'futures_entry_order_id': order.get('id') or order.get('orderId'),
+
+        'futures_entry_requested_amount': requested_amount,
+
+        'futures_entry_observed_amount': amount,
+
+    }
+
+    if submission_observation is not None:
+
+        basis['entry_position_submission_v1'] = submission_observation
+
+    if (not provisional and not lookup_status.get('unavailable')
+
+            and lookup_status.get('budget_denied') is not True
+
+            and lookup_status.get('result') == 'found'
+
+            and lookup_status.get('sources') == {'mexc_exact': 'found'}
+
+            and lookup_status.get('mexc_exact_entry_envelope') is True
+
+            and order.get('_bot_recovery_conflict') is not True):
+
+        observation = _entry_position_observation(
+
+            host, services, full, order, amount, client_order_id,
+
+            source='mexc_exact_cid_lookup',
+
+        )
+
+        _attach_entry_position_identity(
+
+            host, basis, observation, entry_id=entry_id, contract_size=contract_size,
+
+        )
+
+    return basis
+
+
+
+
+
 def run_futrend_open_position(host, services, base: str, full: str, size_mult: float=1.0, entry_meta: Optional[dict]=None) -> None:
     from trading.original_feature_observation import feature_entry_scope
     with feature_entry_scope(host, full):
@@ -428,17 +472,28 @@ def _run_futrend_open_position(host, services, base: str, full: str, size_mult: 
                             landed_fee_verified = True
                         except Exception as fee_exc:
                             host._log_error(f'trend recovered entry fee {base}', fee_exc)
-                        provisional = not landed_price_verified or not landed_fee_verified
-                        entry_basis = recovered_futrend_entry_basis(
-                            host, services, full, landed, _cid, contracts, amount, entry_id=entry_id,
-                            contract_size=cs, submission_observation=submission_observation,
-                            provisional=provisional, lookup_status=lookup_status,
-                        )
-                        tracked = host._record_open(
-                            base, landed_fill, actual_margin, eff_lev, amount, landed_fee,
-                            provisional=provisional, lev_cap=lev_cap, mm_rate=mm, entry_shadow=shadow,
-                            entry_id=entry_id, contract_size=cs, margin_mode=margin_mode,
-                            entry_basis_fields=entry_basis,
+                        provisional = not landed_price_verified or not landed_fee_verified
+
+                        entry_basis = recovered_futrend_entry_basis(
+
+                            host, services, full, landed, _cid, contracts, amount, entry_id=entry_id,
+
+                            contract_size=cs, submission_observation=submission_observation,
+
+                            provisional=provisional, lookup_status=lookup_status,
+
+                        )
+
+                        tracked = host._record_open(
+
+                            base, landed_fill, actual_margin, eff_lev, amount, landed_fee,
+
+                            provisional=provisional, lev_cap=lev_cap, mm_rate=mm, entry_shadow=shadow,
+
+                            entry_id=entry_id, contract_size=cs, margin_mode=margin_mode,
+
+                            entry_basis_fields=entry_basis,
+
                         )
                         if tracked is None:
                             log_event(f'[{host.BOT_NAME}] {base}: landed-order recovery was superseded by another entry generation; no rollback was sent', 'ERROR')

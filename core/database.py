@@ -1263,7 +1263,8 @@ def _physical_claim_generic_delete_allowed_db(raw):
         and 'futrend_cash_abort_fence_v1' not in extra
         and 'futrend_exit_reporting_v1' not in extra
         and 'futrend_zero_terminal_checkpoint_v1' not in extra
-        and 'futrend_cash_retired_batch_v1' not in extra
+        and 'futrend_cash_retired_batch_v1' not in extra
+
         and 'futrend_locally_unsent_full_checkpoint_v1' not in extra)
 
 
@@ -6927,11 +6928,15 @@ def _validated_metrics_bot_for_mode_db(bot_name, mode_is_sim) -> str:
 
 
 def _paused_daily_pnl_db() -> dict:
-    return {"total_profit": 0.0, "trade_count": 0, "is_paused": 1}
+    return {"total_profit": 0.0, "trade_count": 0, "is_paused": 1, "profit_available": False}
 
 
 def get_today_pnl(bot_name: str, mode_is_sim=None) -> dict:
     """Returns today's realized PnL for `bot_name`.
+
+    ``profit_available`` distinguishes a measured zero from the fail-closed
+    entry-pause response. The pause state can be conservative independently of
+    a successfully measured profit.
 
     "Today" is anchored to the user's BOT_TIMEZONE via ``_local_today_str()``,
     NOT UTC  deliberately, so the daily-loss reset boundary and the bad-hours
@@ -6978,6 +6983,7 @@ def get_today_pnl(bot_name: str, mode_is_sim=None) -> dict:
             "is_paused": is_paused,
         }
 
+    result["profit_available"] = True
     if result["is_paused"]:
         return result
 
@@ -6987,7 +6993,9 @@ def get_today_pnl(bot_name: str, mode_is_sim=None) -> dict:
         WHERE bot_name=? AND trade_date>? AND is_paused=1
         LIMIT 1""", (validated_bot, today)).fetchone()
     except Exception:
-        return _paused_daily_pnl_db()
+        # The amount was read successfully, but the future-pause gate is unknown.
+        result["is_paused"] = 1
+        return result
     if future_pause:
         result["is_paused"] = 1
     return result
@@ -8343,9 +8351,9 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
     """Upsert one open-position mirror row.
 
     Returns True when the row was written or updated. Returns False when a
-    same-base/same-market owner already exists or SQLite failed. New rows are
-    guarded under BEGIN IMMEDIATE so resync/direct mirror writes cannot race
-    another bot's claim check.
+    same-base/same-market owner already exists, the caller owns an active
+    transaction, or SQLite failed. New rows are guarded under BEGIN IMMEDIATE
+    so resync/direct mirror writes cannot race another bot's claim check.
     """
     if not isinstance(bot_name, str) or not bot_name.strip():
         return False
@@ -8434,10 +8442,12 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
     transaction_maybe_active = False
     try:
         conn = get_connection()
+        if conn.in_transaction:
+            return False
         opened_at = _utcnow_str()
 
-        transaction_maybe_active = True
         conn.execute("BEGIN IMMEDIATE")
+        transaction_maybe_active = True
         no_send_ticket = _observe_no_send_db('begin', conn, 'upsert_open_position')
         _assert_physical_claim_upsert_db(conn, bot_name=normalized_bot, symbol=normalized_symbol,
             incoming_row=dict(safe_extra, buy=safe_buy, buy_price=safe_buy, buy_time=buy_time,
@@ -8553,8 +8563,8 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
         ))
         _observe_no_send_db('prepare_commit', conn, no_send_ticket)
         conn.commit()
-        _observe_no_send_db('committed', conn, no_send_ticket)
         transaction_maybe_active = False
+        _observe_no_send_db('committed', conn, no_send_ticket)
         return True
     except BaseException as e:
         # This SQLite table is a MIRROR  the live position truth is the JSON
@@ -8652,6 +8662,7 @@ def remove_open_position(
     symbol: str,
     *,
     expected_entry_id: str | None = None,
+    expected_legacy_row: dict | None = None,
 ) -> bool:
     conn = None
     try:
@@ -8664,6 +8675,15 @@ def remove_open_position(
         if not bot_name or not base:
             return False
         validated_entry_id = None
+        legacy_generation = None
+        if expected_legacy_row is not None:
+            from bot_utils.trade_state import _position_generation_key
+
+            if expected_entry_id is not None:
+                return False
+            legacy_generation = _position_generation_key(expected_legacy_row)
+            if legacy_generation is None or legacy_generation[0] != "legacy":
+                return False
         if expected_entry_id is not None:
             try:
                 validated_entry_id = _causal_entry_id_db(
@@ -8671,9 +8691,10 @@ def remove_open_position(
                 )
             except (TypeError, ValueError):
                 return False
+        if validated_entry_id is not None or legacy_generation is not None:
             conn.execute("BEGIN IMMEDIATE")
             _assert_no_physical_claim_delete_db(conn, bot_name, base, aliases=True)
-            if not _release_active_reservation_for_claim_db(
+            if validated_entry_id is not None and not _release_active_reservation_for_claim_db(
                 conn,
                 bot_name=bot_name,
                 symbol=base,
@@ -8682,7 +8703,8 @@ def remove_open_position(
                 conn.rollback()
                 return False
             rows = conn.execute(
-                """SELECT rowid, extra_json FROM bot_open_positions
+                """SELECT rowid, extra_json, buy_time, buy_price, amount, position_type
+                   FROM bot_open_positions
                    WHERE bot_name=?
                      AND UPPER(TRIM(COALESCE(state, '')))
                          NOT IN ('CLOSED', 'FLAT')
@@ -8707,9 +8729,20 @@ def remove_open_position(
                 except (TypeError, ValueError):
                     conn.rollback()
                     return False
-                if stored_entry_id == validated_entry_id:
+                if legacy_generation is None:
+                    matches = stored_entry_id == validated_entry_id
+                else:
+                    matches = stored_entry_id is None and _position_generation_key({
+                        "buy_time": row["buy_time"], "buy_price": row["buy_price"],
+                        "amount": row["amount"], "original_amount": extra.get("original_amount"),
+                        "position_type": row["position_type"],
+                    }) == legacy_generation
+                if matches:
                     matching_rowids.append(int(row["rowid"]))
             if not matching_rowids:
+                if legacy_generation is not None:
+                    conn.rollback()
+                    return False
                 # The requested generation is already gone and a newer claim
                 # owns this base.  The stale cleanup is an idempotent no-op.
                 conn.commit()
@@ -17586,12 +17619,13 @@ def _select_futrend_owned_claim_rows_db(conn, *, symbol):
     return [dict(zip(columns, tuple(row[:-1]))) for row in rows]
 
 
-def _validate_futrend_owned_claim_rows_db(rows, *, runtime_scope, symbol):
+def _validate_futrend_owned_claim_rows_db(rows, *, runtime_scope, symbol, physical_only=False):
     """Original owned-claim semantics over actual bounded selector DATA."""
     from trading.futrend_cash_batch_plan import canonical, digest
+    venues = ('mexc', 'bitget') if physical_only else ('mexc',)
     if (type(runtime_scope) is not dict or set(runtime_scope) != {'bot', 'mode', 'venue', 'account_scope'}
             or runtime_scope['bot'] != 'FUTREND' or runtime_scope['mode'] != 'LIVE'
-            or runtime_scope['venue'] != 'mexc' or type(runtime_scope['account_scope']) is not str
+            or runtime_scope['venue'] not in venues or type(runtime_scope['account_scope']) is not str
             or len(runtime_scope['account_scope']) != 64
             or any(ch not in '0123456789abcdef' for ch in runtime_scope['account_scope'])):
         raise ValueError('exact FUTREND LIVE runtime scope required')
@@ -17640,7 +17674,8 @@ def read_futrend_owned_claim_snapshot_db(*, runtime_scope, symbol):
         raise
 
 
-def _validate_futrend_actual_cash_claim_raw_db(raw, *, runtime_scope, symbol, expected_row=None, expected_claim_extra=None):
+def _validate_futrend_actual_cash_claim_raw_db(raw, *, runtime_scope, symbol, expected_row=None,
+                                               expected_claim_extra=None, physical_only=False):
     """H10 claim/CAS validation over exactly the genuine scoped SQL row."""
     from trading.futrend_cash_batch_plan import canonical, digest, FIELD
     from trading.futures_physical_close_pending import validate_physical_pending
@@ -17649,7 +17684,8 @@ def _validate_futrend_actual_cash_claim_raw_db(raw, *, runtime_scope, symbol, ex
         if type(expected_row) is not dict or type(expected_claim_extra) is not dict:
             raise ValueError('both exact original expected claim projections required')
         canonical(expected_row, 128 * 1024); canonical(expected_claim_extra, 65536)
-    owned = _validate_futrend_owned_claim_rows_db([raw], runtime_scope=runtime_scope, symbol=symbol)
+    owned = _validate_futrend_owned_claim_rows_db([raw], runtime_scope=runtime_scope, symbol=symbol,
+                                                 physical_only=physical_only)
     claim, extra = owned['claim'], owned['claim']['extra_json']
     if expected_present:
         # These two original quote marks intentionally piggyback on later
@@ -17681,12 +17717,14 @@ def _validate_futrend_actual_cash_claim_raw_db(raw, *, runtime_scope, symbol, ex
 
 
 
-def _read_futrend_actual_cash_claim_db(conn, *, runtime_scope, symbol, expected_row=None, expected_claim_extra=None):
+def _read_futrend_actual_cash_claim_db(conn, *, runtime_scope, symbol, expected_row=None,
+                                      expected_claim_extra=None, physical_only=False):
     rows = _select_futrend_owned_claim_rows_db(conn, symbol=symbol)
     if len(rows) != 1:
         raise ValueError('actual cash claim absent/conflicting')
     return _validate_futrend_actual_cash_claim_raw_db(rows[0], runtime_scope=runtime_scope,
-        symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+        symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra,
+        physical_only=physical_only)
 
 
 def read_futrend_physical_claim_snapshot_db(*, runtime_scope, symbol, expected_row, expected_claim_extra):
@@ -17705,7 +17743,8 @@ def read_futrend_physical_claim_snapshot_db(*, runtime_scope, symbol, expected_r
         started = True
         conn.execute('BEGIN')
         actual = _read_futrend_actual_cash_claim_db(conn, runtime_scope=runtime_scope,
-            symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra)
+            symbol=symbol, expected_row=expected_row, expected_claim_extra=expected_claim_extra,
+            physical_only=True)
         reference = actual['row'].get('futrend_cash_abort_fence_v1')
         if reference is not None:
             _verify_futrend_cash_abort_fence_reference_db(conn, reference,
@@ -17824,37 +17863,70 @@ def _assert_futrend_cash_payload_not_fenced_db(conn, *, carrier):
         raise ValueError('exact immutable cash payload is fenced; no later writer may insert it')
 
 
-def _is_futrend_locally_unsent_claim_mirror(previous, incoming, *, runtime_scope, symbol):
-    """Reconstruct the non-submit undo from the actual claim preimage."""
-    from trading.futrend_cash_batch_plan import canonical
-    from trading.futures_physical_close_pending import (
-        FIELD, UNSENT_FIELD, clear_locally_unsent_full_intent, validate_locally_unsent_full_checkpoint,
-    )
-
-    prior = previous.get(UNSENT_FIELD)
-    checkpoint = incoming.get(UNSENT_FIELD)
-    if prior is not None:
-        validate_locally_unsent_full_checkpoint(prior, row=previous, runtime_scope=runtime_scope)
-        if checkpoint is None:
-            raise ValueError('generic claim mirror cannot remove local non-submit checkpoint')
-    if checkpoint is None:
-        return False
-    validate_locally_unsent_full_checkpoint(checkpoint, row=incoming, runtime_scope=runtime_scope)
-    if canonical(checkpoint) == canonical(prior):
-        return False
-    patch = clear_locally_unsent_full_intent(
-        previous, expected_revision=previous[FIELD]['revision'], client_order_id=checkpoint['client_id'],
-        bot_name='FUTREND', mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope,
-    )
-    if any(canonical(incoming.get(key)) != canonical(value) for key, value in patch.items()):
-        raise ValueError('local non-submit claim differs from the exact actual-preimage postimage')
-    excluded = set(patch) | {'highest', 'last_price'}
-    if canonical({k: v for k, v in previous.items() if k not in excluded}, 128 * 1024) != canonical(
-            {k: v for k, v in incoming.items() if k not in excluded}, 128 * 1024):
-        raise ValueError('local non-submit claim changed another position field')
-    return True
-
-
+def _is_futrend_locally_unsent_claim_mirror(previous, incoming, *, runtime_scope, symbol):
+
+    """Reconstruct the non-submit undo from the actual claim preimage."""
+
+    from trading.futrend_cash_batch_plan import canonical
+
+    from trading.futures_physical_close_pending import (
+
+        FIELD, UNSENT_FIELD, clear_locally_unsent_intent, validate_locally_unsent_checkpoint,
+
+    )
+
+
+
+    prior = previous.get(UNSENT_FIELD)
+
+    checkpoint = incoming.get(UNSENT_FIELD)
+
+    if prior is not None:
+
+        validate_locally_unsent_checkpoint(prior, row=previous, runtime_scope=runtime_scope)
+
+        if checkpoint is None:
+
+            raise ValueError('generic claim mirror cannot remove local non-submit checkpoint')
+
+    if checkpoint is None:
+
+        return False
+
+    validate_locally_unsent_checkpoint(checkpoint, row=incoming, runtime_scope=runtime_scope)
+
+    if canonical(checkpoint) == canonical(prior):
+
+        return False
+
+    patch = clear_locally_unsent_intent(
+
+        previous, kind=checkpoint.get('kind', 'full'), expected_revision=previous[FIELD]['revision'],
+
+        client_order_id=checkpoint['client_id'],
+
+        bot_name='FUTREND', mode_is_sim=False, symbol=symbol, runtime_scope=runtime_scope,
+
+    )
+
+    if any(canonical(incoming.get(key)) != canonical(value) for key, value in patch.items()):
+
+        raise ValueError('local non-submit claim differs from the exact actual-preimage postimage')
+
+    excluded = set(patch) | {'highest', 'last_price'}
+
+    if canonical({k: v for k, v in previous.items() if k not in excluded}, 128 * 1024) != canonical(
+
+            {k: v for k, v in incoming.items() if k not in excluded}, 128 * 1024):
+
+        raise ValueError('local non-submit claim changed another position field')
+
+    return True
+
+
+
+
+
 def _is_futrend_zero_terminal_mirror_db(conn, previous, incoming, *, runtime_scope, symbol):
     """Exact actual-claim zero-clear postimage; native caller proof is separate.
 
@@ -19957,7 +20029,8 @@ def _read_futrend_open_funding_claim_db(conn, *, runtime_scope, symbol, expected
         raise ValueError('OPEN funding reader refuses active exit/accounting recovery')
     if any(key in row or key in expected_row for key in (
             'futrend_cash_abort_fence_v1', 'futrend_exit_reporting_v1',
-            'futrend_zero_terminal_checkpoint_v1', 'futrend_cash_retired_batch_v1',
+            'futrend_zero_terminal_checkpoint_v1', 'futrend_cash_retired_batch_v1',
+
             'futrend_locally_unsent_full_checkpoint_v1')):
         raise ValueError('cash recovery state requires dedicated maintenance')
     claim['extra_json'] = extra

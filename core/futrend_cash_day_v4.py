@@ -6,6 +6,7 @@ bot. Complete scope inventory and qualified R1 allocation are separate owners.
 """
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
+import hashlib
 import math
 import os
 import sys

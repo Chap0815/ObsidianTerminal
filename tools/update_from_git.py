@@ -26,7 +26,7 @@ import tempfile
 import time
 import tokenize
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +44,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bot_utils.subprocess_capture import run_bounded_capture  # noqa: E402
+from trading.file_paths import io_path  # noqa: E402
 
 try:
     from tools.ensure_git import find_git
@@ -497,7 +498,7 @@ def _rmtree(path: Path) -> None:
 
     if not path.exists():
         return
-    shutil.rmtree(path, onerror=_make_writable)
+    shutil.rmtree(io_path(path), onerror=_make_writable)
 
 
 def _ssh_path(path: Path) -> str:
@@ -589,10 +590,13 @@ def _run(
     check: bool = True,
     timeout: int = 120,
     max_output_bytes: int | None = None,
+    git_index: Path | None = None,
 ) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_SSH_COMMAND"] = _ssh_command()
+    if git_index is not None:
+        env["GIT_INDEX_FILE"] = str(git_index)
     if max_output_bytes is None:
         r = subprocess.run(
             cmd, cwd=str(cwd), text=True, capture_output=True, env=env,
@@ -1842,7 +1846,7 @@ def _rollback_workspace(backup: Path):
                 if (current.st_dev, current.st_ino) != workspace.identity:
                     raise RuntimeError("rollback workspace identity changed")
                 # Never remove the user backup or another transaction's path.
-                _validate_snapshot_source(path)
+                _validate_snapshot_source(io_path(path))
                 current = path.lstat()
                 if (current.st_dev, current.st_ino) != workspace.identity:
                     raise RuntimeError("rollback workspace identity changed")
@@ -1946,22 +1950,16 @@ def _restore_user_files(backup: Path) -> None:
 
 def _managed_runtime_candidates() -> list[tuple[Path, Path]]:
     return [
-        (ROOT / ".venv", ROOT / ".venv" / "Scripts" / "python.exe"),
         (ROOT / "python", ROOT / "python" / "python.exe"),
+        (ROOT / ".venv", ROOT / ".venv" / "Scripts" / "python.exe"),
     ]
-
-
-def _dependency_python() -> Path:
-    for _env_dir, python_exe in _managed_runtime_candidates():
-        if python_exe.exists():
-            return python_exe
-    return Path(sys.executable)
 
 
 def _install_dependencies_if_present(
     *,
     force_active_runtime: bool = False,
     force_reinstall: bool = False,
+    stage_root: Path | None = None,
 ) -> None:
     req = ROOT / "requirements.lock.txt"
     if not req.exists():
@@ -1985,64 +1983,55 @@ def _install_dependencies_if_present(
         raise RuntimeError(
             "Recovery-Reinstall benoetigt eine vorhandene gebuendelte Python-Runtime."
         )
-    _print("Pruefe/aktualisiere Python-Abhaengigkeiten ...")
-    dep_python = _dependency_python()
-    helper_cmd = [str(dep_python), "-I", "-B", str(ROOT / "tools" / "install_locked_dependencies.py"),
-                  "--lock", str(req)]
-    capability = run_bounded_capture(
-        [*helper_cmd, "--capabilities"], cwd=str(ROOT), timeout=15,
-        wrapper_python=sys.executable, **_hidden_kwargs(),
-    )
-    try:
-        supported = _loads_bounded_json_text(capability.stdout or "", 4096, "dependency installer capabilities")
-        valid = (type(supported) is dict
-            and set(supported) == {"schema_version", "installer_api_version", "offline_pip_bootstrap",
-                                   "require_hashes", "no_build_isolation", "force_reinstall"}
-            and type(supported["schema_version"]) is int and supported["schema_version"] == 1
-            and type(supported["installer_api_version"]) is int and supported["installer_api_version"] == 2
-            and all(type(supported[key]) is bool and supported[key] is True for key in
-                    ("offline_pip_bootstrap", "require_hashes", "no_build_isolation", "force_reinstall")))
-    except (ValueError, TypeError, RecursionError):
-        valid = False
-    if capability.returncode != 0 or not valid:
-        raise RuntimeError(
-            "Dependency-Installer unterstuetzt den sicheren Bootstrap nicht. "
-            "Paketinstallation ohne unsicheren Legacy-Fallback abgebrochen."
-        )
-    install_cmd = list(helper_cmd)
-    if force_reinstall:
-        install_cmd.append("--force-reinstall")
-    r = run_bounded_capture(
-        install_cmd,
-        cwd=str(ROOT),
-        timeout=900,
-        wrapper_python=sys.executable,
-        **_hidden_kwargs(),
-    )
-    if r.returncode != 0:
-        out = "\n".join((r.stdout or "").splitlines()[-20:])
-        err = "\n".join((r.stderr or "").splitlines()[-20:])
-        detail = (err or out or "pip returned no output").strip()
-        raise RuntimeError(
-            "Dependency-Update fehlgeschlagen. Update wurde nicht vollstaendig abgeschlossen."
-            f"\n{detail}"
-        )
-    smoke = run_bounded_capture(
+    runtime = _runtime_env_dir()
+    if runtime is None or stage_root is None:
+        raise RuntimeError("Dependency-Update benoetigt eine verwaltete Runtime und einen Update-Arbeitsbereich.")
+    _assert_real_directory(runtime, label="installed Python runtime")
+    stage_root.mkdir()
+    candidate = stage_root / runtime.name
+    lock_bytes = _read_bounded_file_bytes(req, REQUIREMENTS_LOCK_MAX_BYTES, "dependency lock")
+    pinned_lock = stage_root / req.name
+    proof = stage_root / "runtime-projection.json"
+    with pinned_lock.open("xb") as stream:
+        stream.write(lock_bytes)
+    projected = run_bounded_capture(
         [
-            str(dep_python), "-I", "-B", "-c",
-            _ISOLATED_NATIVE_IMPORT_SMOKE,
+            sys.executable, "-I", "-S", "-B",
+            str(ROOT / "tools" / "dependency_projection.py"),
+            "--root", str(candidate), "--lock", str(pinned_lock),
+            "--pip-bootstrap-helper", str(ROOT / "tools" / "install_locked_dependencies.py"),
+            "--update-from", str(runtime),
+            "--projection-proof", str(proof),
+            *(["--venv"] if runtime.name == ".venv" else []),
         ],
-        cwd=str(ROOT),
-        timeout=60,
-        wrapper_python=sys.executable,
-        **_hidden_kwargs(),
+        cwd=str(ROOT), timeout=900, wrapper_python=sys.executable, **_hidden_kwargs(),
+    )
+    if projected.returncode != 0:
+        detail = (projected.stderr or projected.stdout or "dependency projection failed").strip()
+        raise RuntimeError(f"Dependency-Projektion fehlgeschlagen.\n{detail[-1200:]}")
+
+    # Check the complete, independently verified candidate before imports,
+    # then require the smoke run to leave those files byte-for-byte intact.
+    approved = _build_snapshot_manifest(candidate, exclude_completion_marker=False)
+    expected = _read_bounded_json_file(proof, RUNTIME_SNAPSHOT_MANIFEST_MAX_BYTES,
+                                       "dependency file projection", encoding="ascii")
+    if expected != {row["path"]: row["sha256"] for row in approved["entries"] if row["type"] == "file"}:
+        raise RuntimeError("Dependency-Staging weicht von der verifizierten Dateiprojektion ab.")
+    staged_exe = candidate / ("Scripts/python.exe" if runtime.name == ".venv" else "python.exe")
+    smoke = run_bounded_capture(
+        [str(staged_exe), "-I", "-B", "-c", _ISOLATED_NATIVE_IMPORT_SMOKE],
+        cwd=str(ROOT), timeout=60, wrapper_python=sys.executable, **_hidden_kwargs(),
     )
     if smoke.returncode != 0:
         detail = (smoke.stderr or smoke.stdout or "runtime import smoke failed").strip()
-        raise RuntimeError(
-            "Dependency-Importpruefung fehlgeschlagen; Runtime-Recovery bleibt erforderlich."
-            f"\n{detail}"
-        )
+        raise RuntimeError(f"Dependency-Importpruefung fehlgeschlagen.\n{detail[-1200:]}")
+    if _build_snapshot_manifest(candidate, exclude_completion_marker=False) != approved:
+        raise RuntimeError("Dependency-Staging wurde waehrend der Importpruefung veraendert.")
+    if _read_bounded_file_bytes(req, REQUIREMENTS_LOCK_MAX_BYTES, "dependency lock") != lock_bytes:
+        raise RuntimeError("Dependency-Lock wurde waehrend der Projektion veraendert.")
+    _complete_runtime_snapshot(candidate, approved)
+    if not _restore_runtime_env(candidate):
+        raise RuntimeError("Die verifizierte Dependency-Runtime konnte nicht aktiviert werden.")
 
 
 def _runtime_env_dir() -> Path | None:
@@ -2287,21 +2276,26 @@ def _snapshot_runtime_env(dst: Path) -> Path | None:
         _rmtree(target)
     _validate_snapshot_source(env_dir, ignore=_runtime_snapshot_ignored)
     _copy_snapshot_source(
-        env_dir,
-        target,
+        io_path(env_dir),
+        io_path(target),
         ignore=_runtime_snapshot_ignored,
     )
     manifest = _build_snapshot_manifest(
         target,
         exclude_completion_marker=False,
     )
+    _complete_runtime_snapshot(target, manifest)
+    return target
+
+
+def _complete_runtime_snapshot(target: Path, manifest: dict[str, Any]) -> None:
+    marker = _runtime_snapshot_marker(target)
     marker_tmp = marker.with_name(marker.name + ".tmp")
     marker_tmp.write_text(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")),
         encoding="ascii",
     )
     os.replace(marker_tmp, marker)
-    return target
 
 
 def _restore_runtime_env(snapshot: Path | None) -> bool:
@@ -2854,7 +2848,7 @@ def _verify_deploy_manifest_hashes_at(
 
 
 def _verify_deploy_manifest_hashes() -> None:
-    _verify_deploy_manifest_hashes_at(ROOT, repair_from_index=True, required_paths=tuple(SMOKE_FILES))
+    _verify_deploy_manifest_hashes_at(ROOT, required_paths=tuple(SMOKE_FILES))
 
 
 def _verify_update_source_tree(source_root: Path) -> None:
@@ -3315,6 +3309,7 @@ def _build_snapshot_manifest(
     *,
     exclude_completion_marker: bool = True,
 ) -> dict[str, Any]:
+    snapshot = io_path(snapshot)
     if _snapshot_source_is_reparse_link(snapshot) or not snapshot.is_dir():
         raise RuntimeError(f"Snapshot root is not a regular directory: {snapshot}")
     entries: list[dict[str, Any]] = []
@@ -3365,6 +3360,7 @@ def _build_snapshot_manifest(
 
 
 def _verify_snapshot_manifest_at_root(root: Path, manifest: dict[str, Any]) -> None:
+    root = io_path(root)
     entries = manifest.get("entries")
     if manifest.get("version") != 1 or not isinstance(entries, list):
         raise RuntimeError("Snapshot manifest has an unsupported format")
@@ -3417,6 +3413,8 @@ def _copy_snapshot_manifest(
     manifest: dict[str, Any],
 ) -> None:
     """Copy only manifest-bound entries; never enumerate mutable source dirs."""
+    snapshot = io_path(snapshot)
+    target_root = io_path(target_root)
     entries = manifest.get("entries")
     if not isinstance(entries, list):
         raise RuntimeError("Snapshot manifest has an unsupported format")
@@ -3631,11 +3629,223 @@ def _force_git_manifest_checkout(git: str, cwd: Path | None = None) -> None:
     _run([git, "checkout-index", "-f", "-a"], cwd=repo)
 
 
-def _discard_self_bootstrap_edit(git: str) -> None:
-    result = _run([git, "status", "--porcelain", "--", "tools/update_from_git.py"], check=False)
-    if result.returncode == 0 and (result.stdout or "").strip():
-        _print("Updater bootstrap file changed locally; replacing it with the remote version.")
-        _run([git, "checkout", "--", "tools/update_from_git.py"], check=False)
+@dataclass(frozen=True)
+class _ManagedPayloadFile:
+    path: str
+    size: int
+    sha256: str
+
+
+def _managed_payload(root: Path, *, manifest_oid: str | None = None) -> dict[str, _ManagedPayloadFile]:
+    manifest_path = root / "DEPLOY_MANIFEST.json"
+    raw = _read_bounded_file_bytes(manifest_path, DEPLOY_MANIFEST_JSON_MAX_BYTES, "deploy manifest")
+    _verify_deploy_manifest_hashes_at(root)
+    digest = hashlib.sha256(raw).hexdigest()
+    if _sha256(manifest_path) != digest:
+        raise RuntimeError("Managed deploy manifest changed while preparing update")
+    if manifest_oid is not None:
+        _verify_manifest_blob(raw, manifest_oid)
+    manifest = json.loads(raw.decode("utf-8-sig"))
+    files = [_ManagedPayloadFile(_normalize_update_rel(item["path"]), item["bytes"], item["sha256"].lower())
+             for item in manifest["files"]]
+    files.append(_ManagedPayloadFile(manifest_path.name, len(raw), digest))
+    return {_windows_manifest_target_key(item.path): item for item in files}
+
+
+def _verify_manifest_blob(raw: bytes, manifest_oid: str) -> None:
+    git_blob = f"blob {len(raw)}\0".encode("ascii") + raw
+    blob_hash = hashlib.sha1 if len(manifest_oid) == 40 else hashlib.sha256
+    if blob_hash(git_blob).hexdigest() != manifest_oid:
+        raise RuntimeError("Managed deploy manifest differs from its pinned commit")
+
+
+def _hold_payload_directories(stack: ExitStack, *parents: Path) -> None:
+    from sqlite_storage_operation import _directory_lease
+
+    directories = set()
+    for parent in parents:
+        parent, root = _root_bound_absolute(parent, ROOT, label="managed payload directory")
+        directories.add(root)
+        while parent != root:
+            directories.add(parent)
+            parent = parent.parent
+    for directory in sorted(directories, key=lambda item: (len(item.parts), str(item).casefold())):
+        before = directory.lstat()
+        _assert_real_directory(directory, label="managed payload directory")
+        owner = _directory_lease(directory)
+        stack.callback(owner.close)
+        held = os.fstat(owner.fileno())
+        if (before.st_dev, before.st_ino) != (held.st_dev, held.st_ino):
+            raise RuntimeError("managed payload directory changed during ownership acquisition")
+
+
+def _move_owned_payload_file(source: Path, target: Path, expected: _ManagedPayloadFile) -> None:
+    """Verify and rename the same opened object, with no destination overwrite."""
+    from sqlite_snapshot import _windows_file_lease
+    from sqlite_storage_operation import _rename_publication_stage
+
+    _ensure_root_bound_directory(target.parent, ROOT, label="managed payload destination")
+    with ExitStack() as stack:
+        _hold_payload_directories(stack, source.parent, target.parent)
+        observed = _manifest_file_stat(ROOT, source)
+        if observed is None or observed.st_nlink != 1 or observed.st_size != expected.size:
+            raise RuntimeError(f"Local payload changed: {expected.path}")
+        owner = stack.enter_context(_windows_file_lease(source, access=0x80010080, share=1, creation=3))
+        held = os.fstat(owner.fileno())
+        if (held.st_dev, held.st_ino, held.st_nlink, held.st_size) != (
+                observed.st_dev, observed.st_ino, 1, expected.size):
+            raise RuntimeError(f"Local payload identity changed: {expected.path}")
+        if hashlib.file_digest(owner, "sha256").hexdigest() != expected.sha256:
+            raise RuntimeError(f"Local payload bytes changed: {expected.path}")
+        _rename_publication_stage(owner, target)
+
+
+@dataclass
+class _PayloadChange:
+    previous: _ManagedPayloadFile | None
+    incoming: _ManagedPayloadFile | None
+    saved: bool = False
+    installed: bool = False
+
+
+class _ManagedPayloadUpdate:
+    def __init__(self, staged: Path, backup: Path, previous: dict[str, _ManagedPayloadFile],
+                 *, manifest_oid: str | None = None):
+        self.staged, self.backup = staged, backup
+        incoming = _managed_payload(staged, manifest_oid=manifest_oid)
+        self.changes = []
+        for key in sorted(previous.keys() | incoming.keys()):
+            old, new = previous.get(key), incoming.get(key)
+            if old == new:
+                continue
+            if old is None and _manifest_file_stat(ROOT, ROOT / new.path) is not None:
+                raise RuntimeError(f"Unmanaged local file blocks update: {new.path}")
+            self.changes.append(_PayloadChange(old, new))
+        plan = {"schema": 1, "files": [
+            {"previous": vars(change.previous) if change.previous is not None else None,
+             "incoming": vars(change.incoming) if change.incoming is not None else None}
+            for change in self.changes]}
+        from sqlite_storage_operation import _open_publication_stage
+        encoded = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        # The update marker is advanced only after this unique plan is durable.
+        with _open_publication_stage(backup.parent / "managed-payload-plan.json") as journal:
+            if journal.write(encoded) != len(encoded):
+                raise OSError("managed payload plan write was incomplete")
+            journal.flush()
+            os.fsync(journal.fileno())
+        _sync_directory(backup.parent)
+
+    def apply(self) -> None:
+        for change in self.changes:
+            old, new = change.previous, change.incoming
+            if old is not None:
+                _move_owned_payload_file(ROOT / old.path, self.backup / old.path, old)
+                change.saved = True
+            if new is not None:
+                _move_owned_payload_file(self.staged / new.path, ROOT / new.path, new)
+                change.installed = True
+
+    def rollback(self) -> None:
+        failures = []
+        for change in reversed(self.changes):
+            old, new = change.previous, change.incoming
+            try:
+                if change.installed:
+                    _move_owned_payload_file(ROOT / new.path, self.staged / new.path, new)
+                    change.installed = False
+                if change.saved:
+                    _move_owned_payload_file(self.backup / old.path, ROOT / old.path, old)
+                    change.saved = False
+            except Exception:
+                failures.append((old or new).path)
+        if failures:
+            raise RuntimeError("Local files protected; rollback pending for: " + ", ".join(failures[:10]))
+
+
+def _stage_ref_payload(git: str, ref: str, staged: Path) -> Path:
+    staged.mkdir()
+    index = staged.parent / "incoming.git-index"
+    _run([git, "read-tree", ref], cwd=ROOT, git_index=index)
+    _run([git, "checkout-index", "-a", "--prefix=" + staged.as_posix() + "/"], cwd=ROOT, git_index=index)
+    return index
+
+
+def _payload_file_snapshot(path: Path, name: str) -> _ManagedPayloadFile:
+    before = _manifest_file_stat(ROOT, path)
+    if before is None:
+        raise RuntimeError(f"Managed update file is missing: {name}")
+    digest = _sha256(path)
+    after = _manifest_file_stat(ROOT, path)
+    if after is None or _file_snapshot_signature(before) != _file_snapshot_signature(after):
+        raise RuntimeError(f"Managed update file changed while reading: {name}")
+    return _ManagedPayloadFile(name, before.st_size, digest)
+
+
+@contextmanager
+def _locked_update_index(index: Path):
+    from sqlite_snapshot import _owned_windows_delete_handle
+    from sqlite_storage_operation import _open_publication_stage
+
+    path = index.with_name(index.name + ".lock")
+    with ExitStack() as stack:
+        _hold_payload_directories(stack, path.parent)
+        try:
+            lock = _open_publication_stage(path)
+        except OSError as exc:
+            raise RuntimeError("Local Git index is busy; update aborted") from exc
+        with lock:
+            opened = os.fstat(lock.fileno())
+            identity = opened.st_dev, opened.st_ino
+            try:
+                yield
+            finally:
+                lock.close()
+                with _owned_windows_delete_handle(path, identity):
+                    pass
+
+
+def _stage_bootstrap_payload(source: Path, staged: Path) -> None:
+    staged.mkdir()
+    for item in _managed_payload(source).values():
+        _copy_snapshot_source(source / item.path, staged / item.path)
+    _copy_snapshot_source(source / ".git", staged / ".git")
+
+
+def _move_bootstrap_git(source: Path, target: Path) -> None:
+    """Preserve Git metadata as one opaque object, including local refs."""
+    with ExitStack() as stack:
+        _hold_payload_directories(stack, source.parent, target.parent)
+        metadata = source.lstat()
+        if _path_is_reparse(source) or not (stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)):
+            raise RuntimeError("Git metadata is not a regular directory or file")
+        os.rename(source, target)
+
+
+def _git_manifest_oid(git: str, commit: str, *, cwd: Path | None = None) -> str:
+    result = _run([git, "rev-parse", "--verify", f"{commit}:DEPLOY_MANIFEST.json"], cwd=cwd or ROOT, check=False)
+    oid = (result.stdout or "").strip()
+    if result.returncode != 0 or not GIT_OBJECT_ID_RE.fullmatch(oid):
+        raise RuntimeError("Installed or staged commit lacks its verified manifest")
+    return oid
+
+
+@dataclass(frozen=True)
+class _InstalledBuild:
+    commit: str
+    manifest_oid: str
+
+
+def _verify_installed_build(git: str, expected_commit: str, expected_manifest: str) -> _InstalledBuild:
+    path = ROOT / "DEPLOY_MANIFEST.json"
+    raw = _read_bounded_file_bytes(path, DEPLOY_MANIFEST_JSON_MAX_BYTES, "installed deploy manifest")
+    _verify_manifest_blob(raw, expected_manifest)
+    _verify_updated_tree()
+    current = _run([git, "rev-parse", "HEAD"], cwd=ROOT)
+    if (current.stdout or "").strip() != expected_commit:
+        raise RuntimeError("Installed Git HEAD differs from the verified update commit")
+    if _read_bounded_file_bytes(path, DEPLOY_MANIFEST_JSON_MAX_BYTES, "installed deploy manifest") != raw:
+        raise RuntimeError("Installed deploy manifest changed during verification")
+    return _InstalledBuild(expected_commit, expected_manifest)
 
 
 def _verify_existing_repo_rollback(git: str, old_head: str) -> None:
@@ -3644,16 +3854,28 @@ def _verify_existing_repo_rollback(git: str, old_head: str) -> None:
     if current.returncode != 0 or (current.stdout or "").strip() != old_head:
         raise RuntimeError("rollback did not restore the previous Git HEAD")
 
-    manifest_name = "DEPLOY_MANIFEST.json"
-    expected = _run([git, "rev-parse", "--verify", f"{old_head}:{manifest_name}"], check=False)
-    blob_id = (expected.stdout or "").strip()
-    if expected.returncode != 0 or not blob_id:
-        raise RuntimeError("rollback lacks the previous commit's verified manifest")
+    _managed_payload(ROOT, manifest_oid=_git_manifest_oid(git, old_head))
 
-    _verify_deploy_manifest_hashes_at(ROOT)
-    installed = _run([git, "hash-object", "--no-filters", "--", manifest_name], check=False)
-    if installed.returncode != 0 or (installed.stdout or "").strip() != blob_id:
-        raise RuntimeError("rollback manifest differs from the previous Git commit")
+
+@contextmanager
+def _pinned_update_fetch(git: str, branch: str):
+    """Fetch and hold this updater's one commit independently of FETCH_HEAD."""
+    ref = "refs/obsidian-updates/" + uuid.uuid4().hex
+    incoming_head = None
+    _run([git, "fetch", "--no-write-fetch-head", "--no-tags", "--refmap=", "origin",
+          f"refs/heads/{branch}:{ref}"], cwd=ROOT, timeout=300)
+    try:
+        value = _run([git, "rev-parse", "--verify", ref + "^{commit}"], cwd=ROOT)
+        incoming_head = (value.stdout or "").strip()
+        if GIT_OBJECT_ID_RE.fullmatch(incoming_head) is None:
+            raise RuntimeError("Fetched commit identity is unavailable")
+        yield incoming_head
+    finally:
+        if incoming_head and GIT_OBJECT_ID_RE.fullmatch(incoming_head):
+            try:
+                _run([git, "update-ref", "-d", ref, incoming_head], cwd=ROOT)
+            except Exception:
+                _print(f"Private update reference was retained: {ref}")
 
 
 def _update_existing_repo(
@@ -3662,50 +3884,45 @@ def _update_existing_repo(
     *,
     marker_owner: str | None = None,
     preserve_marker_on_rollback: bool | None = None,
-) -> None:
+) -> _InstalledBuild:
     git = _git()
     _configure_git_manifest_checkout(git)
     old_head = ""
     r = _run([git, "rev-parse", "HEAD"], check=False)
     if r.returncode == 0:
         old_head = (r.stdout or "").strip()
-    if not old_head:
+    if GIT_OBJECT_ID_RE.fullmatch(old_head) is None:
         raise RuntimeError("Aktueller Git-Stand konnte nicht ermittelt werden; Update abgebrochen.")
     _set_origin_url(git, repo_url)
-    _run([git, "fetch", "origin", branch], timeout=300)
-    _verify_ref_has_no_runtime_files(git, "FETCH_HEAD")
-    if _is_ancestor(git, "FETCH_HEAD", "HEAD"):
-        try:
-            _verify_updated_tree()
-        except Exception as exc:
-            _print(
-                "Lokaler Stand ist neuer oder identisch, aber die installierte "
-                "Manifestparitaet ist beschaedigt; Reparaturpfad wird ausgefuehrt: "
-                f"{type(exc).__name__}"
-            )
-        else:
-            _print(
-                "Lokaler Stand ist neuer oder identisch zum Remote und "
-                "manifestgleich; kein Downgrade ausgefuehrt."
-            )
-            return
-    if not _is_ancestor(git, "HEAD", "FETCH_HEAD") and _is_shallow_repo(git):
+    with _pinned_update_fetch(git, branch) as incoming_head:
+        return _update_existing_pinned(git, repo_url, branch, old_head, incoming_head,
+                                       marker_owner, preserve_marker_on_rollback)
+
+
+def _update_existing_pinned(git, repo_url, branch, old_head, incoming_head,
+                            marker_owner, preserve_marker_on_rollback) -> _InstalledBuild:
+    _verify_ref_has_no_runtime_files(git, incoming_head)
+    if _is_ancestor(git, incoming_head, old_head):
+        installed = _verify_installed_build(git, old_head, _git_manifest_oid(git, old_head))
+        _print("Lokaler Stand ist neuer oder identisch zum Remote und manifestgleich; kein Downgrade ausgefuehrt.")
+        return installed
+    if not _is_ancestor(git, old_head, incoming_head) and _is_shallow_repo(git):
         _print("Shallow Git history detected; deepening history before ancestry check.")
-        _run([git, "fetch", "--deepen", "100", "origin", branch], timeout=300, check=False)
-        _run([git, "fetch", "origin", branch], timeout=300)
-        _verify_ref_has_no_runtime_files(git, "FETCH_HEAD")
-        if _is_ancestor(git, "FETCH_HEAD", "HEAD"):
-            _verify_updated_tree()
+        _run([git, "fetch", "--no-write-fetch-head", "--no-tags", "--refmap=", "--deepen", "100", "origin", incoming_head],
+             cwd=ROOT, timeout=300)
+        _verify_ref_has_no_runtime_files(git, incoming_head)
+        if _is_ancestor(git, incoming_head, old_head):
+            installed = _verify_installed_build(git, old_head, _git_manifest_oid(git, old_head))
             _print(
                 "Lokaler Stand ist neuer oder identisch zum Remote und "
                 "manifestgleich; kein Downgrade ausgefuehrt."
             )
-            return
-    if not _is_ancestor(git, "HEAD", "FETCH_HEAD"):
+            return installed
+    if not _is_ancestor(git, old_head, incoming_head):
         raise RuntimeError(
             "Lokaler Stand und Remote sind divergiert. Update abgebrochen, um keinen lokalen Fix zu verlieren."
         )
-    dependency_update_needed = _dependency_update_needed_from_ref(git, "FETCH_HEAD")
+    dependency_update_needed = _dependency_update_needed_from_ref(git, incoming_head)
 
     tracked_protected = _tracked_protected_files()
     if tracked_protected:
@@ -3713,30 +3930,54 @@ def _update_existing_repo(
             "Protected user files are tracked in this install; using safe bootstrap update: "
             + ", ".join(tracked_protected)
         )
-        _bootstrap_from_private_repo(
+        return _bootstrap_from_private_repo(
             repo_url,
             branch,
             marker_owner=marker_owner,
             preserve_marker_on_rollback=preserve_marker_on_rollback,
+            expected_commit=incoming_head,
         )
-        return
     tracked_runtime = _tracked_blocked_runtime_files()
     if tracked_runtime:
         _print(
             "Runtime data is tracked in this install; using safe bootstrap update: "
             + ", ".join(tracked_runtime[:20])
         )
-        _bootstrap_from_private_repo(
+        return _bootstrap_from_private_repo(
             repo_url,
             branch,
             marker_owner=marker_owner,
             preserve_marker_on_rollback=preserve_marker_on_rollback,
+            expected_commit=incoming_head,
         )
-        return
+
+    current_branch = _run([git, "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ROOT, check=False)
+    if current_branch.returncode != 0 or (current_branch.stdout or "").strip() != branch:
+        raise RuntimeError("Update requires the configured branch to be checked out")
+    active_index = ROOT / ".git" / "index"
+    with _locked_update_index(active_index):
+        return _apply_existing_repo_payload(git, branch, old_head, incoming_head, active_index, dependency_update_needed,
+                                            marker_owner, preserve_marker_on_rollback)
+
+
+def _apply_existing_repo_payload(git, branch, old_head, incoming_head, active_index, dependency_update_needed,
+                                 marker_owner, preserve_marker_on_rollback):
+    previous_index = _payload_file_snapshot(active_index, ".git/index")
+    staged_status = _run([git, "diff", "--cached", "--quiet", old_head, "--"], cwd=ROOT, check=False)
+    if staged_status.returncode != 0:
+        raise RuntimeError("Locally staged changes block update")
+    previous = _managed_payload(ROOT, manifest_oid=_git_manifest_oid(git, old_head))
+    incoming_manifest = _git_manifest_oid(git, incoming_head)
 
     backup = _backup_user_files()
     protected_hashes = _stash_protected_files(backup)
     with _rollback_workspace(backup) as recovery:
+        staged = recovery.path / "incoming"
+        staged_index = _stage_ref_payload(git, incoming_head, staged)
+        incoming_index = _payload_file_snapshot(staged_index, ".git/index")
+        prior_index = recovery.path / "previous.git-index"
+        payload = _ManagedPayloadUpdate(staged, recovery.path / "previous", previous,
+                                        manifest_oid=incoming_manifest)
         # Product-only updates never mutate the managed Python environment.
         # Snapshot its large tree only when the requirements delta can cause a
         # dependency installation and therefore needs runtime rollback.
@@ -3753,35 +3994,48 @@ def _update_existing_repo(
         _write_update_marker("existing", owner=marker_owner)
         clear_update_marker = False
         dependency_install_started = False
+        index_saved = index_installed = ref_updated = False
         try:
-            _discard_self_bootstrap_edit(git)
-            _run([git, "checkout", "-B", branch, "FETCH_HEAD"])
-            _run([git, "reset", "--hard", "FETCH_HEAD"])
-            _force_git_manifest_checkout(git)
-            _clean_nonprotected_code()
-            _run([git, "reset", "--hard", "FETCH_HEAD"])
-            _force_git_manifest_checkout(git)
+            payload.apply()
+            current = _run([git, "rev-parse", "HEAD"], cwd=ROOT)
+            if (current.stdout or "").strip() != old_head:
+                raise RuntimeError("Local Git HEAD changed during update")
+            _move_owned_payload_file(active_index, prior_index, previous_index)
+            index_saved = True
+            _move_owned_payload_file(staged_index, active_index, incoming_index)
+            index_installed = True
+            _run([git, "update-ref", f"refs/heads/{branch}", incoming_head, old_head], cwd=ROOT)
+            ref_updated = True
             _verify_no_tracked_runtime_files(ROOT)
-            _restore_user_files(backup)
             _verify_protected_files(protected_hashes)
             _verify_before_dependency_install()
             dependency_install_started = dependency_update_needed
             _install_dependencies_if_present(
-                force_active_runtime=dependency_update_needed)
-            _restore_user_files(backup)
+                force_active_runtime=dependency_update_needed,
+                stage_root=recovery.path / "runtime-next",
+            )
             _verify_protected_files(protected_hashes)
-            _verify_updated_tree()
+            installed = _verify_installed_build(git, incoming_head, incoming_manifest)
             clear_update_marker = True
             recovery.discard = True
         except Exception:
             rollback_errors: list[str] = []
-            if old_head:
+            if ref_updated:
                 try:
-                    reset = _run([git, "reset", "--hard", old_head], check=False)
-                    if reset.returncode != 0:
-                        rollback_errors.append((reset.stderr or reset.stdout or "git reset failed").strip())
+                    _run([git, "update-ref", f"refs/heads/{branch}", old_head, incoming_head], cwd=ROOT)
                 except Exception as restore_exc:
                     rollback_errors.append(f"git rollback failed: {restore_exc}")
+            try:
+                if index_installed:
+                    _move_owned_payload_file(active_index, staged_index, incoming_index)
+                if index_saved:
+                    _move_owned_payload_file(prior_index, active_index, previous_index)
+            except Exception as restore_exc:
+                rollback_errors.append(f"git index rollback failed: {restore_exc}")
+            try:
+                payload.rollback()
+            except Exception as restore_exc:
+                rollback_errors.append(f"payload rollback failed: {restore_exc}")
             try:
                 runtime_restored = _restore_runtime_env(runtime_snapshot)
                 if dependency_install_started and runtime_snapshot is None:
@@ -3791,7 +4045,6 @@ def _update_existing_repo(
             except Exception as restore_exc:
                 rollback_errors.append(f"runtime rollback failed: {restore_exc}")
             try:
-                _restore_user_files(backup)
                 _verify_protected_files(protected_hashes)
             except Exception as restore_exc:
                 rollback_errors.append(f"user-file rollback failed: {restore_exc}")
@@ -3810,6 +4063,7 @@ def _update_existing_repo(
             if clear_update_marker:
                 _clear_update_marker(expected_owner=marker_owner)
     _print(f"Update abgeschlossen. Lokale User-Dateien gesichert in: {backup}")
+    return installed
 
 
 def _bootstrap_from_private_repo(
@@ -3819,13 +4073,25 @@ def _bootstrap_from_private_repo(
     marker_owner: str | None = None,
     preserve_marker_on_rollback: bool | None = None,
     force_dependency_reinstall: bool = False,
-) -> None:
+    expected_commit: str | None = None,
+) -> _InstalledBuild:
     git = _git()
+    installed_manifest = ROOT / "DEPLOY_MANIFEST.json"
+    has_manifest = _manifest_file_stat(ROOT, installed_manifest) is not None
+    old_oid = (_git_manifest_oid(git, "HEAD") if has_manifest and is_valid_git_worktree(ROOT) else None)
+    previous = _managed_payload(ROOT, manifest_oid=old_oid) if has_manifest else {}
     backup = _backup_user_files()
     protected_hashes = _stash_protected_files(backup)
     with _rollback_workspace(backup) as recovery, tempfile.TemporaryDirectory(prefix="obsidian_update_") as tmp:
         clone_dir = Path(tmp) / "repo"
-        snapshot_dir = recovery.path / "app"
+        staged = recovery.path / "incoming"
+        prior_git = recovery.path / "previous.git"
+        # Keep displaced live metadata beside the workspace. The rollback_
+        # prefix also keeps its containing backup out of automatic pruning.
+        displaced_git = recovery.path.with_name(recovery.path.name + "_displaced-update.git")
+        installed_git = ROOT / ".git"
+        payload = None
+        git_saved = git_installed = False
         runtime_snapshot = None
         marker_preexisting = (
             update_marker_exists(UPDATE_MARKER.parent)
@@ -3841,10 +4107,20 @@ def _bootstrap_from_private_repo(
                 "clone", "--branch", branch, "--depth", "1", repo_url,
                 str(clone_dir),
             ], cwd=ROOT, timeout=300)
+            commit_result = _run([git, "rev-parse", "--verify", "HEAD^{commit}"], cwd=clone_dir)
+            incoming_commit = (commit_result.stdout or "").strip()
+            if (GIT_OBJECT_ID_RE.fullmatch(incoming_commit) is None
+                    or expected_commit is not None and incoming_commit != expected_commit):
+                raise RuntimeError("Bootstrap source commit differs from the approved update commit")
             _configure_git_manifest_checkout(git, clone_dir)
             _force_git_manifest_checkout(git, clone_dir)
             _verify_update_source_tree(clone_dir)
             _verify_no_tracked_runtime_files(clone_dir)
+            _verify_repo_tree_matches_manifest(clone_dir)
+            _stage_bootstrap_payload(clone_dir, staged)
+            incoming_manifest = _git_manifest_oid(git, incoming_commit, cwd=clone_dir)
+            payload = _ManagedPayloadUpdate(staged, recovery.path / "previous", previous,
+                                            manifest_oid=incoming_manifest)
             dependency_update_needed = (
                 force_dependency_reinstall
                 or _dependency_update_needed_from_path(
@@ -3859,31 +4135,42 @@ def _bootstrap_from_private_repo(
                 if dependency_update_needed
                 else None
             )
-            _snapshot_current_app(snapshot_dir)
             _write_update_marker("bootstrap", owner=marker_owner)
             marker_written = True
-            _clean_nonprotected_code()
-            _copy_tracked_tree(clone_dir)
-            _restore_user_files(backup)
+            payload.apply()
+            if installed_git.exists() or installed_git.is_symlink():
+                _move_bootstrap_git(installed_git, prior_git)
+                git_saved = True
+            _move_bootstrap_git(staged / ".git", installed_git)
+            git_installed = True
             _verify_protected_files(protected_hashes)
             _verify_before_dependency_install()
             dependency_install_started = dependency_update_needed
             _install_dependencies_if_present(
                 force_active_runtime=dependency_update_needed,
                 force_reinstall=force_dependency_reinstall,
+                stage_root=recovery.path / "runtime-next",
             )
-            _restore_user_files(backup)
             _verify_protected_files(protected_hashes)
-            _verify_updated_tree()
+            installed = _verify_installed_build(git, incoming_commit, incoming_manifest)
             clear_update_marker = True
-            recovery.discard = True
+            recovery.discard = not git_saved
         except Exception:
             rollback_errors: list[str] = []
+            git_displaced = False
             try:
-                if not _restore_app_snapshot(snapshot_dir):
-                    rollback_errors.append("app rollback skipped")
+                if git_installed:
+                    _move_bootstrap_git(installed_git, displaced_git)
+                    git_displaced = True
+                if git_saved:
+                    _move_bootstrap_git(prior_git, installed_git)
             except Exception as restore_exc:
-                rollback_errors.append(f"app rollback failed: {restore_exc}")
+                rollback_errors.append(f"git rollback failed: {restore_exc}")
+            try:
+                if payload is not None:
+                    payload.rollback()
+            except Exception as restore_exc:
+                rollback_errors.append(f"payload rollback failed: {restore_exc}")
             try:
                 runtime_restored = _restore_runtime_env(runtime_snapshot)
                 if dependency_install_started and runtime_snapshot is None:
@@ -3893,8 +4180,9 @@ def _bootstrap_from_private_repo(
             except Exception as restore_exc:
                 rollback_errors.append(f"runtime rollback failed: {restore_exc}")
             try:
-                _restore_user_files(backup)
                 _verify_protected_files(protected_hashes)
+                if has_manifest and marker_written:
+                    _verify_deploy_manifest_hashes_at(ROOT)
             except Exception as restore_exc:
                 rollback_errors.append(f"user-file rollback failed: {restore_exc}")
             if rollback_errors:
@@ -3902,11 +4190,17 @@ def _bootstrap_from_private_repo(
             else:
                 clear_update_marker = marker_written and not marker_preexisting
                 recovery.discard = True
+            if git_displaced:
+                try:
+                    _print(f"Displaced Git metadata preserved in: {displaced_git}")
+                except OSError:
+                    pass
             raise
         finally:
             if clear_update_marker:
                 _clear_update_marker(expected_owner=marker_owner)
     _print(f"Update-Repo initialisiert. Lokale User-Dateien gesichert in: {backup}")
+    return installed
 
 
 def _sqlite_storage_selection(selection_path: str) -> list[dict]:
@@ -4141,16 +4435,16 @@ def main(argv: list[str] | None = None) -> int:
                     "preserve_marker_on_rollback": not claim.created,
                 }
                 if not claim.created:
-                    _bootstrap_from_private_repo(
+                    installed = _bootstrap_from_private_repo(
                         repo_url,
                         branch,
                         **update_kwargs,
                         force_dependency_reinstall=True,
                     )
                 elif is_valid_git_worktree(ROOT):
-                    _update_existing_repo(repo_url, branch, **update_kwargs)
+                    installed = _update_existing_repo(repo_url, branch, **update_kwargs)
                 else:
-                    _bootstrap_from_private_repo(repo_url, branch, **update_kwargs)
+                    installed = _bootstrap_from_private_repo(repo_url, branch, **update_kwargs)
                 if not claim.created and update_marker_exists(UPDATE_MARKER.parent):
                     try:
                         marker_unchanged = _read_update_marker_bytes() == claim.original
@@ -4169,7 +4463,8 @@ def main(argv: list[str] | None = None) -> int:
                 _write_sync_marker(repo_url, branch)
                 _write_update_status(
                     "success", "Update abgeschlossen", returncode=0,
-                    remote=target_remote, branch=target_branch,
+                    remote=installed.commit, installed_commit=installed.commit,
+                    manifest_oid=installed.manifest_oid, branch=target_branch,
                 )
                 return 0
             finally:

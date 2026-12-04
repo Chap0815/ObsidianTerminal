@@ -554,8 +554,26 @@ def record_progress(connection, owner, *, operation_id, revision, phase, progres
     return _Commit(operation_id,revision+1,owner.nonce)
 
 
+def read_committed_slot_basis(connection, scope, risk_bytes):
+    from trading.cross_slot_returns import validate_slot_basis
+
+    row = connection.execute(
+        "SELECT CASE WHEN typeof(progress_json)='text' AND length(CAST(progress_json AS BLOB))<=? "
+        "THEN progress_json END, CASE WHEN json_valid(plan_json) THEN json_extract(plan_json,'$.version') END "
+        "FROM main.cross_rebalance_operations "
+        "WHERE scope=? AND phase='COMMITTED' AND target_risk=? ORDER BY rowid DESC LIMIT 1",
+        (_MAX_PROGRESS, scope, risk_bytes),
+    ).fetchone()
+    if row is None or row[1] != 2:
+        return None
+    if row[0] is None:
+        raise RecoveryConflict("bounded CROSS committed slot progress required")
+    basis = _progress(row[0])["legs"].get("slot_return_basis_v1")
+    return validate_slot_basis(basis) if basis is not None else None
+
+
 def finish(connection,owner,*,operation_id,revision,unchanged=False,preflight_attempt=None):
-    from core.cross_bot import _CrossApplyAttempt
+    from core.cross_bot import CrossBot, _CrossApplyAttempt
     with ExitStack() as stable:
         with _writer(connection,owner) as transaction:
             row=_row(connection,owner,operation_id,revision)
@@ -594,12 +612,25 @@ def finish(connection,owner,*,operation_id,revision,unchanged=False,preflight_at
                 if claims_digest(connection)!=completion['claims_sha256']:
                     raise RecoveryConflict('current completed CROSS claims changed')
             result=row['before_risk'] if unchanged else row['target_risk']
+            progress_raw = row["progress_json"]
+            if not unchanged and row["plan"]["version"] == 2:
+                from trading.cross_slot_returns import extend_slot_basis
+
+                new_slot = _risk(result)["slot"] > _risk(row["before_risk"])["slot"]
+                previous = None if new_slot else read_committed_slot_basis(
+                    connection, owner.scope, row["before_risk"],
+                )
+                active = CrossBot._active_legs(owner.host, owner.host.state._trades)
+                basis = extend_slot_basis(active, row["plan"], previous=previous, new_slot=new_slot)
+                progress = _progress(progress_raw)
+                progress["legs"]["slot_return_basis_v1"] = basis
+                progress_raw = _plain(progress, limit=_MAX_PROGRESS)
             _write_risk_cas(transaction,row['pending_risk'],result,
                 'cross risk intent cleared without mutation' if unchanged else 'cross risk apply committed')
             phase='UNCHANGED' if unchanged else 'COMMITTED'
-            changed=connection.execute('UPDATE main.cross_rebalance_operations SET phase=?,revision=revision+1 '
+            changed=connection.execute('UPDATE main.cross_rebalance_operations SET phase=?,progress_json=?,revision=revision+1 '
                 'WHERE operation_id=? AND revision=? AND owner_nonce=?',
-                (phase,operation_id,revision,owner.nonce)).rowcount
+                (phase,progress_raw,operation_id,revision,owner.nonce)).rowcount
             if changed!=1:
                 raise RecoveryConflict('CROSS final operation CAS refused')
     return _Commit(operation_id,revision+1,owner.nonce)

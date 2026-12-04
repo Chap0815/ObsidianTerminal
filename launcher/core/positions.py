@@ -344,12 +344,32 @@ def _atomic_save_json_confirmed(path: str, payload: dict) -> bool:
 
 def _persist_launcher_spot_exit_fields(trades_file: str, all_rows: dict,
                                        sym: str, row: dict,
-                                       updates: dict) -> dict | None:
-    updated = dict(row)
-    updated.update(updates)
-    all_rows[sym] = updated
-    if not _atomic_save_json_confirmed(trades_file, all_rows):
+                                       updates: dict, *, clear_fields=()) -> dict | None:
+    from bot_utils.trade_state import same_position_generation
+
+    try:
+        latest = _read_close_json_positions(trades_file)
+    except (OSError, ValueError):
         return None
+    current = latest.get(sym)
+    if not isinstance(current, dict) or (current != row and not same_position_generation(current, row)):
+        return None
+    missing = object()
+    updated = dict(current)
+    for key in set(updates) | set(clear_fields):
+        expected = row.get(key, missing)
+        observed = current.get(key, missing)
+        value = updates.get(key, missing)
+        if observed != expected and observed != value:
+            return None
+        if value is missing:
+            updated.pop(key, None)
+        else:
+            updated[key] = value
+    latest[sym] = updated
+    if updated != current and not _atomic_save_json_confirmed(trades_file, latest):
+        return None
+    all_rows[sym] = updated
     return updated
 
 
@@ -409,12 +429,10 @@ class _LauncherEntryBasisState:
             confirmed = False
         if not confirmed:
             return False
-        updated.pop("claim_registry_pending", None)
-        updated.pop("claim_registry_pending_reason", None)
-        if not _atomic_save_json_confirmed(self.path, self.rows):
-            updated["claim_registry_pending"] = True
-            return False
-        return True
+        return _persist_launcher_spot_exit_fields(
+            self.path, self.rows, symbol, updated, {},
+            clear_fields=("claim_registry_pending", "claim_registry_pending_reason"),
+        ) is not None
 
 
 def _ticker_last_close_price(ticker: dict | None) -> float | None:
@@ -857,6 +875,65 @@ def _get_futures_state_for_mode(get_futures_state_fn, bot_name: str,
     return get_futures_state_fn(bot_name, mode_is_sim=simulation)
 
 
+def _read_close_json_positions(path: str) -> dict:
+    try:
+        rows = _read_positions_json(path)
+    except FileNotFoundError:
+        return {}
+    if rows is None:
+        return {}
+    if not isinstance(rows, dict) or _invalid_json_position_rows(rows):
+        raise ValueError("invalid JSON position inventory")
+    return rows
+
+
+def _validate_futures_inventory_rows(futures_rows: list) -> None:
+    if not isinstance(futures_rows, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("symbol"), str)
+        or not row["symbol"].strip() for row in futures_rows
+    ):
+        raise ValueError("invalid futures position inventory")
+
+
+def _close_inventory(json_rows: dict, futures_rows: list) -> frozenset[tuple[str, tuple]]:
+    from core.database import _base_symbol
+    from bot_utils.trade_state import _position_generation_key
+
+    _validate_futures_inventory_rows(futures_rows)
+    inventory = set()
+    json_by_base = {_base_symbol(symbol): row for symbol, row in json_rows.items()}
+    rows = list(json_rows.items())
+    for row in futures_rows:
+        basis = dict(row, buy_time=row.get("opened_at"), buy_price=row.get("entry_price"))
+        if _position_generation_key(basis) is None and row.get("entry_id") is None:
+            local = json_by_base.get(_base_symbol(row["symbol"]))
+            if (local is not None and local.get("buy_time") == basis["buy_time"]
+                    and local.get("buy_price", local.get("buy")) == basis["buy_price"]
+                    and local.get("position_type") == basis.get("position_type")):
+                basis = local
+        rows.append((row["symbol"], basis))
+    for symbol, row in rows:
+        base = _base_symbol(symbol)
+        generation = _position_generation_key(row)
+        if not base or generation is None:
+            raise ValueError("position inventory lacks a verified generation")
+        inventory.add((base, generation))
+    return frozenset(inventory)
+
+
+def read_close_position_inventory(
+    bot_name: str, mode_is_sim: bool, *, is_futures: bool,
+) -> frozenset[tuple[str, tuple]]:
+    """Read the scoped inventory using the same sources as the fallback."""
+    path = _state_path_for_mode(bot_name, mode_is_sim)
+    json_rows = _read_close_json_positions(path)
+    futures_rows = []
+    if is_futures:
+        from core.database import get_futures_state
+        futures_rows = _get_futures_state_for_mode(get_futures_state, bot_name, mode_is_sim)
+    return _close_inventory(json_rows, futures_rows)
+
+
 def _state_paths_for_all_modes(bot_name: str) -> list[tuple[str, str]]:
     base = os.path.join(PROJECT_ROOT, BOT_META[bot_name]["log_dir"], "trades.json")
     try:
@@ -1207,7 +1284,19 @@ def get_open_futures_positions(bot_name: str = None,
     """
     try:
         from core.database import get_futures_state  # type: ignore
-        return get_futures_state(bot_name, mode_is_sim=mode_is_sim)
+        rows = get_futures_state(bot_name, mode_is_sim=mode_is_sim)
+        if type(mode_is_sim) is not bool:
+            return rows
+        _validate_futures_inventory_rows(rows)
+        from core.database import _base_symbol
+        present = {_base_symbol(row["symbol"]) for row in rows}
+        json_rows = _read_close_json_positions(_state_path_for_mode(bot_name, mode_is_sim))
+        return rows + [
+            dict(row, symbol=symbol, opened_at=row.get("buy_time"),
+                 entry_price=row.get("buy_price", row.get("buy")),
+                 current_price=row.get("last_price"), margin_usdt=row.get("invested_usdt"))
+            for symbol, row in json_rows.items() if _base_symbol(symbol) not in present
+        ]
     except Exception as e:
         # silent_log = rate-limited stderr
         try:
@@ -1385,6 +1474,8 @@ def direct_close_remaining_futures(
     sim_only: bool,
     reason: str = "Manual Stop",
     bot_name: str = "FUTURES",
+    *,
+    authorized_inventory: frozenset[tuple[str, tuple]] | None = None,
 ) -> dict:
     """Run the futures fallback close and release its one-shot client."""
     owned_exchanges: list = []
@@ -1394,6 +1485,7 @@ def direct_close_remaining_futures(
             sim_only,
             reason=reason,
             bot_name=bot_name,
+            authorized_inventory=authorized_inventory,
             _owned_exchanges=owned_exchanges,
         )
     finally:
@@ -1408,6 +1500,7 @@ def _direct_close_remaining_futures(
     bot_name: str = "FUTURES",
     *,
     _owned_exchanges: list,
+    authorized_inventory: frozenset[tuple[str, tuple]] | None = None,
 ) -> dict:
     """Close anything still in ``futures_state`` / ``trades.json`` directly.
 
@@ -1448,69 +1541,29 @@ def _direct_close_remaining_futures(
         state_bot_name = f"{bot_name} (SIM)" if sim_only else bot_name
         positions = _get_futures_state_for_mode(
             get_futures_state, bot_name, sim_only)
-        state_read_failed = False
     except Exception as e:
         log("error", f"futures_state nicht lesbar: {e}")
-        positions = []
-        state_read_failed = True
-
-    if not state_read_failed:
-        invalid_db_rows = []
-        if not isinstance(positions, list):
-            invalid_db_rows.append("container")
-        else:
-            invalid_db_rows.extend(
-                str(index)
-                for index, row in enumerate(positions)
-                if not isinstance(row, dict)
-                or not isinstance(row.get("symbol"), str)
-                or not row.get("symbol", "").strip()
-            )
-        if invalid_db_rows:
-            log(
-                "error",
-                "futures_state read failed: invalid DB position row(s): "
-                + ", ".join(invalid_db_rows[:5]),
-            )
-            return {
-                "closed": 0,
-                "failed": ["futures_state"],
-                "total_pnl": 0.0,
-            }
+        return {"closed": 0, "failed": ["futures_state"], "total_pnl": 0.0}
 
     try:
         trades_file = _state_path_for_mode(bot_name, sim_only)
     except Exception as e:
         log("error", str(e))
         return {"closed": 0, "failed": ["state_path"], "total_pnl": 0.0}
-    json_trades: dict = {}
     try:
-        if os.path.exists(trades_file):
-            loaded_state = _read_positions_json(trades_file)
-            if loaded_state is None:
-                json_trades = {}
-            elif isinstance(loaded_state, dict):
-                json_trades = loaded_state
-            else:
-                log("error",
-                    f"Futures JSON state read failed: expected object in {trades_file}")
-                return {"closed": 0, "failed": ["state_file"],
-                        "total_pnl": 0.0}
+        json_trades = _read_close_json_positions(trades_file)
     except Exception as e:
         log("error", f"Futures JSON state read failed: {e}")
         return {"closed": 0, "failed": ["state_file"], "total_pnl": 0.0}
 
-    invalid_json_rows = _invalid_json_position_rows(json_trades)
-    if invalid_json_rows:
-        invalid_labels = ", ".join(
-            str(symbol)[:64] for symbol in invalid_json_rows[:5]
-        )
-        log(
-            "error",
-            "Futures JSON state read failed: invalid position row(s): "
-            + invalid_labels,
-        )
-        return {"closed": 0, "failed": ["state_file"], "total_pnl": 0.0}
+    try:
+        _validate_futures_inventory_rows(positions)
+        if authorized_inventory is not None and not _close_inventory(json_trades, positions) <= authorized_inventory:
+            log("error", "Futures inventory changed after close confirmation")
+            return {"closed": 0, "failed": ["position_inventory"], "total_pnl": 0.0}
+    except ValueError as e:
+        log("error", f"Futures inventory read failed: {e}")
+        return {"closed": 0, "failed": ["futures_state"], "total_pnl": 0.0}
 
     # Union: ``futures_state`` has CURRENT values (from the monitor
     # thread), JSON has original data (entry_price, amount). Combine both.
@@ -1652,8 +1705,18 @@ def _direct_close_remaining_futures(
             }
 
     if not symbols_to_close:
-        failed = ["futures_state"] if state_read_failed else []
-        return {"closed": 0, "failed": failed, "total_pnl": 0.0}
+        return {"closed": 0, "failed": [], "total_pnl": 0.0}
+    if bot_name == "FUTREND" and sim_only is False:
+        log("error", "FUTREND LIVE close requires the native FUTREND position owner; launcher has kept the position state")
+        return {"closed": 0, "failed": list(symbols_to_close), "total_pnl": 0.0}
+
+    try:
+        from core.symbol_locks import close_lock as _close_lock
+        if not callable(_close_lock):
+            raise TypeError("position lock is not callable")
+    except Exception as e:
+        log("error", f"Close lock unavailable: {e}")
+        return {"closed": 0, "failed": ["close_lock"], "total_pnl": 0.0}
 
     def _connect_close_exchange():
         try:
@@ -1674,6 +1737,7 @@ def _direct_close_remaining_futures(
     closed = 0
     total_pnl = 0.0
     failed_syms: list = []  # track close failures so we don't wipe their state
+    skip_state_cleanup: set[str] = set()
     failed_position_updates: dict = {}
 
     # MEXC rate-limit guard: with multiple positions to close, sending the
@@ -2025,11 +2089,6 @@ def _direct_close_remaining_futures(
             log("error", f"{sym}: final futures_state cleanup failed: {e}")
         return True
 
-    try:
-        from core.symbol_locks import close_lock as _close_lock
-    except Exception:
-        _close_lock = None
-
     target_generations = {
         symbol: dict(position.get("_raw_json_state") or {})
         for symbol, position in symbols_to_close.items()
@@ -2050,17 +2109,13 @@ def _direct_close_remaining_futures(
             # The factory may sync the venue clock. Keep it outside all symbol close locks.
             needs_sim_exchange = False
             ex = _connect_close_exchange()
-        if _close_lock is not None:
-            _cl_ctx = _close_lock(sym, timeout=2.0, bot_name=bot_name)
-            _cl_got = _cl_ctx.__enter__()
-            if not _cl_got:
-                log("warn", f"{sym}: close skipped  lock held by another process")
-                failed_syms.append(sym)
-                _cl_ctx.__exit__(None, None, None)
-                continue
-        else:
-            _cl_ctx = None
-            _cl_got = True
+        _cl_ctx = _close_lock(sym, timeout=2.0, bot_name=bot_name)
+        if not _cl_ctx.__enter__():
+            log("warn", f"{sym}: close skipped  lock held by another process")
+            failed_syms.append(sym)
+            skip_state_cleanup.add(sym)
+            _cl_ctx.__exit__(None, None, None)
+            continue
         try:
             manual_state = _LauncherCloseState(sym, p)
             if not sim_only and isinstance(p.get("_raw_json_state"), dict):
@@ -2805,6 +2860,12 @@ def _direct_close_remaining_futures(
                         f"{sym}: LIVE close skipped - amount unknown and flat "
                         f"check failed ({e}). Position KEPT; review manually.")
                 if _closed:
+                    if (p.get("_state_source") == "futures_state" and not p.get("_raw_json_state")
+                            and p.get("entry_id") is not None):
+                        failed_syms.append(sym)
+                        skip_state_cleanup.add(sym)
+                        log("error", f"{sym}: exchange is flat but the identified generation has no final booking; claim and mirror kept")
+                        continue
                     if not _cleanup_futures_state_then_claim(
                             sym,
                             p,
@@ -3029,14 +3090,12 @@ def _direct_close_remaining_futures(
     try:
         from bot_utils.trade_state import same_position_generation
 
-        latest = _read_positions_json(trades_file)
-        if latest is None:
-            latest = {}
-        if not isinstance(latest, dict):
-            raise ValueError("manual close cleanup state is not an object")
+        latest = _read_close_json_positions(trades_file)
         remaining = dict(latest)
         missing = object()
         for symbol, position in symbols_to_close.items():
+            if symbol in skip_state_cleanup:
+                continue
             expected = target_generations[symbol]
             current = remaining.get(symbol)
             same = (
@@ -3068,7 +3127,7 @@ def _direct_close_remaining_futures(
                 if value != before and (now == before or now == value):
                     merged[key] = value
             remaining[symbol] = merged
-        if not _atomic_save_json_confirmed(trades_file, remaining):
+        if remaining != latest and not _atomic_save_json_confirmed(trades_file, remaining):
             state_cleanup_failed = True
             log("error", "State cleanup write failed - stale positions may remain")
         if failed_syms:
@@ -3094,6 +3153,8 @@ def direct_close_remaining_spot(
     log,
     sim_only: bool,
     reason: str = "Manual Stop",
+    *,
+    authorized_inventory: frozenset[tuple[str, tuple]] | None = None,
 ) -> dict:
     """Run the spot fallback close and release its one-shot client."""
     owned_exchanges: list = []
@@ -3104,6 +3165,7 @@ def direct_close_remaining_spot(
             sim_only,
             reason=reason,
             _owned_exchanges=owned_exchanges,
+            authorized_inventory=authorized_inventory,
         )
     finally:
         for exchange in owned_exchanges:
@@ -3117,6 +3179,7 @@ def _direct_close_remaining_spot(
     reason: str = "Manual Stop",
     *,
     _owned_exchanges: list,
+    authorized_inventory: frozenset[tuple[str, tuple]] | None = None,
 ) -> dict:
     """Spot equivalent of :func:`direct_close_remaining_futures`.
 
@@ -3134,34 +3197,15 @@ def _direct_close_remaining_spot(
         log("error", f"DB import failed: {e}")
         return {"closed": 0, "failed": ["db_import"], "total_pnl": 0.0}
 
-    json_trades: dict = {}
     try:
-        if os.path.exists(trades_file):
-            loaded_state = _read_positions_json(trades_file)
-            if loaded_state is None:
-                json_trades = {}
-            elif isinstance(loaded_state, dict):
-                json_trades = loaded_state
-            else:
-                log("error",
-                    f"Spot state read failed: expected object in {trades_file}")
-                return {"closed": 0, "failed": ["state_file"],
-                        "total_pnl": 0.0}
+        json_trades = _read_close_json_positions(trades_file)
+        if authorized_inventory is not None and not _close_inventory(json_trades, []) <= authorized_inventory:
+            log("error", "Spot inventory changed after close confirmation")
+            return {"closed": 0, "failed": ["position_inventory"], "total_pnl": 0.0}
     except Exception as e:
         log("error", f"Spot state read failed: {e}")
         return {"closed": 0, "failed": ["state_file"], "total_pnl": 0.0}
 
-    invalid_json_rows = _invalid_json_position_rows(json_trades)
-    if invalid_json_rows:
-        invalid_labels = ", ".join(
-            str(symbol)[:64] for symbol in invalid_json_rows[:5]
-        )
-        log(
-            "error",
-            "Spot state read failed: invalid position row(s): "
-            + invalid_labels,
-        )
-        return {"closed": 0, "failed": ["state_file"], "total_pnl": 0.0}
 
     if not json_trades:
         return {"closed": 0, "failed": [], "total_pnl": 0.0}
@@ -3176,27 +3220,48 @@ def _direct_close_remaining_spot(
 
     try:
         from core.symbol_locks import close_lock as _close_lock_spot
-    except Exception:
-        _close_lock_spot = None
+        if not callable(_close_lock_spot):
+            raise TypeError("position lock is not callable")
+    except Exception as e:
+        log("error", f"Close lock unavailable: {e}")
+        return {"closed": 0, "failed": ["close_lock"], "total_pnl": 0.0}
 
+    from bot_utils.trade_state import same_position_generation
+    from bot_utils.state_persist import _normalized_entry_id_or_none
+
+    def release_spot_claim(symbol, row):
+        entry_id = _normalized_entry_id_or_none(row.get("entry_id"))
+        if entry_id is None:
+            expected = dict(row, position_type=row.get("position_type") or "SPOT")
+            return remove_open_position(bot_name, symbol, expected_legacy_row=expected)
+        return remove_open_position(bot_name, symbol, expected_entry_id=entry_id)
+
+    verified_cleanup_rows = {}
     for sym, d in list(json_trades.items()):
-        if _close_lock_spot is not None:
-            _cl_ctx_s = _close_lock_spot(sym, timeout=2.0, bot_name=bot_name)
-            _cl_got_s = _cl_ctx_s.__enter__()
-            if not _cl_got_s:
-                log("warn", f"{sym}: close skipped  lock held by another process")
-                failed_syms.append(sym)
-                _cl_ctx_s.__exit__(None, None, None)
-                continue
-        else:
-            _cl_ctx_s = None
-            _cl_got_s = True
+        _cl_ctx_s = _close_lock_spot(sym, timeout=2.0, bot_name=bot_name)
+        if not _cl_ctx_s.__enter__():
+            log("warn", f"{sym}: close skipped  lock held by another process")
+            failed_syms.append(sym)
+            _cl_ctx_s.__exit__(None, None, None)
+            continue
         try:
+            current = _read_close_json_positions(trades_file).get(sym)
+            if not isinstance(current, dict) or (current != d and not same_position_generation(current, d)):
+                failed_syms.append(sym)
+                log("error", f"{sym}: close generation changed while waiting for the lock")
+                continue
+            if authorized_inventory is not None and not _close_inventory({sym: current}, []) <= authorized_inventory:
+                failed_syms.append(sym)
+                log("error", f"{sym}: current close generation was not confirmed")
+                continue
+            d = dict(current)
+            json_trades[sym] = d
+            verified_cleanup_rows[sym] = dict(d)
             if (not sim_only
                     and d.get("claim_release_pending")
                     and d.get("accounting_already_booked")):
                 try:
-                    if remove_open_position(bot_name, sym) is not True:
+                    if release_spot_claim(sym, d) is not True:
                         failed_syms.append(sym)
                         failed_position_updates[sym] = dict(d)
                         log("error",
@@ -3230,7 +3295,6 @@ def _direct_close_remaining_spot(
                 owner = SimpleNamespace(ex=ex, state=basis_state, BOT_NAME=bot_name)
                 if ex is not None:
                     recover_spot_entry_basis(owner, sym, d, already_locked=True)
-                from bot_utils.trade_state import same_position_generation
                 current_basis = basis_state.get(sym)
                 if not isinstance(current_basis, dict) or not same_position_generation(current_basis, d):
                     failed_syms.append(sym)
@@ -3336,7 +3400,7 @@ def _direct_close_remaining_spot(
                 kept = _persist_launcher_spot_exit_fields(
                     trades_file, json_trades, sym, d,
                     {"accounting_already_booked": True, "accounting_pending_partials": []})
-                if kept is None or remove_open_position(bot_name, sym) is not True:
+                if kept is None or (not sim_only and release_spot_claim(sym, kept) is not True):
                     failed_syms.append(sym)
                     failed_position_updates[sym] = dict(kept or d)
                     continue
@@ -3403,7 +3467,7 @@ def _direct_close_remaining_spot(
                     failed_position_updates[sym] = dict(d)
                     continue
                 try:
-                    if not sim_only and remove_open_position(bot_name, sym) is not True:
+                    if not sim_only and release_spot_claim(sym, d) is not True:
                         failed_syms.append(sym)
                         failed_position_updates[sym] = dict(d)
                         log("error",
@@ -3863,21 +3927,19 @@ def _direct_close_remaining_spot(
                 continue
             booked_state = None
             if not sim_only:
-                booked_state = dict(d)
-                booked_state["accounting_already_booked"] = True
-                booked_state["claim_release_pending"] = True
-                json_trades[sym] = booked_state
-                if not _atomic_save_json_confirmed(trades_file, json_trades):
+                fields = {"accounting_already_booked": True, "claim_release_pending": True}
+                booked_state = _persist_launcher_spot_exit_fields(trades_file, json_trades, sym, d, fields)
+                if booked_state is None:
                     log("error",
                         f"{sym}: booked-close marker persistence failed - "
                         f"claim/state KEPT for review")
                     failed_syms.append(sym)
-                    failed_position_updates[sym] = booked_state
+                    failed_position_updates[sym] = {**d, **fields}
                     continue
             try:
                 # Release the shared multi-bot claim (launcher closes outside
                 # TradeState  must clear bot_open_positions itself).
-                if not sim_only and remove_open_position(bot_name, sym) is not True:
+                if not sim_only and release_spot_claim(sym, booked_state) is not True:
                     log("error",
                         f"{sym}: claim release failed - state kept for review")
                     failed_syms.append(sym)
@@ -3903,25 +3965,48 @@ def _direct_close_remaining_spot(
                     pass
                 _cl_ctx_s = None
 
-    # Clean trades.json  but keep failed positions so the bot doesn't
-    # forget about positions still open on the exchange.
+    # Merge only this close's generations into a newly read inventory.
     state_cleanup_failed = False
     try:
-        remaining: dict = {}
-        if failed_syms:
-            cur = {}
-            try:
-                cur = _read_positions_json(trades_file) or {}
-            except Exception as e:
-                log("warn", f"State re-read failed during cleanup: {e}")
-            for sym in failed_syms:
-                if sym in failed_position_updates:
-                    remaining[sym] = failed_position_updates[sym]
-                elif sym in cur:
-                    remaining[sym] = cur[sym]
-        if not _atomic_save_json_confirmed(trades_file, remaining):
-            state_cleanup_failed = True
-            log("error", "State cleanup write failed - stale positions may remain")
+        from contextlib import ExitStack
+
+        with ExitStack() as held_locks:
+            locked_rows = {}
+            for sym in sorted(verified_cleanup_rows):
+                if sym in failed_syms and sym not in failed_position_updates:
+                    continue
+                if held_locks.enter_context(_close_lock_spot(sym, timeout=2.0, bot_name=bot_name)) is not True:
+                    if sym not in failed_syms:
+                        failed_syms.append(sym)
+                    continue
+                locked_rows[sym] = verified_cleanup_rows[sym]
+            latest = _read_close_json_positions(trades_file)
+            remaining = dict(latest)
+            missing = object()
+            for sym, expected in locked_rows.items():
+                current = remaining.get(sym)
+                if current is None:
+                    continue
+                if current != expected and not same_position_generation(current, expected):
+                    if sym not in failed_syms:
+                        failed_syms.append(sym)
+                    continue
+                if sym not in failed_syms:
+                    remaining.pop(sym)
+                    continue
+                candidate = failed_position_updates.get(sym)
+                if candidate is None:
+                    continue
+                merged = dict(current)
+                for key, value in candidate.items():
+                    before = expected.get(key, missing)
+                    now = current.get(key, missing)
+                    if value != before and (now == before or now == value):
+                        merged[key] = value
+                remaining[sym] = merged
+            if remaining != latest and not _atomic_save_json_confirmed(trades_file, remaining):
+                state_cleanup_failed = True
+                log("error", "State cleanup write failed - stale positions may remain")
         if failed_syms:
             log("warn",
                 f" Kept {len(failed_syms)} position(s) in state due to "

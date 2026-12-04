@@ -5,9 +5,12 @@ from __future__ import annotations
 
 
 import inspect
+import json
 import math
 from decimal import Decimal, ROUND_DOWN
 from typing import Tuple, Callable, Optional
+
+from ccxt.base.errors import BadRequest, InsufficientFunds, InvalidOrder
 
 from bot_utils.api_budget import (
     ApiCallReservation,
@@ -567,43 +570,28 @@ def spot_sell_requires_terminal_recovery(
 ) -> bool:
     """Return whether a sell ACK cannot yet be booked safely.
 
-    A positive partial fill is not sufficient evidence that the remainder is
-    no longer live at the venue. Only an explicit terminal status permits
-    accounting/state mutation. Statusless full fills remain compatible with
-    exchanges that omit status but report the complete requested quantity.
+    An acknowledgement needs an actual fill quantity. A partial requires
+    terminal status; a terminal, proven zero fill only permits intent cleanup.
     """
     if not isinstance(order, dict):
         return True
     raw_status = order.get("status")
     if raw_status not in (None, ""):
-        if not isinstance(raw_status, str):
+        try:
+            disposition = spot_recovery_terminal_disposition(order)
+        except RuntimeError:
             return True
-        normalized_status = normalize_spot_order_status(raw_status)
-        if normalized_status not in _SPOT_KNOWN_ORDER_STATUSES:
-            return True
-        return (
-            normalized_status not in _SPOT_TERMINAL_ORDER_STATUSES
-        )
+        return disposition not in {"filled", "zero"}
 
     requested = _positive_finite(expected_amount)
-    raw_filled = order.get("filled")
-    if "filled" in order and raw_filled not in (None, ""):
-        if isinstance(raw_filled, bool):
-            return True
-        try:
-            explicit_filled = float(raw_filled)
-        except (TypeError, ValueError, OverflowError):
-            return True
-        if not math.isfinite(explicit_filled) or explicit_filled <= 0:
-            return True
-    filled = _positive_finite(raw_filled)
-    remaining = _positive_finite(order.get("remaining"))
-    if remaining > 0:
-        return True
+    filled = _positive_finite(order.get("filled"))
     if requested <= 0 or filled <= 0:
-        return False
+        return True
+    raw_remaining = order.get("remaining")
+    if raw_remaining not in (None, "") and _finite_float(raw_remaining, default=-1.0) != 0:
+        return True
     tolerance = max(1e-12, requested * 1e-9)
-    return filled + tolerance < requested
+    return abs(requested - filled) > tolerance
 
 
 def _positive_finite_decimal(value) -> Optional[Decimal]:
@@ -1888,6 +1876,41 @@ def _emergency_residual_updates(amount: float, residual_amount: float,
     }
 
 
+def _spot_sell_size_rejection(ex, error: Exception) -> Optional[str]:
+    """Recognize SDK rejections for which changing the amount is justified."""
+    if type(error) is InsufficientFunds:
+        return "balance"
+    if type(error) not in (InvalidOrder, BadRequest):
+        return None
+
+    # CCXT's REST adapters preserve the original JSON in these exceptions.
+    venue, _, feedback = str(error).partition(" ")
+    if venue != getattr(ex, "id", None):
+        return None
+    if venue == "binance":
+        feedback = feedback.removeprefix("order amount should be evenly divisible by lot size ")
+    try:
+        response = json.loads(feedback)
+    except ValueError:
+        return None
+    if not isinstance(response, dict):
+        return None
+    code = str(response.get("retCode" if venue == "bybit" else "code"))
+    if venue == "mexc" and code == "30005":
+        return "balance"
+    if venue == "binance" and code == "-1013":
+        if response.get("msg") in ("Filter failure: LOT_SIZE", "Filter failure: MARKET_LOT_SIZE"):
+            return "precision"
+    if code in {
+        "binance": {"-1111"},
+        "mexc": {"10096", "30003"},
+        "bitget": {"33029"},
+        "bybit": {"12137", "170137", "170148"},
+    }.get(venue, ()):
+        return "precision"
+    return None
+
+
 def spot_market_sell_safe(ex, symbol_pair: str, raw_amount: float,
                           *, client_order_id: Optional[str] = None
                           ) -> Tuple[dict, float]:
@@ -1980,18 +2003,9 @@ def spot_market_sell_safe(ex, symbol_pair: str, raw_amount: float,
             order = _create_market_sell_budgeted(
                 ex, symbol_pair, amt, client_order_id
             )
-            validate_spot_submit_ack(
-                order,
-                symbol_pair=symbol_pair,
-                client_order_id=client_order_id,
-                expected_amount=amt,
-            )
-            return order, amt
         except Exception as e:
-            es = str(e).lower()
-            # 1. Precision / lot-size error  coarsen the step and retry.
-            if any(m in es for m in ("precision", "lot", "step",
-                                       "below", "minimum", "min ")):
+            rejection = _spot_sell_size_rejection(ex, e)
+            if rejection == "precision":
                 last_exc = e
                 continue
             # 2. Oversold / insufficient balance (MEXC 30005 et al.): we asked to
@@ -2002,9 +2016,7 @@ def spot_market_sell_safe(ex, symbol_pair: str, raw_amount: float,
             #    nothing sellable remains, raise a typed error so the caller
             #    keeps ownership until total-balance/fill reconciliation rather
             #    than treating unavailable free coins as a proven flat wallet.
-            if (not _balance_capped
-                    and any(m in es for m in ("oversold", "30005",
-                                               "insufficient", "not enough"))):
+            if rejection == "balance" and not _balance_capped:
                 _balance_capped = True
                 free = _free_base_balance(ex, symbol_pair)
                 if free is None:
@@ -2068,6 +2080,19 @@ def spot_market_sell_safe(ex, symbol_pair: str, raw_amount: float,
             if client_order_id and not isinstance(e, _SpotSellBudgetUnavailable):
                 return _recover_submit_error(e, amt), amt
             raise
+        else:
+            try:
+                validate_spot_submit_ack(
+                    order,
+                    symbol_pair=symbol_pair,
+                    client_order_id=client_order_id,
+                    expected_amount=amt,
+                )
+            except Exception as ack_error:
+                if not client_order_id:
+                    raise
+                order = _recover_submit_error(ack_error, amt)
+            return order, amt
     raise last_exc or ValueError(f"all precision retries failed for {raw_amount}")
 
 
@@ -2090,6 +2115,7 @@ def emergency_close_all_spot(*,
                               error_logger: Optional[Callable] = None,
                               close_lock_factory: Optional[Callable] = None,
                               release_lock: Optional[Callable] = None,
+                              authorized_close_generations: frozenset[str] | None = None,
                               ) -> dict:
     """Close ALL open spot positions cleanly on shutdown.
 
@@ -2178,6 +2204,12 @@ def emergency_close_all_spot(*,
             log_event("Emergency: invalid state symbol", "ERROR")
             continue
         from contextlib import ExitStack
+        from bot_utils.shutdown_control import is_approved_close_generation
+        if (authorized_close_generations is not None
+                and (close_lock_factory is None
+                     or not is_approved_close_generation(sym, d, authorized_close_generations))):
+            failed.append(f"{sym}: close generation or lock was not confirmed")
+            continue
         with ExitStack() as stack:
             if close_lock_factory:
                 try:
@@ -2186,7 +2218,7 @@ def emergency_close_all_spot(*,
                         "bot_name": bot_name,
                     }
                     if close_lock_supports_fail_open:
-                        lock_kwargs["fail_open"] = True
+                        lock_kwargs["fail_open"] = authorized_close_generations is None
                     lock_ctx = close_lock_factory(sym, **lock_kwargs)
                     got = stack.enter_context(lock_ctx)
                 except Exception as lock_error:
@@ -2221,6 +2253,10 @@ def emergency_close_all_spot(*,
                         pass
                     continue
                 d = d_live
+                if (authorized_close_generations is not None
+                        and not is_approved_close_generation(sym, d, authorized_close_generations)):
+                    failed.append(f"{sym}: current close generation was not confirmed")
+                    continue
 
                 from trading.spot_acquisition_basis import has_unfinished_emergency_spot_accounting
                 if (
@@ -2754,7 +2790,7 @@ def emergency_close_all_spot(*,
                             from trading.fee_utils import extract_or_estimate_with_refetch
                             close_fee = extract_or_estimate_with_refetch(
                                 ex, order, symbol_pair, fill_price,
-                                base_override=sym
+                                base_override=sym, booked_fill=sold_amount,
                             )
                         except Exception:
                             close_fee = extract_order_fee(order)

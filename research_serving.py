@@ -84,13 +84,16 @@ def _json(raw):
                       parse_constant=lambda _value: (_ for _ in ()).throw(ValueError('finite DATA required')))
 
 
-def read_lab_manifest(path):
+def read_lab_manifest(path, *, expected_sha256=None):
     """Read only declared LAB/public inputs; never a live credential/config file."""
     from research_runtime import _resolve_without_reparse
     resolved = _resolve_without_reparse(Path(path))
     if not resolved.is_relative_to((_BRAIN / 'tmp').resolve(strict=True)):
         raise ValueError('explicit LAB manifest must belong to the B temporary workspace')
     resolved, raw = _raw(resolved, 4096)
+    if expected_sha256 is not None and (
+            type(expected_sha256) is not str or hashlib.sha256(raw).hexdigest() != expected_sha256):
+        raise ValueError('serving LAB publication changed')
     value = _json(raw)
     _shape(value, {'schema_version', 'profile', 'port', 'ca', 'public_inputs', 'source_snapshot'})
     profile = value['profile']
@@ -314,7 +317,7 @@ def _network_fence(event, args):
             raise PermissionError('research serving endpoint mismatch')
 
 
-def activate(role, run_id, request_id, manifest_path):
+def activate(role, run_id, request_id, manifest_path, *, lab_sha256):
     """Called before application imports, after the child's own empty-root boot."""
     global _ACTIVE, _ATTEMPTED
     from research_runtime import research_runtime_paths, _late_import_present
@@ -327,11 +330,13 @@ def activate(role, run_id, request_id, manifest_path):
     from importlib.metadata import version
     if version('ccxt') != '4.5.64':
         raise RuntimeError('pinned CCXT 4.5.64 serving runtime required')
+    if type(lab_sha256) is not str:
+        raise ValueError('serving activation requires a pinned LAB publication')
     _ATTEMPTED = True
     runtime = research_runtime_paths(_SOURCE)
     if runtime is None:
         raise RuntimeError('own research runtime must be configured first')
-    value, pem, raw = read_lab_manifest(manifest_path)
+    value, pem, raw = read_lab_manifest(manifest_path, expected_sha256=lab_sha256)
     _ACTIVE = _ServingBinding(runtime, role, _identity(run_id), _identity(request_id), value['port'], pem, raw)
     # Remove inherited real credential aliases before any application import.
     for name in tuple(os.environ):
@@ -459,16 +464,12 @@ def bot_child_main(runtime_root, run_id, request_id, gate_handle, read_handle, w
         _shape(config['UI'], {'VISIBLE_BOTS'})
         if config['UI']['VISIBLE_BOTS'] != ['FUTREND']:
             raise ValueError('serving config requires exactly one visible FUTREND bot')
-        lab_path, lab_raw = _raw(record.runtime_root / 'lab.json', 4096)
-        if hashlib.sha256(lab_raw).hexdigest() != frame['lab_sha256']:
-            raise ValueError('serving LAB publication changed')
-        binding = activate('bot', run_id, request_id, lab_path)
+        binding = activate('bot', run_id, request_id, record.runtime_root / 'lab.json',
+                           lab_sha256=frame['lab_sha256'])
         writer.send(_serving_frame('serving_configured', run_id, request_id, os.getpid()))
         _wait_frame(reader, deadline, 'serving_run', run_id, request_id, os.getpid())
-        # Transfer the private reader only after the synchronous bootstrap
-        # read returned. No two threads ever consume one descriptor.
-        from research_control_transport import duplicate_serving_reader
-        control = duplicate_serving_reader(reader)
+        from research_control_transport import handoff_serving_reader
+        control = handoff_serving_reader(reader)
     except BaseException as error:
         bootstrap_primary = error
         error._research_serving_pipe_owners = (reader, writer, control)
@@ -773,7 +774,7 @@ def stop_bot(owner, graceful_close=False):
         return peer_pid if peer_pid is not None else (proc.pid if proc is not None else None)
 
 
-def gui_child_main(runtime_root, run_id, request_id, lab_manifest):
+def gui_child_main(runtime_root, run_id, request_id, lab_manifest, *, lab_sha256):
     """The real application/Widgets; no fake Main/SIM actor or bot manager."""
     from research_control_transport import open_child_endpoint
     from research_control_protocol import decode_frame
@@ -781,7 +782,7 @@ def gui_child_main(runtime_root, run_id, request_id, lab_manifest):
     from research_runtime import configure_isolated_research_runtime
     record = configure_isolated_research_runtime(runtime_root)
     os.chdir(record.runtime_root)
-    activate('gui', run_id, request_id, lab_manifest)
+    activate('gui', run_id, request_id, lab_manifest, lab_sha256=lab_sha256)
     from bot_utils.atomic_publish import atomic_write_bytes
     from bots.main_bot_trendfut import TrendFuturesLauncher
     from launcher.main import _initialize_database_for_launcher

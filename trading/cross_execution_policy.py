@@ -404,6 +404,13 @@ def run_cross_topup(host, *, services) -> bool:
         get_connection = services.connection()
         journal = services.journal()
         owner=journal.current_owner(self)
+        if resume_row is None:
+            from trading.cross_slot_returns import matches_slot_generations
+
+            basis = journal.read_committed_slot_basis(get_connection(), owner.scope, self._cross_risk_raw)
+            if not matches_slot_generations(basis, CrossBot._active_legs(self)):
+                log_event(f"[{self.BOT_NAME}] top-up deferred - slot return basis unknown", "WAIT")
+                return False
         self._topup_attempts=journal.topup_attempts(get_connection(),owner.scope,current_slot)
         if resume_row is None and self._topup_attempts>=self._topup_max:return True
         if resume_row is None:

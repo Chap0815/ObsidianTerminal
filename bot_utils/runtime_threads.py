@@ -433,14 +433,15 @@ def wait_for_runtime_shutdown(
     """Retain the main thread until the existing shutdown action is terminal.
 
     A non-daemon retry thread alone cannot do this: interpreter shutdown stops
-    accepting executor submissions before joining those threads. This driver
-    never requests a position close or changes a user's preserve decision.
+    accepting executor submissions before joining those threads. Keep polling
+    the run-bound launcher control while the position action is unresolved.
     Only resource/status failures may exhaust the bounded retry budget.
     """
     interval = max(0.01, float(_SHUTDOWN_RETRY_INTERVAL_SEC))
     timeout = max(interval, float(_SHUTDOWN_RETRY_TIMEOUT_SEC))
     deadline = None
     state = _shutdown_finalization_state(owner)
+    consume_launcher_request = getattr(owner, "_consume_launcher_shutdown_request", None)
     first_pass = True
     pause_before_retry = False
     interrupt_pending = False
@@ -457,6 +458,10 @@ def wait_for_runtime_shutdown(
             if pause_before_retry:
                 time.sleep(interval)
             pause_before_retry = True
+            if (callable(consume_launcher_request)
+                    and not getattr(owner, "_emergency_closed", False)
+                    and not getattr(owner, "_shutdown_positions_preserved", False)):
+                consume_launcher_request(log_event)
             quiet, first_pass = not first_pass, False
             if finalize_runtime_shutdown(
                 owner, status_writer, log_event,

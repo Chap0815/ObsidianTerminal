@@ -17,13 +17,11 @@ from update_barrier import (  # noqa: E402
     UpdateInProgressError,
     assert_root_bound_lock_handle,
     assert_process_start_allowed,
-    ensure_runtime_install_mutex,
     prepare_root_bound_lock_path,
 )
 
 
 def _guard_update_barrier(root: str) -> None:
-    ensure_runtime_install_mutex()
     try:
         assert_process_start_allowed(root)
     except UpdateInProgressError as exc:

@@ -9,12 +9,21 @@ import math
 from trading import cross_rebalance_journal as journal
 
 
+def _has_booked_entry_id(connection, entry_id):
+    return connection.execute(
+        'SELECT 1 FROM main.trades WHERE entry_id=? LIMIT 1', (entry_id,),
+    ).fetchone() is not None
+
+
 def make_plan(host, *, operation_id, kind, target_payload, book, params, sym_map,
               prices, planned=None):
     from core.cross_bot import CrossBot
+    from core.database import get_connection
     from trading.entry_lifecycle import new_entry_id
     from trading.execution_quality import make_client_order_id
-    rows = CrossBot._active_legs(host)
+    state_rows = host.state.get_all()
+    rows = CrossBot._active_legs(host, state_rows)
+    connection = get_connection()
     target = {base: side for bases, side in ((book.longs,'LONG'),(book.shorts,'SHORT'))
               for base in bases}
     closes = [];retained=[]
@@ -34,19 +43,30 @@ def make_plan(host, *, operation_id, kind, target_payload, book, params, sym_map
     candidates = (list(planned) if planned is not None else
                   [(base,side) for base,side in target.items()
                    if base not in rows or rows[base].get('position_type','LONG') != side])
+    reserved_ids = {row.get('entry_id') for row in state_rows.values() if isinstance(row, dict)}
+    mode = 'SIM' if host.simulation else 'LIVE'
     entries = []
     for base, side in candidates:
-        entry_id = new_entry_id(bot=host.BOT_NAME,symbol=base,
-            mode='SIM' if host.simulation else 'LIVE',direction=side)
+        for _ in range(4):
+            entry_id = new_entry_id(bot=host.BOT_NAME, symbol=base, mode=mode, direction=side)
+            if not host.simulation:
+                break
+            if entry_id not in reserved_ids and not _has_booked_entry_id(connection, entry_id):
+                if connection.execute(
+                    'SELECT 1 FROM main.order_intents WHERE intent_id=? LIMIT 1', (entry_id,),
+                ).fetchone() is None:
+                    break
+        else:
+            raise journal.RecoveryConflict('unused CROSS SIM entry generation unavailable')
+        reserved_ids.add(entry_id)
         entries.append(dict(base=base, symbol=sym_map.get(base), side=side,
             entry_id=entry_id, client_order_id=make_client_order_id(entry_id,'entry',host.BUY_PREFIX)))
-    from core.database import get_connection
     before_state=CrossBot._cross_rebalance_state_proof(host)
     if type(before_state) is not str:
         raise journal.RecoveryConflict('known original CROSS before state required')
-    value = dict(version=1,operation_id=operation_id,kind=kind,
+    value = dict(version=2,operation_id=operation_id,kind=kind,
         before_state_sha256=journal._digest(before_state),
-        before_claims_sha256=journal.claims_digest(get_connection()),
+        before_claims_sha256=journal.claims_digest(connection),
         target_sha256=journal._digest(target_payload),book=asdict(book),params=asdict(params),
         symbol_map={base:sym_map.get(base) for base in target},
         # This snapshot is historical signal DATA only. Recovery supplies a new
@@ -62,7 +82,8 @@ def planned_entry(host, authority, base, full, side):
     if authority.owner is not host or authority.owner_nonce != owner.nonce:
         raise journal.RecoveryConflict('live admitted CROSS entry authority required')
     from core.database import get_connection
-    row = journal.read_operation(get_connection(),authority.operation_id)
+    connection = get_connection()
+    row = journal.read_operation(connection,authority.operation_id)
     if (row is None or row['owner_nonce'] != owner.nonce or row['revision'] != authority.revision
             or row['phase'] not in ('OPEN_READY','APPLYING')
             or row['target_risk'] != authority.target_payload):
@@ -73,11 +94,13 @@ def planned_entry(host, authority, base, full, side):
     leg = matches[0]
     # Existing intents are recovered by the original startup entry barrier,
     # never submitted again under a newly generated identity.
-    intent = get_connection().execute('SELECT status FROM order_intents WHERE intent_id=?',
+    intent = connection.execute('SELECT status FROM order_intents WHERE intent_id=?',
         (leg['entry_id'],)).fetchone()
     current = host.state.get(base)
     if intent is not None or current is not None:
         raise journal.RecoveryConflict('planned CROSS generation requires original entry recovery')
+    if host.simulation and _has_booked_entry_id(connection, leg['entry_id']):
+        raise journal.RecoveryConflict('planned CROSS SIM generation already has trade history')
     return dict(leg)
 
 
@@ -380,7 +403,7 @@ def frozen_inputs(row):
     plan = row['plan']
     if type(plan) is not dict or set(plan) != {'version','operation_id','kind','target_sha256',
             'book','params','symbol_map','signal_prices','closes','entries',
-            'before_state_sha256','before_claims_sha256','retained'} or plan['version']!=1:
+            'before_state_sha256','before_claims_sha256','retained'} or plan['version'] not in (1, 2):
         raise journal.RecoveryConflict('closed original CROSS recovery plan required')
     if (plan['operation_id']!=row['operation_id'] or plan['target_sha256']!=journal._digest(row['target_risk'])
             or plan['kind'] not in ('rebalance','topup')):
@@ -567,8 +590,7 @@ def topup_supersession_proof(connection, host, row, rows):
             'OR fallback_client_order_id=? LIMIT 1', (identity, cid, cid)
         ).fetchone() is not None:
             return None
-        if connection.execute('SELECT 1 FROM main.trades WHERE entry_id=? LIMIT 1',
-                              (identity,)).fetchone() is not None:
+        if _has_booked_entry_id(connection, identity):
             return None
         if connection.execute(
             "SELECT 1 FROM main.portfolio_reservations WHERE intent_id=? "

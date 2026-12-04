@@ -53,6 +53,7 @@ _CIM_SCAN_TIMEOUT_SEC = 8
 _CIM_SCAN_MAX_OUTPUT_BYTES = 256 * 1024
 _CIM_SCAN_ATTEMPTS = 2
 _TASKLIST_SCAN_TIMEOUT_SEC = 5
+_LAUNCHER_RESTART_READY_TIMEOUT_SEC = 20.0
 _TASKLIST_SCAN_MAX_OUTPUT_BYTES = 64 * 1024
 _UPDATE_LOG_LOCK = threading.Lock()
 _STDLIB_THREAD_TYPE = threading.Thread
@@ -233,9 +234,13 @@ def _write_status(
     *,
     remote: str = "",
     branch: str = "",
-) -> None:
+    snapshot=None,
+) -> dict | None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    previous = _read_status()
+    try:
+        previous, preimage = _read_status_snapshot() if snapshot is None else snapshot
+    except (OSError, ValueError, RuntimeError):
+        return None
     payload = {
         "status": status,
         "message": _redact_text(message)[:1200],
@@ -254,6 +259,11 @@ def _write_status(
         payload["finished_at"] = _now()
     if returncode is not None:
         payload["returncode"] = returncode
+    _publish_status(payload, preimage=preimage)
+    return payload
+
+
+def _publish_status(payload: dict, *, preimage: tuple) -> None:
     encoded = (
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     ).encode("utf-8")
@@ -293,6 +303,8 @@ def _write_status(
                     pass
         for attempt in range(8):
             try:
+                if _read_status_snapshot()[1] != preimage:
+                    raise RuntimeError("Update-status preimage changed before publication")
                 os.replace(tmp, STATUS_PATH)
                 tmp_owned = False
                 break
@@ -660,6 +672,15 @@ def _prepare_external_runtime_root(temp_root: Path) -> Path:
     return resolved
 
 
+def _external_venv_console() -> Path | None:
+    prefix = Path(sys.prefix).resolve()
+    executable = Path(sys.executable).resolve()
+    if (sys.prefix != sys.base_prefix and not _path_within(prefix, ROOT.resolve())
+            and _path_within(executable, prefix)):
+        return executable
+    return None
+
+
 def _external_update_python(temp_root: Path) -> tuple[str, Path | None]:
     """Return a Python executable that is outside ROOT when possible.
 
@@ -671,6 +692,9 @@ def _external_update_python(temp_root: Path) -> tuple[str, Path | None]:
     try:
         source.lstat()
     except FileNotFoundError:
+        executable = _external_venv_console()
+        if executable is not None and (ROOT / ".venv" / "Scripts" / "python.exe").is_file():
+            return str(executable), None
         return _python_console(), None
     except OSError as exc:
         raise RuntimeError(f"Cannot inspect bundled update runtime: {source}") from exc
@@ -703,6 +727,113 @@ def _external_update_python(temp_root: Path) -> tuple[str, Path | None]:
     ):
         raise RuntimeError("External update Python is a link or non-regular file")
     return str(copied_python), runtime_copy
+
+
+_CLEANUP_VENV_AFTER_PROCESS = """
+import _winapi, shutil, stat, sys
+from pathlib import Path
+
+handle = int(sys.argv[1])
+stage = Path(sys.argv[2])
+identity = int(sys.argv[3]), int(sys.argv[4])
+try:
+    result = _winapi.WaitForSingleObject(handle, _winapi.INFINITE)
+finally:
+    _winapi.CloseHandle(handle)
+if result == _winapi.WAIT_OBJECT_0:
+    try:
+        row = stage.lstat()
+        if ((row.st_dev, row.st_ino) == identity and stat.S_ISDIR(row.st_mode)
+                and not row.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and stage.resolve(strict=True) == stage):
+            shutil.rmtree(stage)
+    except FileNotFoundError:
+        pass
+"""
+
+
+def _cleanup_when_venv_runner_exits(base: Path, stage: Path, ownership: os.stat_result, process) -> None:
+    """Pass an exact Windows process handle, independent of PID reuse."""
+    import _winapi
+
+    own_process = _winapi.GetCurrentProcess()
+    handle = _winapi.DuplicateHandle(
+        own_process, int(process._handle), own_process, 0, True, _winapi.DUPLICATE_SAME_ACCESS,
+    )
+    try:
+        kwargs = _hidden_kwargs()
+        kwargs["startupinfo"].lpAttributeList = {"handle_list": [handle]}
+        subprocess.Popen(
+            [str(base), "-I", "-S", "-B", "-c", _CLEANUP_VENV_AFTER_PROCESS,
+             str(handle), str(stage), str(ownership.st_dev), str(ownership.st_ino)],
+            cwd=str(ROOT), close_fds=True, **kwargs,
+        )
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _running_from_update_venv() -> bool:
+    return (sys.platform == "win32" and not (ROOT / "python" / "python.exe").exists()
+            and _path_within(Path(sys.executable).resolve(), (ROOT / ".venv").resolve()))
+
+
+def _handoff_venv_runner(args: argparse.Namespace) -> None:
+    from tools.dependency_projection import file_tree, verified_system_base
+
+    base = verified_system_base(Path(sys._base_executable), Path(sys.base_prefix))
+    if _path_within(base, ROOT.resolve()):
+        raise RuntimeError("The update runner's CPython base is inside the installation")
+    stage = Path(tempfile.mkdtemp(prefix="obsidian_update_venv_")).resolve(strict=True)
+    expected_root = _prepare_external_runtime_root(stage)
+    owned = stage.lstat()
+    transferred = False
+    try:
+        runtime = stage / "runner"
+        proof = stage / "projection.json"
+        _write_status("running", "Sichere externe Update-Runtime wird aufgebaut")
+        result = run_bounded_capture(
+            [str(base), "-I", "-S", "-B", str(ROOT / "tools/dependency_projection.py"),
+             "--bootstrap-runner", "--root", str(runtime), "--lock", str(stage / "bootstrap.lock"),
+             "--projection-proof", str(proof),
+             "--pip-bootstrap-helper", str(ROOT / "tools/install_locked_dependencies.py")],
+            cwd=str(ROOT), timeout=900, wrapper_python=str(base), **_hidden_kwargs(),
+        )
+        if result.returncode != 0:
+            raise RuntimeError("Externe Update-Runtime konnte nicht verifiziert werden. "
+                               + (result.stderr or result.stdout or "")[-600:])
+        with proof.open("rb") as stream:
+            raw = stream.read(UPDATE_STATUS_JSON_MAX_BYTES + 1)
+        if len(raw) > UPDATE_STATUS_JSON_MAX_BYTES:
+            raise RuntimeError("External update projection proof exceeds its size limit")
+        _validate_external_runtime_location(stage, expected_root, runtime)
+        actual = {path.relative_to(runtime).as_posix(): digest.hex()
+                  for path, digest in file_tree(runtime).values()}
+        if json.loads(raw) != actual:
+            raise RuntimeError("External update runner differs from its approved file projection")
+        interpreter = runtime / "Scripts" / "python.exe"
+        _validate_external_runtime_location(stage, expected_root, interpreter)
+        cmd = [str(interpreter), "-I", "-B", str(ROOT / "tools/update_launcher.py"),
+               "--parent-pid", str(os.getpid()), "--remote", args.remote, "--branch", args.branch]
+        if args.restart:
+            cmd.append("--restart")
+        if getattr(args, "progress_ui", False):
+            cmd.append("--progress-ui")
+        successor = subprocess.Popen(cmd, cwd=str(ROOT), **_hidden_kwargs())
+        transferred = True
+        try:
+            _append_log(f"Externer Update-Runner gestartet, pid={successor.pid}, parent pid={os.getpid()}")
+            _cleanup_when_venv_runner_exits(base, stage, owned, successor)
+        except Exception:
+            try:
+                _append_log(f"WARN: externe Update-Runtime bleibt zur sicheren Bereinigung erhalten: {stage}")
+            except Exception:
+                pass
+    finally:
+        if not transferred:
+            _validate_external_runtime_location(stage, expected_root, stage)
+            current = stage.lstat()
+            if (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+                shutil.rmtree(stage)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -944,21 +1075,117 @@ def _wait_for_launcher_exit(parent_pid: int, timeout: float = 45.0) -> None:
     )
 
 
-def _restart_launcher() -> None:
-    vbs = ROOT / "OBSIDIAN.vbs"
-    bat = ROOT / "start_launcher.bat"
-    with process_start_guard(ROOT):
-        if vbs.exists():
-            subprocess.Popen(["wscript.exe", str(vbs)], cwd=str(ROOT), **_hidden_kwargs())
-            return
-        if bat.exists():
-            subprocess.Popen(["cmd.exe", "/c", str(bat)], cwd=str(ROOT), **_hidden_kwargs())
-            return
-        subprocess.Popen(
-            [sys.executable, str(ROOT / "launcher.pyw")],
-            cwd=str(ROOT),
-            **_hidden_kwargs(),
-        )
+def _launcher_restart_command() -> list[str]:
+    base = Path(sys._base_executable)
+    for executable in (ROOT / "python/pythonw.exe", ROOT / ".venv/Scripts/pythonw.exe",
+                       base.with_name("pythonw.exe"), base):
+        if executable.is_file():
+            return [str(executable), "-m", "launcher.supervisor"]
+    raise RuntimeError("Kein Launcher-Interpreter gefunden.")
+
+
+def _responsive_launcher_child(supervisor, children: dict[int, float]) -> int | None:
+    import psutil
+    import pywintypes
+    import win32con
+    import win32gui
+    import win32process
+
+    from core.version import APP_NAME
+    responsive = []
+
+    def inspect_window(window, _unused):
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(window)
+            if (pid in children and win32gui.IsWindowVisible(window)
+                    and win32gui.GetWindowText(window).startswith(f"{APP_NAME} v")):
+                win32gui.SendMessageTimeout(window, win32con.WM_NULL, 0, 0, win32con.SMTO_ABORTIFHUNG, 150)
+                child = psutil.Process(pid)
+                if (win32process.GetWindowThreadProcessId(window)[1] == pid
+                        and child.create_time() == children[pid]
+                        and any(parent == supervisor for parent in child.parents())):
+                    responsive.append(pid)
+        except (OSError, psutil.Error, pywintypes.error):
+            pass
+        return True
+
+    win32gui.EnumWindows(inspect_window, None)
+    return responsive[0] if responsive else None
+
+
+def _restart_launcher() -> dict:
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    process = None
+    try:
+        with process_start_guard(ROOT):
+            process = subprocess.Popen(_launcher_restart_command(), cwd=str(ROOT), env=env, **_hidden_kwargs())
+        return _observe_launcher_restart(process)
+    except Exception as exc:
+        if process is None:
+            raise
+        return {"state": "unconfirmed", "supervisor_pid": process.pid,
+                "message": f"Launcher-Neustart konnte nicht bestaetigt werden ({type(exc).__name__})."}
+
+
+def _observe_launcher_restart(process) -> dict:
+    import psutil
+
+    result = {"supervisor_pid": process.pid}
+    deadline = time.monotonic() + _LAUNCHER_RESTART_READY_TIMEOUT_SEC
+    expected = ROOT / "launcher.pyw"
+    candidate_pid = None
+    previous_ready = None
+    while time.monotonic() < deadline:
+        code = process.poll()
+        if code is not None:
+            if candidate_pid is not None:
+                result["launcher_pid"] = candidate_pid
+            return {**result, "state": "failed", "exit_code": code,
+                    "message": f"Launcher-Neustart beendet (Code {code})."}
+        candidates = {}
+        try:
+            supervisor = psutil.Process(process.pid)
+            for child in supervisor.children(recursive=True):
+                try:
+                    if any(Path(arg) == expected for arg in child.cmdline()[1:]):
+                        candidates[child.pid] = child.create_time()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+        except psutil.NoSuchProcess:
+            continue
+        ready = None
+        if candidates:
+            candidate_pid = next(iter(candidates))
+            ready_pid = _responsive_launcher_child(supervisor, candidates)
+            if ready_pid is not None:
+                ready = ready_pid, candidates[ready_pid]
+        if ready is not None and ready == previous_ready and process.poll() is None:
+            return {**result, "state": "ready", "launcher_pid": ready[0],
+                    "launcher_started_at": ready[1], "message": "Launcher neu gestartet."}
+        previous_ready = ready
+        time.sleep(0.1)
+    if candidate_pid is not None:
+        result["launcher_pid"] = candidate_pid
+    return {**result, "state": "unconfirmed",
+            "message": "Launcher-Neustart konnte noch nicht bestaetigt werden."}
+
+
+def _record_restart(args: argparse.Namespace, outcome: dict, install_status: dict | None) -> None:
+    args._progress_status = {**args._progress_status, "restart": outcome}
+    try:
+        if install_status is not None:
+            current, preimage = _read_status_snapshot()
+            if {key: value for key, value in current.items() if key != "restart"} == install_status:
+                _publish_status({**current, "restart": outcome}, preimage=preimage)
+        _append_log(outcome["message"])
+    except Exception as exc:
+        try:
+            _append_log(f"Launcher-Neustartstatus konnte nicht gespeichert werden ({type(exc).__name__}).")
+        except Exception:
+            pass
 
 
 def _run_update() -> int:
@@ -971,7 +1198,9 @@ def _run_update() -> int:
         if runtime_copy is not None:
             _append_log(f"Nutze externe temporaere Update-Runtime: {runtime_copy}")
         _write_status("running", "Update wird installiert und verifiziert")
-        cmd = [update_python, str(ROOT / "tools" / "update_from_git.py")]
+        external_venv = runtime_copy is None and _external_venv_console() == Path(update_python)
+        flags = ["-I", "-B"] if external_venv else []
+        cmd = [update_python, *flags, str(ROOT / "tools" / "update_from_git.py")]
         _append_log("Starte Update: " + " ".join(cmd))
         proc = run_bounded_capture(
             cmd,
@@ -994,16 +1223,67 @@ def _run_update() -> int:
     return int(proc.returncode)
 
 
+def _read_status_snapshot() -> tuple[dict, tuple]:
+    try:
+        before = STATUS_PATH.lstat()
+    except FileNotFoundError:
+        return {}, (None, None)
+    if not stat.S_ISREG(before.st_mode) or _is_reparse_path(STATUS_PATH, before):
+        raise ValueError("update status is not a regular file")
+    with STATUS_PATH.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        raw = stream.read(UPDATE_STATUS_JSON_MAX_BYTES + 1)
+        finished = os.fstat(stream.fileno())
+    after = STATUS_PATH.lstat()
+    if not all(_runtime_stat_matches(before, row) for row in (opened, finished, after)):
+        raise RuntimeError("update status changed during read")
+    if len(raw) > UPDATE_STATUS_JSON_MAX_BYTES:
+        raise ValueError("update status JSON exceeds size limit")
+    if len(raw) != before.st_size:
+        raise RuntimeError("update status read did not contain the complete file")
+
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate update status field")
+        return result
+
+    def invalid_constant(value):
+        raise ValueError(f"invalid update status constant {value}")
+
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields,
+                      parse_constant=invalid_constant)
+    status = data.get("status") if isinstance(data, dict) else None
+    if not isinstance(status, str) or status not in {"running", "success", "failed"}:
+        raise ValueError("invalid update status record")
+    identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    return data, (identity, raw)
+
+
 def _read_status() -> dict:
     try:
-        with open(STATUS_PATH, "rb") as stream:
-            raw = stream.read(UPDATE_STATUS_JSON_MAX_BYTES + 1)
-        if len(raw) > UPDATE_STATUS_JSON_MAX_BYTES:
-            raise ValueError("update status JSON exceeds size limit")
-        data = json.loads(raw.decode("utf-8-sig"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        return _read_status_snapshot()[0]
+    except (OSError, ValueError, RuntimeError):
         return {}
+
+
+def _finish_install_status(rc: int, before_update: tuple | None = None) -> dict | None:
+    try:
+        current, preimage = _read_status_snapshot()
+        status = "success" if rc == 0 else "failed"
+        if current.get("status") == status:
+            if preimage == before_update:
+                return None
+            return {key: value for key, value in current.items() if key != "restart"}
+        if current and current.get("status") != "running":
+            return None
+        message = "Update abgeschlossen" if rc == 0 else (
+            f"Update fehlgeschlagen, Code {rc}. Siehe logs/update_last.log"
+        )
+        return _write_status(status, message, rc, snapshot=(current, preimage))
+    except (OSError, ValueError, RuntimeError):
+        # The updater's return code remains authoritative when disk status is unavailable.
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1021,8 +1301,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _main_impl(args: argparse.Namespace) -> int:
-    restart_after_update = False
     launcher_exited = False
+    handed_off = False
+    install_status = None
+    args._progress_status = {}
     try:
         _write_status(
             "running",
@@ -1031,71 +1313,67 @@ def _main_impl(args: argparse.Namespace) -> int:
             branch=args.branch,
         )
         _append_log("=" * 72)
-        _append_log(f"Runner gestartet, parent pid={args.parent_pid}")
+        _append_log(f"Runner gestartet, pid={os.getpid()}, parent pid={args.parent_pid}")
         _wait_for_launcher_exit(args.parent_pid)
         launcher_exited = True
+        if _running_from_update_venv():
+            _handoff_venv_runner(args)
+            handed_off = True
+            return 0
+        try:
+            before_update = _read_status_snapshot()[1]
+        except (OSError, ValueError, RuntimeError):
+            before_update = None
         rc = _run_update()
-        if rc == 0:
-            _write_status("success", "Update abgeschlossen", rc)
-            restart_after_update = True
-        else:
-            current = _read_status()
-            if current.get("status") != "failed" or not current.get("message"):
-                _write_status("failed", f"Update fehlgeschlagen, Code {rc}. Siehe logs/update_last.log", rc)
+        if before_update is not None:
+            install_status = _finish_install_status(rc, before_update)
+        args._progress_status = install_status or {"status": "success" if rc == 0 else "failed"}
         return rc
     except Exception as exc:
         _append_log(f"FEHLER: {exc}")
         try:
-            _write_status("failed", str(exc), 1)
+            install_status = _write_status("failed", str(exc), 1)
         except Exception as status_exc:
             _append_log(
                 "Fehlerstatus konnte nicht geschrieben werden: "
                 f"{type(status_exc).__name__}: {status_exc}"
             )
+        args._progress_status = install_status or {"status": "failed", "message": _redact_text(str(exc))}
         return 1
     finally:
+        restart = args.restart and not handed_off
         marker_retained = True
+        recovery_message = "Launcher-Neustart wegen Update-Recovery ausgesetzt."
         try:
             marker_retained = update_marker_exists(UPDATE_MARKER.parent)
-        except Exception as exc:
-            _append_log(f"Update-Marker nicht sicher pruefbar: {exc}")
-        if args.restart and launcher_exited and not marker_retained:
+        except Exception:
+            recovery_message = "Launcher-Neustart ausgesetzt. Update-Marker ist nicht sicher pruefbar."
+        if restart and launcher_exited and not marker_retained:
+            _record_restart(args, {"state": "starting", "message": "Launcher startet neu."}, install_status)
             try:
-                time.sleep(0.8)
-                _restart_launcher()
-                if restart_after_update:
-                    _append_log("Launcher neu gestartet")
-                else:
-                    _append_log(
-                        "Launcher nach fehlgeschlagenem Update neu gestartet, "
-                        "damit der Fehlerstatus sichtbar bleibt."
-                    )
+                outcome = _restart_launcher()
             except Exception as exc:
-                _append_log(f"Launcher-Neustart fehlgeschlagen: {exc}")
-        elif args.restart and not launcher_exited:
-            _append_log(
-                "Launcher-Neustart unterdrueckt, weil der urspruengliche "
-                "Launcher nicht beendet wurde."
-            )
-        elif args.restart:
-            _append_log(
-                "Launcher-Neustart wegen behaltenem Update-Recovery-Marker ausgesetzt."
-            )
+                outcome = {"state": "failed", "message": _redact_text(f"Launcher-Neustart fehlgeschlagen ({exc}).")}
+            _record_restart(args, outcome, install_status)
+        elif restart and not launcher_exited:
+            _record_restart(args, {"state": "skipped", "message": "Der bisherige Launcher laeuft noch."},
+                            install_status)
+        elif restart:
+            _record_restart(args, {"state": "skipped", "message": recovery_message}, install_status)
 
 
-def _status_text() -> str:
-    data = _read_status()
+def _status_text(data: dict | None = None) -> str:
+    data = _read_status() if data is None else data
     status = str(data.get("status") or "").strip()
-    msg = str(data.get("message") or "").strip()
-    if msg:
-        return msg
-    if status == "running":
-        return "Update laeuft ..."
-    if status == "success":
-        return "Update abgeschlossen."
-    if status == "failed":
-        return "Update fehlgeschlagen."
-    return "Update wird vorbereitet ..."
+    msg = str(data.get("message") or "").strip() or {
+        "running": "Update laeuft ...",
+        "success": "Update abgeschlossen.",
+        "failed": "Update fehlgeschlagen.",
+    }.get(status, "Update wird vorbereitet ...")
+    restart = data.get("restart")
+    if isinstance(restart, dict) and restart.get("message"):
+        return f"{msg.rstrip('.')}. {restart['message']}"
+    return msg
 
 
 def _run_with_progress_window(args: argparse.Namespace) -> int:
@@ -1107,8 +1385,8 @@ def _run_with_progress_window(args: argparse.Namespace) -> int:
     except Exception:
         return _main_impl(args)
 
-    done: "queue.Queue[int]" = queue.Queue(maxsize=1)
-    completed_result: dict[str, int | None] = {"value": None}
+    done: "queue.Queue[tuple[int, dict | None]]" = queue.Queue(maxsize=1)
+    completed_result: tuple[int, dict | None] | None = None
     generation = {
         "thread": None,
         "entered": globals()["threading"].Event(),
@@ -1224,6 +1502,7 @@ def _run_with_progress_window(args: argparse.Namespace) -> int:
     win.protocol("WM_DELETE_WINDOW", on_close)
 
     def worker() -> None:
+        nonlocal completed_result
         rc = 1
         generation["entered"].set()
         try:
@@ -1234,24 +1513,22 @@ def _run_with_progress_window(args: argparse.Namespace) -> int:
             # Keep the authoritative result outside the notification queue as
             # well. Queue delivery is only a wakeup mechanism and must not be
             # the sole copy of a completed update outcome.
-            completed_result["value"] = int(rc)
+            completed_result = (int(rc), getattr(args, "_progress_status", None))
             generation["result"] = int(rc)
             try:
-                done.put_nowait(rc)
+                done.put_nowait(completed_result)
             except Exception:
                 pass
             generation["done"].set()
 
     def tick() -> None:
         try:
-            rc = done.get_nowait()
+            completed = done.get_nowait()
         except queue.Empty:
-            completed = completed_result["value"]
-            if completed is not None:
-                rc = int(completed)
-            else:
+            completed = completed_result
+            if completed is None:
                 try:
-                    label.configure(text=_status_text())
+                    label.configure(text=_status_text(getattr(args, "_progress_status", None) or None))
                     win.after(400, tick)
                 except Exception as exc:
                     _append_log(
@@ -1266,12 +1543,15 @@ def _run_with_progress_window(args: argparse.Namespace) -> int:
                         except Exception:
                             pass
                 return
-        completed_result["value"] = int(rc)
         update_done["value"] = True
         try:
             bar.stop()
-            label.configure(text=("Update abgeschlossen. Launcher startet neu ..." if rc == 0 else _status_text()))
-            win.after(1200, win.destroy)
+            _, progress_status = completed
+            final_status = progress_status or _read_status()
+            label.configure(text=_status_text(final_status))
+            restart = final_status.get("restart")
+            needs_notice = isinstance(restart, dict) and restart.get("state") in {"failed", "unconfirmed", "skipped"}
+            win.after(6500 if needs_notice else 1200, win.destroy)
         except Exception as exc:
             _append_log(
                 "Progress-Fenster nach Updateende ausgefallen: "
@@ -1340,7 +1620,7 @@ def _run_with_progress_window(args: argparse.Namespace) -> int:
     if generation["result"] is not None:
         return int(generation["result"])
     try:
-        return int(done.get_nowait())
+        return done.get_nowait()[0]
     except Exception:
         # A broken/destroyed progress window does not stop a non-daemon update
         # worker. Wait explicitly for its authoritative result instead of

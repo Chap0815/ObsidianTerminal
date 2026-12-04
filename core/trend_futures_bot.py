@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
@@ -492,13 +493,56 @@ class TrendFuturesBot(FuturesBot):
 
     #  Open one leveraged LONG 
     def _open_position(self, base: str, full: str, size_mult: float=1.0, entry_meta: Optional[dict]=None, *, services=None) -> None:
-        if services is None:
-            services = _RuntimeFutrendEntryServices()
-        from trading.futrend_entry_policy import run_futrend_open_position
-        from trading.original_runtime_capture import invoke_original
-        return invoke_original(self, 'private_entry',
-                               lambda: {'symbol': full, 'size_mult': size_mult, 'entry_meta': entry_meta},
-                               run_futrend_open_position, (self, services, base, full, size_mult, entry_meta))
+        guard = getattr(self, "_launcher_native_entry_lock", None)
+        with guard if guard is not None else nullcontext():
+            if getattr(self, "_launcher_native_close_requested", False):
+                return
+            if services is None:
+                services = _RuntimeFutrendEntryServices()
+            from trading.futrend_entry_policy import run_futrend_open_position
+            from trading.original_runtime_capture import invoke_original
+            return invoke_original(self, 'private_entry',
+                                   lambda: {'symbol': full, 'size_mult': size_mult, 'entry_meta': entry_meta},
+                                   run_futrend_open_position, (self, services, base, full, size_mult, entry_meta))
+
+    def _advance_launcher_native_close(self, approved: frozenset[str], *, new_request: bool) -> bool:
+        """Close through the live native owner before stopping its accounting workers."""
+        from bot_utils.shutdown_control import is_approved_close_generation
+        from core.logger import log_event
+
+        if new_request:
+            self._launcher_native_close_requested = True
+            self._launcher_native_close_retry_at = 0.0
+        if (not getattr(self, "_launcher_native_close_requested", False)
+                or self._shutdown_event.is_set()):
+            return False
+
+        guard = self._launcher_native_entry_lock
+        if not guard.acquire(blocking=False):
+            return False
+        try:
+            rows = self.state.get_all()
+            if not isinstance(rows, dict):
+                return False
+            if not rows:
+                return self._entry_recovery_allows_live_open()
+            now = time.monotonic()
+            if now < self._launcher_native_close_retry_at:
+                return False
+            self._launcher_native_close_retry_at = now + 2.0
+            if any(not is_approved_close_generation(symbol, row, approved)
+                   for symbol, row in rows.items()):
+                log_event("[FUTREND] Position generation changed; confirm the current LIVE close scope", "WARN")
+                return False
+            for symbol, row in rows.items():
+                if row.get("verified_flat_pending_accounting") or row.get("accounting_already_booked"):
+                    continue
+                self._close_position(symbol, row, reason="Launcher close request")
+        except Exception as error:
+            self._log_error("FUTREND launcher native close", error)
+        finally:
+            guard.release()
+        return False
 
     def _verify_entry_fill(self, base: str, full: str, order: dict, requested_amount: float, fallback_fill: float, expected_client_id: str | None=None, *, services=None, entry_identity_out=None) -> tuple[float, float, bool, str]:
         if services is None:
@@ -537,7 +581,8 @@ class TrendFuturesBot(FuturesBot):
         return rollback_futrend_untracked_live_entry(self, services, base, full, amount, leverage, margin_mode, reason, entry_id=entry_id)
 
     #  Close one position (reduce-only, verify-before-book) 
-    def _close_position(self, base: str, d: dict, reason: str, *, services=None,
+    def _close_position(self, base: str, d: dict, reason: str, *, services=None,
+
                         protective_mark_deadline: float | None = None) -> None:
         if services is None:
             services = _RuntimeFutrendCloseServices()
@@ -545,9 +590,12 @@ class TrendFuturesBot(FuturesBot):
         from trading.original_runtime_capture import invoke_original
         return invoke_original(self, 'private_close',
                                lambda: {'symbol': f'{base}/USDT:USDT', 'row': d, 'reason': reason},
-                               run_futrend_close_position, (self, services, base, d, reason),
-                               None if protective_mark_deadline is None else {
-                                   'protective_mark_deadline': protective_mark_deadline,
+                               run_futrend_close_position, (self, services, base, d, reason),
+
+                               None if protective_mark_deadline is None else {
+
+                                   'protective_mark_deadline': protective_mark_deadline,
+
                                })
 
     def _cleanup_accounted_close_state(self, base: str, d: dict, log_event=None, *, services=None) -> bool:
@@ -556,7 +604,8 @@ class TrendFuturesBot(FuturesBot):
         from trading.futrend_close_policy import cleanup_futrend_accounted_close_state
         return cleanup_futrend_accounted_close_state(self, services, base, d, log_event)
 
-    def _close_inner(self, base, d, reason, calc_unrealized_pnl, price_move_pct, log_event, send_telegram, _utc, tg_token, tg_chat, *, services=None,
+    def _close_inner(self, base, d, reason, calc_unrealized_pnl, price_move_pct, log_event, send_telegram, _utc, tg_token, tg_chat, *, services=None,
+
                      protective_mark_deadline: float | None = None) -> None:
         if services is None:
             services = _RuntimeFutrendCloseServices()
@@ -564,9 +613,12 @@ class TrendFuturesBot(FuturesBot):
         from trading.original_close_capture import observe_native_close_call
         return observe_native_close_call('policy.close_inner', run_futrend_close_inner,
             (self, services, base, d, reason, calc_unrealized_pnl, price_move_pct,
-             log_event, send_telegram, _utc, tg_token, tg_chat),
-            None if protective_mark_deadline is None else {
-                'protective_mark_deadline': protective_mark_deadline,
+             log_event, send_telegram, _utc, tg_token, tg_chat),
+
+            None if protective_mark_deadline is None else {
+
+                'protective_mark_deadline': protective_mark_deadline,
+
             })
 
     #  Fast safety monitor (reuses the 'Monitor' thread) 

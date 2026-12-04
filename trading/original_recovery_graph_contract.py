@@ -3,8 +3,10 @@
 The document/ledger envelope is shared with schema 5. Its historical
 close_invocation/close_records field names do not change the recovery domain.
 """
-import math
-
+import math
+
+
+
 from trading import original_close_graph_contract as _shared
 
 RECOVERY_GRAPH_SCHEMA = 6
@@ -306,14 +308,16 @@ MONITOR_ROW_FAMILY = dict(name='monitor_row', schema=17,
         'service._order_from_recovery_trades':('bot_utils.futures_order','_order_from_recovery_trades'),
         'host.C':('core.futures_bot','FuturesBot.C'),
         'state.get':('bot_utils.trade_state','TradeState.get')},
-    bound_services=('host.heal_provisional_position','host.fetch_exchange_position','host.monitor_close',
+    bound_services=('host.heal_provisional_position','host.fetch_exchange_position','host.monitor_close',
+
                      'host.C','state.get','exchange.fetch_mexc_fair_price'),
     services=frozenset((
         'host.monitor_row','host.heal_provisional_position','host.protect_unpriced_position',
         'host.fetch_exchange_position','host.monitor_close','host.C','state.get',
         'resolve.service.finite_float_or_none','service.finite_float_or_none','service.futures_contract_size_or_none',
         'service.heal_entry_price_basis','service.fetch_open_position','service.fetch_mexc_liquidation_mark',
-        'exchange.fetch_mexc_fair_price','clock.monotonic_ns','clock.mexc_fair_price_now_ms',
+        'exchange.fetch_mexc_fair_price','clock.monotonic_ns','clock.mexc_fair_price_now_ms',
+
         'clock.mexc_fair_price_final_monotonic',
         'service.update_many_if_current','service.remove_with_restore_fields',
         'service.strict_order_snapshot_equal','service.extract_or_estimate_futures_fee',
@@ -484,9 +488,12 @@ def validate_monitor_row_graph_event(value):
                     or type(values) is not list or len(values) != 2
                     or any(type(item) is not float or not math.isfinite(item) or item <= 0 for item in values)):
                 raise ValueError('monitor Fair-Price result must contain the real mark and deadline')
-        elif service == 'clock.mexc_fair_price_final_monotonic':
-            if type(returned) is not float or not math.isfinite(returned) or returned < 0:
-                raise ValueError('monitor Fair-Price final clock must be native monotonic seconds')
+        elif service == 'clock.mexc_fair_price_final_monotonic':
+
+            if type(returned) is not float or not math.isfinite(returned) or returned < 0:
+
+                raise ValueError('monitor Fair-Price final clock must be native monotonic seconds')
+
         elif service == 'clock.mexc_fair_price_now_ms':
             if type(returned) is not float or not math.isfinite(returned) or returned <= 0:
                 raise ValueError('monitor Fair-Price epoch sample must be positive milliseconds')

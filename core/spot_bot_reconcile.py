@@ -733,7 +733,8 @@ def _validated_aggregated_spot_replay(bot, sym: str, row: dict) -> bool:
         return False
 
 
-def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=False) -> bool:
+def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=False,
+                               missing_claim: dict | None = None) -> bool:
     """Spot equivalent of FuturesReconcileMixin._record_offline_close.
 
     Called when reconciliation finds a coin in trades.json but no
@@ -982,9 +983,17 @@ def _record_spot_offline_close(bot, sym: str, state_row: dict, *, _basis_replay=
             if state_row.get("unpriced_external_partials") == []:
                 replay_fields["unpriced_external_partials"] = []
         try:
-            replay_durable = _persist_spot_accounting_replay(
-                bot.state, sym, state_row, replay_fields
-            )
+            if missing_claim is None:
+                replay_durable = _persist_spot_accounting_replay(bot.state, sym, state_row, replay_fields)
+            else:
+                from bot_utils.trade_state import add_position_if_absent
+
+                # The caller holds the symbol lock. Recheck the claim after
+                # the history request before creating an accounting-only row.
+                if not _spot_claim_is_current(bot, sym, missing_claim):
+                    return False
+                recovery = {**state_row, **replay_fields, "verified_flat_pending_accounting": True}
+                replay_durable = add_position_if_absent(bot.state, sym, recovery)
         except Exception as exc:
             replay_durable = False
             try:
@@ -1749,11 +1758,14 @@ def _apply_spot_external_partial_if_confirmed(bot, sym: str, state_row: dict,
     """Lock, re-read and re-fetch before booking an external spot shrink."""
     from core.logger import log_event
     from core.symbol_locks import close_lock
+    from bot_utils.trade_state import same_position_generation
 
     with close_lock(sym, bot_name=bot.BOT_NAME) as got:
         if not got or not bot.state.has(sym):
             return False
-        live_row = bot.state.get(sym) or state_row
+        live_row = bot.state.get(sym)
+        if not same_position_generation(live_row, state_row):
+            return False
         live_amt = _spot_state_amount_or_none(live_row)
         observed = _nonnegative_float_or_none(observed_amount)
         if live_amt is None or observed is None:
@@ -1815,6 +1827,10 @@ def _gate_missing_for_removal(bot, sym, state_row, strikes, threshold: int = 2) 
             live_row = bot.state.get(sym) or state_row
         except AttributeError:
             live_row = state_row
+        from bot_utils.trade_state import same_position_generation
+        if live_row != state_row and not same_position_generation(live_row, state_row):
+            strikes.pop(sym, None)
+            return False
         from trading.spot_acquisition_basis import has_unfinished_emergency_spot_accounting
         if has_unfinished_emergency_spot_accounting(live_row):
             return False
@@ -1881,58 +1897,63 @@ def _gate_missing_for_removal(bot, sym, state_row, strikes, threshold: int = 2) 
                 f"offline-close accounting failed  state kept for retry",
                 "WARN")
             return False
-        from bot_utils.trade_state import same_position_generation
-        try:
-            latest_row = bot.state.get(sym)
-            latest_is_authoritative = True
-        except AttributeError:
-            # Preserve compatibility with minimal legacy state adapters. The
-            # production TradeState always provides the authoritative re-read.
-            latest_row = close_row
-            latest_is_authoritative = False
-        if latest_row is None:
-            return True
-        if (
-            latest_is_authoritative
-            and not same_position_generation(latest_row, close_row)
-        ):
-            log_event(
-                f" Spot reconciliation: {sym} generation changed after close "
-                "accounting; replacement state kept",
-                "ERROR",
-            )
-            return False
-        try:
-            from trading.spot_acquisition_basis import runtime_residual_record_ready
-            if not runtime_residual_record_ready(bot.state,sym,latest_row,bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation):return False
-            from bot_utils.trade_state import remove_with_restore_fields
-            removed = remove_with_restore_fields(
-                bot.state,
-                sym,
-                {
-                    "accounting_already_booked": True,
-                    "accounting_booked_reason": "Spot offline reconcile",
-                },
-                expected_row=latest_row,
-            )
-        except Exception:
-            removed = False
-        if removed:
-            return True
-        try:
-            from bot_utils.trade_state import update_many_if_current
+        return _remove_booked_spot_offline_close(bot, sym, close_row)
 
-            update_many_if_current(bot.state, sym, {
+
+def _remove_booked_spot_offline_close(bot, sym, close_row) -> bool:
+    from core.logger import log_event
+    from bot_utils.trade_state import same_position_generation
+    try:
+        latest_row = bot.state.get(sym)
+        latest_is_authoritative = True
+    except AttributeError:
+        # Preserve compatibility with minimal legacy state adapters. The
+        # production TradeState always provides the authoritative re-read.
+        latest_row = close_row
+        latest_is_authoritative = False
+    if latest_row is None:
+        return True
+    if (
+        latest_is_authoritative
+        and not same_position_generation(latest_row, close_row)
+    ):
+        log_event(
+            f" Spot reconciliation: {sym} generation changed after close "
+            "accounting; replacement state kept",
+            "ERROR",
+        )
+        return False
+    try:
+        from trading.spot_acquisition_basis import runtime_residual_record_ready
+        if not runtime_residual_record_ready(bot.state,sym,latest_row,bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation):return False
+        from bot_utils.trade_state import remove_with_restore_fields
+        removed = remove_with_restore_fields(
+            bot.state,
+            sym,
+            {
                 "accounting_already_booked": True,
                 "accounting_booked_reason": "Spot offline reconcile",
-            }, latest_row)
-        except Exception:
-            pass
-        log_event(
-            f" Spot reconciliation: {sym} close accounting booked but "
-            f"state remove failed  keeping booked marker to prevent double-book",
-            "WARN")
-        return False
+            },
+            expected_row=latest_row,
+        )
+    except Exception:
+        removed = False
+    if removed:
+        return True
+    try:
+        from bot_utils.trade_state import update_many_if_current
+
+        update_many_if_current(bot.state, sym, {
+            "accounting_already_booked": True,
+            "accounting_booked_reason": "Spot offline reconcile",
+        }, latest_row)
+    except Exception:
+        pass
+    log_event(
+        f" Spot reconciliation: {sym} close accounting booked but "
+        f"state remove failed  keeping booked marker to prevent double-book",
+        "WARN")
+    return False
 
 
 def _adopt_spot_orphans(
@@ -1948,10 +1969,11 @@ def _adopt_spot_orphans(
     try:
         from core.database import (
             get_all_claimed_bases,
-            try_claim_orphan,
+            _try_claim,
             _base_symbol,
             remove_open_position,
         )
+        from core.symbol_locks import close_lock
         from core.logger import log_event, send_telegram
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
 
@@ -1959,22 +1981,22 @@ def _adopt_spot_orphans(
 
         current_syms = set(bot.state.keys())
         skip_bases = set(skip_bases or set())
-        other_spot = get_all_claimed_bases(
-            exclude_bot=bot.BOT_NAME,
-            is_futures=False,
-            fail_closed=True,
-        )
-        if other_spot is None:
+        claimed_spot = get_all_claimed_bases(is_futures=False, fail_closed=True)
+        if claimed_spot is None:
             log_event(
                 " Spot orphan adoption skipped: claim registry unavailable",
                 "WARN",
             )
             return
 
+        coins = dict.fromkeys(coin for coin in bal_data if coin not in _SPOT_BALANCE_METADATA_KEYS)
+        for field in ("free", "used", "total"):
+            balances = bal_data.get(field)
+            if isinstance(balances, dict):
+                coins.update(dict.fromkeys(balances))
+
         adopted, unadoptable = [], []
-        for coin, coin_bal in bal_data.items():
-            if not isinstance(coin_bal, dict):
-                continue
+        for coin in coins:
             if str(coin).strip().upper() in SPOT_NON_POSITION_ASSETS:
                 continue
             base = _base_symbol(coin)
@@ -1982,13 +2004,13 @@ def _adopt_spot_orphans(
                 continue
             if base in skip_bases:
                 continue
-            if base in other_spot:
+            if base in claimed_spot:
                 continue
-            if _spot_balance_payload_unclear(coin_bal):
+            exch_amt = _spot_effective_balance_or_none(bal_data, coin)
+            if exch_amt is None:
                 unadoptable.append(base)
                 continue
-            exch_amt = effective_balance(coin_bal)
-            if not (math.isfinite(exch_amt) and exch_amt > 1e-8):
+            if exch_amt <= 1e-8:
                 continue
             try:
                 ticker_reservation = try_consume_api_call(
@@ -2033,75 +2055,49 @@ def _adopt_spot_orphans(
                 continue
             if value_usdt < _SPOT_DUST_USDT:
                 continue
-            if try_claim_orphan(bot.BOT_NAME, base, "SPOT") is not True:
-                continue
-            adopted_state = None
-            try:
-                from core.clock import now_utc as _now_utc
-                from bot_utils.trade_state import add_position_if_absent
-
-                adopted_state = {
-                    "buy": price,
-                    "buy_time": _now_utc().strftime("%Y-%m-%d %H:%M:%S"),
-                    "amount": exch_amt,
-                    "invested_usdt": value_usdt,
-                    "original_amount": exch_amt,
-                    "highest": price,
-                    "initial_entry_fee": 0.0,
-                    "fees_paid": 0.0,
-                    "partial_sold": False,
-                    "break_even": False,
-                    "be_active": False,
-                    "adopted": True,
-                }
-                added = add_position_if_absent(
-                    bot.state, base, adopted_state
-                )
-                if added is None:
-                    current_syms.add(base)
-                    log_event(
-                        f" Spot orphan adoption {base} was superseded by "
-                        "current local state; replacement retained",
-                        "WARN",
-                    )
+            with close_lock(base, bot_name=bot.BOT_NAME) as got:
+                if not got or base in bot.state.keys():
                     continue
-                if added is False:
-                    from bot_utils.trade_state import (
-                        promote_position_generation,
-                    )
+                confirmed_amount = _fetch_spot_total(bot, base)
+                if confirmed_amount is None or confirmed_amount <= 1e-8:
+                    continue
+                exch_amt = confirmed_amount
+                value_usdt = exch_amt * price
+                if not _SPOT_DUST_USDT <= value_usdt <= _SPOT_ORPHAN_MAX_USDT:
+                    continue
+                if _try_claim(bot.BOT_NAME, base, "SPOT", "ADOPTING") is not True:
+                    continue
+                adopted_state = None
+                try:
+                    from core.clock import now_utc as _now_utc
+                    from bot_utils.trade_state import add_position_if_absent
 
-                    pending_fields = {
-                        "claim_registry_pending": True,
-                        "claim_registry_pending_reason": (
-                            "adoption state.add returned False"
-                        ),
+                    adopted_state = {
+                        "buy": price,
+                        "buy_time": _now_utc().strftime("%Y-%m-%d %H:%M:%S"),
+                        "amount": exch_amt,
+                        "invested_usdt": value_usdt,
+                        "original_amount": exch_amt,
+                        "highest": price,
+                        "initial_entry_fee": 0.0,
+                        "fees_paid": 0.0,
+                        "partial_sold": False,
+                        "break_even": False,
+                        "be_active": False,
                         "adopted": True,
                     }
-                    pending_row = dict(adopted_state)
-                    pending_row.update(pending_fields)
-                    pending = promote_position_generation(
-                        bot.state,
-                        base,
-                        pending_fields,
-                        adopted_state,
-                        create_fields=pending_row,
+                    added = add_position_if_absent(
+                        bot.state, base, adopted_state
                     )
-                    if pending is None:
+                    if added is None:
                         current_syms.add(base)
                         log_event(
-                            f" Spot orphan adoption {base} state failure "
-                            "was superseded; replacement retained",
+                            f" Spot orphan adoption {base} was superseded by "
+                            "current local state; replacement retained",
                             "WARN",
                         )
                         continue
-                    if pending is False:
-                        raise RuntimeError("state.add returned False")
-                current_syms.add(base)
-                adopted.append(base)
-            except Exception as exc:
-                recovered = None
-                if isinstance(adopted_state, dict):
-                    try:
+                    if added is False:
                         from bot_utils.trade_state import (
                             promote_position_generation,
                         )
@@ -2109,51 +2105,87 @@ def _adopt_spot_orphans(
                         pending_fields = {
                             "claim_registry_pending": True,
                             "claim_registry_pending_reason": (
-                                "adoption state write raised after state mutation"
+                                "adoption state.add returned False"
                             ),
                             "adopted": True,
                         }
                         pending_row = dict(adopted_state)
                         pending_row.update(pending_fields)
-                        recovered = promote_position_generation(
+                        pending = promote_position_generation(
                             bot.state,
                             base,
                             pending_fields,
                             adopted_state,
                             create_fields=pending_row,
                         )
-                    except Exception as state_exc:
-                        bot._log_error(
-                            f"mark adopted claim pending {base}",
-                            state_exc,
-                        )
-                if recovered is True:
+                        if pending is None:
+                            current_syms.add(base)
+                            log_event(
+                                f" Spot orphan adoption {base} state failure "
+                                "was superseded; replacement retained",
+                                "WARN",
+                            )
+                            continue
+                        if pending is False:
+                            raise RuntimeError("state.add returned False")
                     current_syms.add(base)
                     adopted.append(base)
-                    bot._log_error(f"spot adopt orphan {base}", exc)
-                    continue
-                if recovered is None and bot.state.has(base):
-                    current_syms.add(base)
-                    log_event(
-                        f" Spot orphan adoption {base} failed after a "
-                        "replacement generation won; replacement retained",
-                        "WARN",
-                    )
-                    bot._log_error(f"spot adopt orphan {base}", exc)
-                    continue
-                try:
-                    claim_released = remove_open_position(bot.BOT_NAME, base)
-                    if claim_released is not True:
-                        raise RuntimeError(
-                            "remove_open_position did not return True"
+                except Exception as exc:
+                    recovered = None
+                    if isinstance(adopted_state, dict):
+                        try:
+                            from bot_utils.trade_state import (
+                                promote_position_generation,
+                            )
+
+                            pending_fields = {
+                                "claim_registry_pending": True,
+                                "claim_registry_pending_reason": (
+                                    "adoption state write raised after state mutation"
+                                ),
+                                "adopted": True,
+                            }
+                            pending_row = dict(adopted_state)
+                            pending_row.update(pending_fields)
+                            recovered = promote_position_generation(
+                                bot.state,
+                                base,
+                                pending_fields,
+                                adopted_state,
+                                create_fields=pending_row,
+                            )
+                        except Exception as state_exc:
+                            bot._log_error(
+                                f"mark adopted claim pending {base}",
+                                state_exc,
+                            )
+                    if recovered is True:
+                        current_syms.add(base)
+                        adopted.append(base)
+                        bot._log_error(f"spot adopt orphan {base}", exc)
+                        continue
+                    if recovered is None and bot.state.has(base):
+                        current_syms.add(base)
+                        log_event(
+                            f" Spot orphan adoption {base} failed after a "
+                            "replacement generation won; replacement retained",
+                            "WARN",
                         )
-                except Exception as release_exc:
-                    bot._log_error(
-                        f"spot release orphan claim {base}",
-                        release_exc,
-                    )
-                bot._log_error(f"spot adopt orphan {base}", exc)
-                unadoptable.append(base)
+                        bot._log_error(f"spot adopt orphan {base}", exc)
+                        continue
+                    try:
+                        claim_released = remove_open_position(bot.BOT_NAME, base)
+                        if claim_released is not True:
+                            raise RuntimeError(
+                                "remove_open_position did not return True"
+                            )
+                    except Exception as release_exc:
+                        bot._log_error(
+                            f"spot release orphan claim {base}",
+                            release_exc,
+                        )
+                    bot._log_error(f"spot adopt orphan {base}", exc)
+                    unadoptable.append(base)
 
         if adopted:
             log_event(
@@ -2248,6 +2280,191 @@ def _emit_spot_position_integrity(
     return report
 
 
+def _snapshot_spot_claims(bot) -> list[dict] | None:
+    from core.database import get_open_positions_db
+
+    try:
+        return get_open_positions_db(bot.BOT_NAME)
+    except Exception as error:
+        bot._log_error("ghost position detection", error)
+        return None
+
+
+def _spot_claim_is_current(bot, base, expected):
+    from core.database import get_open_positions_db, _base_symbol
+
+    active = [claim for claim in get_open_positions_db(bot.BOT_NAME)
+              if _base_symbol(claim.get("symbol")) == base]
+    return active == [expected]
+
+
+def _recover_spot_claim_only_close(bot, base, pos) -> bool:
+    from bot_utils.trade_state import same_position_generation
+    from core.symbol_locks import close_lock
+
+    restored = _state_from_spot_db_position(
+        pos, pos.get("amount"), bot_name=bot.BOT_NAME, mode_is_sim=bot.simulation,
+    )
+    if not same_position_generation(restored, restored) or any(restored.get(key) for key in (
+        "accounting_pending", "accounting_already_booked", "accounting_pending_partials",
+        "unpriced_external_partials", "entry_fee_finalization_pending",
+    )):
+        return False
+
+    with close_lock(base, bot_name=bot.BOT_NAME) as got:
+        if not got or bot.state.has(base) or not _spot_claim_is_current(bot, base, pos):
+            return False
+        if _fetch_spot_total(bot, base) != 0.0:
+            return False
+        if not _record_spot_offline_close(bot, base, restored, missing_claim=pos):
+            return False
+        return _remove_booked_spot_offline_close(bot, base, restored)
+
+
+def _rehydrate_spot_claims(bot, bal_data: dict, claims: list[dict] | None) -> bool:
+    """Restore missing local rows from owned SQLite claims before adoption."""
+    from core.logger import log_event
+    from core.symbol_locks import close_lock
+
+    previous_missing = getattr(bot, "_spot_missing_claims", {})
+    missing_claims = bot._spot_missing_claims = {}
+    if claims is None:
+        return False
+
+    corrupt_ghost_syms = set(getattr(bot, "_spot_corrupt_ghost_bases", set()) or set())
+    seen_ghost_bases = set()
+    ghost_scan_completed = False
+    unresolved_claim = False
+    try:
+        from core.database import _base_symbol
+        rehydrated = []
+        current_syms = set(bot.state.keys())
+        for pos in claims:
+            sym = pos.get("symbol", "")
+            base = _base_symbol(sym)
+            if not base:
+                continue
+            seen_ghost_bases.add(base)
+            if base in current_syms:
+                continue
+            # Verify the coin actually exists on exchange
+            exch_amt = _spot_effective_balance_or_none(bal_data, sym)
+            if (exch_amt is None or exch_amt <= 1e-8) and base != sym:
+                base_amt = _spot_effective_balance_or_none(bal_data, base)
+                if base_amt is not None:
+                    exch_amt = base_amt
+            if exch_amt is None or exch_amt <= 1e-8:
+                from core.database import _strict_claim_extra_object
+                recovery_extra = _strict_claim_extra_object(pos.get("extra_json")) or {}
+                terminal_snapshot=_terminal_spot_claim_recovery_snapshot(pos,recovery_extra,
+                    bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation)
+                if not (recovery_extra.get("entry_price_unverified") is True
+                        or recovery_extra.get("entry_basis_pending_closes")or terminal_snapshot is not None):
+                    if (exch_amt == 0.0 and pos.get("bot_name") == bot.BOT_NAME
+                            and pos.get("state") == "OPEN" and pos.get("position_type") == "SPOT"):
+                        if previous_missing.get(base) == pos:
+                            if _recover_spot_claim_only_close(bot, base, pos):
+                                continue
+                        else:
+                            missing_claims[base] = pos
+                    unresolved_claim = True
+                    continue
+            with close_lock(base, bot_name=bot.BOT_NAME) as got:
+                if not got:
+                    unresolved_claim = True
+                    continue
+                if base in bot.state.keys():
+                    continue
+                if not _spot_claim_is_current(bot, base, pos):
+                    unresolved_claim = True
+                    continue
+                # Restore claim quantity first. A smaller wallet reading is only
+                # an observation until the usual periodic partial-confirmation path.
+                claim_amount = _positive_float_or_none(pos.get("amount"))
+                confirmed_present = exch_amt is not None and exch_amt > 1e-8
+                restore_amount = claim_amount if confirmed_present else exch_amt
+                restored = _state_from_spot_db_position(
+                    pos, restore_amount, bot_name=bot.BOT_NAME, mode_is_sim=bot.simulation,
+                )
+                if restored is None:
+                    corrupt_ghost_syms.add(base)
+                    log_event(
+                        f" Crash recovery: skipped corrupt SQLite spot row for {sym}",
+                        "WARN",
+                    )
+                    continue
+                corrupt_ghost_syms.discard(base)
+                from bot_utils.trade_state import (
+                    add_position_if_absent,
+                    promote_position_generation,
+                )
+
+                added = add_position_if_absent(bot.state, base, restored)
+                if added is None:
+                    current_syms.add(base)
+                    log_event(
+                        f" Crash recovery: {base} rehydrate was superseded by "
+                        "current local state; replacement retained",
+                        "WARN",
+                    )
+                    continue
+                if added is False:
+                    pending_fields = {
+                        "claim_registry_pending": True,
+                        "claim_registry_pending_reason": (
+                            "rehydrate state.add returned False"
+                        ),
+                    }
+                    pending_row = dict(restored)
+                    pending_row.update(pending_fields)
+                    pending = promote_position_generation(
+                        bot.state,
+                        base,
+                        pending_fields,
+                        restored,
+                        create_fields=pending_row,
+                    )
+                    if pending is None:
+                        current_syms.add(base)
+                        log_event(
+                            f" Crash recovery: {base} rehydrate state failure "
+                            "was superseded; replacement retained",
+                            "WARN",
+                        )
+                        continue
+                    if pending is False:
+                        raise RuntimeError(f"state.add returned False for {base}")
+                current_syms.add(base)
+                rehydrated.append(base)
+        ghost_scan_completed = True
+        if rehydrated:
+            log_event(
+                f" Crash recovery: re-hydrated {len(rehydrated)} "
+                f"ghost position(s) from SQLite: {rehydrated}",
+                "WARN"
+            )
+    except Exception as gh_err:
+        bot._log_error("ghost position detection", gh_err)
+
+    if ghost_scan_completed:
+        corrupt_ghost_syms.intersection_update(seen_ghost_bases)
+    bot._spot_corrupt_ghost_bases = corrupt_ghost_syms
+    bot._spot_claim_rehydrate_pending = unresolved_claim or not ghost_scan_completed
+    return ghost_scan_completed
+
+
+def _reconcile_spot_claims_and_orphans(bot, bal_data, trades, claims, *, rehydrate):
+    from core.database import _base_symbol
+
+    if rehydrate and not _rehydrate_spot_claims(bot, bal_data, claims):
+        return
+    prior_claim_bases = {_base_symbol(claim.get("symbol")) for claim in claims or ()}
+    _adopt_spot_orphans(
+        bot, bal_data,
+        skip_bases=set(trades) | prior_claim_bases | getattr(bot, "_spot_corrupt_ghost_bases", set()),
+    )
+
+
 def startup_reconciliation(bot) -> None:
     """Boot-time spot reconciliation.
 
@@ -2259,7 +2476,10 @@ def startup_reconciliation(bot) -> None:
     """
     from core.logger import log_event
 
+    bot._spot_claim_rehydrate_pending = True
+    bot._spot_missing_claims = {}
     trades = bot.state.get_all()
+    claims = _snapshot_spot_claims(bot)
     entry_recovery_generation = int(
         getattr(bot, "_spot_entry_recovery_generation", 0)
     )
@@ -2358,103 +2578,7 @@ def startup_reconciliation(bot) -> None:
                 f"in sync with exchange", "INFO"
             )
 
-    #  Reverse ghost detection (SQLite has it, JSON doesn't) 
-    corrupt_ghost_syms = set(getattr(bot, "_spot_corrupt_ghost_bases", set()) or set())
-    seen_ghost_bases = set()
-    ghost_scan_completed = False
-    try:
-        from core.database import get_open_positions_db, _base_symbol
-        db_positions = get_open_positions_db(bot.BOT_NAME)
-        rehydrated = []
-        current_syms = set(bot.state.keys())
-        for pos in db_positions:
-            sym = pos.get("symbol", "")
-            base = _base_symbol(sym)
-            if not base:
-                continue
-            seen_ghost_bases.add(base)
-            if base in current_syms:
-                continue
-            # Verify the coin actually exists on exchange
-            exch_amt = _spot_effective_balance_or_none(bal_data, sym)
-            if (exch_amt is None or exch_amt <= 1e-8) and base != sym:
-                base_amt = _spot_effective_balance_or_none(bal_data, base)
-                if base_amt is not None:
-                    exch_amt = base_amt
-            if exch_amt is None or exch_amt <= 1e-8:
-                from core.database import _strict_claim_extra_object
-                recovery_extra = _strict_claim_extra_object(pos.get("extra_json")) or {}
-                terminal_snapshot=_terminal_spot_claim_recovery_snapshot(pos,recovery_extra,
-                    bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation)
-                if not (recovery_extra.get("entry_price_unverified") is True
-                        or recovery_extra.get("entry_basis_pending_closes")or terminal_snapshot is not None):
-                    continue
-            restored = _state_from_spot_db_position(pos, exch_amt,bot_name=bot.BOT_NAME,mode_is_sim=bot.simulation)
-            if restored is None:
-                corrupt_ghost_syms.add(base)
-                log_event(
-                    f" Crash recovery: skipped corrupt SQLite spot row for {sym}",
-                    "WARN",
-                )
-                continue
-            corrupt_ghost_syms.discard(base)
-            from bot_utils.trade_state import (
-                add_position_if_absent,
-                promote_position_generation,
-            )
-
-            added = add_position_if_absent(bot.state, base, restored)
-            if added is None:
-                current_syms.add(base)
-                log_event(
-                    f" Crash recovery: {base} rehydrate was superseded by "
-                    "current local state; replacement retained",
-                    "WARN",
-                )
-                continue
-            if added is False:
-                pending_fields = {
-                    "claim_registry_pending": True,
-                    "claim_registry_pending_reason": (
-                        "rehydrate state.add returned False"
-                    ),
-                }
-                pending_row = dict(restored)
-                pending_row.update(pending_fields)
-                pending = promote_position_generation(
-                    bot.state,
-                    base,
-                    pending_fields,
-                    restored,
-                    create_fields=pending_row,
-                )
-                if pending is None:
-                    current_syms.add(base)
-                    log_event(
-                        f" Crash recovery: {base} rehydrate state failure "
-                        "was superseded; replacement retained",
-                        "WARN",
-                    )
-                    continue
-                if pending is False:
-                    raise RuntimeError(f"state.add returned False for {base}")
-            current_syms.add(base)
-            rehydrated.append(base)
-        ghost_scan_completed = True
-        if rehydrated:
-            log_event(
-                f" Crash recovery: re-hydrated {len(rehydrated)} "
-                f"ghost position(s) from SQLite: {rehydrated}",
-                "WARN"
-            )
-    except Exception as gh_err:
-        bot._log_error("ghost position detection", gh_err)
-
-    if ghost_scan_completed:
-        corrupt_ghost_syms.intersection_update(seen_ghost_bases)
-    bot._spot_corrupt_ghost_bases = corrupt_ghost_syms
-    if ghost_scan_completed:
-        _adopt_spot_orphans(bot, bal_data, skip_bases=corrupt_ghost_syms)
+    _reconcile_spot_claims_and_orphans(bot, bal_data, trades, claims, rehydrate=True)
     try:
         _emit_spot_position_integrity(
             bot,
@@ -2567,12 +2691,16 @@ class ReconcileMixin:
                 entry_recovery_generation = int(
                     getattr(self, "_spot_entry_recovery_generation", 0)
                 )
+                trades = self.state.get_all()
+                retry_claims = getattr(self, "_spot_claim_rehydrate_pending", False)
+                claims = _snapshot_spot_claims(self) if retry_claims else None
                 api_reservation = try_consume_api_call(
                     "spot_reconcile_periodic_fetch_balance",
                     critical=True,
                     return_reservation=True,
                 )
                 if not api_reservation:
+                    self._spot_missing_claims = {}
                     continue
                 try:
                     bal_data = self.ex.fetch_balance()
@@ -2592,7 +2720,6 @@ class ReconcileMixin:
                     raise
                 phantoms = []
                 adjusted = []
-                trades = self.state.get_all()
                 present = sum(1 for sym in trades
                               if _spot_balance_present_or_unclear(bal_data, sym))
                 if trades and present == 0:
@@ -2654,11 +2781,7 @@ class ReconcileMixin:
                         f" Periodic reconciliation: adjusted "
                         f"{len(adjusted)}: {', '.join(adjusted)}", "WARN"
                     )
-                _adopt_spot_orphans(
-                    self,
-                    bal_data,
-                    skip_bases=getattr(self, "_spot_corrupt_ghost_bases", set()),
-                )
+                _reconcile_spot_claims_and_orphans(self, bal_data, trades, claims, rehydrate=retry_claims)
                 _emit_spot_position_integrity(
                     self,
                     bal_data,
@@ -2666,6 +2789,7 @@ class ReconcileMixin:
                     entry_recovery_generation=entry_recovery_generation,
                 )
             except Exception as e:
+                self._spot_missing_claims = {}
                 # Transient network blips (DNS fail, SSL EOF, timeout) are not
                 # bugs  log them compactly and retry next cycle instead of
                 # spamming the error log with full tracebacks.

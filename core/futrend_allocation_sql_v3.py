@@ -4928,7 +4928,8 @@ def _bind_actual_allocation_state_guard():
         '_persist_snapshot','_snapshot_locked','flush_pending','_mark_registry_pending',
         '_clear_registry_success_locked','prepare_futrend_cash_commit',
         'supersede_futrend_cash_orphan','discard_futrend_cash_commit',
-        'clear_futrend_zero_terminal_intent','clear_futrend_locally_unsent_full_intent',
+        'clear_futrend_zero_terminal_intent','clear_futrend_locally_unsent_full_intent',
+
         '_clear_futrend_physical_intent','retire_futrend_completed_cash_batch')
     checked=[]
     for name in state_names:

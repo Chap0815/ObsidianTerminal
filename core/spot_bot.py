@@ -844,7 +844,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         status_writer,
         *,
         log_snapshot: bool,
-    ) -> None:
+    ) -> bool:
         """Supervise exits before optional observability/status publication."""
         def read_health(reader, component: str, *args) -> dict[str, Any]:
             try:
@@ -991,6 +991,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
                 self.simulation,
                 threads=threads,
                 extra={
+                    "runtime_health_snapshot": "spot",
                     "open_positions": (
                         None
                         if state_rows is None
@@ -1025,11 +1026,13 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             )
             if published is not True:
                 raise RuntimeError("runtime status publication failed")
+            return True
         except Exception as exc:
             phase = "heartbeat" if log_snapshot else "periodic"
             silent_log(f"{self.BOT_NAME} {phase} runtime status", exc)
+            return False
 
-    def _publish_runtime_heartbeat(self, status_writer, log_event) -> None:
+    def _publish_runtime_heartbeat(self, status_writer, log_event) -> bool:
         """Publish core health even when the human-readable heartbeat fails."""
         def report_error(context: str, exc: Exception) -> None:
             try:
@@ -1037,10 +1040,11 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             except Exception:
                 pass
 
+        published = False
         try:
-            self._publish_periodic_runtime_status(
+            published = self._publish_periodic_runtime_status(
                 status_writer, log_snapshot=True
-            )
+            ) is True
         except Exception as exc:
             report_error("runtime heartbeat status", exc)
         try:
@@ -1056,6 +1060,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             )
         except Exception as exc:
             report_error("runtime heartbeat display", exc)
+        return published
 
     #  Run 
 
@@ -1293,14 +1298,14 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
                 "Four threads running (monitor, scan, reconcile, markout).",
                 "START",
             )
-            self._publish_periodic_runtime_status(
+            initial_status_published = self._publish_periodic_runtime_status(
                 write_runtime_status, log_snapshot=False
             )
 
             #  Main thread: heartbeat + shutdown wait
             try:
-                last_heartbeat = 0.0
-                last_runtime_status = 0.0
+                last_heartbeat = time.monotonic()
+                last_runtime_status = last_heartbeat if initial_status_published is True else float("-inf")
                 self._last_hourly_status = 0.0
                 while not self._shutdown_event.is_set():
                     try:
@@ -1312,15 +1317,17 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
                         # still alive.
                         now = time.monotonic()
                         if now - last_heartbeat >= self.HEARTBEAT_INTERVAL_SEC:
-                            self._publish_runtime_heartbeat(
+                            last_heartbeat = now
+                            published = self._publish_runtime_heartbeat(
                                 write_runtime_status, log_event
                             )
-                            last_heartbeat = now
-                        if now - last_runtime_status >= 5.0:
-                            self._publish_periodic_runtime_status(
+                            # A failed heartbeat write is retried as status on the next tick.
+                            last_runtime_status = time.monotonic() if published is True else float("-inf")
+                        elif now - last_runtime_status >= 5.0:
+                            if self._publish_periodic_runtime_status(
                                 write_runtime_status, log_snapshot=False
-                            )
-                            last_runtime_status = now
+                            ) is True:
+                                last_runtime_status = time.monotonic()
                         # Self-throttling hourly status; never lifecycle-critical.
                         try:
                             from bot_utils.status_report import maybe_send_hourly_status
@@ -1580,11 +1587,11 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         from bot_utils.shutdown_control import (
             CLOSE_POSITIONS,
             PRESERVE_POSITIONS,
-            consume_shutdown_request,
+            consume_launcher_shutdown_mode,
         )
 
         try:
-            mode = consume_shutdown_request()
+            mode = consume_launcher_shutdown_mode(self)
         except Exception as exc:
             self._log_error("Launcher shutdown control", exc)
             return False
@@ -1899,6 +1906,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
                 "_shutdown_close_request_generation",
                 None,
             )
+            launcher_generations = getattr(self, "_launcher_close_generations", None)
         result = {"done": False, "error": None, "failed_count": 0}
         generation = {
             "done": threading.Event(),
@@ -1906,6 +1914,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             "start_raised": False,
             "result": result,
             "request_generation": close_request_generation,
+            "launcher_generations": launcher_generations,
             "checkpoint_lock_deadline": time.monotonic() + self.SHUTDOWN_DEADLINE_SEC,
         }
 
@@ -2042,6 +2051,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         return True
 
     def _emergency_close_all(self, reason: str = "Shutdown") -> None:
+        from bot_utils.shutdown_control import active_launcher_close_generations
         from core.logger import log_event, log_sell, send_telegram, save_trade
         from core.database import save_trade_db
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
@@ -2069,6 +2079,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             completed = _retry_spot_unsubmitted_checkpoints(
                 self, during_shutdown=True, lock_deadline=lock_deadline,
             )
+        scope = active_launcher_close_generations(self)
         result = emergency_close_all_spot(
             ex=self.ex,
             state=self.state,
@@ -2086,6 +2097,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             error_logger=self._log_error,
             close_lock_factory=close_lock,
             release_lock=release_lock,
+            **({"authorized_close_generations": scope} if scope is not None else {}),
         )
         for sym, proof in completed:
             proof.note_lifecycle(self, sym, cleanup=True)

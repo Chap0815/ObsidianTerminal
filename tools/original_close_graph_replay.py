@@ -40,19 +40,32 @@ _OUTER = frozenset({'host.C', 'host._log_error', 'service.utc_time_str',
     'source.public_funding_interval_response','source.bitget_public_funding_rate_response'})
 _RECOVERY_OUTER = frozenset({'source.now_utc', 'source.time_time', 'source.telegram_credentials'})
 _MONITOR_ROW_OUTER = frozenset({'host.C', 'service.try_consume_api_call', 'service.record_api_error'})
-_FAIR_PRICE_OUTER = frozenset({
-    'clock.monotonic_ns', 'clock.mexc_fair_price_now_ms', 'clock.mexc_fair_price_final_monotonic',
-    'exchange.fetch_mexc_fair_price',
-})
-_PROTECTIVE_LOCK_CLOCK = 'clock.protective_close_monotonic'
-_PROTECTIVE_PREPARE_STOP = 'clock.protective_before_submit'
-_PROTECTIVE_INTENT_STOP = 'service.try_consume_api_call'
-_PROTECTIVE_CREATE_STOP = 'exchange.create_order'
-_PROTECTIVE_POSITION_READ = 'exchange.request_protective_positions'
-_PROTECTIVE_CLOSE_CLOCKS = {
-    _PROTECTIVE_LOCK_CLOCK, _PROTECTIVE_PREPARE_STOP,
-    'clock.protective_before_budget', 'clock.protective_method_resolved',
-}
+_FAIR_PRICE_OUTER = frozenset({
+
+    'clock.monotonic_ns', 'clock.mexc_fair_price_now_ms', 'clock.mexc_fair_price_final_monotonic',
+
+    'exchange.fetch_mexc_fair_price',
+
+})
+
+_PROTECTIVE_LOCK_CLOCK = 'clock.protective_close_monotonic'
+
+_PROTECTIVE_PREPARE_STOP = 'clock.protective_before_submit'
+
+_PROTECTIVE_INTENT_STOP = 'service.try_consume_api_call'
+
+_PROTECTIVE_CREATE_STOP = 'exchange.create_order'
+
+_PROTECTIVE_POSITION_READ = 'exchange.request_protective_positions'
+
+_PROTECTIVE_CLOSE_CLOCKS = {
+
+    _PROTECTIVE_LOCK_CLOCK, _PROTECTIVE_PREPARE_STOP,
+
+    'clock.protective_before_budget', 'clock.protective_method_resolved',
+
+}
+
 _FUNDING_LEAVES = frozenset({'exchange.fetch_funding_history', 'exchange.fetch_funding_payments'})
 _FUNDING_POLICY = 'single_direct_receiver_text_blind_funding_transport_v1'
 
@@ -345,8 +358,10 @@ def _validate(graph, deadline, *, allow_funding_transport_errors=False, funding_
         if (type(event) is not dict or event.get('kind') != CLOSE_GRAPH_KIND
                 or event['record_id'] in seen):
             raise UnsupportedCloseReplay('close replay does not infer unsupported port families')
-        if monitor_row and not (joined_close or fair_expiry) and event['request']['service'] == 'service.fetch_mexc_liquidation_mark':
-            raise ValueError('Fair-Price monitor row requires a bound offline continuation')
+        if monitor_row and not (joined_close or fair_expiry) and event['request']['service'] == 'service.fetch_mexc_liquidation_mark':
+
+            raise ValueError('Fair-Price monitor row requires a bound offline continuation')
+
         if monitor_row and not joined_close and event['request']['service'] == 'host.monitor_close':
             raise UnsupportedCloseReplay('standalone monitor row replay cannot contain nested Close')
         service = event['request']['service']
@@ -391,7 +406,8 @@ def _validate(graph, deadline, *, allow_funding_transport_errors=False, funding_
             raise UnsupportedCloseReplay('original close pair differs from its ledger')
         pair_ids.add(start['record_id'])
         if (start['request']['service'] in outer | EXCHANGE_SERVICES
-                and end['outcome']['status'] != 'returned' and start['record_id'] not in allowed
+                and end['outcome']['status'] != 'returned' and start['record_id'] not in allowed
+
                 and start['record_id'] != expiry_id):
             raise UnsupportedCloseReplay('external error classifier semantics are not recorded')
         for event in (start, end):
@@ -593,7 +609,8 @@ class _Session:
             for index, label in zip(positions, ('telegram_token', 'telegram_chat_id')):
                 args[index] = self._secret(label, args[index])
             args = tuple(args)
-        if (role == 'service.record_api_error' and
+        if (role == 'service.record_api_error' and
+
                 (self.family in ('recovery', 'monitor_row') or getattr(self, 'create_expiry', False) is True)):
             from trading.original_recovery_capture import reservation_view
             args = tuple(reservation_view(self, value) for value in args)
@@ -626,10 +643,14 @@ class _Session:
         if role == 'clock.monotonic_ns' and binding is None:
             from trading.original_close_capture import freeze_position_clock_target
             frozen = freeze_position_clock_target(function)
-        elif ((role == 'clock.mexc_fair_price_final_monotonic' and isinstance(self, _MonitorClosePrefix))
-              or (role in _PROTECTIVE_CLOSE_CLOCKS and isinstance(self, _ProtectiveCloseLock))):
-            from trading.original_close_capture import _PositionClockBinding
-            frozen = _PositionClockBinding(function, protective_close=True)
+        elif ((role == 'clock.mexc_fair_price_final_monotonic' and isinstance(self, _MonitorClosePrefix))
+
+              or (role in _PROTECTIVE_CLOSE_CLOCKS and isinstance(self, _ProtectiveCloseLock))):
+
+            from trading.original_close_capture import _PositionClockBinding
+
+            frozen = _PositionClockBinding(function, protective_close=True)
+
         elif self.family == 'recovery' and binding is None:
             from trading.original_recovery_capture import freeze_recovery_target
             frozen = freeze_recovery_target(role, function)
@@ -813,7 +834,8 @@ class _Session:
         if end['phase'] != 'completion' or end['request_event_id'] != start['record_id']:
             raise UnsupportedCloseReplay('external close boundary has unexecuted native children')
         service = start['request']['service']
-        document_budget = self.family == 'monitor_row' or getattr(self, 'protective_create_replay', False) is True
+        document_budget = self.family == 'monitor_row' or getattr(self, 'protective_create_replay', False) is True
+
         transport = _monitor_transport_role(service) if document_budget else service
         snapshot = self.io.call(transport,
             (start['document_before'],), {'native_request_sha256': start['request']['sha256']})
@@ -868,7 +890,8 @@ class _Session:
             if type(value) is not dict or set(value) != {'utc_datetime'}:
                 raise UnsupportedCloseReplay('recovery clock has another recorded shape')
             value = datetime.fromisoformat(value['utc_datetime'])
-        if (start['request']['service'] == 'service.try_consume_api_call'
+        if (start['request']['service'] == 'service.try_consume_api_call'
+
                 and (self.family == 'monitor_row' or getattr(self, 'protective_create_replay', False) is True)):
             from bot_utils.api_budget import ApiCallReservation
             from trading.original_close_graph_contract import document_parts, document_plain_value
@@ -1049,315 +1072,624 @@ def _import_original_graph_payload(value, deadline, *, family=None, allow_fundin
     return graph
 
 
-def import_original_monitor_row_close_join(raw, *, max_seconds=30.):
-    """Reconstruct one joined monitor and its exact Close from validated wire DATA."""
-    if type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30:
-        raise UnsupportedCloseReplay('bounded joined monitor close import required')
-    return _import_original_monitor_row_close_join(raw, time.monotonic() + max_seconds)
-
-
-def _import_original_monitor_row_close_join(raw, deadline, *, create_expiry=False):
-    from core.original_close_graph_reader import _join_monitor_row_close_graphs
-
-    try:
-        value = _decode_original_graph_wire(raw, deadline)
-        if (type(value) is not dict or set(value) != {'schema_version','kind','monitor','close'}
-                or type(value['schema_version']) is not int or value['schema_version'] != 1
-                or value['kind'] != 'original_monitor_close_join_export_v1'):
-            raise UnsupportedCloseReplay('joined monitor close wire requires exactly one monitor and one Close')
-        parent = _import_original_graph_payload(value['monitor'], deadline, monitor_row=True, joined_close=True)
-        child = _import_original_graph_payload(value['close'], deadline, joined_close=True, create_expiry=create_expiry)
-        if parent['cutoff_ms'] != child['cutoff_ms']:
-            raise UnsupportedCloseReplay('joined monitor close requires the same historical cutoff')
-        parent_ids = {row['record']['record_id'] for row in value['monitor']['receipts']}
-        child_ids = {row['record']['record_id'] for row in value['close']['receipts']}
-        if parent_ids & child_ids:
-            raise UnsupportedCloseReplay('joined monitor close receipt identity repeats across graphs')
-        joined = _join_monitor_row_close_graphs(parent, child, parent['cutoff_ms'])
-        if (joined['parent_join_verified'] is not True
-                or joined.get('fair_price_deadline_link_verified') is not True):
-            raise UnsupportedCloseReplay('joined monitor close is missing the exact Fair-Price deadline link')
-        if time.monotonic() >= deadline:
-            raise TimeoutError('joined monitor close import time budget exceeded')
-        return joined
-    except UnsupportedCloseReplay:
-        raise
-    except Exception as error:
-        raise UnsupportedCloseReplay('joined monitor close wire failed closed validation') from error
-
-
-def prepare_original_monitor_close_replay(raw, *, max_seconds=30., create_expiry=False):
-    """Build the receipt-bound event order for a protective Close or local Create expiry."""
-    if type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30 or type(create_expiry) is not bool:
-        raise UnsupportedCloseReplay('bounded protective replay preparation required')
-    deadline = time.monotonic() + max_seconds
-    joined = _import_original_monitor_row_close_join(raw, deadline, create_expiry=create_expiry)
-    try:
-        return _prepare_protective_close_tape(joined, deadline, create_expiry=create_expiry)
-    except UnsupportedCloseReplay:
-        raise
-    except Exception as error:
-        raise UnsupportedCloseReplay('protective replay preparation failed closed validation') from error
-
-
-def _validate_local_protective_expiry(graph):
-    """Qualify only the actual no-submit decision, error propagation and undo."""
-    from core.database import _is_futrend_locally_unsent_claim_mirror
-    from trading.futures_physical_close_pending import FIELD
-    from trading.original_close_graph_contract import document_parts, document_plain_value, protective_deadline
-
-    def one(role):
-        pair, = (pair for pair in graph['pairs'] if pair['request']['request']['service'] == role)
-        return pair
-
-    def plain_result(event):
-        after = event['document_after']
-        return document_plain_value(after, document_parts(after, after=True)[3])
-
-    root = graph['root']['request']
-    base = root['close_invocation']['caller_facts']['symbol'].split('/')[0]
-    deadline = protective_deadline(root)
-    create = one('exchange.create_order')
-    start, end = create['request'], create['completion']
-    dispatch = end.get('protective_dispatch')
-    policy = one('policy.close_inner')
-    parent = policy['request']['request']['sha256']
-    if (dispatch is None or dispatch['sdk_attempted'] is not False or deadline != dispatch['deadline_monotonic']
-            or dispatch['sample_monotonic'] < deadline or start['parent_request_sha256'] != parent
-            or end['outcome'] != {'status': 'raised', 'error_tag': 'FuturesOrderDeadlineExpired'}):
-        raise UnsupportedCloseReplay('protective expiry requires its recorded local Create decision')
-
-    error = one('service.record_api_error')
-    order_endpoint = 'create_order:trend close ' + base
-    budget, = (pair for pair in graph['pairs']
-               if pair['request']['request']['service'] == 'service.try_consume_api_call'
-               and pair['request']['request']['ordinal'] == start['request']['ordinal'] - 2)
-    reservation = plain_result(budget['completion'])
-    before = error['request']['document_before']
-    nodes, args, kwargs, _ = document_parts(before)
-    budget_result = document_parts(budget['completion']['document_after'], after=True)[3]
-    operands = nodes[args['document']]['items']
-    if (len(operands) != 2 or operands[1] != budget_result
-            or error['request']['parent_request_sha256'] != parent
-            or error['request']['request']['ordinal'] != start['request']['ordinal'] + 1
-            or reservation.get('ledger_endpoint') != order_endpoint or reservation.get('row_id') is None
-            or reservation.get('allowed') is not True or plain_result(error['completion']) is not None
-            or document_plain_value(before, kwargs)
-            or not _same(document_plain_value(before, args), [order_endpoint, reservation])):
-        raise UnsupportedCloseReplay('protective expiry error report differs from its Create reservation')
-
-    exception = document_parts(end['document_after'], after=True)[3]
-    exits = [pair for pair in graph['pairs'] if pair['request']['request']['service'] == 'context.exit']
-    guard, = (pair for pair in exits
-              if pair['request']['context']['role'] == 'bot_utils.trade_state.registry_order_guard')
-    lock, = (pair for pair in exits if pair['request']['context']['role'] == 'core.symbol_locks.close_lock')
-    suffix = [pair for pair in graph['pairs']
-              if pair['request']['request']['ordinal'] >= start['request']['ordinal']]
-    suffix.sort(key=lambda pair: pair['request']['request']['ordinal'])
-    if suffix != [create, error, guard, lock]:
-        raise UnsupportedCloseReplay('protective expiry contains an unexpected request after local Create')
-    before = guard['request']['document_before']
-    nodes, args, _, _ = document_parts(before)
-    _owner, kind, actual, trace = nodes[args['document']]['items']
-    lock_before = lock['request']['document_before']
-    lock_nodes, lock_args, _, _ = document_parts(lock_before)
-    if (type(exception) is not dict or exception.get('kind') != 'exception'
-            or kind.get('kind') != 'exception_type' or trace.get('kind') != 'traceback'
-            or guard['request']['parent_request_sha256'] != parent
-            or guard['request']['request']['ordinal'] != error['request']['request']['ordinal'] + 1
-            or not _same(actual, exception) or plain_result(guard['completion']) is not False
-            or lock_nodes[lock_args['document']]['items'][1:] != [None, None, None]
-            or plain_result(lock['completion']) is not False):
-        raise UnsupportedCloseReplay('protective expiry did not propagate its error through the native guard')
-    guard_start, guard_end = guard['request']['record_id'], guard['completion']['record_id']
-    error_documents = {
-        (end['record_id'], 'document_after'): [exception],
-        (guard_start, 'document_before'): [kind, actual, trace],
-        (guard_end, 'document_before'): [kind, actual, trace],
-        (guard_end, 'document_after'): [kind, actual, trace],
-    }
-    error_kinds = ('exception', 'exception_type', 'traceback')
-    for pair in graph['pairs']:
-        for phase in ('request', 'completion'):
-            event = pair[phase]
-            for field in ('document_before', 'document_after'):
-                snapshot = event[field]
-                if snapshot is None:
-                    continue
-                expected = error_documents.pop((event['record_id'], field), [])
-                refs = [token for token in snapshot['native_refs'] if token['kind'] in error_kinds]
-                if not _same(refs, expected):
-                    raise UnsupportedCloseReplay('protective expiry has an unexpected error identity')
-                if refs:
-                    pending = [snapshot['root'], *(node['items'] for node in snapshot['documents'])]
-                    count = 0
-                    while pending:
-                        token = pending.pop()
-                        if type(token) is list:
-                            pending.extend(token)
-                        elif type(token) is dict and token.get('kind') in error_kinds:
-                            count += 1
-                    if count != len(expected):
-                        raise UnsupportedCloseReplay('protective expiry reuses its error outside the recorded guard exit')
-    if error_documents:
-        raise UnsupportedCloseReplay('protective expiry lacks its original error documents')
-
-    init, = one('state.physical_initialize')['leaf_records']
-    cid, undo = policy['leaf_records']
-    report, = one('state.physical_reporting')['leaf_records']
-    receipts = [leaf['record'] for leaf in (init, cid, report, undo)]
-    revisions = [record['facts']['revision'] for record in receipts]
-    if (sum(len(pair['leaf_records']) for pair in graph['pairs']) != 4
-            or any(record['kind'] != 'state_file_write_ack' for record in receipts)
-            or len({record['writer_id'] for record in receipts}) != 1
-            or len(set(revisions)) != 4 or sorted(revisions) != revisions):
-        raise UnsupportedCloseReplay('protective expiry lacks its original State write chain')
-    pre, post = (record['facts']['snapshot'] for record in receipts[-2:])
-    current = pre[base]
-    scope = current[FIELD]['scope']
-    if (not _is_futrend_locally_unsent_claim_mirror(current, post[base], runtime_scope=scope, symbol=base)
-            or not _same({k: v for k, v in pre.items() if k != base}, {k: v for k, v in post.items() if k != base})
-            or not guard['completion']['observation']['monotonic_ns'] <= receipts[-1]['original_ack_monotonic_ns']
-                <= lock['request']['observation']['monotonic_ns']):
-        raise UnsupportedCloseReplay('protective expiry State undo differs from its original guarded postimage')
-    return start['record_id']
-
-
-def _prepare_protective_close_tape(joined, deadline, *, create_expiry=False):
-    from trading.original_close_graph_contract import (
-        document_parts, document_plain_value, protective_deadline, validate_protective_order_budget,
-    )
-
-    def service(pair):
-        return pair['request']['request']['service']
-
-    def children(graph, parent):
-        parent_hash = parent['request']['request']['sha256']
-        matches = (pair for pair in graph['pairs']
-                   if pair['request']['parent_request_sha256'] == parent_hash)
-        return sorted(matches, key=lambda pair: pair['request']['request']['ordinal'])
-
-    def returned(pair):
-        event = pair['completion']
-        if event['outcome']['status'] != 'returned':
-            raise UnsupportedCloseReplay('protective replay requires a returned clock or reservation')
-        after = event['document_after']
-        return document_plain_value(after, document_parts(after, after=True)[3])
-
-    def clock_sample(pair):
-        sample = returned(pair)
-        lower, upper = (pair[phase]['observation']['monotonic_ns'] for phase in ('request', 'completion'))
-        if type(lower) is not int or type(upper) is not int or not lower / 1e9 <= sample <= upper / 1e9:
-            raise UnsupportedCloseReplay('protective replay clock falls outside its recorded call interval')
-        return sample
-
-    parent, child = joined['parent'], joined['child']
-    fair, = (pair for pair in parent['pairs'] if service(pair) == 'service.fetch_mexc_liquidation_mark')
-    bridge, = (pair for pair in parent['pairs'] if service(pair) == 'host.monitor_close')
-    fair_leaves = children(parent, fair)
-    if ('fair_dispatch' not in fair_leaves[2]['completion']
-            or service(fair_leaves[-1]) != 'clock.mexc_fair_price_final_monotonic'):
-        raise UnsupportedCloseReplay('protective replay requires the recorded Fair-Price dispatch and final clock')
-
-    root = child['root']
-    facts = root['request']['close_invocation']['caller_facts']
-    base = facts['symbol'].split('/')[0]
-    mark_deadline = protective_deadline(root['request'])
-    root_calls = children(child, root)
-    root_clocks = [pair for pair in root_calls if service(pair) == 'clock.protective_close_monotonic']
-    lock_context, = (roles for roles in child['contexts'].values()
-                     if roles['context_factory']['request']['context']['role'] == 'core.symbol_locks.close_lock')
-    lock, enter, release = (lock_context[role] for role in ('context_factory', 'context_enter', 'context_exit'))
-    before = lock['request']['document_before']
-    _, lock_args, lock_kwargs, _ = document_parts(before)
-    lock_options = document_plain_value(before, lock_kwargs)
-    if document_plain_value(before, lock_args) != [base] or lock_options.get('bot_name') != 'FUTREND':
-        raise UnsupportedCloseReplay('protective replay Close lock belongs to another position scope')
-    host_inner, = (pair for pair in root_calls if service(pair) == 'host._close_inner')
-    state_get, = (pair for pair in root_calls if service(pair) == 'state.get')
-    generation, = (pair for pair in root_calls if service(pair) == 'service.same_position_generation')
-    if len(root_clocks) != 3:
-        raise UnsupportedCloseReplay('protective replay requires the three recorded Close decision clocks')
-    first, checked, rechecked = root_clocks
-    lock_path = [first, lock, enter, state_get, generation, checked, rechecked, host_inner, release]
-    if [pair for pair in root_calls if pair in lock_path] != lock_path or returned(enter) is not True:
-        raise UnsupportedCloseReplay('protective replay requires the recorded acquired Close lock')
-    before = state_get['request']['document_before']
-    live = returned(state_get)
-    if (document_plain_value(before, document_parts(before)[1]) != [base]
-            or type(live) is not dict or not live.get('entry_id')
-            or live['entry_id'] != facts['row'].get('entry_id')
-            or live.get('entry_price_unverified') is not True
-            or live.get('verified_flat_pending_accounting') or returned(generation) is not True):
-        raise UnsupportedCloseReplay('protective replay state differs from the locked Close generation')
-    root_samples = [clock_sample(pair) for pair in root_clocks]
-    expected_timeout = min(5.0, mark_deadline - root_samples[0])
-    if expected_timeout <= 0 or lock_options.get('timeout') != expected_timeout:
-        raise UnsupportedCloseReplay('protective replay Close lock timeout differs from the recorded clock')
-
-    policy, = (pair for pair in children(child, host_inner) if service(pair) == 'policy.close_inner')
-    inner_calls = children(child, policy)
-    order, = (pair for pair in inner_calls if service(pair) == 'exchange.create_order')
-    dispatch = order['completion'].get('protective_dispatch')
-    if dispatch is None or dispatch['sdk_attempted'] is not (not create_expiry):
-        raise UnsupportedCloseReplay('protective replay requires the recorded SDK dispatch decision')
-    clocks = []
-    for role in ('clock.protective_before_submit', 'clock.protective_before_budget',
-                 'clock.protective_method_resolved'):
-        clock, = (pair for pair in inner_calls if service(pair) == role)
-        clocks.append(clock)
-    submit, budget, resolved = (inner_calls.index(pair) for pair in clocks)
-    if not (submit < budget < resolved == budget + 2 and inner_calls[resolved + 1] is order):
-        raise UnsupportedCloseReplay('protective replay does not have the recorded submit and reservation sequence')
-    reservation = inner_calls[budget + 1]
-    if service(reservation) != 'service.try_consume_api_call':
-        raise UnsupportedCloseReplay('protective replay lacks its order reservation')
-    before = reservation['request']['document_before']
-    _, args, kwargs, _ = document_parts(before)
-    if (document_plain_value(before, args) != ['create_order:trend close ' + base]
-            or document_plain_value(before, kwargs).get('deadline_monotonic') != mark_deadline):
-        raise UnsupportedCloseReplay('protective replay reservation differs from the order deadline or endpoint')
-    validate_protective_order_budget(root['request'], reservation['completion'], policy['request'])
-    reservation_value = returned(reservation)
-    if reservation_value.get('allowed') is not True or reservation_value.get('row_id') is None:
-        raise UnsupportedCloseReplay('protective replay lacks its durable order reservation')
-    samples = [clock_sample(pair) for pair in clocks]
-    if not (returned(fair_leaves[-1]) <= root_samples[0] <= root_samples[1] <= root_samples[2]
-            <= samples[0] <= samples[1] <= samples[2] < mark_deadline
-            and samples[2] <= dispatch['sample_monotonic']
-            and (dispatch['sample_monotonic'] >= mark_deadline) is create_expiry):
-        raise UnsupportedCloseReplay('protective replay clock sequence differs from its deadline')
-
-    def graph_events(graph):
-        return [graph['root']['request'], *(row['event'] for row in graph['records']),
-                graph['root']['completion']]
-
-    parent_events, child_events = graph_events(parent), graph_events(child)
-    edge = parent_events.index(bridge['request'])
-    if parent_events[edge + 1] != bridge['completion']:
-        raise UnsupportedCloseReplay('protective replay bridge is not a single paired parent call')
-    timeline = [
-        *(('monitor', event) for event in parent_events[:edge + 1]),
-        *(('close', event) for event in child_events),
-        *(('monitor', event) for event in parent_events[edge + 1:]),
-    ]
-    events = []
-    last_observed = None
-    for lane, event in timeline:
-        if time.monotonic() >= deadline:
-            raise TimeoutError('protective replay preparation exceeded its time budget')
-        observed = event['observation']['monotonic_ns']
-        if observed is not None:
-            if last_observed is not None and observed < last_observed:
-                raise UnsupportedCloseReplay('protective replay crosses the original monitor Close interval')
-            last_observed = observed
-        events.append({'lane': lane, 'phase': event['phase'], 'service': event['request']['service'],
-                       'record_id': event['record_id'], 'record_sha256': digest(event)})
-    if time.monotonic() >= deadline:
-        raise TimeoutError('protective replay preparation exceeded its time budget')
-    return {**joined, 'event_tape': events, 'monitor_close_record_id': bridge['request']['record_id']}
-
-
+def import_original_monitor_row_close_join(raw, *, max_seconds=30.):
+
+    """Reconstruct one joined monitor and its exact Close from validated wire DATA."""
+
+    if type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30:
+
+        raise UnsupportedCloseReplay('bounded joined monitor close import required')
+
+    return _import_original_monitor_row_close_join(raw, time.monotonic() + max_seconds)
+
+
+
+
+
+def _import_original_monitor_row_close_join(raw, deadline, *, create_expiry=False):
+
+    from core.original_close_graph_reader import _join_monitor_row_close_graphs
+
+
+
+    try:
+
+        value = _decode_original_graph_wire(raw, deadline)
+
+        if (type(value) is not dict or set(value) != {'schema_version','kind','monitor','close'}
+
+                or type(value['schema_version']) is not int or value['schema_version'] != 1
+
+                or value['kind'] != 'original_monitor_close_join_export_v1'):
+
+            raise UnsupportedCloseReplay('joined monitor close wire requires exactly one monitor and one Close')
+
+        parent = _import_original_graph_payload(value['monitor'], deadline, monitor_row=True, joined_close=True)
+
+        child = _import_original_graph_payload(value['close'], deadline, joined_close=True, create_expiry=create_expiry)
+
+        if parent['cutoff_ms'] != child['cutoff_ms']:
+
+            raise UnsupportedCloseReplay('joined monitor close requires the same historical cutoff')
+
+        parent_ids = {row['record']['record_id'] for row in value['monitor']['receipts']}
+
+        child_ids = {row['record']['record_id'] for row in value['close']['receipts']}
+
+        if parent_ids & child_ids:
+
+            raise UnsupportedCloseReplay('joined monitor close receipt identity repeats across graphs')
+
+        joined = _join_monitor_row_close_graphs(parent, child, parent['cutoff_ms'])
+
+        if (joined['parent_join_verified'] is not True
+
+                or joined.get('fair_price_deadline_link_verified') is not True):
+
+            raise UnsupportedCloseReplay('joined monitor close is missing the exact Fair-Price deadline link')
+
+        if time.monotonic() >= deadline:
+
+            raise TimeoutError('joined monitor close import time budget exceeded')
+
+        return joined
+
+    except UnsupportedCloseReplay:
+
+        raise
+
+    except Exception as error:
+
+        raise UnsupportedCloseReplay('joined monitor close wire failed closed validation') from error
+
+
+
+
+
+def prepare_original_monitor_close_replay(raw, *, max_seconds=30., create_expiry=False):
+
+    """Build the receipt-bound event order for a protective Close or local Create expiry."""
+
+    if type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30 or type(create_expiry) is not bool:
+
+        raise UnsupportedCloseReplay('bounded protective replay preparation required')
+
+    deadline = time.monotonic() + max_seconds
+
+    joined = _import_original_monitor_row_close_join(raw, deadline, create_expiry=create_expiry)
+
+    try:
+
+        return _prepare_protective_close_tape(joined, deadline, create_expiry=create_expiry)
+
+    except UnsupportedCloseReplay:
+
+        raise
+
+    except Exception as error:
+
+        raise UnsupportedCloseReplay('protective replay preparation failed closed validation') from error
+
+
+
+
+
+def _validate_local_protective_expiry(graph):
+
+    """Qualify only the actual no-submit decision, error propagation and undo."""
+
+    from core.database import _is_futrend_locally_unsent_claim_mirror
+
+    from trading.futures_physical_close_pending import FIELD
+
+    from trading.original_close_graph_contract import document_parts, document_plain_value, protective_deadline
+
+
+
+    def one(role):
+
+        pair, = (pair for pair in graph['pairs'] if pair['request']['request']['service'] == role)
+
+        return pair
+
+
+
+    def plain_result(event):
+
+        after = event['document_after']
+
+        return document_plain_value(after, document_parts(after, after=True)[3])
+
+
+
+    root = graph['root']['request']
+
+    base = root['close_invocation']['caller_facts']['symbol'].split('/')[0]
+
+    deadline = protective_deadline(root)
+
+    create = one('exchange.create_order')
+
+    start, end = create['request'], create['completion']
+
+    dispatch = end.get('protective_dispatch')
+
+    policy = one('policy.close_inner')
+
+    parent = policy['request']['request']['sha256']
+
+    if (dispatch is None or dispatch['sdk_attempted'] is not False or deadline != dispatch['deadline_monotonic']
+
+            or dispatch['sample_monotonic'] < deadline or start['parent_request_sha256'] != parent
+
+            or end['outcome'] != {'status': 'raised', 'error_tag': 'FuturesOrderDeadlineExpired'}):
+
+        raise UnsupportedCloseReplay('protective expiry requires its recorded local Create decision')
+
+
+
+    error = one('service.record_api_error')
+
+    order_endpoint = 'create_order:trend close ' + base
+
+    budget, = (pair for pair in graph['pairs']
+
+               if pair['request']['request']['service'] == 'service.try_consume_api_call'
+
+               and pair['request']['request']['ordinal'] == start['request']['ordinal'] - 2)
+
+    reservation = plain_result(budget['completion'])
+
+    before = error['request']['document_before']
+
+    nodes, args, kwargs, _ = document_parts(before)
+
+    budget_result = document_parts(budget['completion']['document_after'], after=True)[3]
+
+    operands = nodes[args['document']]['items']
+
+    if (len(operands) != 2 or operands[1] != budget_result
+
+            or error['request']['parent_request_sha256'] != parent
+
+            or error['request']['request']['ordinal'] != start['request']['ordinal'] + 1
+
+            or reservation.get('ledger_endpoint') != order_endpoint or reservation.get('row_id') is None
+
+            or reservation.get('allowed') is not True or plain_result(error['completion']) is not None
+
+            or document_plain_value(before, kwargs)
+
+            or not _same(document_plain_value(before, args), [order_endpoint, reservation])):
+
+        raise UnsupportedCloseReplay('protective expiry error report differs from its Create reservation')
+
+
+
+    exception = document_parts(end['document_after'], after=True)[3]
+
+    exits = [pair for pair in graph['pairs'] if pair['request']['request']['service'] == 'context.exit']
+
+    guard, = (pair for pair in exits
+
+              if pair['request']['context']['role'] == 'bot_utils.trade_state.registry_order_guard')
+
+    lock, = (pair for pair in exits if pair['request']['context']['role'] == 'core.symbol_locks.close_lock')
+
+    suffix = [pair for pair in graph['pairs']
+
+              if pair['request']['request']['ordinal'] >= start['request']['ordinal']]
+
+    suffix.sort(key=lambda pair: pair['request']['request']['ordinal'])
+
+    if suffix != [create, error, guard, lock]:
+
+        raise UnsupportedCloseReplay('protective expiry contains an unexpected request after local Create')
+
+    before = guard['request']['document_before']
+
+    nodes, args, _, _ = document_parts(before)
+
+    _owner, kind, actual, trace = nodes[args['document']]['items']
+
+    lock_before = lock['request']['document_before']
+
+    lock_nodes, lock_args, _, _ = document_parts(lock_before)
+
+    if (type(exception) is not dict or exception.get('kind') != 'exception'
+
+            or kind.get('kind') != 'exception_type' or trace.get('kind') != 'traceback'
+
+            or guard['request']['parent_request_sha256'] != parent
+
+            or guard['request']['request']['ordinal'] != error['request']['request']['ordinal'] + 1
+
+            or not _same(actual, exception) or plain_result(guard['completion']) is not False
+
+            or lock_nodes[lock_args['document']]['items'][1:] != [None, None, None]
+
+            or plain_result(lock['completion']) is not False):
+
+        raise UnsupportedCloseReplay('protective expiry did not propagate its error through the native guard')
+
+    guard_start, guard_end = guard['request']['record_id'], guard['completion']['record_id']
+
+    error_documents = {
+
+        (end['record_id'], 'document_after'): [exception],
+
+        (guard_start, 'document_before'): [kind, actual, trace],
+
+        (guard_end, 'document_before'): [kind, actual, trace],
+
+        (guard_end, 'document_after'): [kind, actual, trace],
+
+    }
+
+    error_kinds = ('exception', 'exception_type', 'traceback')
+
+    for pair in graph['pairs']:
+
+        for phase in ('request', 'completion'):
+
+            event = pair[phase]
+
+            for field in ('document_before', 'document_after'):
+
+                snapshot = event[field]
+
+                if snapshot is None:
+
+                    continue
+
+                expected = error_documents.pop((event['record_id'], field), [])
+
+                refs = [token for token in snapshot['native_refs'] if token['kind'] in error_kinds]
+
+                if not _same(refs, expected):
+
+                    raise UnsupportedCloseReplay('protective expiry has an unexpected error identity')
+
+                if refs:
+
+                    pending = [snapshot['root'], *(node['items'] for node in snapshot['documents'])]
+
+                    count = 0
+
+                    while pending:
+
+                        token = pending.pop()
+
+                        if type(token) is list:
+
+                            pending.extend(token)
+
+                        elif type(token) is dict and token.get('kind') in error_kinds:
+
+                            count += 1
+
+                    if count != len(expected):
+
+                        raise UnsupportedCloseReplay('protective expiry reuses its error outside the recorded guard exit')
+
+    if error_documents:
+
+        raise UnsupportedCloseReplay('protective expiry lacks its original error documents')
+
+
+
+    init, = one('state.physical_initialize')['leaf_records']
+
+    cid, undo = policy['leaf_records']
+
+    report, = one('state.physical_reporting')['leaf_records']
+
+    receipts = [leaf['record'] for leaf in (init, cid, report, undo)]
+
+    revisions = [record['facts']['revision'] for record in receipts]
+
+    if (sum(len(pair['leaf_records']) for pair in graph['pairs']) != 4
+
+            or any(record['kind'] != 'state_file_write_ack' for record in receipts)
+
+            or len({record['writer_id'] for record in receipts}) != 1
+
+            or len(set(revisions)) != 4 or sorted(revisions) != revisions):
+
+        raise UnsupportedCloseReplay('protective expiry lacks its original State write chain')
+
+    pre, post = (record['facts']['snapshot'] for record in receipts[-2:])
+
+    current = pre[base]
+
+    scope = current[FIELD]['scope']
+
+    if (not _is_futrend_locally_unsent_claim_mirror(current, post[base], runtime_scope=scope, symbol=base)
+
+            or not _same({k: v for k, v in pre.items() if k != base}, {k: v for k, v in post.items() if k != base})
+
+            or not guard['completion']['observation']['monotonic_ns'] <= receipts[-1]['original_ack_monotonic_ns']
+
+                <= lock['request']['observation']['monotonic_ns']):
+
+        raise UnsupportedCloseReplay('protective expiry State undo differs from its original guarded postimage')
+
+    return start['record_id']
+
+
+
+
+
+def _prepare_protective_close_tape(joined, deadline, *, create_expiry=False):
+
+    from trading.original_close_graph_contract import (
+
+        document_parts, document_plain_value, protective_deadline, validate_protective_order_budget,
+
+    )
+
+
+
+    def service(pair):
+
+        return pair['request']['request']['service']
+
+
+
+    def children(graph, parent):
+
+        parent_hash = parent['request']['request']['sha256']
+
+        matches = (pair for pair in graph['pairs']
+
+                   if pair['request']['parent_request_sha256'] == parent_hash)
+
+        return sorted(matches, key=lambda pair: pair['request']['request']['ordinal'])
+
+
+
+    def returned(pair):
+
+        event = pair['completion']
+
+        if event['outcome']['status'] != 'returned':
+
+            raise UnsupportedCloseReplay('protective replay requires a returned clock or reservation')
+
+        after = event['document_after']
+
+        return document_plain_value(after, document_parts(after, after=True)[3])
+
+
+
+    def clock_sample(pair):
+
+        sample = returned(pair)
+
+        lower, upper = (pair[phase]['observation']['monotonic_ns'] for phase in ('request', 'completion'))
+
+        if type(lower) is not int or type(upper) is not int or not lower / 1e9 <= sample <= upper / 1e9:
+
+            raise UnsupportedCloseReplay('protective replay clock falls outside its recorded call interval')
+
+        return sample
+
+
+
+    parent, child = joined['parent'], joined['child']
+
+    fair, = (pair for pair in parent['pairs'] if service(pair) == 'service.fetch_mexc_liquidation_mark')
+
+    bridge, = (pair for pair in parent['pairs'] if service(pair) == 'host.monitor_close')
+
+    fair_leaves = children(parent, fair)
+
+    if ('fair_dispatch' not in fair_leaves[2]['completion']
+
+            or service(fair_leaves[-1]) != 'clock.mexc_fair_price_final_monotonic'):
+
+        raise UnsupportedCloseReplay('protective replay requires the recorded Fair-Price dispatch and final clock')
+
+
+
+    root = child['root']
+
+    facts = root['request']['close_invocation']['caller_facts']
+
+    base = facts['symbol'].split('/')[0]
+
+    mark_deadline = protective_deadline(root['request'])
+
+    root_calls = children(child, root)
+
+    root_clocks = [pair for pair in root_calls if service(pair) == 'clock.protective_close_monotonic']
+
+    lock_context, = (roles for roles in child['contexts'].values()
+
+                     if roles['context_factory']['request']['context']['role'] == 'core.symbol_locks.close_lock')
+
+    lock, enter, release = (lock_context[role] for role in ('context_factory', 'context_enter', 'context_exit'))
+
+    before = lock['request']['document_before']
+
+    _, lock_args, lock_kwargs, _ = document_parts(before)
+
+    lock_options = document_plain_value(before, lock_kwargs)
+
+    if document_plain_value(before, lock_args) != [base] or lock_options.get('bot_name') != 'FUTREND':
+
+        raise UnsupportedCloseReplay('protective replay Close lock belongs to another position scope')
+
+    host_inner, = (pair for pair in root_calls if service(pair) == 'host._close_inner')
+
+    state_get, = (pair for pair in root_calls if service(pair) == 'state.get')
+
+    generation, = (pair for pair in root_calls if service(pair) == 'service.same_position_generation')
+
+    if len(root_clocks) != 3:
+
+        raise UnsupportedCloseReplay('protective replay requires the three recorded Close decision clocks')
+
+    first, checked, rechecked = root_clocks
+
+    lock_path = [first, lock, enter, state_get, generation, checked, rechecked, host_inner, release]
+
+    if [pair for pair in root_calls if pair in lock_path] != lock_path or returned(enter) is not True:
+
+        raise UnsupportedCloseReplay('protective replay requires the recorded acquired Close lock')
+
+    before = state_get['request']['document_before']
+
+    live = returned(state_get)
+
+    if (document_plain_value(before, document_parts(before)[1]) != [base]
+
+            or type(live) is not dict or not live.get('entry_id')
+
+            or live['entry_id'] != facts['row'].get('entry_id')
+
+            or live.get('entry_price_unverified') is not True
+
+            or live.get('verified_flat_pending_accounting') or returned(generation) is not True):
+
+        raise UnsupportedCloseReplay('protective replay state differs from the locked Close generation')
+
+    root_samples = [clock_sample(pair) for pair in root_clocks]
+
+    expected_timeout = min(5.0, mark_deadline - root_samples[0])
+
+    if expected_timeout <= 0 or lock_options.get('timeout') != expected_timeout:
+
+        raise UnsupportedCloseReplay('protective replay Close lock timeout differs from the recorded clock')
+
+
+
+    policy, = (pair for pair in children(child, host_inner) if service(pair) == 'policy.close_inner')
+
+    inner_calls = children(child, policy)
+
+    order, = (pair for pair in inner_calls if service(pair) == 'exchange.create_order')
+
+    dispatch = order['completion'].get('protective_dispatch')
+
+    if dispatch is None or dispatch['sdk_attempted'] is not (not create_expiry):
+
+        raise UnsupportedCloseReplay('protective replay requires the recorded SDK dispatch decision')
+
+    clocks = []
+
+    for role in ('clock.protective_before_submit', 'clock.protective_before_budget',
+
+                 'clock.protective_method_resolved'):
+
+        clock, = (pair for pair in inner_calls if service(pair) == role)
+
+        clocks.append(clock)
+
+    submit, budget, resolved = (inner_calls.index(pair) for pair in clocks)
+
+    if not (submit < budget < resolved == budget + 2 and inner_calls[resolved + 1] is order):
+
+        raise UnsupportedCloseReplay('protective replay does not have the recorded submit and reservation sequence')
+
+    reservation = inner_calls[budget + 1]
+
+    if service(reservation) != 'service.try_consume_api_call':
+
+        raise UnsupportedCloseReplay('protective replay lacks its order reservation')
+
+    before = reservation['request']['document_before']
+
+    _, args, kwargs, _ = document_parts(before)
+
+    if (document_plain_value(before, args) != ['create_order:trend close ' + base]
+
+            or document_plain_value(before, kwargs).get('deadline_monotonic') != mark_deadline):
+
+        raise UnsupportedCloseReplay('protective replay reservation differs from the order deadline or endpoint')
+
+    validate_protective_order_budget(root['request'], reservation['completion'], policy['request'])
+
+    reservation_value = returned(reservation)
+
+    if reservation_value.get('allowed') is not True or reservation_value.get('row_id') is None:
+
+        raise UnsupportedCloseReplay('protective replay lacks its durable order reservation')
+
+    samples = [clock_sample(pair) for pair in clocks]
+
+    if not (returned(fair_leaves[-1]) <= root_samples[0] <= root_samples[1] <= root_samples[2]
+
+            <= samples[0] <= samples[1] <= samples[2] < mark_deadline
+
+            and samples[2] <= dispatch['sample_monotonic']
+
+            and (dispatch['sample_monotonic'] >= mark_deadline) is create_expiry):
+
+        raise UnsupportedCloseReplay('protective replay clock sequence differs from its deadline')
+
+
+
+    def graph_events(graph):
+
+        return [graph['root']['request'], *(row['event'] for row in graph['records']),
+
+                graph['root']['completion']]
+
+
+
+    parent_events, child_events = graph_events(parent), graph_events(child)
+
+    edge = parent_events.index(bridge['request'])
+
+    if parent_events[edge + 1] != bridge['completion']:
+
+        raise UnsupportedCloseReplay('protective replay bridge is not a single paired parent call')
+
+    timeline = [
+
+        *(('monitor', event) for event in parent_events[:edge + 1]),
+
+        *(('close', event) for event in child_events),
+
+        *(('monitor', event) for event in parent_events[edge + 1:]),
+
+    ]
+
+    events = []
+
+    last_observed = None
+
+    for lane, event in timeline:
+
+        if time.monotonic() >= deadline:
+
+            raise TimeoutError('protective replay preparation exceeded its time budget')
+
+        observed = event['observation']['monotonic_ns']
+
+        if observed is not None:
+
+            if last_observed is not None and observed < last_observed:
+
+                raise UnsupportedCloseReplay('protective replay crosses the original monitor Close interval')
+
+            last_observed = observed
+
+        events.append({'lane': lane, 'phase': event['phase'], 'service': event['request']['service'],
+
+                       'record_id': event['record_id'], 'record_sha256': digest(event)})
+
+    if time.monotonic() >= deadline:
+
+        raise TimeoutError('protective replay preparation exceeded its time budget')
+
+    return {**joined, 'event_tape': events, 'monitor_close_record_id': bridge['request']['record_id']}
+
+
+
+
+
 def import_original_close_graph(raw, *, max_seconds=30., allow_funding_transport_errors=False, _family=None):
     """Import current DATA only; no original issuer or FirstACK is reconstructed."""
     if(type(max_seconds)not in(int,float)or not 0<max_seconds<=30
@@ -1651,340 +1983,674 @@ class _MonitorCloseReached(BaseException):
     pass
 
 
-class _ProtectiveCloseLock(_Session):
-    def __init__(self, graph, host, io, events, started, finished, *, full=False, create_expiry=False):
-        super().__init__(graph, host, io, events)
-        self.outer = self.outer | _PROTECTIVE_CLOSE_CLOCKS
-        self.stop_role = None if full else events[-1]['request']['service']
-        self.protective_create_execution = full
-        self.create_expiry = create_expiry
-        self.expiry_error = None
-        if create_expiry:
-            self.outer = self.outer | {'service.record_api_error'}
-        self.protective_create_replay = full or self.stop_role == _PROTECTIVE_CREATE_STOP
-        self.create_sample = None
-        self.approval_verified = False
-        self.report_revision = None
-        if self.protective_create_replay:
-            self.outer = self.outer | {_PROTECTIVE_INTENT_STOP}
-        self.reached = _Abort('protective close reached its recorded stop request')
-        self.started, self.finished = started, finished
-        self.verified_physical_writes = {}
-        self.initial_revision = None
-        self.order_guard = None
-        self.position_reads = []
-        self.physical_pairs = {pair['request']['request']['service']: pair for pair in graph['pairs']
-                               if pair['request']['request']['service'] in (
-                                   'policy.close_inner', 'state.physical_initialize', 'state.physical_reporting',
-                                   'state.physical_checkpoint',
-                               )}
-
-    def require_isolated_state(self):
-        from pathlib import Path
-        from bot_utils.trade_state import TradeState
-        from core import database
-        from core.paths import PROJECT_ROOT
-        from research_runtime import research_runtime_paths
-
-        state = self.host.state
-        research = research_runtime_paths(PROJECT_ROOT)
-        if research is None or type(state) is not TradeState:
-            raise _Abort('protective close requires isolated research lock, database and State paths')
-        state_path = Path(state._db_file).resolve(strict=True)
-        database_path = Path(database.DB_PATH).resolve(strict=True)
-        if (any(not path.is_file() or not path.is_relative_to(research.runtime_root)
-                for path in (state_path, database_path)) or state_path.samefile(database_path)):
-            raise _Abort('protective close requires isolated research lock, database and State paths')
-        connection = database.get_connection()
-        main, = (file for _, name, file in connection.execute('PRAGMA database_list') if name == 'main')
-        if not main or Path(main).resolve(strict=True) != database_path or connection.in_transaction:
-            raise _Abort('protective close advisory database handle differs from its isolated path or transaction')
-        if connection.execute(
-            "SELECT 1 FROM temp.sqlite_schema WHERE lower(tbl_name) IN ('advisory_locks','bot_open_positions') LIMIT 1"
-        ).fetchone() is not None:
-            raise _Abort('isolated SQLite has temporary shadowing of the protective close tables')
-
-    def context(self, factory, args, kwargs, *, role, owner=None):
-        if (role == 'bot_utils.trade_state.registry_order_guard'
-                and (self.stop_role == _PROTECTIVE_INTENT_STOP or self.protective_create_replay)):
-            from bot_utils.trade_state import TradeState
-
-            state, base, _row = args
-            native = state.registry_order_guard
-            if (state is not self.host.state or type(state) is not TradeState
-                    or type(native) is not MethodType or native.__self__ is not state
-                    or native.__func__ is not TradeState.registry_order_guard or self.order_guard is not None):
-                raise _Abort('isolated physical intent requires its native State order guard')
-            self.order_guard = (state, base)
-            self.verify_order_guard(0)
-        return super().context(factory, args, kwargs, role=role, owner=owner)
-
-    def verify_order_guard(self, expected):
-        if self.order_guard is None:
-            raise _Abort('isolated physical intent lost its State order guard')
-        state, base = self.order_guard
-        with state._lock:
-            actual = state._registry_order_inflight.get(base, 0)
-        if self.host.state is not state or type(actual) is not int or actual != expected:
-            raise _Abort('isolated physical intent State order guard count differs')
-
-    def invoke(self, role, function, args, kwargs, *, external=False, graph_role='call'):
-        if role == 'state.get' or role == 'policy.close_inner' and self.stop_role != 'host._close_inner':
-            from bot_utils.trade_state import TradeState
-            state = self.host.state
-            if type(state) is not TradeState or (role == 'state.get' and (
-                type(function) is not MethodType or function.__self__ is not state
-                or function.__func__ is not TradeState.get
-            )):
-                raise _Abort('protective close requires the isolated native State read')
-            if not state._registry_lock.acquire(timeout=self.io.remaining()):
-                raise _Abort('protective close could not acquire its State registry lock')
-            try:
-                if state._registry_retry_pending:
-                    raise _Abort('protective close State has pending registry writes')
-                if role == 'policy.close_inner' and self.create_expiry:
-                    for name in ('clear_futrend_locally_unsent_full_intent', '_clear_futrend_physical_intent'):
-                        actual = getattr(state, name)
-                        if (type(actual) is not MethodType or actual.__self__ is not state
-                                or actual.__func__ is not getattr(TradeState, name)):
-                            raise _Abort('isolated Create expiry requires its original native State undo')
-                value = super().invoke(role, function, args, kwargs, external=external, graph_role=graph_role)
-                if role == 'policy.close_inner' and self.create_expiry:
-                    self._verify_local_undo()
-                return value
-            finally:
-                state._registry_lock.release()
-        if role in ('state.physical_initialize', 'state.physical_reporting', 'state.physical_checkpoint'):
-            return self._write_physical_state(role, function, args, kwargs, graph_role)
-        if role == _PROTECTIVE_POSITION_READ and self.protective_create_replay:
-            from trading.original_close_capture import _ProtectivePositionFrame
-
-            expected = ('fetch_positions:scoped', 'fetch_positions:global') * (
-                2 if self.protective_create_execution and not self.create_expiry else 1
-            )
-            if len(self.position_reads) >= len(expected):
-                raise _Abort('protective preflight requested an extra positions read')
-            endpoint = expected[len(self.position_reads)]
-            try:
-                frame = _ProtectivePositionFrame(self.host, function)
-                self._verify_active_reservation(frame.reservation, endpoint)
-                if frame.endpoint != endpoint or self.stack[-1]['request']['service'] != 'policy.close_inner':
-                    raise UnsupportedCloseReplay('protective position frame differs from its bound endpoint or parent')
-                value = super().invoke(role, function, args, kwargs, external=external, graph_role=graph_role)
-                if not frame.matches():
-                    raise UnsupportedCloseReplay('protective position receiver or reservation changed during replay')
-                self.position_reads.append(endpoint)
-                return value
-            except Exception as error:
-                raise _Abort('protective preflight lost its actual SDK frame or reservation') from error
-        if role == _PROTECTIVE_CREATE_STOP:
-            raise _Abort('protective Create requires its deadline-bound replay request')
-        if role != self.stop_role:
-            return super().invoke(role, function, args, kwargs, external=external, graph_role=graph_role)
-        try:
-            if role == _PROTECTIVE_PREPARE_STOP and 'state.physical_initialize' not in self.verified_physical_writes:
-                raise UnsupportedCloseReplay('physical preparation lacks its verified durable State write')
-            if role == _PROTECTIVE_INTENT_STOP:
-                self._verify_retained_intent()
-            self._begin(role, function, args, kwargs, graph_role=graph_role)
-            if self.cursor != len(self.events):
-                raise UnsupportedCloseReplay('protective close did not reach its bound locked inner call')
-        except Exception as error:
-            raise _Abort('actual protective locked inner call differs from its receipt') from error
-        raise self.reached
-
-    def _verify_retained_intent(self):
-        if set(self.verified_physical_writes) != {
-            'state.physical_initialize', 'policy.close_inner', 'state.physical_reporting',
-        }:
-            raise UnsupportedCloseReplay('physical intent lacks its verified durable CID and report writes')
-        self.verify_order_guard(1)
-
-    def _verify_active_reservation(self, reservation, endpoint):
-        from bot_utils.api_budget import ApiCallReservation
-
-        cached = self.reservation_views.get(id(reservation))
-        if (type(reservation) is not ApiCallReservation or cached is None or cached[0] is not reservation
-                or reservation.allowed is not True or reservation.ledger_endpoint != endpoint
-                or cached[1].get('ledger_endpoint') != endpoint or cached[1].get('row_id') != reservation.row_id):
-            raise UnsupportedCloseReplay('protective request lost its actual recorded reservation')
-
-    def protective_create_clock(self):
-        self._check()
-        if self.create_sample is None or not self.stack or self.stack[-1]['request']['service'] != _PROTECTIVE_CREATE_STOP:
-            raise _Abort('protective approval clock left its bound request')
-        return self.create_sample
-
-    def observe_protective_create_request(self, function, args, kwargs, before_native):
-        try:
-            import ccxt
-            from bot_utils.funding_schedule import _native_receiver
-            from bot_utils.futures_order import FuturesOrderDeadlineExpired, create_order_with_retry
-            from config.native_tls_policy import _PinnedSession
-            from trading.original_close_graph_contract import protective_deadline
-
-            if not self.protective_create_replay:
-                raise UnsupportedCloseReplay('Create request left the protective replay boundary')
-            receiver, local, _ = _native_receiver(self.host.ex)
-            if (type(receiver) is not ccxt.mexc or local is None or type(function) is not MethodType
-                    or function.__self__ is not receiver or function.__func__ is not ccxt.mexc.create_order
-                    or receiver is self.host.ex._base or type(receiver.session) is not _PinnedSession
-                    or receiver.session is self.host.ex._base.session or receiver.session.trust_env is not False
-                    or receiver.apiKey or receiver.secret):
-                raise UnsupportedCloseReplay('protective Create requires the isolated credential-free SDK clone')
-            caller = create_order_with_retry
-            if (type(before_native) is not FunctionType or before_native.__globals__ is not caller.__globals__
-                    or before_native.__code__.co_name != 'approve_native'
-                    or not any(code is before_native.__code__ for code in caller.__code__.co_consts)):
-                raise UnsupportedCloseReplay('protective Create lost its native approval callback')
-            frame = sys._getframe(2)
-            if (frame.f_code is not caller.__code__ or frame.f_globals is not caller.__globals__
-                    or frame.f_locals.get('approve_native') is not before_native):
-                raise UnsupportedCloseReplay('protective Create left its actual order caller')
-            closed = dict(zip(before_native.__code__.co_freevars,
-                              (cell.cell_contents for cell in before_native.__closure__), strict=True))
-            deadline = protective_deadline(self.events[0])
-            if (not _same(closed.get('submission_deadline'), deadline)
-                    or closed.get('submission_attempted') is not False
-                    or self.position_reads != ['fetch_positions:scoped', 'fetch_positions:global']):
-                raise UnsupportedCloseReplay('protective Create closure differs from its deadline or preflight')
-            facts = self.events[0]['close_invocation']['caller_facts']
-            base = facts['symbol'].split('/')[0]
-            self._verify_active_reservation(frame.f_locals.get('reservation'), 'create_order:trend close ' + base)
-            self._verify_retained_intent()
-            start, views = self._begin(_PROTECTIVE_CREATE_STOP, function, args, kwargs)
-            if self.protective_create_execution:
-                end = self.events[self.cursor]
-                packet = end['protective_dispatch']
-                if (self.approval_verified or packet['sdk_attempted'] is not (not self.create_expiry)
-                        or not _same(packet['deadline_monotonic'], deadline)):
-                    raise UnsupportedCloseReplay('protective Create lost its recorded approval decision')
-                self.create_sample = packet['sample_monotonic']
-                try:
-                    approved = before_native()
-                except FuturesOrderDeadlineExpired as error:
-                    if (not self.create_expiry or type(error) is not FuturesOrderDeadlineExpired
-                            or not _same(error._protective_dispatch_sample, (packet['sample_monotonic'], deadline))
-                            or frame.f_locals.get('submission_attempted') is not False):
-                        raise UnsupportedCloseReplay('actual local Create approval expiry differs from its receipt') from error
-                    self._finish(start, views, error)
-                    self.expiry_error = error
-                    self.approval_verified = True
-                    raise
-                finally:
-                    self.create_sample = None
-                if self.create_expiry or not _same(approved, (packet['sample_monotonic'], deadline)) or frame.f_locals.get('submission_attempted') is not True:
-                    raise UnsupportedCloseReplay('actual protective approval differs from its recorded dispatch')
-                value = self._external(start, views)
-                self.approval_verified = True
-                return value
-            if self.cursor != len(self.events):
-                raise UnsupportedCloseReplay('protective Create differs from its bound request')
-        except Exception as error:
-            if self.expiry_error is error:
-                raise
-            detail = str(error) if type(error) is UnsupportedCloseReplay else 'protective Create request could not be verified'
-            raise _Abort(detail) from error
-        raise self.reached
-
-    def _verify_local_undo(self):
-        from bot_utils.trade_state import _CLAIM_EXTRA_FIELDS
-        from core.database import read_futrend_physical_claim_snapshot_db
-        from trading.futrend_close_policy import _physical_claim_mirror
-        from trading.futures_physical_close_pending import FIELD
-
-        try:
-            self.verify_order_guard(0)
-            self.require_isolated_state()
-            state = self.host.state
-            report, = self.physical_pairs['state.physical_reporting']['leaf_records']
-            _, undo = self.physical_pairs['policy.close_inner']['leaf_records']
-            base = self.events[0]['close_invocation']['caller_facts']['symbol'].split('/')[0]
-            if (self.expiry_error is None or self.report_revision is None
-                    or state._persisted_rev - self.report_revision != (
-                        undo['record']['facts']['revision'] - report['record']['facts']['revision'])):
-                raise UnsupportedCloseReplay('isolated Create expiry lost its original State undo revision')
-            self._verify_durable_state_snapshot(state, state._db_file, self.report_revision, undo)
-            after = undo['record']['facts']['snapshot'][base]
-            if not _same(state.get(base), after):
-                raise UnsupportedCloseReplay('isolated Create expiry RAM differs from its State undo')
-            _physical_claim_mirror(self.host, base, after)
-            extra = {key: after[key] for key in _CLAIM_EXTRA_FIELDS if key in after}
-            claim = read_futrend_physical_claim_snapshot_db(
-                runtime_scope=after[FIELD]['scope'], symbol=base, expected_row=after, expected_claim_extra=extra,
-            )
-            if type(claim) is not dict or not _same(claim.get('carrier'), after[FIELD]):
-                raise UnsupportedCloseReplay('isolated Create expiry claim differs from its State undo')
-            self.verified_physical_writes['locally_unsent_undo'] = undo['record_id']
-        except Exception as error:
-            detail = str(error) if type(error) is UnsupportedCloseReplay else 'isolated Create expiry State undo could not be verified'
-            raise _Abort(detail) from error
-
-    def _write_physical_state(self, role, function, args, kwargs, graph_role):
-        from bot_utils.trade_state import TradeState
-        from trading.futrend_close_policy import _physical_claim_mirror
-        try:
-            self.require_isolated_state()
-            state = self.host.state
-            pair = self.physical_pairs.get(role)
-            if (self.stop_role == 'host._close_inner' or pair is None or role in self.verified_physical_writes
-                    or type(function) is not MethodType or function.__self__ is not state
-                    or function.__func__ is not TradeState.update_many):
-                raise UnsupportedCloseReplay('unsupported isolated physical State write')
-            leaf, = pair['leaf_records']
-            if leaf['record']['kind'] != 'state_file_write_ack':
-                raise UnsupportedCloseReplay('physical State write lacks its original State write receipt')
-            start, views = self._begin(role, function, args, kwargs, graph_role=graph_role)
-            if start['record_id'] != pair['request']['record_id']:
-                raise UnsupportedCloseReplay('physical State write differs from its bound State request')
-            location, revision = state._db_file, state._persisted_rev
-            before = self._read_isolated_state(location)
-            base, expected_row = args[0], kwargs['expected_row']
-            if type(before) is not dict or not _same(before.get(base), expected_row):
-                raise UnsupportedCloseReplay('isolated disk State differs from the original physical preimage')
-            try:
-                _physical_claim_mirror(self.host, base, expected_row)
-            except ValueError as error:
-                raise UnsupportedCloseReplay('isolated SQLite claim differs from the original physical preimage') from error
-            if role == 'state.physical_reporting':
-                if self.initial_revision is None:
-                    raise UnsupportedCloseReplay('physical reporting lost its prior initialized State')
-                cid_leaf = self.physical_pairs['policy.close_inner']['leaf_records'][0]
-                initial_leaf, = self.physical_pairs['state.physical_initialize']['leaf_records']
-                cid_revision = cid_leaf['record']['facts']['revision']
-                init_revision = initial_leaf['record']['facts']['revision']
-                if revision - self.initial_revision != cid_revision - init_revision:
-                    raise UnsupportedCloseReplay('isolated CID State revision differs from its original advance')
-                self._verify_durable_state_snapshot(state, location, self.initial_revision, cid_leaf)
-            if role == 'state.physical_checkpoint':
-                if (not self.protective_create_execution or not self.approval_verified
-                        or len(self.position_reads) != 4 or revision != self.report_revision):
-                    raise UnsupportedCloseReplay('isolated physical checkpoint lacks its original execution and residual')
-                reporting_leaf, = self.physical_pairs['state.physical_reporting']['leaf_records']
-                report_revision = reporting_leaf['record']['facts']['revision']
-            value = function(*args, **kwargs)
-            if value is not True:
-                raise UnsupportedCloseReplay('isolated physical State write did not report success')
-            self._finish(start, views, value)
-            self._verify_durable_state_snapshot(state, location, revision, leaf)
-            if role == 'state.physical_initialize':
-                self.initial_revision = state._persisted_rev
-            elif role == 'state.physical_reporting':
-                if state._persisted_rev - revision != leaf['record']['facts']['revision'] - cid_revision:
-                    raise UnsupportedCloseReplay('isolated reporting State revision differs from its original advance')
-                self.verified_physical_writes['policy.close_inner'] = cid_leaf['record_id']
-                self.report_revision = state._persisted_rev
-            else:
-                if state._persisted_rev - revision != leaf['record']['facts']['revision'] - report_revision:
-                    raise UnsupportedCloseReplay('isolated checkpoint revision differs from its original advance')
-                _physical_claim_mirror(self.host, base, self._read_isolated_state(location)[base])
-            self.verified_physical_writes[role] = leaf['record_id']
-            return value
-        except Exception as error:
-            detail = str(error) if type(error) is UnsupportedCloseReplay else 'physical State write could not be verified'
-            raise _Abort(detail) from error
-
-
+class _ProtectiveCloseLock(_Session):
+
+    def __init__(self, graph, host, io, events, started, finished, *, full=False, create_expiry=False):
+
+        super().__init__(graph, host, io, events)
+
+        self.outer = self.outer | _PROTECTIVE_CLOSE_CLOCKS
+
+        self.stop_role = None if full else events[-1]['request']['service']
+
+        self.protective_create_execution = full
+
+        self.create_expiry = create_expiry
+
+        self.expiry_error = None
+
+        if create_expiry:
+
+            self.outer = self.outer | {'service.record_api_error'}
+
+        self.protective_create_replay = full or self.stop_role == _PROTECTIVE_CREATE_STOP
+
+        self.create_sample = None
+
+        self.approval_verified = False
+
+        self.report_revision = None
+
+        if self.protective_create_replay:
+
+            self.outer = self.outer | {_PROTECTIVE_INTENT_STOP}
+
+        self.reached = _Abort('protective close reached its recorded stop request')
+
+        self.started, self.finished = started, finished
+
+        self.verified_physical_writes = {}
+
+        self.initial_revision = None
+
+        self.order_guard = None
+
+        self.position_reads = []
+
+        self.physical_pairs = {pair['request']['request']['service']: pair for pair in graph['pairs']
+
+                               if pair['request']['request']['service'] in (
+
+                                   'policy.close_inner', 'state.physical_initialize', 'state.physical_reporting',
+
+                                   'state.physical_checkpoint',
+
+                               )}
+
+
+
+    def require_isolated_state(self):
+
+        from pathlib import Path
+
+        from bot_utils.trade_state import TradeState
+
+        from core import database
+
+        from core.paths import PROJECT_ROOT
+
+        from research_runtime import research_runtime_paths
+
+
+
+        state = self.host.state
+
+        research = research_runtime_paths(PROJECT_ROOT)
+
+        if research is None or type(state) is not TradeState:
+
+            raise _Abort('protective close requires isolated research lock, database and State paths')
+
+        state_path = Path(state._db_file).resolve(strict=True)
+
+        database_path = Path(database.DB_PATH).resolve(strict=True)
+
+        if (any(not path.is_file() or not path.is_relative_to(research.runtime_root)
+
+                for path in (state_path, database_path)) or state_path.samefile(database_path)):
+
+            raise _Abort('protective close requires isolated research lock, database and State paths')
+
+        connection = database.get_connection()
+
+        main, = (file for _, name, file in connection.execute('PRAGMA database_list') if name == 'main')
+
+        if not main or Path(main).resolve(strict=True) != database_path or connection.in_transaction:
+
+            raise _Abort('protective close advisory database handle differs from its isolated path or transaction')
+
+        if connection.execute(
+
+            "SELECT 1 FROM temp.sqlite_schema WHERE lower(tbl_name) IN ('advisory_locks','bot_open_positions') LIMIT 1"
+
+        ).fetchone() is not None:
+
+            raise _Abort('isolated SQLite has temporary shadowing of the protective close tables')
+
+
+
+    def context(self, factory, args, kwargs, *, role, owner=None):
+
+        if (role == 'bot_utils.trade_state.registry_order_guard'
+
+                and (self.stop_role == _PROTECTIVE_INTENT_STOP or self.protective_create_replay)):
+
+            from bot_utils.trade_state import TradeState
+
+
+
+            state, base, _row = args
+
+            native = state.registry_order_guard
+
+            if (state is not self.host.state or type(state) is not TradeState
+
+                    or type(native) is not MethodType or native.__self__ is not state
+
+                    or native.__func__ is not TradeState.registry_order_guard or self.order_guard is not None):
+
+                raise _Abort('isolated physical intent requires its native State order guard')
+
+            self.order_guard = (state, base)
+
+            self.verify_order_guard(0)
+
+        return super().context(factory, args, kwargs, role=role, owner=owner)
+
+
+
+    def verify_order_guard(self, expected):
+
+        if self.order_guard is None:
+
+            raise _Abort('isolated physical intent lost its State order guard')
+
+        state, base = self.order_guard
+
+        with state._lock:
+
+            actual = state._registry_order_inflight.get(base, 0)
+
+        if self.host.state is not state or type(actual) is not int or actual != expected:
+
+            raise _Abort('isolated physical intent State order guard count differs')
+
+
+
+    def invoke(self, role, function, args, kwargs, *, external=False, graph_role='call'):
+
+        if role == 'state.get' or role == 'policy.close_inner' and self.stop_role != 'host._close_inner':
+
+            from bot_utils.trade_state import TradeState
+
+            state = self.host.state
+
+            if type(state) is not TradeState or (role == 'state.get' and (
+
+                type(function) is not MethodType or function.__self__ is not state
+
+                or function.__func__ is not TradeState.get
+
+            )):
+
+                raise _Abort('protective close requires the isolated native State read')
+
+            if not state._registry_lock.acquire(timeout=self.io.remaining()):
+
+                raise _Abort('protective close could not acquire its State registry lock')
+
+            try:
+
+                if state._registry_retry_pending:
+
+                    raise _Abort('protective close State has pending registry writes')
+
+                if role == 'policy.close_inner' and self.create_expiry:
+
+                    for name in ('clear_futrend_locally_unsent_full_intent', '_clear_futrend_physical_intent'):
+
+                        actual = getattr(state, name)
+
+                        if (type(actual) is not MethodType or actual.__self__ is not state
+
+                                or actual.__func__ is not getattr(TradeState, name)):
+
+                            raise _Abort('isolated Create expiry requires its original native State undo')
+
+                value = super().invoke(role, function, args, kwargs, external=external, graph_role=graph_role)
+
+                if role == 'policy.close_inner' and self.create_expiry:
+
+                    self._verify_local_undo()
+
+                return value
+
+            finally:
+
+                state._registry_lock.release()
+
+        if role in ('state.physical_initialize', 'state.physical_reporting', 'state.physical_checkpoint'):
+
+            return self._write_physical_state(role, function, args, kwargs, graph_role)
+
+        if role == _PROTECTIVE_POSITION_READ and self.protective_create_replay:
+
+            from trading.original_close_capture import _ProtectivePositionFrame
+
+
+
+            expected = ('fetch_positions:scoped', 'fetch_positions:global') * (
+
+                2 if self.protective_create_execution and not self.create_expiry else 1
+
+            )
+
+            if len(self.position_reads) >= len(expected):
+
+                raise _Abort('protective preflight requested an extra positions read')
+
+            endpoint = expected[len(self.position_reads)]
+
+            try:
+
+                frame = _ProtectivePositionFrame(self.host, function)
+
+                self._verify_active_reservation(frame.reservation, endpoint)
+
+                if frame.endpoint != endpoint or self.stack[-1]['request']['service'] != 'policy.close_inner':
+
+                    raise UnsupportedCloseReplay('protective position frame differs from its bound endpoint or parent')
+
+                value = super().invoke(role, function, args, kwargs, external=external, graph_role=graph_role)
+
+                if not frame.matches():
+
+                    raise UnsupportedCloseReplay('protective position receiver or reservation changed during replay')
+
+                self.position_reads.append(endpoint)
+
+                return value
+
+            except Exception as error:
+
+                raise _Abort('protective preflight lost its actual SDK frame or reservation') from error
+
+        if role == _PROTECTIVE_CREATE_STOP:
+
+            raise _Abort('protective Create requires its deadline-bound replay request')
+
+        if role != self.stop_role:
+
+            return super().invoke(role, function, args, kwargs, external=external, graph_role=graph_role)
+
+        try:
+
+            if role == _PROTECTIVE_PREPARE_STOP and 'state.physical_initialize' not in self.verified_physical_writes:
+
+                raise UnsupportedCloseReplay('physical preparation lacks its verified durable State write')
+
+            if role == _PROTECTIVE_INTENT_STOP:
+
+                self._verify_retained_intent()
+
+            self._begin(role, function, args, kwargs, graph_role=graph_role)
+
+            if self.cursor != len(self.events):
+
+                raise UnsupportedCloseReplay('protective close did not reach its bound locked inner call')
+
+        except Exception as error:
+
+            raise _Abort('actual protective locked inner call differs from its receipt') from error
+
+        raise self.reached
+
+
+
+    def _verify_retained_intent(self):
+
+        if set(self.verified_physical_writes) != {
+
+            'state.physical_initialize', 'policy.close_inner', 'state.physical_reporting',
+
+        }:
+
+            raise UnsupportedCloseReplay('physical intent lacks its verified durable CID and report writes')
+
+        self.verify_order_guard(1)
+
+
+
+    def _verify_active_reservation(self, reservation, endpoint):
+
+        from bot_utils.api_budget import ApiCallReservation
+
+
+
+        cached = self.reservation_views.get(id(reservation))
+
+        if (type(reservation) is not ApiCallReservation or cached is None or cached[0] is not reservation
+
+                or reservation.allowed is not True or reservation.ledger_endpoint != endpoint
+
+                or cached[1].get('ledger_endpoint') != endpoint or cached[1].get('row_id') != reservation.row_id):
+
+            raise UnsupportedCloseReplay('protective request lost its actual recorded reservation')
+
+
+
+    def protective_create_clock(self):
+
+        self._check()
+
+        if self.create_sample is None or not self.stack or self.stack[-1]['request']['service'] != _PROTECTIVE_CREATE_STOP:
+
+            raise _Abort('protective approval clock left its bound request')
+
+        return self.create_sample
+
+
+
+    def observe_protective_create_request(self, function, args, kwargs, before_native):
+
+        try:
+
+            import ccxt
+
+            from bot_utils.funding_schedule import _native_receiver
+
+            from bot_utils.futures_order import FuturesOrderDeadlineExpired, create_order_with_retry
+
+            from config.native_tls_policy import _PinnedSession
+
+            from trading.original_close_graph_contract import protective_deadline
+
+
+
+            if not self.protective_create_replay:
+
+                raise UnsupportedCloseReplay('Create request left the protective replay boundary')
+
+            receiver, local, _ = _native_receiver(self.host.ex)
+
+            if (type(receiver) is not ccxt.mexc or local is None or type(function) is not MethodType
+
+                    or function.__self__ is not receiver or function.__func__ is not ccxt.mexc.create_order
+
+                    or receiver is self.host.ex._base or type(receiver.session) is not _PinnedSession
+
+                    or receiver.session is self.host.ex._base.session or receiver.session.trust_env is not False
+
+                    or receiver.apiKey or receiver.secret):
+
+                raise UnsupportedCloseReplay('protective Create requires the isolated credential-free SDK clone')
+
+            caller = create_order_with_retry
+
+            if (type(before_native) is not FunctionType or before_native.__globals__ is not caller.__globals__
+
+                    or before_native.__code__.co_name != 'approve_native'
+
+                    or not any(code is before_native.__code__ for code in caller.__code__.co_consts)):
+
+                raise UnsupportedCloseReplay('protective Create lost its native approval callback')
+
+            frame = sys._getframe(2)
+
+            if (frame.f_code is not caller.__code__ or frame.f_globals is not caller.__globals__
+
+                    or frame.f_locals.get('approve_native') is not before_native):
+
+                raise UnsupportedCloseReplay('protective Create left its actual order caller')
+
+            closed = dict(zip(before_native.__code__.co_freevars,
+
+                              (cell.cell_contents for cell in before_native.__closure__), strict=True))
+
+            deadline = protective_deadline(self.events[0])
+
+            if (not _same(closed.get('submission_deadline'), deadline)
+
+                    or closed.get('submission_attempted') is not False
+
+                    or self.position_reads != ['fetch_positions:scoped', 'fetch_positions:global']):
+
+                raise UnsupportedCloseReplay('protective Create closure differs from its deadline or preflight')
+
+            facts = self.events[0]['close_invocation']['caller_facts']
+
+            base = facts['symbol'].split('/')[0]
+
+            self._verify_active_reservation(frame.f_locals.get('reservation'), 'create_order:trend close ' + base)
+
+            self._verify_retained_intent()
+
+            start, views = self._begin(_PROTECTIVE_CREATE_STOP, function, args, kwargs)
+
+            if self.protective_create_execution:
+
+                end = self.events[self.cursor]
+
+                packet = end['protective_dispatch']
+
+                if (self.approval_verified or packet['sdk_attempted'] is not (not self.create_expiry)
+
+                        or not _same(packet['deadline_monotonic'], deadline)):
+
+                    raise UnsupportedCloseReplay('protective Create lost its recorded approval decision')
+
+                self.create_sample = packet['sample_monotonic']
+
+                try:
+
+                    approved = before_native()
+
+                except FuturesOrderDeadlineExpired as error:
+
+                    if (not self.create_expiry or type(error) is not FuturesOrderDeadlineExpired
+
+                            or not _same(error._protective_dispatch_sample, (packet['sample_monotonic'], deadline))
+
+                            or frame.f_locals.get('submission_attempted') is not False):
+
+                        raise UnsupportedCloseReplay('actual local Create approval expiry differs from its receipt') from error
+
+                    self._finish(start, views, error)
+
+                    self.expiry_error = error
+
+                    self.approval_verified = True
+
+                    raise
+
+                finally:
+
+                    self.create_sample = None
+
+                if self.create_expiry or not _same(approved, (packet['sample_monotonic'], deadline)) or frame.f_locals.get('submission_attempted') is not True:
+
+                    raise UnsupportedCloseReplay('actual protective approval differs from its recorded dispatch')
+
+                value = self._external(start, views)
+
+                self.approval_verified = True
+
+                return value
+
+            if self.cursor != len(self.events):
+
+                raise UnsupportedCloseReplay('protective Create differs from its bound request')
+
+        except Exception as error:
+
+            if self.expiry_error is error:
+
+                raise
+
+            detail = str(error) if type(error) is UnsupportedCloseReplay else 'protective Create request could not be verified'
+
+            raise _Abort(detail) from error
+
+        raise self.reached
+
+
+
+    def _verify_local_undo(self):
+
+        from bot_utils.trade_state import _CLAIM_EXTRA_FIELDS
+
+        from core.database import read_futrend_physical_claim_snapshot_db
+
+        from trading.futrend_close_policy import _physical_claim_mirror
+
+        from trading.futures_physical_close_pending import FIELD
+
+
+
+        try:
+
+            self.verify_order_guard(0)
+
+            self.require_isolated_state()
+
+            state = self.host.state
+
+            report, = self.physical_pairs['state.physical_reporting']['leaf_records']
+
+            _, undo = self.physical_pairs['policy.close_inner']['leaf_records']
+
+            base = self.events[0]['close_invocation']['caller_facts']['symbol'].split('/')[0]
+
+            if (self.expiry_error is None or self.report_revision is None
+
+                    or state._persisted_rev - self.report_revision != (
+
+                        undo['record']['facts']['revision'] - report['record']['facts']['revision'])):
+
+                raise UnsupportedCloseReplay('isolated Create expiry lost its original State undo revision')
+
+            self._verify_durable_state_snapshot(state, state._db_file, self.report_revision, undo)
+
+            after = undo['record']['facts']['snapshot'][base]
+
+            if not _same(state.get(base), after):
+
+                raise UnsupportedCloseReplay('isolated Create expiry RAM differs from its State undo')
+
+            _physical_claim_mirror(self.host, base, after)
+
+            extra = {key: after[key] for key in _CLAIM_EXTRA_FIELDS if key in after}
+
+            claim = read_futrend_physical_claim_snapshot_db(
+
+                runtime_scope=after[FIELD]['scope'], symbol=base, expected_row=after, expected_claim_extra=extra,
+
+            )
+
+            if type(claim) is not dict or not _same(claim.get('carrier'), after[FIELD]):
+
+                raise UnsupportedCloseReplay('isolated Create expiry claim differs from its State undo')
+
+            self.verified_physical_writes['locally_unsent_undo'] = undo['record_id']
+
+        except Exception as error:
+
+            detail = str(error) if type(error) is UnsupportedCloseReplay else 'isolated Create expiry State undo could not be verified'
+
+            raise _Abort(detail) from error
+
+
+
+    def _write_physical_state(self, role, function, args, kwargs, graph_role):
+
+        from bot_utils.trade_state import TradeState
+
+        from trading.futrend_close_policy import _physical_claim_mirror
+
+        try:
+
+            self.require_isolated_state()
+
+            state = self.host.state
+
+            pair = self.physical_pairs.get(role)
+
+            if (self.stop_role == 'host._close_inner' or pair is None or role in self.verified_physical_writes
+
+                    or type(function) is not MethodType or function.__self__ is not state
+
+                    or function.__func__ is not TradeState.update_many):
+
+                raise UnsupportedCloseReplay('unsupported isolated physical State write')
+
+            leaf, = pair['leaf_records']
+
+            if leaf['record']['kind'] != 'state_file_write_ack':
+
+                raise UnsupportedCloseReplay('physical State write lacks its original State write receipt')
+
+            start, views = self._begin(role, function, args, kwargs, graph_role=graph_role)
+
+            if start['record_id'] != pair['request']['record_id']:
+
+                raise UnsupportedCloseReplay('physical State write differs from its bound State request')
+
+            location, revision = state._db_file, state._persisted_rev
+
+            before = self._read_isolated_state(location)
+
+            base, expected_row = args[0], kwargs['expected_row']
+
+            if type(before) is not dict or not _same(before.get(base), expected_row):
+
+                raise UnsupportedCloseReplay('isolated disk State differs from the original physical preimage')
+
+            try:
+
+                _physical_claim_mirror(self.host, base, expected_row)
+
+            except ValueError as error:
+
+                raise UnsupportedCloseReplay('isolated SQLite claim differs from the original physical preimage') from error
+
+            if role == 'state.physical_reporting':
+
+                if self.initial_revision is None:
+
+                    raise UnsupportedCloseReplay('physical reporting lost its prior initialized State')
+
+                cid_leaf = self.physical_pairs['policy.close_inner']['leaf_records'][0]
+
+                initial_leaf, = self.physical_pairs['state.physical_initialize']['leaf_records']
+
+                cid_revision = cid_leaf['record']['facts']['revision']
+
+                init_revision = initial_leaf['record']['facts']['revision']
+
+                if revision - self.initial_revision != cid_revision - init_revision:
+
+                    raise UnsupportedCloseReplay('isolated CID State revision differs from its original advance')
+
+                self._verify_durable_state_snapshot(state, location, self.initial_revision, cid_leaf)
+
+            if role == 'state.physical_checkpoint':
+
+                if (not self.protective_create_execution or not self.approval_verified
+
+                        or len(self.position_reads) != 4 or revision != self.report_revision):
+
+                    raise UnsupportedCloseReplay('isolated physical checkpoint lacks its original execution and residual')
+
+                reporting_leaf, = self.physical_pairs['state.physical_reporting']['leaf_records']
+
+                report_revision = reporting_leaf['record']['facts']['revision']
+
+            value = function(*args, **kwargs)
+
+            if value is not True:
+
+                raise UnsupportedCloseReplay('isolated physical State write did not report success')
+
+            self._finish(start, views, value)
+
+            self._verify_durable_state_snapshot(state, location, revision, leaf)
+
+            if role == 'state.physical_initialize':
+
+                self.initial_revision = state._persisted_rev
+
+            elif role == 'state.physical_reporting':
+
+                if state._persisted_rev - revision != leaf['record']['facts']['revision'] - cid_revision:
+
+                    raise UnsupportedCloseReplay('isolated reporting State revision differs from its original advance')
+
+                self.verified_physical_writes['policy.close_inner'] = cid_leaf['record_id']
+
+                self.report_revision = state._persisted_rev
+
+            else:
+
+                if state._persisted_rev - revision != leaf['record']['facts']['revision'] - report_revision:
+
+                    raise UnsupportedCloseReplay('isolated checkpoint revision differs from its original advance')
+
+                _physical_claim_mirror(self.host, base, self._read_isolated_state(location)[base])
+
+            self.verified_physical_writes[role] = leaf['record_id']
+
+            return value
+
+        except Exception as error:
+
+            detail = str(error) if type(error) is UnsupportedCloseReplay else 'physical State write could not be verified'
+
+            raise _Abort(detail) from error
+
+
+
+
+
 class _MonitorClosePrefix(_Session):
     protective_monitor_replay = True
 
@@ -2034,9 +2700,12 @@ class _MonitorClosePrefix(_Session):
             else:
                 if (not full or child.cursor != len(child.events) or child.stack
                         or not child.approval_verified
-                        or ('locally_unsent_undo' if child.create_expiry else 'state.physical_checkpoint')
-                            not in child.verified_physical_writes
-                        or getattr(self.host, '_futrend_cash_wakeup_event', None) is not cash_wakeup
+                        or ('locally_unsent_undo' if child.create_expiry else 'state.physical_checkpoint')
+
+                            not in child.verified_physical_writes
+
+                        or getattr(self.host, '_futrend_cash_wakeup_event', None) is not cash_wakeup
+
                         or cash_wakeup.is_set() is child.create_expiry):
                     raise _Abort('protective close did not complete its bound graph and checkpoint')
                 child.verify_order_guard(0)
@@ -2118,16 +2787,26 @@ class _MonitorClosePrefix(_Session):
         raise UnsupportedCloseReplay('actual native Fair-Price callback did not expire')
 
 
-def replay_original_monitor_fair_expiry(raw, *, trusted_host_factory, max_seconds=30.):
-    """Execute only the witnessed local Fair-Price expiry without a Close-Child."""
-    if (type(raw) is not bytes or not callable(trusted_host_factory)
-            or type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30):
-        raise UnsupportedCloseReplay('bounded Fair-Price expiry requires its native wire and isolated host')
-    return _replay_original_close_graph(
-        raw, trusted_host_factory, time.monotonic() + max_seconds, monitor_row=True, fair_expiry=True,
-    )
-
-
+def replay_original_monitor_fair_expiry(raw, *, trusted_host_factory, max_seconds=30.):
+
+    """Execute only the witnessed local Fair-Price expiry without a Close-Child."""
+
+    if (type(raw) is not bytes or not callable(trusted_host_factory)
+
+            or type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30):
+
+        raise UnsupportedCloseReplay('bounded Fair-Price expiry requires its native wire and isolated host')
+
+    return _replay_original_close_graph(
+
+        raw, trusted_host_factory, time.monotonic() + max_seconds, monitor_row=True, fair_expiry=True,
+
+    )
+
+
+
+
+
 def replay_original_monitor_close_request(raw, *, trusted_host_factory, max_seconds=30., through_close_lock=False):
     """Execute the original monitor on one isolated host through its Close request or lock."""
     if (not callable(trusted_host_factory) or type(max_seconds) not in (int, float)
@@ -2139,34 +2818,62 @@ def replay_original_monitor_close_request(raw, *, trusted_host_factory, max_seco
     )
 
 
-def replay_original_monitor_physical_prepare(raw, *, trusted_host_factory, max_seconds=30.,
-                                             through_intent=False, through_create_request=False,
-                                             through_checkpoint=False):
-    """Execute the protective Close through State, intent, or its offline Create request."""
-    if (not callable(trusted_host_factory) or type(max_seconds) not in (int, float)
-            or not 0 < max_seconds <= 30 or type(through_intent) is not bool
-            or type(through_create_request) is not bool or type(through_checkpoint) is not bool):
-        raise UnsupportedCloseReplay('bounded physical Close preparation requires an isolated host factory')
-    return _replay_original_close_graph(
-        raw, trusted_host_factory, time.monotonic() + max_seconds, monitor_row=True,
-        protective_monitor=True, through_close_lock=True, physical_prepare=True,
-        physical_intent=through_intent or through_create_request or through_checkpoint,
-        physical_create=through_create_request or through_checkpoint, physical_full=through_checkpoint,
-    )
-
-
-def replay_original_monitor_create_expiry(raw, *, trusted_host_factory, max_seconds=30.):
-    """Run the joined original Close through local Create expiry and its native State undo."""
-    if (type(raw) is not bytes or not callable(trusted_host_factory)
-            or type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30):
-        raise UnsupportedCloseReplay('bounded protective Create expiry requires its joined wire and isolated host')
-    return _replay_original_close_graph(
-        raw, trusted_host_factory, time.monotonic() + max_seconds, monitor_row=True,
-        protective_monitor=True, through_close_lock=True, physical_prepare=True, physical_intent=True,
-        physical_create=True, physical_full=True, create_expiry=True,
-    )
-
-
+def replay_original_monitor_physical_prepare(raw, *, trusted_host_factory, max_seconds=30.,
+
+                                             through_intent=False, through_create_request=False,
+
+                                             through_checkpoint=False):
+
+    """Execute the protective Close through State, intent, or its offline Create request."""
+
+    if (not callable(trusted_host_factory) or type(max_seconds) not in (int, float)
+
+            or not 0 < max_seconds <= 30 or type(through_intent) is not bool
+
+            or type(through_create_request) is not bool or type(through_checkpoint) is not bool):
+
+        raise UnsupportedCloseReplay('bounded physical Close preparation requires an isolated host factory')
+
+    return _replay_original_close_graph(
+
+        raw, trusted_host_factory, time.monotonic() + max_seconds, monitor_row=True,
+
+        protective_monitor=True, through_close_lock=True, physical_prepare=True,
+
+        physical_intent=through_intent or through_create_request or through_checkpoint,
+
+        physical_create=through_create_request or through_checkpoint, physical_full=through_checkpoint,
+
+    )
+
+
+
+
+
+def replay_original_monitor_create_expiry(raw, *, trusted_host_factory, max_seconds=30.):
+
+    """Run the joined original Close through local Create expiry and its native State undo."""
+
+    if (type(raw) is not bytes or not callable(trusted_host_factory)
+
+            or type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30):
+
+        raise UnsupportedCloseReplay('bounded protective Create expiry requires its joined wire and isolated host')
+
+    return _replay_original_close_graph(
+
+        raw, trusted_host_factory, time.monotonic() + max_seconds, monitor_row=True,
+
+        protective_monitor=True, through_close_lock=True, physical_prepare=True, physical_intent=True,
+
+        physical_create=True, physical_full=True, create_expiry=True,
+
+    )
+
+
+
+
+
 def replay_original_close_graph(graph, *, trusted_host_factory, max_seconds=30.,
                                 allow_funding_transport_errors=False, _family=None, _monitor_row=False):
     """Use a caller-owned, separately isolated contextmanager yielding a host.
@@ -2191,47 +2898,86 @@ def replay_original_close_graph(graph, *, trusted_host_factory, max_seconds=30.,
     )
 
 
-def _validate_protective_create_budgets(events, graph, *, after_create=()):
-    from trading.original_close_graph_contract import document_parts, document_plain_value
-    from trading.original_service_dto import validate_service_response_packet
-
-    services = (_PROTECTIVE_INTENT_STOP, _PROTECTIVE_POSITION_READ)
-    calls = [event for event in events if event['phase'] == 'request' and event['request']['service'] in services]
-    if [event['request']['service'] for event in calls] != [*services, *services, services[0]]:
-        raise UnsupportedCloseReplay('protective Create lacks its two private reads and three budget calls')
-    pairs = {pair['request']['record_id']: pair for pair in graph['pairs']}
-    base = graph['root']['request']['close_invocation']['caller_facts']['symbol'].split('/')[0]
-    reservations = calls[::2]
-    endpoints = ['fetch_positions:scoped', 'fetch_positions:global', 'create_order:trend close ' + base]
-    if after_create:
-        tail_roles = (*services, 'exchange.fetch_order')
-        tail = [event for event in after_create
-                if event['phase'] == 'request' and event['request']['service'] in tail_roles]
-        if [event['request']['service'] for event in tail] != ['exchange.fetch_order', *services, *services]:
-            raise UnsupportedCloseReplay('protective checkpoint lacks its order and two residual reads')
-        reservations.extend(tail[1::2])
-        endpoints.extend(('fetch_positions:scoped', 'fetch_positions:global'))
-    ids = set()
-    for start, endpoint in zip(reservations, endpoints, strict=True):
-        before = start['document_before']
-        _, args, kwargs, _ = document_parts(before)
-        options = document_plain_value(before, kwargs)
-        if (document_plain_value(before, args) != [endpoint] or options.get('critical') is not True
-                or options.get('return_reservation') is not True):
-            raise UnsupportedCloseReplay('protective Create budget differs from its native endpoint')
-        after = pairs[start['record_id']]['completion']['document_after']
-        value = document_plain_value(after, document_parts(after, after=True)[3])
-        reservation = validate_service_response_packet(_PROTECTIVE_INTENT_STOP, value, options)
-        if (reservation['allowed'] is not True or reservation['row_id'] is None
-                or reservation['ledger_endpoint'] != endpoint or reservation['row_id'] in ids):
-            raise UnsupportedCloseReplay('protective Create lacks its separate original reservations')
-        ids.add(reservation['row_id'])
-
-
+def _validate_protective_create_budgets(events, graph, *, after_create=()):
+
+    from trading.original_close_graph_contract import document_parts, document_plain_value
+
+    from trading.original_service_dto import validate_service_response_packet
+
+
+
+    services = (_PROTECTIVE_INTENT_STOP, _PROTECTIVE_POSITION_READ)
+
+    calls = [event for event in events if event['phase'] == 'request' and event['request']['service'] in services]
+
+    if [event['request']['service'] for event in calls] != [*services, *services, services[0]]:
+
+        raise UnsupportedCloseReplay('protective Create lacks its two private reads and three budget calls')
+
+    pairs = {pair['request']['record_id']: pair for pair in graph['pairs']}
+
+    base = graph['root']['request']['close_invocation']['caller_facts']['symbol'].split('/')[0]
+
+    reservations = calls[::2]
+
+    endpoints = ['fetch_positions:scoped', 'fetch_positions:global', 'create_order:trend close ' + base]
+
+    if after_create:
+
+        tail_roles = (*services, 'exchange.fetch_order')
+
+        tail = [event for event in after_create
+
+                if event['phase'] == 'request' and event['request']['service'] in tail_roles]
+
+        if [event['request']['service'] for event in tail] != ['exchange.fetch_order', *services, *services]:
+
+            raise UnsupportedCloseReplay('protective checkpoint lacks its order and two residual reads')
+
+        reservations.extend(tail[1::2])
+
+        endpoints.extend(('fetch_positions:scoped', 'fetch_positions:global'))
+
+    ids = set()
+
+    for start, endpoint in zip(reservations, endpoints, strict=True):
+
+        before = start['document_before']
+
+        _, args, kwargs, _ = document_parts(before)
+
+        options = document_plain_value(before, kwargs)
+
+        if (document_plain_value(before, args) != [endpoint] or options.get('critical') is not True
+
+                or options.get('return_reservation') is not True):
+
+            raise UnsupportedCloseReplay('protective Create budget differs from its native endpoint')
+
+        after = pairs[start['record_id']]['completion']['document_after']
+
+        value = document_plain_value(after, document_parts(after, after=True)[3])
+
+        reservation = validate_service_response_packet(_PROTECTIVE_INTENT_STOP, value, options)
+
+        if (reservation['allowed'] is not True or reservation['row_id'] is None
+
+                or reservation['ledger_endpoint'] != endpoint or reservation['row_id'] in ids):
+
+            raise UnsupportedCloseReplay('protective Create lacks its separate original reservations')
+
+        ids.add(reservation['row_id'])
+
+
+
+
+
 def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
                                  allow_funding_transport_errors=False, _family=None, monitor_row=False,
-                                 protective_monitor=False, through_close_lock=False, physical_prepare=False,
-                                 physical_intent=False, physical_create=False, physical_full=False,
+                                 protective_monitor=False, through_close_lock=False, physical_prepare=False,
+
+                                 physical_intent=False, physical_create=False, physical_full=False,
+
                                  fair_expiry=False, create_expiry=False):
     _monitor_row = monitor_row
     monitor_close_id = None
@@ -2243,7 +2989,8 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
         if protective_monitor:
             if not imported or not monitor_row:
                 raise UnsupportedCloseReplay('protective monitor replay requires the original joined wire')
-            joined = _import_original_monitor_row_close_join(graph, deadline, create_expiry=create_expiry)
+            joined = _import_original_monitor_row_close_join(graph, deadline, create_expiry=create_expiry)
+
             prepared = _prepare_protective_close_tape(joined, deadline, create_expiry=create_expiry)
             graph, monitor_close_id = prepared['parent'], prepared['monitor_close_record_id']
             if through_close_lock:
@@ -2259,53 +3006,100 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
                             or initializers[0]['request'] not in child_events[:edge]
                             or initializers[0]['leaf_records'][0]['record']['kind'] != 'state_file_write_ack'):
                         raise UnsupportedCloseReplay('physical preparation requires its original State initialization receipt')
-                if physical_intent:
-                    from trading.original_close_graph_contract import document_parts, document_plain_value
-                    policy, = (pair for pair in child_graph['pairs']
-                               if pair['request']['request']['service'] == 'policy.close_inner')
-                    report, = (pair for pair in child_graph['pairs']
-                               if pair['request']['request']['service'] == 'state.physical_reporting')
-                    if (len(policy['leaf_records']) != (2 if create_expiry else 1)
-                            or len(report['leaf_records']) != 1
-                            or any(pair['leaf_records'][0]['record']['kind'] != 'state_file_write_ack'
-                                   for pair in (policy, report))):
-                        raise UnsupportedCloseReplay('physical intent requires its original CID and reporting receipts')
-                    receipt_chain = [pair['leaf_records'][0]['record']
-                                     for pair in (initializers[0], policy, report)]
-                    if len({record['writer_id'] for record in receipt_chain}) != 1:
-                        raise UnsupportedCloseReplay('physical intent State receipts have different original writers')
-                    first, middle, last = (record['facts']['revision'] for record in receipt_chain)
-                    if not first < middle < last:
-                        raise UnsupportedCloseReplay('physical intent State receipt revisions do not increase')
-                    edge = child_events.index(report['completion']) + 1
-                    stop = child_events[edge]
-                    before = stop['document_before']
-                    _, args, options, _ = document_parts(before)
-                    if (stop['phase'] != 'request' or stop['request']['service'] != _PROTECTIVE_INTENT_STOP
-                            or stop['parent_request_sha256'] != policy['request']['request']['sha256']
-                            or document_plain_value(before, args) != ['fetch_positions:scoped']
-                            or document_plain_value(before, options) != {'critical': True, 'return_reservation': True}):
-                        raise UnsupportedCloseReplay('physical intent lacks its original scoped private preflight boundary')
-                    if physical_create:
-                        order, = (pair for pair in child_graph['pairs']
-                                  if pair['request']['request']['service'] == _PROTECTIVE_CREATE_STOP)
-                        create_edge = child_events.index(order['request'])
-                        _validate_protective_create_budgets(
-                            child_events[edge:create_edge], child_graph,
-                            after_create=child_events[create_edge + 1:] if physical_full and not create_expiry else (),
-                        )
-                        edge = create_edge
-                if physical_full and not create_expiry:
-                    checkpoint, = (pair for pair in child_graph['pairs']
-                                   if pair['request']['request']['service'] == 'state.physical_checkpoint')
-                    receipt, = checkpoint['leaf_records']
-                    record = receipt['record']
-                    child_leaf_count = sum(len(pair['leaf_records']) for pair in child_graph['pairs'])
-                    if (child_leaf_count != 4 or record['kind'] != 'state_file_write_ack'
-                            or record['writer_id'] != receipt_chain[-1]['writer_id']
-                            or record['facts']['revision'] <= receipt_chain[-1]['facts']['revision']):
-                        raise UnsupportedCloseReplay('physical checkpoint lacks its same-writer original receipt')
-                elif not physical_full:
+                if physical_intent:
+
+                    from trading.original_close_graph_contract import document_parts, document_plain_value
+
+                    policy, = (pair for pair in child_graph['pairs']
+
+                               if pair['request']['request']['service'] == 'policy.close_inner')
+
+                    report, = (pair for pair in child_graph['pairs']
+
+                               if pair['request']['request']['service'] == 'state.physical_reporting')
+
+                    if (len(policy['leaf_records']) != (2 if create_expiry else 1)
+
+                            or len(report['leaf_records']) != 1
+
+                            or any(pair['leaf_records'][0]['record']['kind'] != 'state_file_write_ack'
+
+                                   for pair in (policy, report))):
+
+                        raise UnsupportedCloseReplay('physical intent requires its original CID and reporting receipts')
+
+                    receipt_chain = [pair['leaf_records'][0]['record']
+
+                                     for pair in (initializers[0], policy, report)]
+
+                    if len({record['writer_id'] for record in receipt_chain}) != 1:
+
+                        raise UnsupportedCloseReplay('physical intent State receipts have different original writers')
+
+                    first, middle, last = (record['facts']['revision'] for record in receipt_chain)
+
+                    if not first < middle < last:
+
+                        raise UnsupportedCloseReplay('physical intent State receipt revisions do not increase')
+
+                    edge = child_events.index(report['completion']) + 1
+
+                    stop = child_events[edge]
+
+                    before = stop['document_before']
+
+                    _, args, options, _ = document_parts(before)
+
+                    if (stop['phase'] != 'request' or stop['request']['service'] != _PROTECTIVE_INTENT_STOP
+
+                            or stop['parent_request_sha256'] != policy['request']['request']['sha256']
+
+                            or document_plain_value(before, args) != ['fetch_positions:scoped']
+
+                            or document_plain_value(before, options) != {'critical': True, 'return_reservation': True}):
+
+                        raise UnsupportedCloseReplay('physical intent lacks its original scoped private preflight boundary')
+
+                    if physical_create:
+
+                        order, = (pair for pair in child_graph['pairs']
+
+                                  if pair['request']['request']['service'] == _PROTECTIVE_CREATE_STOP)
+
+                        create_edge = child_events.index(order['request'])
+
+                        _validate_protective_create_budgets(
+
+                            child_events[edge:create_edge], child_graph,
+
+                            after_create=child_events[create_edge + 1:] if physical_full and not create_expiry else (),
+
+                        )
+
+                        edge = create_edge
+
+                if physical_full and not create_expiry:
+
+                    checkpoint, = (pair for pair in child_graph['pairs']
+
+                                   if pair['request']['request']['service'] == 'state.physical_checkpoint')
+
+                    receipt, = checkpoint['leaf_records']
+
+                    record = receipt['record']
+
+                    child_leaf_count = sum(len(pair['leaf_records']) for pair in child_graph['pairs'])
+
+                    if (child_leaf_count != 4 or record['kind'] != 'state_file_write_ack'
+
+                            or record['writer_id'] != receipt_chain[-1]['writer_id']
+
+                            or record['facts']['revision'] <= receipt_chain[-1]['facts']['revision']):
+
+                        raise UnsupportedCloseReplay('physical checkpoint lacks its same-writer original receipt')
+
+                elif not physical_full:
+
                     child_events = child_events[:edge + 1]
         elif imported:
             graph=_import_original_graph(graph,deadline,family=_family,
@@ -2316,10 +3110,14 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
         funding_plan = None if _monitor_row else {}
         root, final, events = _validate(graph, deadline,
             allow_funding_transport_errors=allow_funding_transport_errors,
-            funding_plan=funding_plan, family=_family, monitor_row=_monitor_row,
-            joined_close=monitor_close_id is not None, fair_expiry=fair_expiry)
-        if monitor_close_id is not None and not physical_full:
-            edge = next(index for index, event in enumerate(events) if event['record_id'] == monitor_close_id)
+            funding_plan=funding_plan, family=_family, monitor_row=_monitor_row,
+
+            joined_close=monitor_close_id is not None, fair_expiry=fair_expiry)
+
+        if monitor_close_id is not None and not physical_full:
+
+            edge = next(index for index, event in enumerate(events) if event['record_id'] == monitor_close_id)
+
             events = events[:edge + 1]
     except UnsupportedCloseReplay:
         raise
@@ -2328,15 +3126,24 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
     from tools.futrend_caller_replay import _IO, _Stop
     from trading.original_close_graph_contract import EXCHANGE_SERVICES
     outer = _MONITOR_ROW_OUTER if _monitor_row else _OUTER if _family is None else _OUTER | _RECOVERY_OUTER
-    if monitor_close_id is not None or fair_expiry:
-        outer = outer | _FAIR_PRICE_OUTER
-    context = {'kind': ('derived_original_monitor_fair_expiry_replay_v1' if fair_expiry else 'derived_original_monitor_create_expiry_replay_v1' if create_expiry else
-        'derived_original_monitor_physical_checkpoint_replay_v1' if physical_full else
-        'derived_original_monitor_physical_create_request_replay_v1' if physical_create else
-        'derived_original_monitor_physical_intent_replay_v1' if physical_intent else
-        'derived_original_monitor_physical_prepare_replay_v1' if physical_prepare else
-        'derived_original_monitor_close_lock_replay_v1' if child_graph is not None else
-        'derived_original_monitor_close_request_replay_v1' if monitor_close_id is not None else
+    if monitor_close_id is not None or fair_expiry:
+
+        outer = outer | _FAIR_PRICE_OUTER
+
+    context = {'kind': ('derived_original_monitor_fair_expiry_replay_v1' if fair_expiry else 'derived_original_monitor_create_expiry_replay_v1' if create_expiry else
+
+        'derived_original_monitor_physical_checkpoint_replay_v1' if physical_full else
+
+        'derived_original_monitor_physical_create_request_replay_v1' if physical_create else
+
+        'derived_original_monitor_physical_intent_replay_v1' if physical_intent else
+
+        'derived_original_monitor_physical_prepare_replay_v1' if physical_prepare else
+
+        'derived_original_monitor_close_lock_replay_v1' if child_graph is not None else
+
+        'derived_original_monitor_close_request_replay_v1' if monitor_close_id is not None else
+
         'derived_original_monitor_row_replay_v1' if _monitor_row else
         'derived_original_close_graph_replay_v1' if _family is None else 'derived_original_recovery_graph_replay_v1'), 'root_event_sha256': digest(root),
                'invocation_sha256': root['invocation_sha256']}
@@ -2365,10 +3172,14 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
                     session = _Session(graph, host, io, events, funding_plan, family=_family,
                                        monitor_row=_monitor_row)
                 else:
-                    child = None if child_graph is None else _ProtectiveCloseLock(
-                        child_graph, host, io, child_events, child_started, child_finished, full=physical_full,
-                        create_expiry=create_expiry,
-                    )
+                    child = None if child_graph is None else _ProtectiveCloseLock(
+
+                        child_graph, host, io, child_events, child_started, child_finished, full=physical_full,
+
+                        create_expiry=create_expiry,
+
+                    )
+
                     session = _MonitorClosePrefix(graph, host, io, events, monitor_close_id, child)
                 token = _CLOSE.set(session)
                 try:
@@ -2410,23 +3221,40 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
                         value = host._close_position(facts['symbol'].split('/')[0], row, facts['reason'])
                     else:
                         value = host._handle_exit_recovery_gate(facts['symbol'].split('/')[0], row)
-                    if physical_full:
-                        if not session.locked_close_verified:
-                            raise UnsupportedCloseReplay('monitor did not complete its protective Close')
-                        writes = child.verified_physical_writes
-                        result.update(monitor_close_request_verified=True, locked_close_request_verified=True,
-                                      child_internal_calls=child.internal_calls,
-                                      verified_isolated_physical_write_record_id=writes['state.physical_initialize'],
-                                      verified_isolated_intent_write_record_ids=[
-                                          writes['policy.close_inner'], writes['state.physical_reporting'],
-                                      ],
-                                      )
-                        if create_expiry:
-                            result['verified_isolated_undo_write_record_id'] = writes['locally_unsent_undo']
-                        else:
-                            result['verified_isolated_checkpoint_write_record_id'] = writes['state.physical_checkpoint']
-                    elif monitor_close_id is not None:
-                        raise UnsupportedCloseReplay('monitor returned before its verified Close request')
+                    if physical_full:
+
+                        if not session.locked_close_verified:
+
+                            raise UnsupportedCloseReplay('monitor did not complete its protective Close')
+
+                        writes = child.verified_physical_writes
+
+                        result.update(monitor_close_request_verified=True, locked_close_request_verified=True,
+
+                                      child_internal_calls=child.internal_calls,
+
+                                      verified_isolated_physical_write_record_id=writes['state.physical_initialize'],
+
+                                      verified_isolated_intent_write_record_ids=[
+
+                                          writes['policy.close_inner'], writes['state.physical_reporting'],
+
+                                      ],
+
+                                      )
+
+                        if create_expiry:
+
+                            result['verified_isolated_undo_write_record_id'] = writes['locally_unsent_undo']
+
+                        else:
+
+                            result['verified_isolated_checkpoint_write_record_id'] = writes['state.physical_checkpoint']
+
+                    elif monitor_close_id is not None:
+
+                        raise UnsupportedCloseReplay('monitor returned before its verified Close request')
+
                     if session.cursor != len(events) or session.stack:
                         raise UnsupportedCloseReplay('actual close did not consume its declared graph')
                     if fair_expiry:
@@ -2445,17 +3273,28 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
                     if (monitor_close_id is None or stop is not session.reached or session.cursor != len(events)
                             or not session.stack or session.stack[-1]['record_id'] != monitor_close_id):
                         raise UnsupportedCloseReplay('isolated monitor did not reach its bound Close request') from stop
-                    result.update(monitor_close_request_verified=True, internal_calls=session.internal_calls)
-                    if child is not None and session.locked_close_verified is True:
-                        result.update(locked_close_request_verified=True,
-                                      child_internal_calls=child.internal_calls)
-                        if child.verified_physical_writes:
-                            result['verified_isolated_physical_write_record_id'] = child.verified_physical_writes[
-                                'state.physical_initialize']
-                            if physical_intent:
-                                result['verified_isolated_intent_write_record_ids'] = [
-                                    child.verified_physical_writes[role]
-                                    for role in ('policy.close_inner', 'state.physical_reporting')
+                    result.update(monitor_close_request_verified=True, internal_calls=session.internal_calls)
+
+                    if child is not None and session.locked_close_verified is True:
+
+                        result.update(locked_close_request_verified=True,
+
+                                      child_internal_calls=child.internal_calls)
+
+                        if child.verified_physical_writes:
+
+                            result['verified_isolated_physical_write_record_id'] = child.verified_physical_writes[
+
+                                'state.physical_initialize']
+
+                            if physical_intent:
+
+                                result['verified_isolated_intent_write_record_ids'] = [
+
+                                    child.verified_physical_writes[role]
+
+                                    for role in ('policy.close_inner', 'state.physical_reporting')
+
                                 ]
                 finally:
                     _CLOSE.reset(token)
@@ -2468,9 +3307,12 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
                 pass
     worker = threading.Thread(target=execute, name='isolated-original-close-replay', daemon=True)
     worker.start()
-    consumed = {event['record_id'] for event in events}
-    external = [pair for pair in graph['pairs'] if pair['request']['record_id'] in consumed
-                and pair['request']['request']['service'] in outer | EXCHANGE_SERVICES
+    consumed = {event['record_id'] for event in events}
+
+    external = [pair for pair in graph['pairs'] if pair['request']['record_id'] in consumed
+
+                and pair['request']['request']['service'] in outer | EXCHANGE_SERVICES
+
                 and not (fair_expiry and pair['request']['request']['service'] == 'exchange.fetch_mexc_fair_price')]
     external.sort(key=lambda pair: pair['request']['request']['ordinal'])
     schedule = [(pair, _monitor_row) for pair in external]
@@ -2484,12 +3326,18 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
         child_external = [pair for pair in child_graph['pairs'] if pair['request']['record_id'] in completed_requests
                           and pair['request']['request']['service'] in child_outer]
         child_external.sort(key=lambda pair: pair['request']['request']['ordinal'])
-        if physical_full:
-            bridge = next(event for event in events if event['record_id'] == monitor_close_id)
-            ordinal = bridge['request']['ordinal']
-            cut = sum(pair['request']['request']['ordinal'] < ordinal for pair in external)
-            schedule[cut:cut] = [(pair, physical_create) for pair in child_external]
-        else:
+        if physical_full:
+
+            bridge = next(event for event in events if event['record_id'] == monitor_close_id)
+
+            ordinal = bridge['request']['ordinal']
+
+            cut = sum(pair['request']['request']['ordinal'] < ordinal for pair in external)
+
+            schedule[cut:cut] = [(pair, physical_create) for pair in child_external]
+
+        else:
+
             schedule.extend((pair, physical_create) for pair in child_external)
     try:
         for pair, monitor_transport in schedule:
@@ -2518,8 +3366,10 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
             raise UnsupportedCloseReplay('isolated monitor did not reach its bound Close request')
         if child_graph is not None and result.get('locked_close_request_verified') is not True:
             raise UnsupportedCloseReplay('isolated protective close did not reach its bound locked inner call')
-        if fair_expiry and 'verified_fair_timeout_record_ids' not in result:
-            raise UnsupportedCloseReplay('isolated monitor did not replay its Fair-Price expiry')
+        if fair_expiry and 'verified_fair_timeout_record_ids' not in result:
+
+            raise UnsupportedCloseReplay('isolated monitor did not replay its Fair-Price expiry')
+
         if physical_prepare and 'verified_isolated_physical_write_record_id' not in result:
             raise UnsupportedCloseReplay('isolated physical preparation did not verify a durable State write')
     except (Empty, TimeoutError) as error:
@@ -2536,23 +3386,40 @@ def _replay_original_close_graph(graph, trusted_host_factory, deadline, *,
                 # is still running. Wait for native unwinding before returning.
                 child_finished.wait()
             worker.join(timeout=.25)
-    persistence_ids = [leaf['record_id'] for pair in graph['pairs']
-                       if pair['completion']['record_id'] in consumed for leaf in pair['leaf_records']]
-    if physical_full:
-        tape_ids = [entry['record_id'] for entry in prepared['event_tape']]
-        persistence_ids.extend((result['verified_isolated_physical_write_record_id'],
-                                *result['verified_isolated_intent_write_record_ids'],
-                                result['verified_isolated_undo_write_record_id' if create_expiry
-                                       else 'verified_isolated_checkpoint_write_record_id']))
-    else:
-        tape_ids = [event['record_id'] for event in (*events, *child_events)]
-    return {'state': ('REPLAYED_MONITOR_FAIR_EXPIRY' if fair_expiry else
-                      'REPLAYED_MONITOR_PHYSICAL_CREATE_EXPIRY' if create_expiry else
-                      'REPLAYED_MONITOR_PHYSICAL_CHECKPOINT' if physical_full else
-                      'REPLAYED_MONITOR_PHYSICAL_CREATE_REQUEST' if physical_create else
-                      'REPLAYED_MONITOR_PHYSICAL_INTENT' if physical_intent else
-                      'REPLAYED_MONITOR_PHYSICAL_PREPARE' if physical_prepare else
-                      'REPLAYED_MONITOR_CLOSE_LOCK' if child_graph is not None else
+    persistence_ids = [leaf['record_id'] for pair in graph['pairs']
+
+                       if pair['completion']['record_id'] in consumed for leaf in pair['leaf_records']]
+
+    if physical_full:
+
+        tape_ids = [entry['record_id'] for entry in prepared['event_tape']]
+
+        persistence_ids.extend((result['verified_isolated_physical_write_record_id'],
+
+                                *result['verified_isolated_intent_write_record_ids'],
+
+                                result['verified_isolated_undo_write_record_id' if create_expiry
+
+                                       else 'verified_isolated_checkpoint_write_record_id']))
+
+    else:
+
+        tape_ids = [event['record_id'] for event in (*events, *child_events)]
+
+    return {'state': ('REPLAYED_MONITOR_FAIR_EXPIRY' if fair_expiry else
+
+                      'REPLAYED_MONITOR_PHYSICAL_CREATE_EXPIRY' if create_expiry else
+
+                      'REPLAYED_MONITOR_PHYSICAL_CHECKPOINT' if physical_full else
+
+                      'REPLAYED_MONITOR_PHYSICAL_CREATE_REQUEST' if physical_create else
+
+                      'REPLAYED_MONITOR_PHYSICAL_INTENT' if physical_intent else
+
+                      'REPLAYED_MONITOR_PHYSICAL_PREPARE' if physical_prepare else
+
+                      'REPLAYED_MONITOR_CLOSE_LOCK' if child_graph is not None else
+
                       'REPLAYED_MONITOR_CLOSE_REQUEST' if monitor_close_id is not None else 'REPLAYED'),
         **result, **({'transport_original_witnesses_verified':True} if imported else {}),
         'mapped_requests': mappings,

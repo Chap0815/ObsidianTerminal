@@ -502,7 +502,7 @@ def _check_recovery_execution(value, full_replacement=False):
                 or type(prior['pending_revision']) is not int
                 or not join['claimed_revision'] <= prior['pending_revision'] == slot['journal_revision'] - 1):
             raise ValueError('CROSS replacement prior slot or journal revision differs')
-    return claim['available_by_ms']
+    return claim['available_by_ms'], occupied_ids | {join['claim_record_id']}
 
 
 def _check_replacement(value):
@@ -568,9 +568,9 @@ def _check_apply_target(value):
         raise ValueError('CROSS frozen apply target differs from complete original opening roster')
 
 
-def _check_apply_universe(value):
+def _check_apply_universe(value, occupied_ids):
     universe = value['apply_universe']
-    target, join = value['apply_target'], value['join']
+    target = value['apply_target']
     if (type(universe) is not dict or set(universe) != {
             'kind', 'basket_operation_id', 'apply_record_id', 'universe_record_id',
             'available_by_ms', 'prices', 'symbol_map', 'lookback_hours'}
@@ -581,9 +581,9 @@ def _check_apply_universe(value):
             or type(universe['available_by_ms']) is not int
             or not 0 < universe['available_by_ms'] <= value['cutoff_ms']):
         raise ValueError('CROSS apply universe shape or operation differs')
-    receipt_ids = (universe['apply_record_id'], universe['universe_record_id'],
-        join['basket_record_id'], join['slot_commit_record_id'])
-    if not all(_hex_value(key, 32) for key in receipt_ids) or len(set(receipt_ids)) != len(receipt_ids):
+    receipt_ids = (universe['apply_record_id'], universe['universe_record_id'])
+    if (not all(_hex_value(key, 32) for key in receipt_ids)
+            or receipt_ids[0] == receipt_ids[1] or not occupied_ids.isdisjoint(receipt_ids)):
         raise ValueError('CROSS apply universe receipt identities overlap')
     prices, symbols = universe['prices'], universe['symbol_map']
     if (type(prices) is not dict or type(symbols) is not dict or prices.keys() != symbols.keys()
@@ -655,13 +655,14 @@ def decode_cross_slot_evidence(raw, *, expected_sha256, trace_sha256, trace_scop
         if with_restart:
             bounds.append(_check_restart_link(value, full_replacement))
         if with_execution:
-            bounds.append(_check_recovery_execution(value, full_replacement))
+            claim_bound, occupied_ids = _check_recovery_execution(value, full_replacement)
+            bounds.append(claim_bound)
         if full_replacement:
             _check_replacement(value)
         if with_apply_target:
             _check_apply_target(value)
         if with_apply_universe:
-            bounds.append(_check_apply_universe(value))
+            bounds.append(_check_apply_universe(value, occupied_ids))
         if value['available_by_ms'] != max(bounds):
             raise ValueError('CROSS evidence availability differs from component watermarks')
     return value

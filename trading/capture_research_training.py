@@ -520,7 +520,8 @@ def train_capture_research(phase2_output, dataset_path, workspace, *, cost_profi
                 min_train=controls["min_train"], test_size=controls["test_size"],
                 purge=timedelta(seconds=controls["purge_seconds"]), ridge=controls["ridge"],
                 calibration_fraction=controls["calibration_fraction"], min_calibration=controls["min_calibration"],
-                final_as_of=end, skip_unready_folds=True, grouping_policy="entry_utc_day_v1")
+                final_as_of=end, skip_unready_folds=True, grouping_policy="entry_utc_day_v1",
+                checkpoint=check)
         except ValueError as error:
             known = {
                 "purge leaves no valid grouped walk-forward folds": "no_ready_grouped_walk_forward_fold",

@@ -10,11 +10,13 @@ stripping).
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Dict, Tuple
 
 import requests
@@ -248,6 +250,40 @@ def fetch_rss(symbol: str) -> list:
 # CryptoPanic  token via params, not URL
 #
 
+def _freshness_prefix(age_minutes: float) -> str:
+    if type(age_minutes) not in (int, float) or age_minutes < 0:
+        return ""
+    if age_minutes < 60:
+        return "[BREAKING] "
+    if age_minutes < 360:
+        return "[FRESH] "
+    return ""
+
+
+def headline_with_time(title: str, age_minutes: float | None) -> str | None:
+    """Preserve a publication-time status to the sentiment consumer."""
+    if age_minutes is None or not math.isfinite(age_minutes):
+        return "[TIME UNKNOWN] " + title
+    if age_minutes < 0:
+        return None
+    return _freshness_prefix(age_minutes) + title
+
+
+def cryptopanic_age_minutes(post: dict, now: datetime) -> float | None:
+    publication = post.get("published_at")
+    if type(publication) is not str or not publication:
+        publication = post.get("created_at")
+    if type(publication) is not str or not publication:
+        return None
+    try:
+        timestamp = datetime.fromisoformat(publication.replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return (now - timestamp).total_seconds() / 60.0
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def fetch_cryptopanic(symbol: str) -> list:
     """CryptoPanic headlines; transport errors never include the query token."""
     if not is_valid_symbol(symbol) or not CRYPTOPANIC_TOKEN:
@@ -273,6 +309,7 @@ def fetch_cryptopanic(symbol: str) -> list:
             return []
         found = []
         seen = set()
+        now = datetime.now(timezone.utc)
         for post in posts[:25]:
             if type(post) is not dict:
                 continue
@@ -282,8 +319,11 @@ def fetch_cryptopanic(symbol: str) -> list:
             title = str.strip(title)
             if not title or title in seen:
                 continue
+            headline = headline_with_time(title, cryptopanic_age_minutes(post, now))
+            if headline is None:
+                continue
             seen.add(title)
-            found.append(title)
+            found.append(headline)
             if len(found) == 6:
                 break
         return found
@@ -340,7 +380,7 @@ def sanitize_news_text(text: str, max_len: int = 800) -> str:
     return flat
 
 
-def get_latest_news(symbol: str) -> str:
+def get_latest_news(symbol: str, *, deadline_monotonic: float | None = None) -> str:
     """Aggregated news for a symbol. Prefers news_sources combined feed.
 
     The returned text is sanitised (see ``sanitize_news_text``) because it is
@@ -349,11 +389,12 @@ def get_latest_news(symbol: str) -> str:
     if not is_valid_symbol(symbol):
         return "No specific news found."
     symbol = symbol.upper()
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
         from news.news_sources import get_combined_news_text
         try:
             combined = sanitize_news_text(
-                get_combined_news_text(symbol, include_general=True, max_items=6)
+                get_combined_news_text(symbol, include_general=True, max_items=6, **options)
             )
             if combined:
                 return combined
@@ -361,6 +402,10 @@ def get_latest_news(symbol: str) -> str:
             pass
     except ImportError:
         pass
+
+    if deadline_monotonic is not None:
+        # A bounded caller can't fall back to the synchronous legacy request.
+        return "News unavailable within scan deadline."
 
     # The managed aggregator already includes RSS.  Do not start the legacy
     # per-call RSS executor here: this fallback can run after the managed news
