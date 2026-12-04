@@ -21,6 +21,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.release_requirements import (  # noqa: E402, I001
+    LEGACY_UPDATE_COMPATIBILITY_FILES,
     RELEASE_TOOL_FILES,
     REQUIRED_MANIFEST_FILES,
     REQUIRED_RELEASE_DIRS,
@@ -1003,7 +1004,7 @@ def check_release(
                         )
                         continue
                     by_path[rel] = item
-                for rel in REQUIRED_MANIFEST_FILES:
+                for rel in (*REQUIRED_MANIFEST_FILES, *LEGACY_UPDATE_COMPATIBILITY_FILES):
                     rel_norm = rel.replace("\\", "/")
                     if rel_norm not in by_path:
                         errors.append(

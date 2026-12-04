@@ -1,8 +1,8 @@
 {
-  "build_id": "71fd68d6bb3bda97",
-  "created_at": "2026-12-04 15:45:24",
+  "build_id": "fe0cf1681105a471",
+  "created_at": "2026-12-04 16:12:38",
   "source": "update_deploy_manifest.py",
-  "file_count": 499,
+  "file_count": 501,
   "files": [
     {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
@@ -1235,6 +1235,11 @@
       "bytes": 161489
     },
     {
+      "path": "tools/original_fetch_replay.py",
+      "sha256": "35e13211676da3187a59410bb2850139376b070c155de38cd5df53776bf0ba0c",
+      "bytes": 64
+    },
+    {
       "path": "tools/original_futrend_train.py",
       "sha256": "abfb291a55deef6d9eacaf12b7a65b1d21da80ece5244b3570479c20838c0701",
       "bytes": 18013
@@ -1243,6 +1248,11 @@
       "path": "tools/original_recovery_graph_replay.py",
       "sha256": "eb150d6f21d4aaee362f1f4899849818ef2b25ecf2edf0f1a23d884ad1a6b9ec",
       "bytes": 1163
+    },
+    {
+      "path": "tools/original_service_port_replay.py",
+      "sha256": "35e13211676da3187a59410bb2850139376b070c155de38cd5df53776bf0ba0c",
+      "bytes": 64
     },
     {
       "path": "tools/profit_research.py",
@@ -1256,13 +1266,13 @@
     },
     {
       "path": "tools/release_check.py",
-      "sha256": "d0c93e6e74f6be41ac188b00c144eff0c3ea63e733e72785dc90207c16c24afe",
-      "bytes": 46783
+      "sha256": "9c0367623fe8f296bbb95e9c1ce5d4c79967d9e2338399bc5fa703e5d65f9432",
+      "bytes": 46861
     },
     {
       "path": "tools/release_requirements.py",
-      "sha256": "2aad6fb92ead6dbc057dd925d1c08068928f5d7e6508007fcd141af881e3376c",
-      "bytes": 29713
+      "sha256": "7d2552da451c21fff1fde9d4b5e4055ade2f969c97577fcc3cd3e20df045d2e3",
+      "bytes": 30132
     },
     {
       "path": "tools/reset_cross_risk_epoch.py",
@@ -1306,8 +1316,8 @@
     },
     {
       "path": "tools/update_deploy_manifest.py",
-      "sha256": "0c1bc5eb1907c76bf634fee4a538c533ff6a4b49c55a56c0db298c36be559c77",
-      "bytes": 23004
+      "sha256": "c6c5048e0c1efd468fc334cb45e2f020ec2eb358ce65cd25fc58ca54dd764ae4",
+      "bytes": 23410
     },
     {
       "path": "tools/update_from_git.py",
