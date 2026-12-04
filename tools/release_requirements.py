@@ -489,8 +489,18 @@ UPDATE_SMOKE_FILES = [
 ]
 
 
+# Older installed updaters require these manifest paths before they can switch
+# to the newer smoke list. Keep the published files inert.
+LEGACY_UPDATE_COMPATIBILITY_FILES = (
+    "tools/original_fetch_replay.py",
+    "tools/original_service_port_replay.py",
+)
+LEGACY_UPDATE_COMPATIBILITY_SOURCE = b'"""Retains the filename required by older Obsidian updaters."""\n'
+
+
 RELEASE_TOOL_FILES = {
     *_CROSS_REPLAY_TOOLS,
+    *LEGACY_UPDATE_COMPATIBILITY_FILES,
     "tools/original_futrend_train.py",
     "tools/futures_capture_train.py",
     "tools/original_close_graph_replay.py",

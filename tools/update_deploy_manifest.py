@@ -17,6 +17,8 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.release_requirements import (  # noqa: E402 - project-root bootstrap
+    LEGACY_UPDATE_COMPATIBILITY_FILES,
+    LEGACY_UPDATE_COMPATIBILITY_SOURCE,
     RELEASE_TOOL_FILES,
     REQUIRED_RELEASE_ITEMS,
     is_release_root_file,
@@ -419,8 +421,13 @@ def _source_record(path: Path, root: Path) -> dict:
         raise RuntimeError(
             f"manifest source changed during manifest scan: {path}"
         )
+    relative = path.relative_to(root).as_posix()
+    if relative in LEGACY_UPDATE_COMPATIBILITY_FILES:
+        expected = hashlib.sha256(LEGACY_UPDATE_COMPATIBILITY_SOURCE).hexdigest()
+        if second != (expected, len(LEGACY_UPDATE_COMPATIBILITY_SOURCE)):
+            raise RuntimeError(f"unexpected legacy update compatibility source: {relative}")
     return {
-        "path": path.relative_to(root).as_posix(),
+        "path": relative,
         "sha256": second[0],
         "bytes": second[1],
     }
