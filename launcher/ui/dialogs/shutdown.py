@@ -596,12 +596,15 @@ def show_spot_stop_dialog(app, name: str, positions: list) -> None:
 
 
     def _close_all_and_stop():
+        preview = _confirmed_close_stop_preview(app, name)
+        if preview is None:
+            return
         dlg.destroy()
         show_busy_dialog(
             app,
             f"Stopping {name}",
             "Closing all positions and shutting down",
-            lambda update: async_close_and_stop_spot(app, name, update),
+            lambda update: async_close_and_stop_spot(app, name, update, preview=preview),
         )
 
     def _stop_only():
@@ -1210,18 +1213,36 @@ def _quick_close_is_live(app, name: str, *, allow_config: bool = True) -> bool:
         return True
 
 
-def _confirm_quick_close_if_live(app, name: str) -> bool:
-    if not _quick_close_is_live(app, name):
+def _confirm_quick_close_if_live(app, name: str, preview=None) -> bool:
+    live = (_quick_close_is_live(app, name) if preview is None
+            else preview.live_runtime or bool(preview.live_positions))
+    if not live:
         return True
     try:
         from tkinter import messagebox
+        live_symbols = ", ".join(sorted({symbol for symbol, _ in preview.live_positions})) if preview else ""
+        scope = f"LIVE positions in the current inventory: {live_symbols}.\n\n" if live_symbols else ""
         return bool(messagebox.askyesno(
             "Confirm LIVE close",
-            f"{name} is in LIVE mode. Close all open positions and stop the bot?",
+            f"{scope}Close the open positions for {name}, including LIVE positions, and stop the bot?",
             parent=app,
         ))
     except Exception:
         return False
+
+
+def _confirmed_close_stop_preview(app, name: str):
+    from launcher.core.bot_controller import read_close_stop_preview
+
+    try:
+        preview = read_close_stop_preview(app, name)
+    except Exception:
+        log_to_card(app.cards[name], "error", f"{name}: Close aborted; position inventory unavailable")
+        return None
+    if not _confirm_quick_close_if_live(app, name, preview):
+        log_to_card(app.cards[name], "system", f"{name}: close cancelled")
+        return None
+    return preview
 
 
 def emergency_close_futures_and_stop(app, name: str) -> None:
@@ -1238,8 +1259,8 @@ def emergency_close_futures_and_stop(app, name: str) -> None:
     if name in in_flight:
         log_to_card(card, "warn", f"{name}: close already in progress")
         return
-    if not _confirm_quick_close_if_live(app, name):
-        log_to_card(card, "system", f"{name}: close cancelled")
+    preview = _confirmed_close_stop_preview(app, name)
+    if preview is None:
         return
     in_flight.add(name)
     app._quick_close_in_progress = in_flight
@@ -1247,7 +1268,7 @@ def emergency_close_futures_and_stop(app, name: str) -> None:
     def _worker(update):
         try:
             async_close_and_stop_futures(
-                app, name, card, update, reason="Manual Close & Stop")
+                app, name, card, update, reason="Manual Close & Stop", preview=preview)
         finally:
             try:
                 in_flight.discard(name)
@@ -1352,7 +1373,7 @@ def show_quit_no_positions_dialog(app) -> None:
                    ).pack(side="left", padx=6)
 
 
-def show_quit_with_positions_dialog(app, open_summary: dict) -> None:
+def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) -> None:
     """Quit dialog when bots have OPEN POSITIONS  three options:
 
     * Close All & Quit (graceful close every position, then exit)
@@ -1392,15 +1413,6 @@ def show_quit_with_positions_dialog(app, open_summary: dict) -> None:
         except (TypeError, ValueError):
             return 0
 
-    def _summary_modes(value) -> set[str]:
-        if not isinstance(value, dict):
-            return set()
-        raw = value.get("modes") or set()
-        try:
-            return {str(v).upper() for v in raw if str(v).strip()}
-        except TypeError:
-            return set()
-
     summary_text = "\n".join(
         f"  {bot}: {_summary_count(data)} open position(s)"
         for bot, data in open_summary.items()
@@ -1410,17 +1422,8 @@ def show_quit_with_positions_dialog(app, open_summary: dict) -> None:
                   text_color=COLORS["text"], justify="left"
                   ).pack(padx=24, pady=(0, 12), anchor="w")
 
-    any_live = any(_summary_modes(data) - {"SIM"} for data in open_summary.values())
-    if not any_live:
-        # Graceful quit reaches every running bot, including bots whose
-        # positions were absent from the summary when it was collected.
-        any_live = any(
-            _quick_close_is_live(app, name, allow_config=False)
-            for name, bot in app.bots.items()
-            if bot.is_running() or (
-                name in open_summary and not _summary_modes(open_summary[name])
-            )
-        )
+    any_live = any(preview.live_positions or preview.live_runtime and preview.process is not None
+                   for preview in previews.values())
     warn_text = (
         " LIVE orders possible. 'Close All' can place real market orders\n"
         "    on the exchange. Slippage applies."
@@ -1441,12 +1444,22 @@ def show_quit_with_positions_dialog(app, open_summary: dict) -> None:
 
 
     def close_all_and_quit():
+        if any_live:
+            from tkinter import messagebox
+            if not messagebox.askyesno(
+                "Confirm LIVE close",
+                "Close the displayed positions, including LIVE positions, and quit?",
+                parent=dlg,
+            ):
+                return
         dlg.destroy()
         show_busy_dialog(
             app,
             "Quitting",
             "Closing all positions and shutting down",
-            lambda update: async_stop_all_and_quit(app, update, close_positions=True),
+            lambda update: async_stop_all_and_quit(
+                app, update, close_positions=True, previews=previews,
+            ),
         )
 
     def stop_no_close():
@@ -1487,7 +1500,7 @@ def show_quit_with_positions_dialog(app, open_summary: dict) -> None:
     ).pack(side="right", padx=(0, 8))
 
 
-def async_stop_all_and_quit(app, update, close_positions: bool) -> None:
+def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None) -> None:
     """Keep every running bot restart-blocked through quit cleanup."""
     barriers = ExitStack()
     transferred_to_shutdown = False
@@ -1507,6 +1520,7 @@ def async_stop_all_and_quit(app, update, close_positions: bool) -> None:
                 update,
                 close_positions,
                 running_bots,
+                previews=previews,
             )
             if not shutdown_ready:
                 return
@@ -1533,6 +1547,8 @@ def _async_stop_all_and_quit_owned(
     update,
     close_positions: bool,
     running_bots: list[str],
+    *,
+    previews=None,
 ) -> bool:
     """Worker: stop all running bots, optionally close their positions,
     then exit the application.
@@ -1548,9 +1564,23 @@ def _async_stop_all_and_quit_owned(
         direct_close_remaining_spot,
     )
     from launcher.core.bot_controller import (
+        _approved_fallback_modes,
         _release_dead_process_close_locks,
+        _require_owned_close_target,
         _stop_bot_process_verified,
+        _validate_close_stop_preview,
     )
+
+    native_scopes = {}
+    if close_positions and previews is not None:
+        try:
+            _require_owned_close_target(app)
+            for bot_name in BOT_ORDER:
+                _validate_close_stop_preview(app, bot_name, previews[bot_name], check_owner=False)
+                native_scopes[bot_name] = previews[bot_name].native_scope()
+        except Exception:
+            update("Close scope or process ownership changed - application left open")
+            return False
 
     # Pick signal type based on user intent.
     if close_positions:
@@ -1565,8 +1595,10 @@ def _async_stop_all_and_quit_owned(
 
     def _stop_worker(bot_name: str, graceful: bool):
         try:
+            scope = ({"close_scope": native_scopes[bot_name]}
+                     if graceful and previews is not None else {})
             stopped_pid = _stop_bot_process_verified(
-                app.bots[bot_name], graceful_close=graceful
+                app.bots[bot_name], graceful_close=graceful, **scope,
             )
             _release_dead_process_close_locks(stopped_pid)
         except Exception as e:
@@ -1616,6 +1648,17 @@ def _async_stop_all_and_quit_owned(
     #  direct_close_remaining_* is the second-chance net.
     if close_positions:
         update("Verifying and closing remaining positions")
+        approved_modes = {}
+        if previews is not None:
+            try:
+                _require_owned_close_target(app)
+                approved_modes = {
+                    bot_name: _approved_fallback_modes(app, bot_name, previews[bot_name], check_owner=False)
+                    for bot_name in BOT_ORDER
+                }
+            except Exception:
+                update("Close verification failed - application left open")
+                return False
         close_workers: list[dict] = []
         close_errors: list[str] = []
         close_errors_lock = threading.Lock()
@@ -1624,16 +1667,11 @@ def _async_stop_all_and_quit_owned(
         def _close_worker(bot_name: str):
             try:
                 card = app.cards[bot_name]
-                from launcher.core.bot_controller import close_modes_for_stop
-                close_modes = close_modes_for_stop(bot_name)
-                if (
-                    not isinstance(close_modes, list)
-                    or not close_modes
-                    or any(type(mode) is not bool for mode in close_modes)
-                ):
-                    raise RuntimeError(
-                        "position mode verification returned an invalid result"
-                    )
+                if previews is not None:
+                    close_modes = approved_modes[bot_name]
+                else:
+                    from launcher.core.bot_controller import _validated_close_modes_for_action
+                    close_modes = _validated_close_modes_for_action(bot_name)
 
                 def _log(severity, msg, _c=card):
                     _post_ui(app, lambda: log_to_card(_c, severity, msg))
@@ -1642,12 +1680,14 @@ def _async_stop_all_and_quit_owned(
                 # close path so realized PnL is booked and futures_state cleared.
                 from launcher.config.settings import BOT_META as _BM
                 for sim_only in close_modes:
+                    scope = ({"authorized_inventory": previews[bot_name].positions(sim_only)}
+                             if previews is not None else {})
                     if _BM[bot_name].get("is_futures"):
                         result = direct_close_remaining_futures(
-                            _log, sim_only, reason="Application Quit", bot_name=bot_name)
+                            _log, sim_only, reason="Application Quit", bot_name=bot_name, **scope)
                     else:
                         result = direct_close_remaining_spot(
-                            bot_name, _log, sim_only, reason="Application Quit")
+                            bot_name, _log, sim_only, reason="Application Quit", **scope)
                     if (
                         not isinstance(result, dict)
                         or not isinstance(result.get("failed"), list)

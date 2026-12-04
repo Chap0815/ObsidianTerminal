@@ -17,6 +17,8 @@ from __future__ import annotations
 import sys
 import threading
 from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import dataclass, field
 
 from launcher.config.settings import (
     BOT_META,
@@ -30,6 +32,7 @@ from launcher.core.positions import (
     get_open_futures_positions,
     get_open_spot_positions,
     mode_switch_blockers,
+    read_close_position_inventory,
 )
 from launcher.core.runtime_status_values import (
     positive_int_or_zero,
@@ -47,6 +50,7 @@ from bot_utils.runtime_threads import thread_definitely_never_started
 
 
 _RESTART_UI_HANDOFF_TIMEOUT_SECONDS = 10.0
+_START_UI_HANDOFF_TIMEOUT_SECONDS = 10.0
 _READINESS_MONITOR_LOCK = threading.Lock()
 
 
@@ -178,8 +182,10 @@ def _stop_bot_process_verified(
     bot,
     *,
     graceful_close: bool,
+    close_scope=None,
 ) -> tuple[int, str] | None:
     """Stop one bot and return its proven-dead process incarnation."""
+    prior_proc = None
     prior_pid = None
     prior_run_id = ""
     try:
@@ -204,7 +210,9 @@ def _stop_bot_process_verified(
     stop_error: Exception | None = None
     stop_error_detail = ""
     try:
-        stopped_pid = bot.stop(graceful_close=graceful_close)
+        scope = ({"close_scope": close_scope} if close_scope is not None
+                 and (prior_proc is not None or research_run is not None) else {})
+        stopped_pid = bot.stop(graceful_close=graceful_close, **scope)
     except Exception as exc:
         stopped_pid = None
         stop_error = exc
@@ -256,6 +264,9 @@ def _stop_bot_process_verified(
         )
     ):
         return None
+    translate_terminal_pid = getattr(type(bot), "stopped_runtime_pid", None)
+    if research_run is None and translate_terminal_pid is not None:
+        resolved_pid = translate_terminal_pid(bot, resolved_pid, normalized_run_id)
     return resolved_pid, normalized_run_id
 
 
@@ -334,7 +345,8 @@ def _wait_for_bot_ready(
 
     log_dir = BOT_META[name]["log_dir"]
     from research_serving import current_binding
-    if current_binding() is not None:
+    research_serving = current_binding() is not None
+    if research_serving:
         log_dir = bot.runtime_log_dir(log_dir)
         identity = bot.current_running_identity()
         if type(identity) is not tuple or len(identity) != 2:
@@ -353,11 +365,11 @@ def _wait_for_bot_ready(
         strict_bool_or_none(start_config.get("SIMULATION"))
         if mode_required else None
     )
+    started_proc = getattr(bot, "proc", None)
+    owns_windows_runtime = getattr(type(bot), "owns_windows_runtime", None)
     identity_required = expected_pid is not None
     if expected_pid is None:
-        expected_pid = positive_int_or_zero(
-            getattr(getattr(bot, "proc", None), "pid", 0)
-        )
+        expected_pid = positive_int_or_zero(getattr(started_proc, "pid", 0))
         identity_required = expected_pid > 0
     else:
         expected_pid = positive_int_or_zero(expected_pid)
@@ -375,9 +387,6 @@ def _wait_for_bot_ready(
         runtime_pid = positive_int_or_zero(last.get("pid"))
         runtime_run_id = last.get("run_id")
         runtime_simulation = strict_bool_or_none(last.get("simulation"))
-        owner_matches = not identity_required or bool(
-            run_id and expected_pid and runtime_pid == expected_pid
-        )
         mode_matches = not mode_required or (
             expected_simulation is not None
             and runtime_simulation is expected_simulation
@@ -389,10 +398,21 @@ def _wait_for_bot_ready(
             isinstance(runtime_run_id, str)
             and runtime_run_id == run_id
             and runtime_pid > 0
-            and owner_matches
             and mode_matches
             and heartbeat_fresh
         )
+        if current_status and identity_required:
+            current_status = bool(run_id and expected_pid and (
+                runtime_pid == expected_pid
+                or (
+                    not research_serving
+                    and mode_required
+                    and last.get("bot") == name
+                    and getattr(started_proc, "pid", None) == expected_pid
+                    and owns_windows_runtime is not None
+                    and owns_windows_runtime(bot, started_proc, run_id, runtime_pid)
+                )
+            ))
         core_threads_running = all(
             threads.get(k) is True for k in ("monitor", "scan", "reconcile")
         )
@@ -596,12 +616,33 @@ def _save_current_config(app, name: str) -> None:
 
 #  Start 
 
-def start_bot(app, name: str) -> None:
+@dataclass
+class _StartPrecheck:
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    finished: threading.Event = field(default_factory=threading.Event)
+
+
+def start_precheck_pending(app, name: str) -> bool:
+    request = getattr(app, "_start_prechecks", {}).get(name)
+    return request is not None and not request.finished.is_set()
+
+
+def start_bot(app, name: str, *, background: bool = False, owned_restart: bool = False) -> None:
     """Start ``name``'s subprocess if it isn't already running."""
     card = app.cards[name]
     bot = app.bots[name]
     if bot.is_running():
         log_to_card(card, "system", f"{name} already running")
+        return
+    if start_precheck_pending(app, name):
+        log_to_card(card, "system", "Pre-start check already in progress")
+        return
+    if not owned_restart and name in getattr(app, "_restart_in_progress", ()):
+        log_to_card(card, "system", "Restart already in progress")
+        return
+    if background and (getattr(app, "_ui_dispatch_closed", False)
+                       or getattr(app, "_inflight_update_process", None) is not None):
+        log_to_card(card, "warn", "Start unavailable while the launcher is closing or updating")
         return
     try:
         _save_current_config(app, name)
@@ -609,19 +650,84 @@ def start_bot(app, name: str) -> None:
         log_to_card(card, "error", f"Config save failed - start aborted: {e}")
         return
     app._mark_dirty(name, False)
-    snapshot = dict(app.config.get(name, {}))
+    snapshot = deepcopy(app.config.get(name, {}))
 
+    if background:
+        _start_precheck_worker(app, name, bot, card, snapshot)
+    else:
+        issues, failure = _read_start_issues(name)
+        _finish_validated_start(app, name, bot, card, snapshot, issues, failure)
+
+
+def _read_start_issues(name, **options):
     # A real launcher start is the safe ownership boundary for retiring a
     # crashed predecessor's stale heartbeat. Standalone diagnostics remain
     # read-only because run_pre_start_checks() still defaults cleanup=False.
     try:
-        issues = run_pre_start_checks(name, cleanup=True)
+        return run_pre_start_checks(name, cleanup=True, **options), None
     except Exception as exc:
+        return None, _bounded_exception_summary(exc)
+
+
+def _start_precheck_worker(app, name, bot, card, snapshot) -> None:
+    from bot_utils.sim_flag import _to_bool as parse_runtime_simulation
+
+    requests = getattr(app, "_start_prechecks", None)
+    if requests is None:
+        requests = app._start_prechecks = {}
+    request = requests[name] = _StartPrecheck()
+    run_id = getattr(bot, "run_id", None)
+    proc = getattr(bot, "proc", None)
+    expected_mode = parse_runtime_simulation(snapshot.get("SIMULATION"))
+    handled = threading.Event()
+    handoff_lock = threading.Lock()
+
+    def check() -> None:
+        try:
+            issues, failure = _read_start_issues(name, expected_simulation=expected_mode)
+
+            def complete() -> None:
+                with handoff_lock:
+                    try:
+                        if (requests.get(name) is not request or request.cancelled.is_set()
+                                or request.finished.is_set()):
+                            return
+                        if (getattr(app, "_ui_dispatch_closed", False)
+                                or getattr(app, "_inflight_update_process", None) is not None
+                                or app.bots.get(name) is not bot or app.cards.get(name) is not card
+                                or getattr(bot, "run_id", None) != run_id
+                                or getattr(bot, "proc", None) is not proc or bot.is_running()
+                                or app.config.get(name, {}) != snapshot or _has_unsaved_params(app, name)):
+                            log_to_card(card, "warn", "Start cancelled because its launcher context changed")
+                            return
+                        _finish_validated_start(app, name, bot, card, snapshot, issues, failure)
+                    finally:
+                        handled.set()
+
+            accepted = _post_ui_lifecycle(app, complete)
+            if not accepted or not handled.wait(_START_UI_HANDOFF_TIMEOUT_SECONDS):
+                with handoff_lock:
+                    if not handled.is_set():
+                        request.cancelled.set()
+                        _write_stderr_best_effort(f"[{name}] Pre-start UI handoff did not complete\n")
+        finally:
+            request.finished.set()
+
+    log_to_card(card, "system", "Checking start prerequisites")
+    try:
+        _start_critical_worker(app, check, name=f"pre-start-{name}",
+                               on_definite_prelaunch_failure=request.finished.set)
+    except Exception as exc:
+        request.cancelled.set()
+        log_to_card(card, "error", f"Pre-start worker launch failed: {_bounded_exception_summary(exc)}")
+
+
+def _finish_validated_start(app, name, bot, card, snapshot, issues, failure) -> None:
+    if failure is not None:
         log_to_card(
             card,
             "error",
-            "Pre-start check failed - start aborted: "
-            f"{_bounded_exception_summary(exc)}",
+            f"Pre-start check failed - start aborted: {failure}",
         )
         return
     if issues:
@@ -762,6 +868,73 @@ def _validated_close_failures(result) -> list[str]:
     return [symbol.strip() for symbol in failed]
 
 
+@dataclass(frozen=True)
+class CloseStopPreview:
+    bot_name: str
+    process: object
+    run_id: str | None
+    live_runtime: bool
+    live_positions: frozenset[tuple[str, tuple]]
+    sim_positions: frozenset[tuple[str, tuple]]
+
+    def positions(self, mode_is_sim: bool) -> frozenset[tuple[str, tuple]]:
+        return self.sim_positions if mode_is_sim else self.live_positions
+
+    def native_scope(self) -> dict[str, frozenset[str]]:
+        from bot_utils.shutdown_control import close_generation_token
+
+        return {
+            mode: frozenset(close_generation_token(symbol, generation) for symbol, generation in positions)
+            for mode, positions in (("SIM", self.sim_positions), ("LIVE", self.live_positions))
+        }
+
+
+def read_close_stop_preview(app, name: str) -> CloseStopPreview:
+    from launcher.ui.dialogs.shutdown import _quick_close_is_live
+
+    bot = app.bots[name]
+    process = getattr(bot, "proc", None)
+    is_futures = bool(BOT_META[name].get("is_futures"))
+    return CloseStopPreview(
+        name, process, getattr(bot, "run_id", None),
+        _quick_close_is_live(app, name, allow_config=process is None),
+        read_close_position_inventory(name, False, is_futures=is_futures),
+        read_close_position_inventory(name, True, is_futures=is_futures),
+    )
+
+
+def _require_owned_close_target(app, name: str | None = None) -> None:
+    active = app._externally_active_bots()
+    if not isinstance(active, dict) or (active if name is None else name in active):
+        raise RuntimeError("Launcher cannot verify exclusive process ownership")
+
+
+def _validate_close_stop_preview(app, name: str, preview: CloseStopPreview, *,
+                                 check_owner: bool = True) -> list[bool]:
+    if check_owner:
+        _require_owned_close_target(app, name)
+    current = read_close_stop_preview(app, name)
+    if (preview.bot_name != name or current.process is not preview.process
+            or current.run_id != preview.run_id
+            or current.live_runtime and not preview.live_runtime
+            or not current.live_positions <= preview.live_positions
+            or not current.sim_positions <= preview.sim_positions):
+        raise RuntimeError(f"{name}: close scope changed; confirm again")
+    modes = [mode for mode in (True, False) if current.positions(mode)]
+    return modes or [not current.live_runtime]
+
+
+def _approved_fallback_modes(app, name: str, preview: CloseStopPreview, *,
+                             check_owner: bool = True) -> list[bool]:
+    if check_owner:
+        _require_owned_close_target(app, name)
+    current = read_close_stop_preview(app, name)
+    if (not current.live_positions <= preview.live_positions
+            or not current.sim_positions <= preview.sim_positions):
+        raise RuntimeError(f"{name}: position inventory changed after close confirmation")
+    return [mode for mode in (True, False) if current.positions(mode)]
+
+
 def stop_bot(app, name: str) -> None:
     """Stop ``name``'s subprocess.
 
@@ -780,6 +953,12 @@ def stop_bot(app, name: str) -> None:
     )
     card = app.cards[name]
     bot = app.bots[name]
+    request = getattr(app, "_start_prechecks", {}).get(name)
+    if request is not None and not request.finished.is_set():
+        request.cancelled.set()
+        log_to_card(card, "system", "Pending start cancelled")
+        if not bot.is_running():
+            return
     if not bot.is_running():
         log_to_card(card, "system", f"{name} not running")
         return
@@ -871,7 +1050,17 @@ def restart_bot(app, name: str) -> None:
     if name in in_flight:
         log_to_card(card, "warn", f"{name} restart already in progress")
         return
+    if start_precheck_pending(app, name):
+        log_to_card(card, "warn", "Pre-start check already in progress")
+        return
     app._restart_in_progress = in_flight
+
+    def start_after_stop():
+        button_handler = getattr(app, "_start_bot", None)
+        if callable(button_handler):
+            button_handler(name, owned_restart=True)
+        else:
+            start_bot(app, name)
 
     pending_close = getattr(bot, "close_shutdown_pending", None)
     try:
@@ -901,7 +1090,7 @@ def restart_bot(app, name: str) -> None:
 
     # If the bot isn't running, "restart" degenerates to "start"
     if not bot.is_running():
-        start_bot(app, name)
+        start_after_stop()
         return
 
     audit_event("restart_apply", bot=name,
@@ -941,7 +1130,7 @@ def restart_bot(app, name: str) -> None:
                         return
                     handoff_state["started"] = True
                 try:
-                    start_bot(app, name)
+                    start_after_stop()
                 finally:
                     handoff_complete.set()
 
@@ -1120,12 +1309,12 @@ def async_simple_stop(app, name: str, card: dict, update) -> None:
 def _async_simple_stop_owned(app, name: str, card: dict, update) -> None:
     """Cleanly stop the runtime WITHOUT closing exchange positions."""
     update("Hard-stopping bot  positions stay OPEN on exchange")
+    bot = app.bots[name]
+    research_stop = getattr(bot, "_research_serving_run", None) is not None
     try:
         # Run-bound preserve request: workers, DB and logs close cleanly while
         # the exchange positions remain untouched.
-        stopped_pid = _stop_bot_process_verified(
-            app.bots[name], graceful_close=False
-        )
+        stopped_pid = _stop_bot_process_verified(bot, graceful_close=False)
         _release_dead_process_close_locks(stopped_pid)
     except Exception as e:
         stderr = sys.stderr
@@ -1141,19 +1330,33 @@ def _async_simple_stop_owned(app, name: str, card: dict, update) -> None:
             "Stop failed: bot is still running; no success was reported",
         ))
         return
+    confirm_marker = None if research_stop else getattr(bot, "preserve_terminal_marker_confirmed", None)
+    marker_confirmed = confirm_marker(stopped_pid) if callable(confirm_marker) else None
+    if callable(confirm_marker) and stopped_pid is None and marker_confirmed is None:
+        update("No verified stopped runtime is available.")
+        _post_ui(app, lambda: log_to_card(card, "warn", "No verified stopped runtime is available."))
+        return
+    if callable(confirm_marker) and marker_confirmed is not True:
+        update("Bot stopped. Positions left open. Terminal status publication incomplete.")
+        _post_ui(app, lambda: log_to_card(
+            card, "warn", "Bot stopped (positions kept open). Terminal status publication incomplete."
+        ))
+        if confirm_marker(stopped_pid, retry=True) is not True:
+            return
     update("Done. Positions left open  reconciled on next start.")
     _post_ui(app, lambda: log_to_card(
         card, "system", "Stopped (positions kept open)"
     ))
 
 
-def async_close_and_stop_spot(app, name: str, update) -> None:
+def async_close_and_stop_spot(app, name: str, update, *,
+                              preview: CloseStopPreview | None = None) -> None:
     """Keep restart blocked across stop, fallback close, and accounting."""
     with app.bots[name].exclusive_stop_operation():
-        _async_close_and_stop_spot_owned(app, name, update)
+        _async_close_and_stop_spot_owned(app, name, update, preview)
 
 
-def _async_close_and_stop_spot_owned(app, name: str, update) -> None:
+def _async_close_and_stop_spot_owned(app, name: str, update, preview=None) -> None:
     """Graceful shutdown of a spot bot (its own handler closes positions),
     then verify + cleanup."""
     card = app.cards[name]
@@ -1161,7 +1364,8 @@ def _async_close_and_stop_spot_owned(app, name: str, update) -> None:
         _post_ui(app, lambda: log_to_card(card, severity, msg))
 
     try:
-        close_modes = _validated_close_modes_for_action(name)
+        close_modes = (_validate_close_stop_preview(app, name, preview) if preview is not None
+                       else _validated_close_modes_for_action(name))
     except Exception as e:
         _write_stderr_best_effort(
             f"[Stop] position mode verification failed: {e}\n"
@@ -1172,8 +1376,9 @@ def _async_close_and_stop_spot_owned(app, name: str, update) -> None:
 
     update("Sending shutdown signal to bot")
     try:
+        scope = {"close_scope": preview.native_scope()} if preview is not None else {}
         stopped_pid = _stop_bot_process_verified(
-            app.bots[name], graceful_close=True
+            app.bots[name], graceful_close=True, **scope,
         )
         _release_dead_process_close_locks(stopped_pid)
     except Exception as e:
@@ -1187,9 +1392,13 @@ def _async_close_and_stop_spot_owned(app, name: str, update) -> None:
     # the same SIM/LIVE buckets the pre-stop position scan found.
     failed: list[str] = []
     try:
+        if preview is not None:
+            close_modes = _approved_fallback_modes(app, name, preview)
         for sim_only in close_modes:
+            scope = ({"authorized_inventory": preview.positions(sim_only)}
+                     if preview is not None else {})
             result = direct_close_remaining_spot(
-                name, _log, sim_only, reason="Manual Close & Stop")
+                name, _log, sim_only, reason="Manual Close & Stop", **scope)
             failed.extend(_validated_close_failures(result))
     except Exception as e:
         _write_stderr_best_effort(f"[Stop] fallback close failed: {e}\n")
@@ -1205,10 +1414,11 @@ def _async_close_and_stop_spot_owned(app, name: str, update) -> None:
 
 
 def async_close_and_stop_futures(app, name: str, card: dict, update,
-                                  reason: str = "Manual Close & Stop") -> None:
+                                  reason: str = "Manual Close & Stop", *,
+                                  preview: CloseStopPreview | None = None) -> None:
     """Keep restart blocked across stop, fallback close, and accounting."""
     with app.bots[name].exclusive_stop_operation():
-        _async_close_and_stop_futures_owned(app, name, card, update, reason)
+        _async_close_and_stop_futures_owned(app, name, card, update, reason, preview)
 
 
 def _async_close_and_stop_futures_owned(
@@ -1217,13 +1427,15 @@ def _async_close_and_stop_futures_owned(
     card: dict,
     update,
     reason: str,
+    preview=None,
 ) -> None:
     """Graceful shutdown + fallback close for FUTURES."""
     def _log(severity, msg):
         _post_ui(app, lambda: log_to_card(card, severity, msg))
 
     try:
-        close_modes = _validated_close_modes_for_action(name)
+        close_modes = (_validate_close_stop_preview(app, name, preview) if preview is not None
+                       else _validated_close_modes_for_action(name))
     except Exception as e:
         _write_stderr_best_effort(
             f"[Stop] position mode verification failed: {e}\n"
@@ -1234,8 +1446,9 @@ def _async_close_and_stop_futures_owned(
 
     update("Sending shutdown signal to bot")
     try:
+        scope = {"close_scope": preview.native_scope()} if preview is not None else {}
         stopped_pid = _stop_bot_process_verified(
-            app.bots[name], graceful_close=True
+            app.bots[name], graceful_close=True, **scope,
         )
         _release_dead_process_close_locks(stopped_pid)
     except Exception as e:
@@ -1249,9 +1462,13 @@ def _async_close_and_stop_futures_owned(
     # (it defaults to "FUTURES" otherwise).
     failed: list[str] = []
     try:
+        if preview is not None:
+            close_modes = _approved_fallback_modes(app, name, preview)
         for sim_only in close_modes:
+            scope = ({"authorized_inventory": preview.positions(sim_only)}
+                     if preview is not None else {})
             result = direct_close_remaining_futures(
-                _log, sim_only, reason=reason, bot_name=name)
+                _log, sim_only, reason=reason, bot_name=name, **scope)
             failed.extend(_validated_close_failures(result))
     except Exception as e:
         _write_stderr_best_effort(f"[Stop] fallback close failed: {e}\n")

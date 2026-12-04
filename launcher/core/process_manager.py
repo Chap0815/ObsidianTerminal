@@ -79,6 +79,67 @@ _RUNTIME_SHUTDOWN_STATUS_MAX_AGE_SEC = 180.0
 _PROCESS_EXIT_POLL_INTERVAL_SEC = 0.25
 _TERMINAL_STATUS_PUBLISH_ATTEMPTS = 3
 _TERMINAL_STATUS_RETRY_INTERVAL_SEC = 0.05
+_WINDOWS_RUNTIME_PID_WAIT_SEC = 1.0
+_POPEN_TYPE = subprocess.Popen
+
+
+def _windows_venv_images(argv) -> tuple[Path, Path] | None:
+    if sys.platform != "win32":
+        return None
+    redirector = Path(argv[0])
+    if (redirector.name.lower() not in {"python.exe", "pythonw.exe"}
+            or redirector.parent.name.lower() != "scripts"
+            or not (redirector.parent.parent / "pyvenv.cfg").is_file()):
+        return None
+    base_python = Path(sys._base_executable).with_name(redirector.name)
+    if os.path.normcase(os.path.realpath(redirector)) == os.path.normcase(os.path.realpath(base_python)):
+        return None
+    return redirector, base_python
+
+
+def _windows_venv_runtime(proc, images, bot_name, run_id, reported_pid=None):
+    """Resolve a live interpreter from its owned redirector and inherited run."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+
+    from core.process_identity import pid_matches_bot
+
+    try:
+        if proc.poll() is not None:
+            return None
+        redirector, base_python = images
+        opener = psutil.Process(proc.pid)
+        if not Path(opener.exe()).samefile(redirector):
+            return None
+        children = opener.children() if reported_pid is None else [psutil.Process(reported_pid)]
+        matches = []
+        for child in children:
+            parent = child.parent()
+            if (
+                parent == opener
+                and Path(child.exe()).samefile(base_python)
+                and child.cmdline()[1:] == list(proc.args[1:])
+                and pid_matches_bot(child.pid, bot_name)
+                and child.environ().get("BOT_RUN_ID") == run_id
+                and child.is_running()
+            ):
+                matches.append(child)
+        if len(matches) == 1 and opener.is_running() and proc.poll() is None:
+            return matches[0]
+    except (OSError, psutil.Error, ValueError):
+        pass
+    return None
+
+
+def _retained_windows_runtime_alive(owner, proc, run_id) -> bool:
+    if owner is None or owner[0] is not proc or owner[1] != run_id:
+        return False
+    try:
+        return owner[2].is_running()
+    except Exception:
+        return True
 
 
 def _bounded_exception_summary(exc: BaseException, limit: int = 240) -> str:
@@ -542,6 +603,8 @@ class BotProcess:
         self._failed_start_owned_proc: subprocess.Popen | None = None
         self._reader_state: dict | None = None
         self._shutdown_control_path: str | None = None
+        self._windows_launch = None
+        self._windows_runtime_owner = None
         self.supports_graceful = supports_graceful
         self._lifecycle_lock = threading.Lock()
         self._shutdown_request_publish_lock = threading.Lock()
@@ -552,6 +615,7 @@ class BotProcess:
         self._research_serving_run = None
         self._research_stop_deadline = None
         self._runtime_read_subject = None
+        self._stopped_terminal = None
 
     def current_runtime_read_subject(self):
         """One retained FUTREND owner/run selects both logs and a read-only DB."""
@@ -706,6 +770,9 @@ class BotProcess:
             self._stop_requested_run_id = None
             self._stop_requested_mode = None
             self._stop_wait_budget = None
+            self._windows_launch = None
+            self._windows_runtime_owner = None
+            self._stopped_terminal = None
             self.run_id = uuid.uuid4().hex
             env["BOT_RUN_ID"] = self.run_id
 
@@ -741,6 +808,7 @@ class BotProcess:
                     )
                     self._shutdown_control_path = control_path
                     env[SHUTDOWN_CONTROL_ENV] = control_path
+                    windows_images = _windows_venv_images(argv)
                     with process_start_guard(PROJECT_ROOT):
                         spawned_proc = subprocess.Popen(
                             argv,
@@ -754,6 +822,8 @@ class BotProcess:
                         # Publish ownership before the guard's exit boundary. Its
                         # __exit__ may fail after Popen already created the child.
                         self.proc = spawned_proc
+                        if windows_images is not None and isinstance(spawned_proc, _POPEN_TYPE):
+                            self._windows_launch = (spawned_proc, windows_images)
                         self.start_config = current_config_snapshot
             except BaseException as primary_error:
                 self._settle_failed_start(
@@ -997,6 +1067,49 @@ class BotProcess:
             self._shutdown_control_path = None
         return True
 
+    def _windows_launch_images(self, proc):
+        launch = self._windows_launch
+        return launch[1] if launch is not None and launch[0] is proc else None
+
+    def _windows_runtime_unsettled(self, proc, run_id) -> bool:
+        if self._windows_launch_images(proc) is None:
+            return False
+        owner = self._windows_runtime_owner
+        return (owner is None or owner[0] is not proc or owner[1] != run_id
+                or _retained_windows_runtime_alive(owner, proc, run_id))
+
+    def _bind_windows_runtime_locked(self, proc, run_id, images, reported_pid=None) -> int | None:
+        runtime = _windows_venv_runtime(proc, images, self.bot_name, run_id, reported_pid)
+        if runtime is None:
+            return None
+        previous = self._windows_runtime_owner
+        if previous is not None and previous != (proc, run_id, runtime):
+            return None
+        self._windows_runtime_owner = (proc, run_id, runtime)
+        return runtime.pid
+
+    def owns_windows_runtime(self, proc, run_id: str, pid: int) -> bool:
+        with self._lifecycle_lock:
+            if self.proc is not proc or self.run_id != run_id:
+                return False
+            images = self._windows_launch_images(proc)
+            return images is not None and self._bind_windows_runtime_locked(
+                proc, run_id, images, pid,
+            ) == pid
+
+    def stopped_runtime_pid(self, opener_pid: int, run_id: str) -> int:
+        """Translate a verified opener exit to the terminal runtime identity."""
+        with self._lifecycle_lock:
+            owner = self._windows_runtime_owner
+            if owner is None or owner[0].pid != opener_pid or owner[1] != run_id:
+                launch = self._windows_launch
+                if self.run_id == run_id and launch is not None and launch[0].pid == opener_pid:
+                    raise RuntimeError("Windows runtime exit could not be verified")
+                return opener_pid
+            if owner[0].poll() is None or _retained_windows_runtime_alive(owner, owner[0], run_id):
+                raise RuntimeError("Windows runtime exit could not be verified")
+            return owner[2].pid
+
     def _request_shutdown_control(
         self,
         proc: subprocess.Popen,
@@ -1006,51 +1119,109 @@ class BotProcess:
         # Keep request publication linear per manager. A delayed preserve
         # publisher must never overwrite a concurrently upgraded close request.
         with self._shutdown_request_publish_lock:
-            with self._lifecycle_lock:
-                if (
-                    self.proc is not proc
-                    or self.run_id != run_id
-                    or self._stop_requested_run_id != run_id
-                ):
-                    return False
-                requested_mode = self._stop_requested_mode
-                if requested_mode not in {CLOSE_POSITIONS, PRESERVE_POSITIONS}:
-                    return False
-                if mode == CLOSE_POSITIONS or requested_mode == CLOSE_POSITIONS:
-                    publish_mode = CLOSE_POSITIONS
-                else:
-                    publish_mode = PRESERVE_POSITIONS
-                path = self._shutdown_control_path
-                if not path:
-                    return False
-                publish_root, publish_pid = PROJECT_ROOT, int(proc.pid)
-                research = getattr(self, '_research_serving_run', None)
-                if research is not None:
-                    if (research.spawn.proc is not proc or research.run_id != run_id
-                            or not research.spawn.peer_current(research.runtime_pid)):
+            deadline = time.monotonic() + _WINDOWS_RUNTIME_PID_WAIT_SEC
+            while True:
+                with self._lifecycle_lock:
+                    if (
+                        self.proc is not proc
+                        or self.run_id != run_id
+                        or self._stop_requested_run_id != run_id
+                    ):
                         return False
-                    publish_root, publish_pid = research.root, research.runtime_pid
+                    requested_mode = self._stop_requested_mode
+                    if requested_mode not in {CLOSE_POSITIONS, PRESERVE_POSITIONS}:
+                        return False
+                    publish_mode = (
+                        CLOSE_POSITIONS if CLOSE_POSITIONS in (mode, requested_mode)
+                        else PRESERVE_POSITIONS
+                    )
+                    path = self._shutdown_control_path
+                    scoped_run = getattr(self, "_stop_close_scope", None)
+                    close_scope = (scoped_run[1] if scoped_run is not None
+                                   and scoped_run[0] == run_id and publish_mode == CLOSE_POSITIONS
+                                   else None)
+                    if not path:
+                        return False
+                    publish_root, publish_pid = PROJECT_ROOT, int(proc.pid)
+                    research = getattr(self, '_research_serving_run', None)
+                    if research is not None:
+                        if (research.spawn.proc is not proc or research.run_id != run_id
+                                or not research.spawn.peer_current(research.runtime_pid)):
+                            return False
+                        publish_root, publish_pid = research.root, research.runtime_pid
+                    else:
+                        images = self._windows_launch_images(proc)
+                        if images is not None:
+                            publish_pid = self._bind_windows_runtime_locked(proc, run_id, images)
+                    if publish_pid is not None:
+                        break
+                    budget = self._stop_wait_budget
+                    if budget is not None and budget[0] is proc and budget[1] == run_id:
+                        deadline = min(deadline, budget[3])
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or proc.poll() is not None:
+                    return False
+                time.sleep(min(0.05, remaining))
             publish_shutdown_request(
                 path,
                 run_id=run_id,
                 pid=publish_pid,
                 mode=publish_mode,
                 project_root=publish_root,
+                **({"close_scope": close_scope} if close_scope is not None else {}),
             )
         return True
+
+    def preserve_terminal_marker_confirmed(self, stopped_identity, *, retry=False) -> bool | None:
+        """Check the stopped run's marker, retrying only a retained prior stop."""
+        from core.runtime_status import read_runtime_status
+        from launcher.config.settings import BOT_META
+
+        with self._lifecycle_lock:
+            stopped = self._stopped_terminal
+            if stopped is None:
+                return None
+            pid, run_id, opener_pid, returncode = stopped
+            if self.proc is not None or self.run_id != run_id:
+                return False
+            if stopped_identity is not None and stopped_identity != (pid, run_id):
+                return False
+        if retry:
+            self._mark_runtime_stopped(returncode, expected_pid=opener_pid, expected_run_id=run_id,
+                                       retained_stop=stopped)
+        with self._lifecycle_lock:
+            if self._stopped_terminal != stopped or self.proc is not None or self.run_id != run_id:
+                return False
+            log_dir = BOT_META.get(self.bot_name, {}).get("log_dir")
+            try:
+                last = read_runtime_status(log_dir) if log_dir else {}
+            except Exception:
+                return False
+            return (
+                last.get("launcher_terminal_marker") is True
+                and last.get("bot") == self.bot_name
+                and last.get("run_id") == run_id
+                and type(last.get("pid")) is int and last["pid"] == pid
+                and last.get("status") in {"stopped", "degraded"}
+                and type(last.get("returncode")) is int and last["returncode"] == returncode
+            )
 
     def _mark_runtime_stopped(self, returncode=None, *,
                               expected_run_id: str | None = None,
                               expected_pid: int | None = None,
-                              stopped_by: str = "launcher") -> None:
+                              stopped_by: str = "launcher", retained_stop=None) -> None:
         if not self.bot_name:
             return
         try:
             from core.runtime_status import read_runtime_status, write_runtime_status
             from launcher.config.settings import BOT_META
             with self._lifecycle_lock:
+                if retained_stop is not None and (self._stopped_terminal != retained_stop
+                        or self.proc is not None or self.run_id != retained_stop[1]):
+                    return
                 expected_run_id = expected_run_id or ""
                 expected_pid = positive_int_or_zero(expected_pid)
+                opener_pid = expected_pid
                 current_run_id = str(self.run_id or "")
                 current_pid = positive_int_or_zero(
                     getattr(self.proc, "pid", 0)
@@ -1072,6 +1243,20 @@ class BotProcess:
                     return
                 if expected_pid and current_pid and current_pid != expected_pid:
                     return
+                owner = self._windows_runtime_owner
+                if (research is None and owner is not None
+                        and owner[0].pid == expected_pid and owner[1] == expected_run_id):
+                    if (owner[0].poll() is None
+                            or _retained_windows_runtime_alive(owner, owner[0], expected_run_id)):
+                        return
+                    expected_pid = owner[2].pid
+                if retained_stop is not None and expected_pid != retained_stop[0]:
+                    return
+
+                if (research is None and self.proc is None and expected_run_id
+                        and expected_run_id == current_run_id and expected_pid and opener_pid
+                        and type(returncode) is int):
+                    self._stopped_terminal = (expected_pid, expected_run_id, opener_pid, returncode)
 
                 meta = BOT_META.get(self.bot_name, {})
                 log_dir = self.runtime_log_dir(meta.get("log_dir"))
@@ -1229,7 +1414,7 @@ class BotProcess:
         if budget is not None and budget[0] is proc and budget[1] == run_id:
             self._stop_wait_budget = None
 
-    def stop(self, graceful_close: bool = False) -> int | None:
+    def stop(self, graceful_close: bool = False, *, close_scope=None) -> int | None:
         """Stop the bot subprocess.
 
         ``graceful_close``
@@ -1246,7 +1431,11 @@ class BotProcess:
         the launcher's
         ``is_running()`` poll sees the death immediately.
         """
+        if close_scope is not None and not graceful_close:
+            raise ValueError("a scoped stop requires a close request")
         if getattr(self, '_research_serving_run', None) is not None:
+            if close_scope is not None:
+                raise RuntimeError("research stop does not support launcher close scopes")
             from research_serving import stop_bot
             return stop_bot(self, graceful_close)
         # Snapshot proc under the lock, then release the lock for the
@@ -1264,6 +1453,8 @@ class BotProcess:
             if returncode_to_mark is not None:
                 proc_to_mark = self.proc
                 run_id_to_mark = self.run_id or ""
+                if self._windows_runtime_unsettled(proc_to_mark, run_id_to_mark):
+                    raise RuntimeError("Windows runtime exit could not be verified")
                 pid_to_mark = proc_to_mark.pid
                 self.proc = None
                 self._clear_stop_wait_budget(proc_to_mark, run_id_to_mark)
@@ -1285,6 +1476,7 @@ class BotProcess:
                 proc_to_stop = self.proc
                 run_id_to_stop = self.run_id or ""
                 pid_to_stop = proc_to_stop.pid
+                redirected_runtime = self.supports_graceful and self._windows_launch_images(proc_to_stop) is not None
                 control_path_to_stop = getattr(
                     self, "_shutdown_control_path", None
                 )
@@ -1300,7 +1492,8 @@ class BotProcess:
                         "preserve-position stop rejected"
                     )
                 budget = getattr(self, "_stop_wait_budget", None)
-                if budget is None or budget[0] is not proc_to_stop or budget[1] != run_id_to_stop:
+                if (budget is None or budget[0] is not proc_to_stop or budget[1] != run_id_to_stop
+                        or close_scope is not None and time.monotonic() >= budget[3]):
                     started = time.monotonic()
                     budget = (proc_to_stop, run_id_to_stop, started,
                               started + self._GRACEFUL_TIMEOUT_SEC)
@@ -1308,6 +1501,10 @@ class BotProcess:
                 stop_deadline = budget[3]
                 self._stop_requested_run_id = run_id_to_stop
                 self._stop_requested_mode = control_mode
+                if close_scope is not None:
+                    self._stop_close_scope = (run_id_to_stop, close_scope)
+                scoped_run = getattr(self, "_stop_close_scope", None)
+                scoped_stop = scoped_run is not None and scoped_run[0] == run_id_to_stop
         if already_exited is not None:
             (
                 returncode_to_mark,
@@ -1348,14 +1545,28 @@ class BotProcess:
                     except Exception:
                         pass
 
+        redirector_exited = redirected_runtime and proc_to_stop.poll() is not None
+        if scoped_stop and not control_ok and not redirector_exited:
+            raise RuntimeError("scoped shutdown control unavailable; bot process left running")
+        if redirected_runtime and not control_ok and not redirector_exited:
+            if not graceful_close:
+                with self._lifecycle_lock:
+                    if (self._stop_requested_run_id == run_id_to_stop
+                            and self._stop_requested_mode == PRESERVE_POSITIONS):
+                        self._stop_requested_run_id = None
+                        self._stop_requested_mode = None
+            raise RuntimeError("shutdown control unavailable for Windows interpreter; bot process left running")
+
         # Send the signal OUTSIDE the lock only as a fallback when publishing
         # the authoritative run-bound request failed. Hidden ``pythonw``
         # children commonly have no usable Windows console handle; attempting
         # CTRL_BREAK after a successful control publication only creates a
         # misleading WinError 6 while adding no shutdown guarantee.
-        signal_ok = control_ok
+        signal_ok = control_ok or redirector_exited
         if (
             graceful_close
+            and not scoped_stop
+            and not redirector_exited
             and self.supports_graceful
             and (
                 not control_ok
@@ -1389,7 +1600,7 @@ class BotProcess:
                     except Exception:
                         pass
 
-        if not graceful_close and self.supports_graceful and not control_ok:
+        if not graceful_close and self.supports_graceful and not signal_ok:
             with self._lifecycle_lock:
                 if self._stop_requested_run_id == run_id_to_stop:
                     self._stop_requested_run_id = None
@@ -1409,6 +1620,10 @@ class BotProcess:
                     raise RuntimeError(
                         "preserve-position shutdown did not finish; "
                         "bot process left running"
+                    ) from exc
+                if (scoped_stop or redirected_runtime) and proc_to_stop.poll() is None:
+                    raise RuntimeError(
+                        "close-position shutdown remains incomplete; bot process left running"
                     ) from exc
                 retention_decision: bool | None = False
                 if graceful_close and self.bot_name:
@@ -1492,6 +1707,8 @@ class BotProcess:
             # Only clear if we're still pointing at the proc we just stopped
             #  a concurrent start() shouldn't be clobbered.
             if self.proc is proc_to_stop:
+                if self._windows_runtime_unsettled(proc_to_stop, run_id_to_stop):
+                    raise RuntimeError("Windows runtime exit could not be verified")
                 self.proc = None
             self._clear_stop_wait_budget(proc_to_stop, run_id_to_stop)
             if self._stop_requested_run_id == run_id_to_stop:
@@ -1532,6 +1749,27 @@ class BotProcess:
             return False
         if self.proc is not proc or self.run_id != run_id:
             return False
+        launch = self._windows_launch
+        if self.bot_name == "FUTREND" and launch is not None and launch[0] is proc:
+            # Finance reads use the interpreter incarnation already bound by
+            # lifecycle verification. This poll must never select a new peer.
+            owner = self._windows_runtime_owner
+            if owner is None or owner[0] is not proc or owner[1] != run_id:
+                return False
+            try:
+                runtime_pid = owner[2].pid
+                runtime_alive = owner[2].is_running()
+                redirector_alive = proc.poll() is None
+            except Exception:
+                return False
+            if (self.proc is not proc or self.run_id != run_id or self._windows_launch is not launch
+                    or self._windows_runtime_owner is not owner):
+                return False
+            if not redirector_alive and runtime_alive is False:
+                return None
+            if not redirector_alive or runtime_alive is not True or type(runtime_pid) is not int or runtime_pid <= 0:
+                return False
+            return runtime_pid, run_id
         if exit_code is not None:
             return None
         return pid, run_id
@@ -1547,7 +1785,7 @@ class BotProcess:
         if proc is None:
             return False
         try:
-            return proc.poll() is None
+            return proc.poll() is None or self._windows_runtime_unsettled(proc, self.run_id)
         except Exception:
             # An invalid/transient Windows process handle is an unknown
             # lifecycle state, never proof of exit. Keep the bot owned and
@@ -1715,6 +1953,8 @@ class BotProcess:
                             # Research stop still owns the Job and reader. An
                             # opener exit alone cannot publish its terminal marker.
                         else:
+                            if self._windows_runtime_unsettled(proc, expected_run_id):
+                                raise RuntimeError("Windows runtime exit could not be verified")
                             expected_stop = (
                                 getattr(self, "_stop_requested_run_id", None)
                                 == expected_run_id

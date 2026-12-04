@@ -155,6 +155,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         self._shutdown_lock = threading.Lock()
         self._shutdown_handler_lock = threading.Lock()
         self._shutdown_request_publish_lock = threading.RLock()
+        self._launcher_native_entry_lock = threading.Lock()
         self._shutdown_close_requested = threading.Event()
         self._shutdown_close_request_generation = None
         self._cooldown_lock = threading.Lock()
@@ -484,8 +485,8 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         }
 
     def _strategy_runtime_health(self) -> dict[str, Any]:
-        """Subclass hook for live strategy-loop health beyond thread liveness."""
-        return {}
+        """Report the scan circuit state through the existing strategy hook."""
+        return dict(getattr(self, "_futures_scan_circuit_health", {}))
 
     def _ticker_runtime_health(self) -> dict[str, Any]:
         """Expose a sustained ticker outage without flagging idle startup."""
@@ -2100,7 +2101,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         status_writer,
         *,
         log_snapshot: bool,
-    ) -> None:
+    ) -> bool:
         """Supervise exits before optional observability/status publication."""
         threads = self._runtime_threads()
         if (
@@ -2233,6 +2234,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 self.simulation,
                 threads=threads,
                 extra={
+                    "runtime_health_snapshot": "futures",
                     **({"futrend_day_scope_sha256": futrend_day_selector}
                        if futrend_live_publisher else {}),
                     "open_positions": (
@@ -2257,11 +2259,13 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             )
             if published is not True:
                 raise RuntimeError("runtime status publication failed")
+            return True
         except Exception as exc:
             phase = "heartbeat" if log_snapshot else "periodic"
             silent_log(f"{self.BOT_NAME} {phase} runtime status", exc)
+            return False
 
-    def _publish_runtime_heartbeat(self, status_writer, log_event) -> None:
+    def _publish_runtime_heartbeat(self, status_writer, log_event) -> bool:
         """Publish core health even when the human-readable heartbeat fails."""
         def report_error(context: str, exc: Exception) -> None:
             try:
@@ -2269,10 +2273,11 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             except Exception:
                 pass
 
+        published = False
         try:
-            self._publish_periodic_runtime_status(
+            published = self._publish_periodic_runtime_status(
                 status_writer, log_snapshot=True
-            )
+            ) is True
         except Exception as exc:
             report_error("runtime heartbeat status", exc)
         try:
@@ -2292,6 +2297,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             )
         except Exception as exc:
             report_error("runtime heartbeat display", exc)
+        return published
 
     def _cleanup_stale_futures_dashboard_state(
         self,
@@ -2779,14 +2785,14 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             if self._venue_recorder_thread is not None:
                 thread_names += ", venue recorder"
             log_event(f"Core threads running ({thread_names}).", "START")
-            self._publish_periodic_runtime_status(
+            initial_status_published = self._publish_periodic_runtime_status(
                 write_runtime_status, log_snapshot=False
             )
 
             #  Main thread: heartbeat + shutdown wait
             try:
-                last_heartbeat = 0.0
-                last_runtime_status = 0.0
+                last_heartbeat = time.monotonic()
+                last_runtime_status = last_heartbeat if initial_status_published is True else float("-inf")
                 self._last_hourly_status = 0.0
                 while not self._shutdown_event.is_set():
                     try:
@@ -2798,15 +2804,17 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                         # still alive.
                         now = time.monotonic()
                         if now - last_heartbeat >= self.HEARTBEAT_INTERVAL_SEC:
-                            self._publish_runtime_heartbeat(
+                            last_heartbeat = now
+                            published = self._publish_runtime_heartbeat(
                                 write_runtime_status, log_event
                             )
-                            last_heartbeat = now
-                        if now - last_runtime_status >= 5.0:
-                            self._publish_periodic_runtime_status(
+                            # A failed heartbeat write is retried as status on the next tick.
+                            last_runtime_status = time.monotonic() if published is True else float("-inf")
+                        elif now - last_runtime_status >= 5.0:
+                            if self._publish_periodic_runtime_status(
                                 write_runtime_status, log_snapshot=False
-                            )
-                            last_runtime_status = now
+                            ) is True:
+                                last_runtime_status = time.monotonic()
                         # Self-throttling hourly status; never lifecycle-critical.
                         try:
                             from bot_utils.status_report import maybe_send_hourly_status
@@ -3178,14 +3186,21 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         from bot_utils.shutdown_control import (
             CLOSE_POSITIONS,
             PRESERVE_POSITIONS,
-            consume_shutdown_request,
+            consume_launcher_shutdown_mode,
         )
 
         try:
-            mode = consume_shutdown_request()
+            mode = consume_launcher_shutdown_mode(self)
         except Exception as exc:
             self._log_error("Launcher shutdown control", exc)
             return False
+        native_close = getattr(self, "_advance_launcher_native_close", None)
+        authorized = getattr(self, "_launcher_close_generations", None)
+        if (callable(native_close) and getattr(self, "simulation", None) is False
+                and authorized is not None and mode in (None, CLOSE_POSITIONS)):
+            if not native_close(authorized, new_request=mode == CLOSE_POSITIONS):
+                return False
+            mode = CLOSE_POSITIONS
         if mode is None:
             return False
         if mode == CLOSE_POSITIONS:
@@ -3516,6 +3531,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 "_shutdown_close_request_generation",
                 None,
             )
+            launcher_generations = getattr(self, "_launcher_close_generations", None)
         result = {
             "done": False,
             "error": None,
@@ -3532,6 +3548,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             "start_raised": False,
             "result": result,
             "request_generation": close_request_generation,
+            "launcher_generations": launcher_generations,
         }
 
         def _close_runner():
@@ -3698,11 +3715,13 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         return True
 
     def _emergency_close_all(self, reason: str = "Shutdown") -> None:
+        from bot_utils.shutdown_control import active_launcher_close_generations
         from core.logger import log_event, log_sell, send_telegram, save_trade, log_struct
         from core.database import save_trade_db, remove_futures_state
         from config.exchange_config import reduce_only_params
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
 
+        scope = active_launcher_close_generations(self)
         return emergency_close_all_futures(
             ex=self.ex,
             state=self.state,
@@ -3726,6 +3745,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             save_trade=save_trade,
             send_telegram=send_telegram,
             remove_futures_state=remove_futures_state,
+            **({"authorized_close_generations": scope} if scope is not None else {}),
             reduce_only_params=reduce_only_params,
             error_logger=self._log_error,
         )

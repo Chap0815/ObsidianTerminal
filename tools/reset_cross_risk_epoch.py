@@ -632,8 +632,9 @@ def _live_flat_evidence(exchange, *, epoch_ms=None, probe=None):
     def current_orders():
         probe.empty("contractPrivateGetOrderListOpenOrders", {"page_num": 1, "page_size": 100})
         probe.empty("contractPrivateGetStoporderOpenOrders", {})
+        # MEXC accepts the two states as one comma-separated query value.
         probe.empty("contractPrivateGetTrackorderListOrders",
-                    {"states": [0, 1], "pageIndex": 1, "pageSize": 100})
+                    {"states": "0,1", "pageIndex": 1, "pageSize": 100})
 
     def plans(start, end):
         probe.empty("contractPrivateGetPlanorderListOrders", {

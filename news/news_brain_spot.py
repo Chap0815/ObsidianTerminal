@@ -19,6 +19,7 @@ from news.llm_utils import (
     generate_with_timeout,
 )
 from news.news_brain_core import (
+    get_latest_news as get_latest_news,
     load_prompt_template,
     render_prompt,
     parse_last_result,
@@ -65,8 +66,16 @@ def _invalid_market_data_result() -> str:
     return "RESULT: WAIT"
 
 
+def _optional_nonnegative_metric(value) -> float | str:
+    if value is None or (type(value) is str and not value.strip()):
+        return "unknown"
+    parsed = _finite_metric(value)
+    return parsed if parsed is not None and parsed >= 0 else "unknown"
+
+
 def analyze_sentiment(
-    symbol, change, rsi_15m, rsi_1h, rsi_4h, news, market_regime: dict = None
+    symbol, change, rsi_15m, rsi_1h, rsi_4h, news, market_regime: dict = None,
+    *, vol_24h_usdt=None, vol_ratio=None, current_position=None,
 ):
     if not is_valid_symbol(symbol):
         return _invalid_market_data_result()
@@ -135,9 +144,9 @@ def analyze_sentiment(
         "fg_label": fg_label,
         # Fields required by user's detailed spot.txt prompt
         "as_of": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "vol_24h_usdt": 0.0,
-        "vol_ratio": 1.0,
-        "current_position": "None",
+        "vol_24h_usdt": _optional_nonnegative_metric(vol_24h_usdt),
+        "vol_ratio": _optional_nonnegative_metric(vol_ratio),
+        "current_position": _optional_nonnegative_metric(current_position),
     }
 
     prompt = render_prompt(template, fill_data)

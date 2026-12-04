@@ -18,7 +18,9 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary, ref
 
 from sqlite_safety import apply_remaining_busy_timeout, retry_sqlite_busy_before_deadline
-from trading.original_persistence_receipts import OperationContext, ReceiptQueue, canonical, digest, MAX_FACT_BYTES
+from trading.original_persistence_receipts import (
+    OperationContext, ReceiptQueue, canonical, digest, MAX_FACT_BYTES, receipt_admission_lock,
+)
 from trading import expectancy_artifact_store as owners
 
 _SEAL=object()
@@ -94,7 +96,9 @@ def _context(context):
         scope=dict(context.scope),generation=context.generation,producer_id=context.producer_id))
 
 
-def _binding(binding,*,actor=True):
+def _binding(binding,*,actor=True,deadline_monotonic=None):
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise TimeoutError('original receipt binding deadline expired')
     if type(binding) is not NativeFinanceReceiptBinding or binding not in _BINDINGS:
         raise ValueError('registered native finance receipt binding required')
     state=_BINDINGS[binding]
@@ -105,7 +109,9 @@ def _binding(binding,*,actor=True):
     if _context(state['context'])!=state['context_bytes'] or state['context'].sink is not state['queue']:
         raise ValueError('native operation context changed')
     if actor:
-        facts=_origin('inspect_native_finance_journal')(state['capability'],connection=state['connection']).to_native()
+        options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+        facts=_origin('inspect_native_finance_journal')(
+            state['capability'],connection=state['connection'],**options).to_native()
         if canonical(_registration(facts))!=state['registration_bytes']:
             raise ValueError('native finance generation registration changed')
     return state
@@ -306,10 +312,12 @@ def enqueue_original_futrend_entry_fetch_observation(binding,opaque_observation)
         contract='trading.original_futrend_entry_fetch_receipt_contract',domain='futrend_entry_fetch')
 
 
-def enqueue_original_futures_observation(binding,opaque_observation):
-    return _enqueue_spot_observation(binding,opaque_observation,
-        'trading.original_futures_runtime_capture','inspect_original_futures_observation',
-        contract='trading.original_futures_receipt_contract',domain='futures')
+def enqueue_original_futures_observation(binding,opaque_observation,*,deadline_monotonic=None):
+    from trading.native_training_qualification import original_quote_source_deadline
+    with original_quote_source_deadline(deadline_monotonic):
+        return _enqueue_spot_observation(binding,opaque_observation,
+            'trading.original_futures_runtime_capture','inspect_original_futures_observation',
+            contract='trading.original_futures_receipt_contract',domain='futures',deadline_monotonic=deadline_monotonic)
 
 
 def enqueue_original_futures_state_observation(binding,opaque_observation):
@@ -348,8 +356,12 @@ def _enqueue_original_cross_basket_cas(binding, opaque_observation, basket_obser
 
 
 def _enqueue_spot_observation(binding,opaque_observation,module,inspector,*,
-        contract='trading.original_spot_receipt_contract',domain='spot',slot_basket=None,cas_phase=None):
-    state=_binding(binding)
+        contract='trading.original_spot_receipt_contract',domain='spot',slot_basket=None,cas_phase=None,
+        deadline_monotonic=None):
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise TimeoutError('original receipt admission deadline expired')
+    options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+    state=_binding(binding,**options)
     from trading.native_training_qualification import _origin as original
     inspect,inspect_binding=original(module,inspector)
     if domain in ('futrend_admin','futrend_entry_fetch'):
@@ -408,7 +420,9 @@ def _enqueue_spot_observation(binding,opaque_observation,module,inspector,*,
             raise ValueError('original FUTREND facts producer changed after call')
     else:
         observed=inspect(opaque_observation).to_native()
-    with _LOCK:
+    with receipt_admission_lock(_LOCK, deadline_monotonic) as acquired:
+        if not acquired:
+            raise TimeoutError('original receipt ledger admission deadline expired')
         if not state['active']:raise ValueError('native receipt binding is sealed')
         context=json.loads(state['context_bytes'])
         if (canonical(observed['scope'])!=canonical(context['scope'])
@@ -450,16 +464,21 @@ def _enqueue_spot_observation(binding,opaque_observation,module,inspector,*,
             observation=observed,observation_sha256=fingerprint,verification_flags=dict(_FLAGS))
         validator=getattr(contract_module,'validate_original_'+domain+'_receipt')
         validator(record)
-        return _admit_record(state,record,key,observation_sha256=fingerprint)
+        return _admit_record(state,record,key,observation_sha256=fingerprint,
+                             deadline_monotonic=deadline_monotonic)
 
 
-def _admit_record(state,record,frame_id,**extra):
+def _admit_record(state,record,frame_id,*,deadline_monotonic=None,**extra):
     # Caller holds _LOCK across admission and ledger publication.
-    with _LOCK:
+    with receipt_admission_lock(_LOCK, deadline_monotonic) as acquired:
+        if not acquired:
+            raise TimeoutError('original receipt ledger admission deadline expired')
         if not state['active']:raise ValueError('native receipt binding is sealed')
         if len(state['emitted'])>=_MAX_RECORDS or state['emitted_bytes']+1024>_MAX_BYTES:
             raise ValueError('native source emission ledger capacity exhausted')
         raw=canonical(record)
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise TimeoutError('original receipt admission deadline expired')
         # The cumulative backend budget is never refunded by releasing a
         # producer. It covers source ledgers and retained opaque deliveries.
         _charge_binding(state,2,len(raw)+1024)
@@ -468,14 +487,16 @@ def _admit_record(state,record,frame_id,**extra):
         if (len(state['accepted'])>=_MAX_RECORDS or state['accepted_bytes']+len(raw)>_MAX_BYTES):
             result['reason_code']='native_source_ledger_capacity'
         else:
-            from trading.native_training_qualification import _origin as original
+            from trading.native_training_qualification import _origin as original, original_quote_source_deadline
             submit=getattr(state['queue'],'submit')
-            native,_=original('trading.original_persistence_receipts','ReceiptQueue.submit')
+            with original_quote_source_deadline(deadline_monotonic):
+                native,_=original('trading.original_persistence_receipts','ReceiptQueue.submit')
             if getattr(submit,'__func__',None) is not native or getattr(submit,'__self__',None) is not state['queue']:
                 raise ValueError('original receipt queue admission was replaced')
             # The worker takes this same lock before using the admission ledger;
             # a fast consumer cannot race submit's actual boolean return.
-            accepted=submit(record)
+            options={} if deadline_monotonic is None else {'deadline_monotonic':deadline_monotonic}
+            accepted=submit(record,**options)
             if accepted is True:
                 state['accepted'][record['record_id']]=dict(raw=raw,backend=None)
                 state['accepted_bytes']+=len(raw)

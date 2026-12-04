@@ -30,6 +30,7 @@ _CODE_GETSIZEOF=sys.getsizeof
 _CODE_ID=builtins.id
 _SCAN_FRAME_TYPE=FrameType
 _ORIGINAL_SORTED=builtins.sorted
+_ORIGINAL_ANY=builtins.any
 _NAME_FROZENSET_FACTORY=builtins.frozenset
 _NAME_TYPE_FACTORY=builtins.type
 _NAME_CODETYPE_FACTORY=CodeType
@@ -3724,6 +3725,7 @@ class _NativeTrace:
         self.pre_dispatch_aborted = False
         self.regime_pre_deadline = None
         self.regime_post_deadline = None
+        self.screener_post_deadline = None
         self.spread_book_pre_deadline = None
         self.spread_book_bound = None
         self.ohlcv_scan_deadline = None
@@ -3738,9 +3740,16 @@ class _NativeTrace:
         except Exception:self.diagnostic=None
         from trading.original_futures_phase_snapshot import begin_phase, direct_market_roles, end_phase, abort_phase, participant_phase
         compiled={};phase=None
+        ohlcv_deadline = self.ohlcv_scan_deadline
         try:
-            phase=begin_phase('PRE',direct_market_roles(self.exchange,participants=True))
-            ohlcv_deadline = self.ohlcv_scan_deadline
+            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+                self.pre_dispatch_aborted = True
+                return self
+            roles = direct_market_roles(self.exchange,participants=True)
+            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+                self.pre_dispatch_aborted = True
+                return self
+            phase=begin_phase('PRE',roles)
             if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
                 self.pre_dispatch_aborted = True
                 return self
@@ -3781,6 +3790,9 @@ class _NativeTrace:
             finally:
                 try:_diag_finish(self.diagnostic,'pre_heads',tick)
                 except Exception:pass
+            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+                self.pre_dispatch_aborted = True
+                return self
             if native is None:
                 if ticker_trace is not self:
                     raise ValueError('unexpected empty native market PRE')
@@ -3788,6 +3800,9 @@ class _NativeTrace:
                 self.pre_dispatch_aborted=True
                 return self
             pre_phase=end_phase(phase);phase=None
+            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+                self.pre_dispatch_aborted = True
+                return self
         finally:
             if phase is not None:
                 primary=sys.exc_info()[1]
@@ -4019,12 +4034,14 @@ class _NativeTrace:
         state=self.state
         dispatch_veto = self.scan_dispatch_veto
         ohlcv_deadline = self.ohlcv_scan_deadline
-        deadline = None
-        if primary is None:
+        screener_deadline = self.screener_post_deadline
+        deadline = screener_deadline
+        if deadline is None and primary is None:
             deadline = ohlcv_deadline if ohlcv_deadline is not None else self.regime_post_deadline
         self.ohlcv_scan_deadline = None
         self.scan_dispatch_veto = None
         self.regime_post_deadline = None
+        self.screener_post_deadline = None
         self.spread_book_pre_deadline = None
         self.spread_book_bound = None
         if state is None:
@@ -4076,6 +4093,8 @@ class _NativeTrace:
                 try:
                     if deadline is not None:
                         state['post_deadline'] = deadline
+                        if time.monotonic() >= deadline:
+                            raise _MarketPostDeadlineExpired
                     state['functions']['_market_post'][0](state)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise _MarketPostDeadlineExpired
@@ -4096,12 +4115,15 @@ class _NativeTrace:
                         except Exception:pass
                 except _MarketPostDeadlineExpired as expired:
                     self.facts=None;self.phase_pair=None
-                    if ohlcv_deadline is not None and deadline is ohlcv_deadline:
+                    if screener_deadline is not None:
+                        _ordinary_loss(state['owner'], 'original_screener_ticker_scan_deadline_during_post')
+                    elif ohlcv_deadline is not None and deadline is ohlcv_deadline:
                         self.ohlcv_post_aborted = True
                         state['owner']['losses'].add('original_ohlcv_scan_deadline_during_post')
                     else:
                         state['owner']['losses'].add('original_market_regime_scan_deadline_during_post')
-                    if not self.ohlcv_post_aborted and interruption is None and primary is None:
+                    if (screener_deadline is None and not self.ohlcv_post_aborted
+                            and interruption is None and primary is None):
                         from trading.market_filters import MarketRegimeDeadlineExpired
                         interruption = MarketRegimeDeadlineExpired('market regime scan deadline expired during POST')
                         if getattr(expired, '__notes__', None):
@@ -4287,7 +4309,10 @@ def _ordinary_loss(root,code):
     else:root['losses'].add('original_market_loss_capacity')
 
 
-def _emit_market_node(root,phase,payload,*,entry=None,symbol=None,direction=None,interval=None,pairs=(),carrier=None):
+def _emit_market_node(root,phase,payload,*,entry=None,symbol=None,direction=None,interval=None,pairs=(),carrier=None,
+                      deadline_monotonic=None):
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise _MarketPostDeadlineExpired
     service,host=_scope_actor(root)
     if phase not in _PHASES:raise ValueError('closed original FUTURES market phase required')
     if len(root['nodes'])>=512:raise ValueError('bounded original FUTURES market node roster')
@@ -4305,9 +4330,29 @@ def _emit_market_node(root,phase,payload,*,entry=None,symbol=None,direction=None
         scan_id=root['scan_id'],phase=phase,source_profiles=_source_profiles(root),
         observed_interval=interval or root['functions']['runtime.interval'][0](root['start'],root['before']),
         payload=payload,reason_codes=sorted(root['losses']|root['local_losses']),verification_flags=dict(_FALSE))
-    token=_retain_original_futures_market_observation(root,body,pairs,carrier)
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise _MarketPostDeadlineExpired
+    if deadline_monotonic is None:
+        token=_retain_original_futures_market_observation(root,body,pairs,carrier)
+    else:
+        from trading.native_training_qualification import original_quote_source_deadline
+        try:
+            with original_quote_source_deadline(deadline_monotonic):
+                token=_retain_original_futures_market_observation(root,body,pairs,carrier)
+        except TimeoutError:
+            if time.monotonic() >= deadline_monotonic:
+                raise _MarketPostDeadlineExpired from None
+            raise
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise _MarketPostDeadlineExpired
     if entry is None:
-        emission = service.retain_market_producer(token)
+        options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+        try:
+            emission = service.retain_market_producer(token, **options)
+        except TimeoutError:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise _MarketPostDeadlineExpired from None
+            raise
     else:
         capture = operation.feature_capture
         if len(capture.observations) >= 1024:
@@ -4321,6 +4366,8 @@ def _emit_market_node(root,phase,payload,*,entry=None,symbol=None,direction=None
             raise ValueError('exact original Entry observation emission required')
         emission = operation.receipt_emissions[emission_index]
     if emission is None or emission['accepted'] is not True:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
         raise ValueError('original FUTURES market observation was not admitted')
     if entry is not None:
         capture.observations.append(token)
@@ -4339,13 +4386,20 @@ def _native_fragment_codec(module, name):
     return function
 
 
-def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,pairs=()):
+def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,pairs=(),deadline_monotonic=None):
     # Canonical fragments preserve the complete observed source, not a DTO
     # containing only the selected result or a digest with missing operands.
+    deadline = root['deadline'] if phase == 'screener_tickers' else deadline_monotonic
+    options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _MarketPostDeadlineExpired
     encoded=canonical(facts)
     if len(encoded)<=128*1024:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         return _emit_market_node(root,phase,dict(native=facts,fragments=None),
-            entry=entry,symbol=symbol,direction=direction,interval=facts['interval'],pairs=pairs,carrier=facts)
+            entry=entry,symbol=symbol,direction=direction,interval=facts['interval'],pairs=pairs,carrier=facts,
+            **options)
     if len(encoded)>_MAX_CALL_BYTES:raise ValueError('bounded original market source document')
     try:
         import binascii
@@ -4362,17 +4416,23 @@ def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,p
     manifest_id=uuid4().hex;links=[]
     encoding={'encoding':'zlib-base64-v1'} if compressed else {}
     encode_chunk=_native_fragment_codec(binascii,'b2a_base64') if compressed else None
+    full_sha256 = digest(facts)
     for index,piece in enumerate(pieces):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         chunk=(dict(zlib_base64=encode_chunk(piece,newline=False).decode('ascii'))
                if compressed else dict(utf8_hex=piece.hex()))
         token,body=_emit_market_node(root,'fragment',dict(manifest_id=manifest_id,
-            index=index,count=len(pieces),full_sha256=digest(facts),full_bytes=len(encoded),
+            index=index,count=len(pieces),full_sha256=full_sha256,full_bytes=len(encoded),
             **encoding,**chunk),entry=entry,symbol=symbol,direction=direction,
-            interval=facts['interval'])
+            interval=facts['interval'],**options)
         links.append(dict(observation_id=body['observation_id'],sha256=digest(body),index=index))
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _MarketPostDeadlineExpired
     return _emit_market_node(root,phase,dict(native=None,fragments=dict(manifest_id=manifest_id,
-        count=len(pieces),full_sha256=digest(facts),full_bytes=len(encoded),parts=links,**encoding)),
-        entry=entry,symbol=symbol,direction=direction,interval=facts['interval'],pairs=pairs,carrier=facts)
+        count=len(pieces),full_sha256=full_sha256,full_bytes=len(encoded),parts=links,**encoding)),
+        entry=entry,symbol=symbol,direction=direction,interval=facts['interval'],pairs=pairs,carrier=facts,
+        **options)
 
 
 def _node_reference(node):
@@ -4436,6 +4496,11 @@ class _PublicCallScope:
             if caller is None:raise ValueError('original lexical native source caller required')
             if self.task is not None:self.task['actor']=self.exchange
             self.manager=_OptionalNativeTrace(self.owner,self.exchange,self.method)
+            if (self.task is None and self.method == 'fetch_tickers'
+                    and _actual_head(frame, root['roles']['screener_body'])
+                    and frame.f_locals.get('exchange') is root['exchange'] is self.exchange
+                    and frame.f_locals.get('deadline_monotonic') is root['deadline']):
+                self.manager.inner.screener_post_deadline = root['deadline']
             if (self.task is None and self.method in ('fetch_ticker', 'fetch_ohlcv')
                     and frame.f_code is root.get('regime_fetch_code')
                     and frame.f_globals is root['roles']['regime'][2]
@@ -4573,15 +4638,25 @@ class _ScanScope:
         try:
             if self.observer is not None:_close_scan_policy_observer(self.observer,primary)
             try:
-                if (root.get('pool_tasks') and time.monotonic() >= root['deadline']
+                expired = time.monotonic() >= root['deadline']
+                if not expired:
+                    _, profiles = _market_group()
+                    expired = time.monotonic() >= root['deadline']
+                    if not expired:
+                        roles = _scope_source_roles()
+                        expired = time.monotonic() >= root['deadline']
+                        if not expired and (profiles != root['helper_profiles']
+                                or set(roles) != set(root['roles']) or any(
+                                    roles[key][0] is not root['roles'][key][0]
+                                    or roles[key][3].sha256 != root['roles'][key][3].sha256
+                                    for key in roles)):
+                            raise ValueError('original FUTURES scan source POST changed')
+                if (root.get('pool_tasks') and expired
                         and any(task['started'] is True and not task['consumed'] for task in root['pool_tasks'].values())):
                     _ordinary_loss(root, 'original_ohlcv_scan_deadline_with_unconsumed_workers')
-                functions,profiles=_market_group();roles=_scope_source_roles()
-                if profiles!=root['helper_profiles']or set(roles)!=set(root['roles'])or any(
-                        roles[key][0]is not root['roles'][key][0]or roles[key][3].sha256!=root['roles'][key][3].sha256
-                        for key in roles):
-                    raise ValueError('original FUTURES scan source POST changed')
-                if primary is None and not root['local_losses']:
+                if expired:
+                    _ordinary_loss(root, 'original_market_scan_deadline_before_source_post')
+                elif primary is None and not root['local_losses']:
                     if root['losses'] <= {'original_ticker_cache_source_unavailable'}:
                         birth = root.get('timed_out_ticker_clone')
                     elif root['losses'] == {'original_entry_ticker_capture_deadline_before_clone_seal'}:
@@ -5793,6 +5868,8 @@ def record_original_futures_screener_tickers(exchange,tickers):
     if root is None:return
     frame=inspect.currentframe().f_back
     try:
+        if time.monotonic() >= root['deadline']:
+            raise _MarketPostDeadlineExpired
         if(not _actual_head(frame,root['roles']['screener_body'])
                 or frame.f_locals.get('exchange')is not exchange or exchange is not root['exchange']
                 or frame.f_locals.get('tickers')is not tickers):
@@ -5801,7 +5878,11 @@ def record_original_futures_screener_tickers(exchange,tickers):
         if len(matches)!=1:raise ValueError('actual native aggregate ticker identity required')
         result,facts,pair=matches[0]
         node=_emit_native_node(root,'screener_tickers',facts,pairs=(pair,))
+        if time.monotonic() >= root['deadline']:
+            raise _MarketPostDeadlineExpired
         root['screener_tickers']=dict(result=tickers,snapshot=_public_data(tickers,_UNIFIED_KEYS),node=node)
+    except _MarketPostDeadlineExpired:
+        _ordinary_loss(root, 'original_screener_ticker_scan_deadline_during_record')
     except Exception:_ordinary_loss(root,'screener_native_aggregate_source_unavailable')
 
 
@@ -6055,6 +6136,7 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
         kwargs['deadline_monotonic'] = deadline_monotonic
     if quote_timing is not None:
         kwargs['quote_timing'] = quote_timing
+    publication_options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
     root=_SCAN.get()
     if root is None:
         return host.ticker_cache.get(host.ex,symbol,**kwargs)
@@ -6075,6 +6157,8 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
     try:
         use_start=_MONOTONIC_NS();use_clock=root['functions']['runtime.sample'][0]()
         result=host.ticker_cache.get(host.ex,symbol,**kwargs)
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
         if not task['get_return_observed']or task['get_result']is not result:
             raise ValueError('original actual ticker-cache return required')
         service,_=_scope_actor(root);data=getattr(service,'_market_source_data',None)
@@ -6111,7 +6195,7 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
                 if _TICKER_CLONE_BIRTHS.get(service)is birth:
                     del _TICKER_CLONE_BIRTHS[service]
                 root['prior_ticker_clone']=None
-            node=_emit_native_node(root,'entry_ticker',facts,symbol=symbol,pairs=(pair,))
+            node=_emit_native_node(root,'entry_ticker',facts,symbol=symbol,pairs=(pair,),**publication_options)
             points[:]=[point for point in points if point['cache']is not task['cache']or point['symbol']!=symbol]
             points.append(dict(cache=task['cache'],symbol=symbol,generation=generation,node=node,
                 snapshot=_public_data(generation[1],_UNIFIED_KEYS)))
@@ -6134,9 +6218,7 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
             node=_emit_market_node(root,'entry_ticker',dict(cache_use=dict(
                 original_generation=True,stale=used_stale,
                 producer=_node_reference(original['node'])),result=_public_data(result,_UNIFIED_KEYS)),symbol=symbol,
-                interval=root['functions']['runtime.interval'][0](use_start,use_clock))
-        root['entry_tickers'].append(dict(result=result,node=node,symbol=symbol,
-            original_snapshot=_public_data(result,_UNIFIED_KEYS)))
+                interval=root['functions']['runtime.interval'][0](use_start,use_clock),**publication_options)
         root['clone_uses'].extend(row for row in task['clone_uses'] if row is not reused)
         if (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
                 and task['calls'] and reused is None and 'deferred_ticker_clone' not in root
@@ -6168,8 +6250,17 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
                         root['deferred_ticker_clone'] = (clone_row, birth)
                         _ordinary_loss(root, 'original_entry_ticker_capture_deadline_before_clone_seal')
                         return result
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
         _seal_original_market_clones(root)
+        snapshot=_public_data(result,_UNIFIED_KEYS)
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
+        root['entry_tickers'].append(dict(result=result,node=node,symbol=symbol,original_snapshot=snapshot))
         return result
+    except _MarketPostDeadlineExpired:
+        _ordinary_loss(root,'original_entry_ticker_capture_deadline_before_publication')
+        raise
     except Exception as error:
         offer=task.get('clone_birth_offer')
         if (type(error)is TimeoutError and error is task.get('get_timeout')
@@ -6247,7 +6338,14 @@ def _market_json(value,depth=0):
                     raise ValueError('bounded original market DATA rows')
                 children = item
             elif kind is dict:
-                if len(item) > 8192 or any(type(key) is not str for key in item):
+                if len(item) > 8192:
+                    raise ValueError('bounded canonical original market DATA keys')
+                if any is _ORIGINAL_ANY and type is _NAME_TYPE_FACTORY and str is _OWN_PLAN_STR:
+                    # The scan observer sees every suspension of a key generator.
+                    for key in item:
+                        if type(key) is not str:
+                            raise ValueError('bounded canonical original market DATA keys')
+                elif any(type(key) is not str for key in item):
                     raise ValueError('bounded canonical original market DATA keys')
                 children = item.values()
             else:

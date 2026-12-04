@@ -592,7 +592,8 @@ def _export_original_graph(connection, request_event_id, completion_event_id, *,
     graph=read_original_close_graph(connections,request_event_id,completion_event_id,
         expected_scope=expected_scope,expected_invocation_id=expected_invocation_id,
         cutoff_ms=cutoff_ms,_family=family,_budget=budget,_current_futrend_family_name=current_family)
-    payload = _graph_export_payload(connections, graph, budget, family=family, monitor_row=monitor_row,
+    payload = _graph_export_payload(connections, graph, budget, family=family, monitor_row=monitor_row,
+
                                     fair_expiry=fair_expiry, physical_partial_recovery=physical_partial_recovery)
     raw = _graph_export_bytes(payload, deadline=budget.deadline)
     _graph_export_preflight(raw,budget.deadline)
@@ -600,7 +601,8 @@ def _export_original_graph(connection, request_event_id, completion_event_id, *,
     return raw
 
 
-def _graph_export_payload(connections, graph, budget, *, family=None, monitor_row=False, joined_close=False,
+def _graph_export_payload(connections, graph, budget, *, family=None, monitor_row=False, joined_close=False,
+
                           fair_expiry=False, physical_partial_recovery=False):
     from trading.original_persistence_receipts import digest
     if(graph is None or graph['state']!='RECORDED'or graph['graph_complete']is not True
@@ -682,208 +684,410 @@ def export_original_monitor_row_close_join(connection, row_request_id, row_compl
     return raw
 
 
-def _validate_fair_dispatch_budget(pairs, *, incomplete):
-    """Bind an observed GET decision, including local expiry, to its actual reservation."""
-    from core.constants import TICKER_STALE_MAX_SEC
-    from trading.original_close_graph_contract import document_plain_value
-    from trading.original_service_dto import validate_service_response_packet
-
-    dispatches = [pair for pair in pairs
-                  if pair['completion'] is not None and 'fair_dispatch' in pair['completion']]
-    if not dispatches:
-        return
-    by_hash = {pair['request']['request']['sha256']: pair for pair in pairs}
-    children = {}
-    for pair in pairs:
-        children.setdefault(pair['request']['parent_request_sha256'], []).append(pair)
-    for dispatch in dispatches:
-        request = dispatch['request']
-        parent_hash = request['parent_request_sha256']
-        parent = by_hash.get(parent_hash)
-        prefix = [pair for pair in children[parent_hash]
-                  if pair['request']['request']['ordinal'] < request['request']['ordinal']]
-        if incomplete and (parent is None or len(prefix) < 2 or any(pair['completion'] is None for pair in prefix)):
-            continue
-        if (parent is None or parent['request']['request']['service'] != 'service.fetch_mexc_liquidation_mark'
-                or [pair['request']['request']['service'] for pair in prefix] != [
-                    'clock.monotonic_ns', 'service.try_consume_api_call']
-                or any(pair['completion'] is None or pair['completion']['outcome']['status'] != 'returned'
-                       for pair in prefix)):
-            raise ValueError('Fair-Price dispatch lacks its actual starting clock and critical reservation')
-        clock, reservation = (pair['completion'] for pair in prefix)
-        started = document_parts(clock['document_after'], after=True)[3] / 1_000_000_000
-        before = reservation['document_before']
-        _, args, kwargs, _ = document_parts(before)
-        options = document_plain_value(before, kwargs)
-        after = reservation['document_after']
-        token = document_parts(after, after=True)[3]
-        budget = validate_service_response_packet('service.try_consume_api_call',
-                                                  document_plain_value(after, token), options)
-        endpoint = 'unpriced_liquidation_fair_price'
-        packet = dispatch['completion']['fair_dispatch']
-        if (document_plain_value(before, args) != [endpoint] or options.get('critical') is not True
-                or budget.get('allowed') is not True or budget.get('ledger_endpoint') != endpoint
-                or packet['sample_monotonic'] < started
-                or packet['deadline_monotonic'] != started + TICKER_STALE_MAX_SEC
-                or options.get('deadline_monotonic') != packet['deadline_monotonic']):
-            raise ValueError('Fair-Price dispatch differs from its actual critical reservation deadline')
-
-
-def _monitor_fair_expiry_request(graph):
-    """Qualify one local timeout, its original reservation and error reporting."""
-    from trading.original_close_graph_contract import document_plain_value
-
-    pairs = graph['pairs']
-    if any(pair['leaf_records'] or pair['request']['request']['service'] == 'host.monitor_close'
-           for pair in pairs):
-        raise ValueError('Fair-Price expiry must terminate without Close or persistence leaves')
-    fair, = (pair for pair in pairs if pair['request']['request']['service'] == 'service.fetch_mexc_liquidation_mark')
-    fair_request = fair['request']
-    guard = next((pair['request'] for pair in pairs
-                  if pair['request']['request']['sha256'] == fair_request['parent_request_sha256']), None)
-    fair_after = fair['completion']['document_after']
-    root_after = graph['root']['completion']['document_after']
-    if (guard is None or guard['request']['service'] != 'host.protect_unpriced_position'
-            or document_parts(fair_after, after=True)[3] is not None
-            or document_parts(root_after, after=True)[3] is not False):
-        raise ValueError('Fair-Price expiry does not belong to the native unpriced-position return')
-    leaves = [pair for pair in pairs if pair['request']['parent_request_sha256'] == fair_request['request']['sha256']]
-    leaves.sort(key=lambda pair: pair['request']['request']['ordinal'])
-    if [pair['request']['request']['service'] for pair in leaves] != [
-        'clock.monotonic_ns', 'service.try_consume_api_call', 'exchange.fetch_mexc_fair_price',
-        'service.record_api_error',
-    ]:
-        raise ValueError('Fair-Price expiry lacks its exact native callback and error sequence')
-    dispatch = leaves[2]['completion']
-    packet = dispatch.get('fair_dispatch')
-    if (packet is None or packet['effective_timeout'] is not None
-            or dispatch['outcome'] != {'status': 'raised', 'error_tag': 'TimeoutError'}):
-        raise ValueError('Fair-Price expiry requires its original local TimeoutError')
-    _validate_fair_dispatch_budget(pairs, incomplete=False)
-    after = dispatch['document_after']
-    error = document_parts(after, after=True)[3]
-    error_views = [(pair[phase]['record_id'], field, descriptor)
-                   for pair in pairs for phase in ('request', 'completion')
-                   for field in ('document_before', 'document_after')
-                   for descriptor in (pair[phase][field] or {}).get('native_refs', ())
-                   if descriptor['kind'] in ('exception', 'exception_type', 'traceback')]
-    if len(error_views) != 1 or error_views[0][:2] != (dispatch['record_id'], 'document_after'):
-        raise ValueError('Fair-Price expiry exception escaped its own dispatch result')
-    descriptor = error_views[0][2]
-    pending = [after['root'], *[node['items'] for node in after['documents']]]
-    uses = 0
-    while pending:
-        token = pending.pop()
-        if type(token) is list:
-            pending.extend(token)
-        elif token == descriptor:
-            uses += 1
-    if type(error) is not dict or error.get('kind') != 'exception' or error != descriptor or uses != 1:
-        raise ValueError('Fair-Price expiry exception escaped its own dispatch result')
-    admission_after = leaves[1]['completion']['document_after']
-    reservation = document_plain_value(admission_after, document_parts(admission_after, after=True)[3])
-    error_before = leaves[3]['request']['document_before']
-    _, args, kwargs, _ = document_parts(error_before)
-    if (not _same(document_plain_value(error_before, args), ['unpriced_liquidation_fair_price', reservation])
-            or document_plain_value(error_before, kwargs)):
-        raise ValueError('Fair-Price expiry error report differs from its original reservation')
-    return leaves[2]['request']['record_id']
-
-
-def _fair_price_close_link(parent, child, call_pair, fair_pair, options, cutoff_ms):
-    """Recompute the deadline from the actual five leaves of the parent GET."""
-    from core.constants import TICKER_STALE_MAX_SEC
-    from trading.original_close_graph_contract import document_plain_value
-    from trading.original_service_dto import validate_service_response_packet
-    from trading.position_funding import _integer
-
-    def operands(event):
-        before = event['document_before']
-        _, args, kwargs, _ = document_parts(before)
-        return document_plain_value(before, args), document_plain_value(before, kwargs)
-
-    def result(pair):
-        end = pair['completion']
-        if end is None or end['outcome']['status'] != 'returned':
-            raise ValueError('Fair-Price close requires returned native pairs')
-        after = end['document_after']
-        _, _, _, value = document_parts(after, after=True)
-        return document_plain_value(after, value)
-
-    call = call_pair['request']
-    fair = fair_pair['request']
-    parent_sha = fair['parent_request_sha256']
-    protection = [pair for pair in parent['pairs']
-                  if pair['request']['request']['sha256'] == parent_sha
-                  and pair['request']['request']['service'] == 'host.protect_unpriced_position']
-    leaves = [pair for pair in parent['pairs']
-              if pair['request']['parent_request_sha256'] == fair['request']['sha256']]
-    services = [pair['request']['request']['service'] for pair in leaves]
-    original_services = ['clock.monotonic_ns', 'service.try_consume_api_call',
-                         'exchange.fetch_mexc_fair_price', 'clock.monotonic_ns',
-                         'clock.mexc_fair_price_now_ms']
-    updated_services = original_services + ['clock.mexc_fair_price_final_monotonic']
-    if (len(protection) != 1 or call['parent_request_sha256'] != parent_sha
-            or fair['request']['ordinal'] >= call['request']['ordinal']
-            or services not in (original_services, updated_services)
-            or leaves[-1]['request']['request']['ordinal'] >= call['request']['ordinal']):
-        raise ValueError('protective Close does not follow its actual Fair-Price read')
-    result(call_pair)
-    result(child['root'])
-    started_at, budget, reply, received_at, epoch_ms = (result(pair) for pair in leaves[:5])
-    dispatch = leaves[2]['completion'].get('fair_dispatch')
-    if (dispatch is not None) != (services == updated_services):
-        raise ValueError('Fair-Price close lost either dispatch or final clock evidence')
-    quote = result(fair_pair)
-    budget_args, budget_options = operands(leaves[1]['request'])
-    budget = validate_service_response_packet('service.try_consume_api_call', budget, budget_options)
-    endpoint = 'unpriced_liquidation_fair_price'
-    if (budget_args != [endpoint] or budget_options.get('critical') is not True
-            or budget.get('allowed') is not True or budget.get('ledger_endpoint') != endpoint
-            or budget.get('row_id') is None):
-        raise ValueError('protective Close lacks its actual durable Fair-Price reservation')
-    fair_data = reply.get('data') if type(reply) is dict else None
-    market = parent['root']['request']['close_invocation']['caller_facts']['symbol'].split('/')[0]+'_USDT'
-    if (type(fair_data) is not dict or reply.get('success') is not True
-            or _integer(reply.get('code')) != 0 or fair_data.get('symbol') != market
-            or type(fair_data.get('fairPrice')) not in (float, int, str)):
-        raise ValueError('protective Close lacks its actual native Fair-Price response')
-    mark = float(fair_data['fairPrice'])
-    age = (epoch_ms - _integer(fair_data.get('timestamp'), positive=True)) / 1_000
-    deadline = started_at / 1_000_000_000 + TICKER_STALE_MAX_SEC
-    if dispatch is not None:
-        checked_at = result(leaves[-1])
-        if (dispatch['deadline_monotonic'] != deadline or dispatch['effective_timeout'] is None
-                or not started_at / 1_000_000_000 <= dispatch['sample_monotonic']
-                    <= received_at / 1_000_000_000 <= checked_at < deadline):
-            raise ValueError('Fair-Price dispatch or final clock differs from its actual deadline')
-    fresh_until = min(deadline, received_at / 1_000_000_000 + TICKER_STALE_MAX_SEC - age)
-    if (started_at >= received_at or received_at / 1_000_000_000 >= deadline
-            or not 0 <= age < TICKER_STALE_MAX_SEC
-            or budget_options['deadline_monotonic'] != deadline or quote != [mark, fresh_until]
-            or options.get('protective_mark_deadline') != fresh_until):
-        raise ValueError('protective Close lost its actual Fair-Price quantity or deadline')
-    child_root = child['root']
-    observed = [event['observation']['monotonic_ns'] for event in (
-        fair_pair['completion'], call, child_root['request'],
-        child_root['completion'], call_pair['completion'])]
-    if any(type(value) is not int for value in observed) or observed != sorted(observed):
-        raise ValueError('protective Close escaped its actual observed parent call interval')
-    parent_pairs = [fair_pair, *leaves, call_pair]
-    required_ids = {pair[phase]['record_id'] for pair in parent_pairs
-                    for phase in ('request', 'completion')}
-    required_ids.add(protection[0]['request']['record_id'])
-    queued_ids = {row['record_id'] for row in parent['records'] if row['queued'] is True}
-    # The monitor completion supplies the ledger declarations checked above.
-    bounds = [*parent['root']['bounds'][:2], protection[0]['bounds'][0]]
-    for pair in (*parent_pairs, child_root):
-        if pair['pending'] or pair['loss']:
-            return False
-        bounds.extend(pair['bounds'])
-    return required_ids <= queued_ids and all(
-        type(bound) is int and (cutoff_ms is None or bound <= cutoff_ms) for bound in bounds)
-
-
+def _validate_fair_dispatch_budget(pairs, *, incomplete):
+
+    """Bind an observed GET decision, including local expiry, to its actual reservation."""
+
+    from core.constants import TICKER_STALE_MAX_SEC
+
+    from trading.original_close_graph_contract import document_plain_value
+
+    from trading.original_service_dto import validate_service_response_packet
+
+
+
+    dispatches = [pair for pair in pairs
+
+                  if pair['completion'] is not None and 'fair_dispatch' in pair['completion']]
+
+    if not dispatches:
+
+        return
+
+    by_hash = {pair['request']['request']['sha256']: pair for pair in pairs}
+
+    children = {}
+
+    for pair in pairs:
+
+        children.setdefault(pair['request']['parent_request_sha256'], []).append(pair)
+
+    for dispatch in dispatches:
+
+        request = dispatch['request']
+
+        parent_hash = request['parent_request_sha256']
+
+        parent = by_hash.get(parent_hash)
+
+        prefix = [pair for pair in children[parent_hash]
+
+                  if pair['request']['request']['ordinal'] < request['request']['ordinal']]
+
+        if incomplete and (parent is None or len(prefix) < 2 or any(pair['completion'] is None for pair in prefix)):
+
+            continue
+
+        if (parent is None or parent['request']['request']['service'] != 'service.fetch_mexc_liquidation_mark'
+
+                or [pair['request']['request']['service'] for pair in prefix] != [
+
+                    'clock.monotonic_ns', 'service.try_consume_api_call']
+
+                or any(pair['completion'] is None or pair['completion']['outcome']['status'] != 'returned'
+
+                       for pair in prefix)):
+
+            raise ValueError('Fair-Price dispatch lacks its actual starting clock and critical reservation')
+
+        clock, reservation = (pair['completion'] for pair in prefix)
+
+        started = document_parts(clock['document_after'], after=True)[3] / 1_000_000_000
+
+        before = reservation['document_before']
+
+        _, args, kwargs, _ = document_parts(before)
+
+        options = document_plain_value(before, kwargs)
+
+        after = reservation['document_after']
+
+        token = document_parts(after, after=True)[3]
+
+        budget = validate_service_response_packet('service.try_consume_api_call',
+
+                                                  document_plain_value(after, token), options)
+
+        endpoint = 'unpriced_liquidation_fair_price'
+
+        packet = dispatch['completion']['fair_dispatch']
+
+        if (document_plain_value(before, args) != [endpoint] or options.get('critical') is not True
+
+                or budget.get('allowed') is not True or budget.get('ledger_endpoint') != endpoint
+
+                or packet['sample_monotonic'] < started
+
+                or packet['deadline_monotonic'] != started + TICKER_STALE_MAX_SEC
+
+                or options.get('deadline_monotonic') != packet['deadline_monotonic']):
+
+            raise ValueError('Fair-Price dispatch differs from its actual critical reservation deadline')
+
+
+
+
+
+def _monitor_fair_expiry_request(graph):
+
+    """Qualify one local timeout, its original reservation and error reporting."""
+
+    from trading.original_close_graph_contract import document_plain_value
+
+
+
+    pairs = graph['pairs']
+
+    if any(pair['leaf_records'] or pair['request']['request']['service'] == 'host.monitor_close'
+
+           for pair in pairs):
+
+        raise ValueError('Fair-Price expiry must terminate without Close or persistence leaves')
+
+    fair, = (pair for pair in pairs if pair['request']['request']['service'] == 'service.fetch_mexc_liquidation_mark')
+
+    fair_request = fair['request']
+
+    guard = next((pair['request'] for pair in pairs
+
+                  if pair['request']['request']['sha256'] == fair_request['parent_request_sha256']), None)
+
+    fair_after = fair['completion']['document_after']
+
+    root_after = graph['root']['completion']['document_after']
+
+    if (guard is None or guard['request']['service'] != 'host.protect_unpriced_position'
+
+            or document_parts(fair_after, after=True)[3] is not None
+
+            or document_parts(root_after, after=True)[3] is not False):
+
+        raise ValueError('Fair-Price expiry does not belong to the native unpriced-position return')
+
+    leaves = [pair for pair in pairs if pair['request']['parent_request_sha256'] == fair_request['request']['sha256']]
+
+    leaves.sort(key=lambda pair: pair['request']['request']['ordinal'])
+
+    if [pair['request']['request']['service'] for pair in leaves] != [
+
+        'clock.monotonic_ns', 'service.try_consume_api_call', 'exchange.fetch_mexc_fair_price',
+
+        'service.record_api_error',
+
+    ]:
+
+        raise ValueError('Fair-Price expiry lacks its exact native callback and error sequence')
+
+    dispatch = leaves[2]['completion']
+
+    packet = dispatch.get('fair_dispatch')
+
+    if (packet is None or packet['effective_timeout'] is not None
+
+            or dispatch['outcome'] != {'status': 'raised', 'error_tag': 'TimeoutError'}):
+
+        raise ValueError('Fair-Price expiry requires its original local TimeoutError')
+
+    _validate_fair_dispatch_budget(pairs, incomplete=False)
+
+    after = dispatch['document_after']
+
+    error = document_parts(after, after=True)[3]
+
+    error_views = [(pair[phase]['record_id'], field, descriptor)
+
+                   for pair in pairs for phase in ('request', 'completion')
+
+                   for field in ('document_before', 'document_after')
+
+                   for descriptor in (pair[phase][field] or {}).get('native_refs', ())
+
+                   if descriptor['kind'] in ('exception', 'exception_type', 'traceback')]
+
+    if len(error_views) != 1 or error_views[0][:2] != (dispatch['record_id'], 'document_after'):
+
+        raise ValueError('Fair-Price expiry exception escaped its own dispatch result')
+
+    descriptor = error_views[0][2]
+
+    pending = [after['root'], *[node['items'] for node in after['documents']]]
+
+    uses = 0
+
+    while pending:
+
+        token = pending.pop()
+
+        if type(token) is list:
+
+            pending.extend(token)
+
+        elif token == descriptor:
+
+            uses += 1
+
+    if type(error) is not dict or error.get('kind') != 'exception' or error != descriptor or uses != 1:
+
+        raise ValueError('Fair-Price expiry exception escaped its own dispatch result')
+
+    admission_after = leaves[1]['completion']['document_after']
+
+    reservation = document_plain_value(admission_after, document_parts(admission_after, after=True)[3])
+
+    error_before = leaves[3]['request']['document_before']
+
+    _, args, kwargs, _ = document_parts(error_before)
+
+    if (not _same(document_plain_value(error_before, args), ['unpriced_liquidation_fair_price', reservation])
+
+            or document_plain_value(error_before, kwargs)):
+
+        raise ValueError('Fair-Price expiry error report differs from its original reservation')
+
+    return leaves[2]['request']['record_id']
+
+
+
+
+
+def _fair_price_close_link(parent, child, call_pair, fair_pair, options, cutoff_ms):
+
+    """Recompute the deadline from the actual five leaves of the parent GET."""
+
+    from core.constants import TICKER_STALE_MAX_SEC
+
+    from trading.original_close_graph_contract import document_plain_value
+
+    from trading.original_service_dto import validate_service_response_packet
+
+    from trading.position_funding import _integer
+
+
+
+    def operands(event):
+
+        before = event['document_before']
+
+        _, args, kwargs, _ = document_parts(before)
+
+        return document_plain_value(before, args), document_plain_value(before, kwargs)
+
+
+
+    def result(pair):
+
+        end = pair['completion']
+
+        if end is None or end['outcome']['status'] != 'returned':
+
+            raise ValueError('Fair-Price close requires returned native pairs')
+
+        after = end['document_after']
+
+        _, _, _, value = document_parts(after, after=True)
+
+        return document_plain_value(after, value)
+
+
+
+    call = call_pair['request']
+
+    fair = fair_pair['request']
+
+    parent_sha = fair['parent_request_sha256']
+
+    protection = [pair for pair in parent['pairs']
+
+                  if pair['request']['request']['sha256'] == parent_sha
+
+                  and pair['request']['request']['service'] == 'host.protect_unpriced_position']
+
+    leaves = [pair for pair in parent['pairs']
+
+              if pair['request']['parent_request_sha256'] == fair['request']['sha256']]
+
+    services = [pair['request']['request']['service'] for pair in leaves]
+
+    original_services = ['clock.monotonic_ns', 'service.try_consume_api_call',
+
+                         'exchange.fetch_mexc_fair_price', 'clock.monotonic_ns',
+
+                         'clock.mexc_fair_price_now_ms']
+
+    updated_services = original_services + ['clock.mexc_fair_price_final_monotonic']
+
+    if (len(protection) != 1 or call['parent_request_sha256'] != parent_sha
+
+            or fair['request']['ordinal'] >= call['request']['ordinal']
+
+            or services not in (original_services, updated_services)
+
+            or leaves[-1]['request']['request']['ordinal'] >= call['request']['ordinal']):
+
+        raise ValueError('protective Close does not follow its actual Fair-Price read')
+
+    result(call_pair)
+
+    result(child['root'])
+
+    started_at, budget, reply, received_at, epoch_ms = (result(pair) for pair in leaves[:5])
+
+    dispatch = leaves[2]['completion'].get('fair_dispatch')
+
+    if (dispatch is not None) != (services == updated_services):
+
+        raise ValueError('Fair-Price close lost either dispatch or final clock evidence')
+
+    quote = result(fair_pair)
+
+    budget_args, budget_options = operands(leaves[1]['request'])
+
+    budget = validate_service_response_packet('service.try_consume_api_call', budget, budget_options)
+
+    endpoint = 'unpriced_liquidation_fair_price'
+
+    if (budget_args != [endpoint] or budget_options.get('critical') is not True
+
+            or budget.get('allowed') is not True or budget.get('ledger_endpoint') != endpoint
+
+            or budget.get('row_id') is None):
+
+        raise ValueError('protective Close lacks its actual durable Fair-Price reservation')
+
+    fair_data = reply.get('data') if type(reply) is dict else None
+
+    market = parent['root']['request']['close_invocation']['caller_facts']['symbol'].split('/')[0]+'_USDT'
+
+    if (type(fair_data) is not dict or reply.get('success') is not True
+
+            or _integer(reply.get('code')) != 0 or fair_data.get('symbol') != market
+
+            or type(fair_data.get('fairPrice')) not in (float, int, str)):
+
+        raise ValueError('protective Close lacks its actual native Fair-Price response')
+
+    mark = float(fair_data['fairPrice'])
+
+    age = (epoch_ms - _integer(fair_data.get('timestamp'), positive=True)) / 1_000
+
+    deadline = started_at / 1_000_000_000 + TICKER_STALE_MAX_SEC
+
+    if dispatch is not None:
+
+        checked_at = result(leaves[-1])
+
+        if (dispatch['deadline_monotonic'] != deadline or dispatch['effective_timeout'] is None
+
+                or not started_at / 1_000_000_000 <= dispatch['sample_monotonic']
+
+                    <= received_at / 1_000_000_000 <= checked_at < deadline):
+
+            raise ValueError('Fair-Price dispatch or final clock differs from its actual deadline')
+
+    fresh_until = min(deadline, received_at / 1_000_000_000 + TICKER_STALE_MAX_SEC - age)
+
+    if (started_at >= received_at or received_at / 1_000_000_000 >= deadline
+
+            or not 0 <= age < TICKER_STALE_MAX_SEC
+
+            or budget_options['deadline_monotonic'] != deadline or quote != [mark, fresh_until]
+
+            or options.get('protective_mark_deadline') != fresh_until):
+
+        raise ValueError('protective Close lost its actual Fair-Price quantity or deadline')
+
+    child_root = child['root']
+
+    observed = [event['observation']['monotonic_ns'] for event in (
+
+        fair_pair['completion'], call, child_root['request'],
+
+        child_root['completion'], call_pair['completion'])]
+
+    if any(type(value) is not int for value in observed) or observed != sorted(observed):
+
+        raise ValueError('protective Close escaped its actual observed parent call interval')
+
+    parent_pairs = [fair_pair, *leaves, call_pair]
+
+    required_ids = {pair[phase]['record_id'] for pair in parent_pairs
+
+                    for phase in ('request', 'completion')}
+
+    required_ids.add(protection[0]['request']['record_id'])
+
+    queued_ids = {row['record_id'] for row in parent['records'] if row['queued'] is True}
+
+    # The monitor completion supplies the ledger declarations checked above.
+
+    bounds = [*parent['root']['bounds'][:2], protection[0]['bounds'][0]]
+
+    for pair in (*parent_pairs, child_root):
+
+        if pair['pending'] or pair['loss']:
+
+            return False
+
+        bounds.extend(pair['bounds'])
+
+    return required_ids <= queued_ids and all(
+
+        type(bound) is int and (cutoff_ms is None or bound <= cutoff_ms) for bound in bounds)
+
+
+
+
+
 def read_monitor_row_close_join(connection,row_request_id,row_completion_id,
         close_request_id,close_completion_id,*,expected_scope,row_invocation_id,
         close_invocation_id,cutoff_ms=None,_budget=None):

@@ -229,13 +229,15 @@ def _context(connection, registry_connection, workspace, fixture_root, registry_
         pid=os.getpid(), thread=threading.get_ident())
 
 
-def _check_context(ctx):
+def _check_context(ctx, deadline=None):
     if ctx['pid'] != os.getpid() or ctx['thread'] != threading.get_ident():
         raise ValueError('foreign native finance process/thread')
     for path_key, identity_key, directory in (
         ('workspace','workspace_identity',True), ('fixture_root','fixture_identity',True),
         ('registry_root','registry_root_identity',True), ('main_path','main_identity',False),
         ('registry_path','registry_identity',False)):
+        if deadline is not None:
+            remaining_sqlite_timeout(deadline)
         if _identity(ctx[path_key], directory=directory) != ctx[identity_key]:
             raise ValueError('native finance namespace changed')
 
@@ -706,23 +708,30 @@ def reopen_native_finance_journal(connection, *, registry_connection, workspace,
     return _finish_registration(ctx,main,registry,deadline,operations)
 
 
-def _cap(capability, connection):
+def _cap(capability, connection, deadline=None):
     if type(capability) is not NativeFinanceJournal or capability not in _CAPS:
         raise ValueError('native finance capability identity required')
     ctx = _CAPS[capability]
     if ctx['connection'] is not connection: raise ValueError('native finance connection differs')
-    _check_context(ctx)
-    _namespace_fence(connection)
-    _namespace_fence(ctx['registry_connection'])
+    _check_context(ctx, deadline)
+    _namespace_fence(connection, deadline)
+    _namespace_fence(ctx['registry_connection'], deadline)
     return ctx
 
 
-def inspect_native_finance_journal(capability, *, connection):
-    ctx = _cap(capability,connection)
-    deadline = time.monotonic()+2
+def inspect_native_finance_journal(capability, *, connection, deadline_monotonic=None):
+    if deadline_monotonic is None:
+        ctx = _cap(capability,connection)
+        deadline = time.monotonic()+2
+    else:
+        deadline = min(time.monotonic()+2, deadline_monotonic)
+        ctx = _cap(capability,connection,deadline)
+        remaining_sqlite_timeout(deadline)
     start, before = time.monotonic_ns(), _sample()
     main = _main_generation(ctx,deadline,borrow=connection.in_transaction)
     registry = _registry_row(ctx,deadline)
+    if deadline_monotonic is not None:
+        remaining_sqlite_timeout(deadline)
     if main['state']!='ok' or registry['state']!='ok': raise _Unready('native registration read unavailable')
     reg = registry['data']['registration']
     if (main['data']['generation'] != ctx['generation'] or reg is None or reg['state']!='complete'
@@ -732,7 +741,10 @@ def inspect_native_finance_journal(capability, *, connection):
         **ctx['generation'],database_identity=ctx['main_identity'],registry_identity=ctx['registry_identity'],
         native_read_observation=_observe(start,before,'finance_registration_read',_hash(ctx['generation'])),
         verification_flags=dict(_FLAGS))
-    return FinanceJournalFacts(_raw(facts))
+    result = FinanceJournalFacts(_raw(facts))
+    if deadline_monotonic is not None:
+        remaining_sqlite_timeout(deadline)
+    return result
 
 
 def get_native_finance_journal_for_connection(connection):

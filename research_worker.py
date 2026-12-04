@@ -24,6 +24,7 @@ def _arguments(argv):
     parser.add_argument('--serving-gui', action='store_true')
     parser.add_argument('--serving-bot', action='store_true')
     parser.add_argument('--lab-manifest')
+    parser.add_argument('--lab-sha256')
     parser.add_argument('--startup-gate', type=int)
     parser.add_argument('--control-read-handle', type=int)
     parser.add_argument('--control-write-handle', type=int)
@@ -39,20 +40,18 @@ def _arguments(argv):
     return args
 
 
-def _started(actor):
-    """Read startup health only; this is never a training capability."""
-    host, settings = actor.host, actor.settings
-    if getattr(host, 'ex', None) is None or getattr(host, 'state', None) is None:
+def _private_run_started(actor):
+    """Check the owned original SIM run independently of capture qualification."""
+    if actor.pid != os.getpid() or actor._run_active is not True:
         return False
-    if len(settings.native_run) != 1:
+    host = actor.host
+    if (host.simulation is not True or getattr(host, 'ex', None) is None
+            or getattr(host, 'state', None) is None):
         return False
-    states = settings.native_run[0].states
-    wanted = [state for state in states if state['role'] in ('scan', 'monitor')]
-    return len(wanted) == 2 and all(
-        state['start_ack'].is_set() and state['start_verified'] is True
-        and state['thread'].is_alive() and not state.get('failure_count', 0)
-        and not state.get('failures') and not state['cleanup_retained']
-        for state in wanted)
+    return all(
+        type(thread) is threading.Thread and thread.ident is not None
+        for thread in (getattr(host, '_scan_thread', None), getattr(host, '_monitor_thread', None))
+    )
 
 
 def _note(error, text):
@@ -120,7 +119,7 @@ class ChildControl:
         try:
             while not self.run_finished.is_set():
                 snapshot = self.session.snapshot()
-                if (snapshot.cancelled or snapshot.request is not None) and _started(self.actor):
+                if (snapshot.cancelled or snapshot.request is not None) and _private_run_started(self.actor):
                     current = self.actor.host._shutdown_handler
                     if (type(current) is not MethodType or current.__self__ is not self.handler.__self__
                             or current.__func__ is not self.handler.__func__):
@@ -168,19 +167,21 @@ def main(argv=None):
     if args.serving_gui and args.serving_bot:
         raise ValueError('one explicit serving role required')
     if args.serving_bot:
-        if args.lab_manifest is not None or any(type(v) is not int or v <= 0 for v in (
+        if args.lab_manifest is not None or args.lab_sha256 is not None or any(type(v) is not int or v <= 0 for v in (
                 args.startup_gate, args.control_read_handle, args.control_write_handle)):
             raise ValueError('closed direct bot bootstrap arguments required')
         from research_serving import bot_child_main
         return bot_child_main(args.runtime_root, args.run_id, args.request_id,
             args.startup_gate, args.control_read_handle, args.control_write_handle)
     if args.serving_gui:
-        if args.lab_manifest is None or any(v is not None for v in (
-                args.startup_gate, args.control_read_handle, args.control_write_handle)):
+        if (args.lab_manifest is None or re.fullmatch('[0-9a-f]{64}', args.lab_sha256 or '') is None
+                or any(v is not None for v in (
+                    args.startup_gate, args.control_read_handle, args.control_write_handle))):
             raise ValueError('closed GUI LAB bootstrap arguments required')
         from research_serving import gui_child_main
-        return gui_child_main(args.runtime_root, args.run_id, args.request_id, args.lab_manifest)
-    if args.lab_manifest is not None or any(v is not None for v in (
+        return gui_child_main(args.runtime_root, args.run_id, args.request_id, args.lab_manifest,
+                              lab_sha256=args.lab_sha256)
+    if args.lab_manifest is not None or args.lab_sha256 is not None or any(v is not None for v in (
             args.startup_gate, args.control_read_handle, args.control_write_handle)):
         raise ValueError('serving arguments cannot alter the training worker')
     # Transport must duplicate original FD1, make it private/noninheritable and

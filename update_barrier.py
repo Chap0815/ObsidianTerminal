@@ -6,6 +6,7 @@ import os
 import math
 import stat
 import sys
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,9 +16,9 @@ import portalocker
 UPDATE_MARKER_NAME = ".update_in_progress"
 UPDATE_LOCK_RELATIVE = Path("logs") / ".update_lifecycle.lock"
 DIRECT_ENTRYPOINT_WAIT_SEC = 5.0
-RUNTIME_INSTALL_MUTEX_NAME = r"Local\ObsidianTradingTerminal.Runtime"
-INSTALLER_SETUP_MUTEX_NAME = r"Local\ObsidianTradingTerminal.Setup"
-_RUNTIME_INSTALL_MUTEX_HANDLE: int | None = None
+INSTALL_LOCK_RELATIVE = Path("logs") / ".install_lifecycle.lock"
+_RUNTIME_INSTALL_LOCK_HANDLES: dict[str, int] = {}
+_RUNTIME_INSTALL_LOCK_GUARD = threading.Lock()
 
 
 class UpdateInProgressError(RuntimeError):
@@ -114,80 +115,68 @@ def assert_root_bound_lock_handle(
         )
 
 
-def ensure_runtime_install_mutex(
-    *,
-    _create_mutex=None,
-    _open_mutex=None,
-    _close_handle=None,
-    _get_last_error=None,
-) -> int | None:
-    """Claim runtime presence unless an installer already owns setup."""
-    global _RUNTIME_INSTALL_MUTEX_HANDLE
-    if sys.platform != "win32":
+def _open_windows_install_presence(path: Path) -> int:
+    from ctypes import POINTER, Structure, WinDLL, WinError, byref, c_void_p, get_last_error
+    from ctypes import wintypes as win
+
+    class FileInformation(Structure):
+        _fields_ = [
+            ('attributes', win.DWORD),
+            ('created', win.FILETIME), ('accessed', win.FILETIME), ('written', win.FILETIME),
+            ('volume', win.DWORD), ('size_high', win.DWORD), ('size_low', win.DWORD),
+            ('links', win.DWORD), ('index_high', win.DWORD), ('index_low', win.DWORD),
+        ]
+
+    kernel = WinDLL('kernel32', use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = (win.LPCWSTR, win.DWORD, win.DWORD, win.LPVOID,
+                          win.DWORD, win.DWORD, win.HANDLE)
+    open_file.restype = win.HANDLE
+    file_information = kernel.GetFileInformationByHandle
+    file_information.argtypes = (win.HANDLE, POINTER(FileInformation))
+    file_information.restype = win.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (win.HANDLE,)
+    close.restype = win.BOOL
+
+    # GENERIC_READ + FILE_SHARE_READ allows other runtimes, but no exclusive
+    # Setup/Uninstall opener. OPEN_ALWAYS inherits the installation's file ACL.
+    # OPEN_REPARSE_POINT prevents the last path component from redirecting us.
+    handle = open_file(str(path), 0x80000000, 0x1, None, 4, 0x00200080, None)
+    if handle in {None, c_void_p(-1).value}:
+        raise WinError(get_last_error())
+    try:
+        info = FileInformation()
+        if not file_information(handle, byref(info)):
+            raise WinError(get_last_error())
+        if info.attributes & 0x410 or info.links != 1:
+            raise UpdateInProgressError('Installationssperre ist keine eindeutige regulaere Datei.')
+    except BaseException:
+        close(handle)
+        raise
+    return handle
+
+
+def ensure_runtime_install_lock(project_root: str | Path) -> int | None:
+    """Hold shared Windows runtime presence for the installation until exit."""
+    if sys.platform != 'win32':
         return None
-    if _RUNTIME_INSTALL_MUTEX_HANDLE is not None:
-        return _RUNTIME_INSTALL_MUTEX_HANDLE
-
-    create_mutex = _create_mutex
-    open_mutex = _open_mutex
-    close_handle = _close_handle
-    get_last_error = _get_last_error
-    if (
-        create_mutex is None
-        or open_mutex is None
-        or close_handle is None
-        or get_last_error is None
-    ):
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        if create_mutex is None:
-            create_mutex = kernel32.CreateMutexW
-            create_mutex.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_bool,
-                ctypes.c_wchar_p,
-            ]
-            create_mutex.restype = ctypes.c_void_p
-        if open_mutex is None:
-            open_mutex = kernel32.OpenMutexW
-            open_mutex.argtypes = [
-                ctypes.c_uint32,
-                ctypes.c_bool,
-                ctypes.c_wchar_p,
-            ]
-            open_mutex.restype = ctypes.c_void_p
-        if close_handle is None:
-            close_handle = kernel32.CloseHandle
-            close_handle.argtypes = [ctypes.c_void_p]
-            close_handle.restype = ctypes.c_bool
-        if get_last_error is None:
-            get_last_error = ctypes.get_last_error
-    handle = create_mutex(None, False, RUNTIME_INSTALL_MUTEX_NAME)
-    if not handle:
-        raise RuntimeError(
-            "Runtime-Installationssperre konnte nicht erstellt werden."
-        )
-    # Setup creates its own lifetime mutex before destructive install work.
-    # Claim ours first, then inspect Setup's: whichever side entered the race
-    # first becomes visible to the other and the later side must abort.
-    setup_handle = open_mutex(0x00100000, False, INSTALLER_SETUP_MUTEX_NAME)
-    if setup_handle:
-        try:
-            close_handle(setup_handle)
-        finally:
-            close_handle(handle)
+    try:
+        root = Path(project_root).resolve(strict=True)
+        key = str(root)
+        with _RUNTIME_INSTALL_LOCK_GUARD:
+            if key not in _RUNTIME_INSTALL_LOCK_HANDLES:
+                path = prepare_root_bound_lock_path(root, INSTALL_LOCK_RELATIVE)
+                _RUNTIME_INSTALL_LOCK_HANDLES[key] = _open_windows_install_presence(path)
+            return _RUNTIME_INSTALL_LOCK_HANDLES[key]
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 32:
+            raise UpdateInProgressError(
+                'Setup oder Deinstallation laeuft; Runtime-Start wurde abgebrochen.'
+            ) from exc
         raise UpdateInProgressError(
-            "Installer laeuft; Runtime-Start wurde abgebrochen."
-        )
-    open_error = int(get_last_error() or 0)
-    if open_error not in {0, 2}:
-        close_handle(handle)
-        raise RuntimeError(
-            "Installer-Sperre konnte nicht sicher geprueft werden."
-        )
-    _RUNTIME_INSTALL_MUTEX_HANDLE = int(handle)
-    return _RUNTIME_INSTALL_MUTEX_HANDLE
+            'Installationssperre konnte nicht sicher erworben werden.'
+        ) from exc
 
 
 def update_marker_path(project_root: str | Path) -> Path:
@@ -284,6 +273,7 @@ def assert_process_start_allowed(project_root: str | Path) -> None:
         raise UpdateInProgressError(
             "Update laeuft oder erfordert Recovery; Prozessstart abgebrochen."
         )
+    ensure_runtime_install_lock(root)
     with update_lifecycle_lock(
         root,
         fail_when_locked=False,

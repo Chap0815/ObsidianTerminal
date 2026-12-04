@@ -675,6 +675,8 @@ class ExitsMixin:
                 return True  # already tripped  no need to re-check
 
             total_today = self._compute_today_pnl(trades)
+            if total_today is None:
+                return False
             max_loss = safe_daily_loss_limit(
                 self.C("MAX_DAILY_LOSS", -50.0), -50.0
             )
@@ -701,7 +703,7 @@ class ExitsMixin:
             self._log_error("spot killswitch check", e)
             return False
 
-    def _compute_today_pnl(self, trades: dict) -> float:
+    def _compute_today_pnl(self, trades: dict) -> float | None:
         """Return today's realized PnL + estimated unrealized for spot
         positions OPENED TODAY. Pure-ish  only reads DB + state.
 
@@ -719,6 +721,8 @@ class ExitsMixin:
         """
         from core.database import get_today_pnl, opened_today_local
         pnl_info = get_today_pnl(self.BOT_NAME, mode_is_sim=self.simulation)
+        if pnl_info.get("profit_available", True) is not True:
+            return None
         today_realized = _finite_float(pnl_info.get("total_profit", 0.0))
 
         unrealized = 0.0
@@ -1867,7 +1871,7 @@ class ExitsMixin:
                     from trading.fee_utils import extract_or_estimate_with_refetch
                     partial_fee = extract_or_estimate_with_refetch(
                         self.ex, order, f"{sym}/USDT", fill_price,
-                        base_override=sym
+                        base_override=sym, booked_fill=sold_amount,
                     )
                 except Exception:
                     partial_fee = extract_order_fee(order)
@@ -2349,7 +2353,7 @@ class ExitsMixin:
                     from trading.fee_utils import extract_or_estimate_with_refetch
                     close_fee = extract_or_estimate_with_refetch(
                         self.ex, order, f"{sym}/USDT", fill_price,
-                        base_override=sym, max_attempts=0
+                        base_override=sym, max_attempts=0, booked_fill=filled_amount,
                     )
                 except Exception:
                     close_fee = extract_order_fee(order)

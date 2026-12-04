@@ -1,6 +1,7 @@
 """Own one private research process tree; protocol DATA never grants authority."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import queue
@@ -36,12 +37,15 @@ class ResearchProcessManager:
         # Call under the manager lock. The watcher exits on _dead separately.
         return self._dead and not any(thread.is_alive() for thread in self._threads)
 
-    def start(self, workspace_base: Path, *, gui_lab_manifest: Path | None = None) -> str:
+    def start(self, workspace_base: Path, *, gui_lab_manifest: Path | None = None,
+              gui_lab_sha256: str | None = None) -> str:
         """Explicitly create a fresh empty namespace; never adopt existing state."""
         from research_runtime import _resolve_without_reparse, _validate_runtime_root
         from research_control_protocol import decode_frame
         from research_control_transport import PipeReader, PipeWriter
 
+        if gui_lab_manifest is None and gui_lab_sha256 is not None:
+            raise ValueError('a serving LAB digest requires a selected manifest')
         with self._lock:
             self._refresh()
             if not self._retired():
@@ -50,20 +54,33 @@ class ResearchProcessManager:
             source = self.project_root
             if not base.is_dir() or source == base or source in base.parents or base in source.parents:
                 raise ValueError('workspace must be an existing real directory disjoint from source')
+            if gui_lab_manifest is not None:
+                from research_serving import read_lab_manifest
+                serving_workspace = _resolve_without_reparse(
+                    Path('C:/Users/Home/Desktop/Codex Brain/Training Terminal/tmp')
+                )
+                if not base.is_relative_to(serving_workspace):
+                    raise ValueError('Research serving workspace must remain in B/tmp')
+                gui_lab_manifest = _resolve_without_reparse(Path(gui_lab_manifest))
+                _, _, lab_raw = read_lab_manifest(gui_lab_manifest, expected_sha256=gui_lab_sha256)
+                gui_lab_sha256 = hashlib.sha256(lab_raw).hexdigest()
+            if _resolve_without_reparse(base) != base or not base.is_dir():
+                raise ValueError('workspace changed before allocation')
+            tmp = base / 'tmp'
+            try:
+                tmp.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not _resolve_without_reparse(tmp).is_dir():
+                    raise ValueError('real workspace tmp directory required')
             run_id = uuid.uuid4().hex
             runtime = base / ('run_' + run_id)
             runtime.mkdir()  # Exclusive: no old DB, state or captures can be adopted.
             _validate_runtime_root(runtime, source)
-            tmp = base / 'tmp'
             tmp.mkdir(exist_ok=True)
             if not _resolve_without_reparse(tmp).is_dir():
                 raise ValueError('real workspace tmp directory required')
-            if gui_lab_manifest is not None:
-                from research_serving import read_lab_manifest
-                serving_workspace = Path('C:/Users/Home/Desktop/Codex Brain/Training Terminal/tmp').resolve(strict=True)
-                if not base.is_relative_to(serving_workspace):
-                    raise ValueError('Research serving workspace must remain in B/tmp')
-                read_lab_manifest(gui_lab_manifest)
             self._serving_gui = gui_lab_manifest is not None
             self._gui_actions_sent = 0
             self._run_id, self._request_id, self._runtime_root = run_id, uuid.uuid4().hex, runtime
@@ -95,7 +112,7 @@ class ResearchProcessManager:
                     command=[executable, '-I', '-B', '-X', 'utf8',
                              str(source / 'research_worker.py'), '--runtime-root', str(runtime),
                              '--run-id', run_id, '--request-id', self._request_id]
-                            + (['--serving-gui', '--lab-manifest', str(Path(gui_lab_manifest).resolve(strict=True))]
+                            + (['--serving-gui', '--lab-manifest', str(gui_lab_manifest), '--lab-sha256', gui_lab_sha256]
                                if gui_lab_manifest is not None else []), cwd=source,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     close_fds=True, env=env,

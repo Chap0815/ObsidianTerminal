@@ -1,11 +1,8 @@
 """
-bot_utils/status_report.py  hourly Telegram status summary (all 4 bots).
+Shared 3-hour LIVE Telegram status summary.
 
-ONE shared builder called from both base-class heartbeat loops (SpotBot +
-FuturesBot), so TREND/SPOT/FUTURES/CROSS all get the same report from a single
-place. Reports: realized PnL today, total unrealized PnL, and every open
-position with its % and PnL. Uses the state's cached last_price (refreshed every
-monitor tick)  no extra API calls. Best-effort: never raises into the heartbeat.
+The SpotBot and FuturesBot heartbeats share this report. Position estimates
+use the state's cached last_price without exchange API calls.
 """
 from __future__ import annotations
 
@@ -169,6 +166,7 @@ def maybe_send_hourly_status(*, bot_name: str, is_futures: bool,
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
         from core.logger import send_telegram
         from core.database import get_today_pnl
+        from bot_utils.trade_state import state_row_is_accounting_remainder
     except Exception as exc:
         _log_status_report_error("3h status imports", exc)
         return _retry_timestamp(now, interval)
@@ -177,10 +175,26 @@ def maybe_send_hourly_status(*, bot_name: str, is_futures: bool,
         if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
             return now
 
-        snapshot = state.get_all() if state is not None else {}
-        lines, unreal = _positions_summary(snapshot, is_futures)
-        open_count = len(snapshot)
-        unpriced_count = max(0, open_count - len(lines))
+        try:
+            snapshot = state.get_all() if state is not None else None
+        except Exception as exc:
+            _log_status_report_error("3h status positions", exc)
+            snapshot = None
+        positions_available = isinstance(snapshot, dict) and all(
+            isinstance(row, dict) for row in snapshot.values()
+        )
+        exposure = {}
+        accounting_count = 0
+        if positions_available:
+            for symbol, row in snapshot.items():
+                if (row.get("verified_flat_pending_accounting") is True
+                        or state_row_is_accounting_remainder(row)):
+                    accounting_count += 1
+                else:
+                    exposure[symbol] = row
+        lines, unreal = _positions_summary(exposure, is_futures)
+        open_count = str(len(exposure)) if positions_available else "unknown"
+        unpriced_count = len(exposure) - len(lines)
 
         realized = None
         settlement_reason = None
@@ -188,10 +202,11 @@ def maybe_send_hourly_status(*, bot_name: str, is_futures: bool,
             realized, settlement_reason = _futrend_settlement_status(settlement_host)
         else:
             try:
-                realized = _finite_float_or_none(get_today_pnl(
-                    bot_name, mode_is_sim=simulation).get("total_profit", 0.0) or 0.0)
-                if realized is None:
-                    raise ValueError("today PnL is not finite")
+                pnl = get_today_pnl(bot_name, mode_is_sim=simulation)
+                if pnl.get("profit_available") is True:
+                    realized = _finite_float_or_none(pnl.get("total_profit"))
+                    if realized is None:
+                        raise ValueError("today PnL is not finite")
             except Exception as exc:
                 _log_status_report_error("3h status realized PnL", exc)
 
@@ -202,7 +217,9 @@ def maybe_send_hourly_status(*, bot_name: str, is_futures: bool,
         )
         if realized is None and settlement_reason is not None:
             realized_text += f" ({settlement_reason})"
-        if unpriced_count:
+        if not positions_available:
+            unrealized_text = "unknown"
+        elif unpriced_count:
             unrealized_text = (
                 f"{unreal:+.2f} USDT (priced subset)" if lines else "unknown"
             )
@@ -211,6 +228,8 @@ def maybe_send_hourly_status(*, bot_name: str, is_futures: bool,
         header = (f" [{bot_name}] status 3h ({mode}){sm}\n"
                   f"Open: {open_count}  Realized today: {realized_text}\n"
                   f"Unrealized: {unrealized_text}")
+        if accounting_count:
+            header += f"\nAccounting remnants: {accounting_count}"
         # Cap the position list so a big book can't blow past Telegram's
         # message limit; the total still reflects ALL positions.
         MAX_LINES = 20
@@ -220,9 +239,12 @@ def maybe_send_hourly_status(*, bot_name: str, is_futures: bool,
         if unpriced_count:
             suffix = f"(open positions awaiting valid price: {unpriced_count})"
             body = f"{body}\n{suffix}" if body else suffix
-        msg = header + ("\n" + body if body else "\n(no open positions)")
+        if body:
+            header += "\n" + body
+        elif positions_available:
+            header += "\n(no open positions)"
 
-        accepted = send_telegram(TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, msg)
+        accepted = send_telegram(TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, header)
         if accepted is False:
             raise RuntimeError("3h status Telegram message was not accepted")
     except Exception as exc:

@@ -15,10 +15,12 @@ from tools.ensure_git import find_git
 from tools.update_from_git import (
     CONFIG_PATH,
     _load_update_config,
+    _managed_payload,
     _redact_repo_url,
     _ssh_command,
     is_valid_git_worktree,
 )
+from update_barrier import UpdateInProgressError, update_marker_exists
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -158,14 +160,58 @@ def _last_update_status() -> dict:
         "finished_at",
         "returncode",
         "remote",
+        "installed_commit",
+        "manifest_oid",
         "branch",
     }
     return {k: data.get(k) for k in allowed if k in data}
 
 
-def _effective_last_update_status(*, local_hash: str, remote_hash: str,
-                                  branch: str) -> dict:
-    if local_hash and remote_hash and local_hash == remote_hash:
+def _marker_state() -> str:
+    try:
+        return "present" if update_marker_exists(ROOT) else "absent"
+    except UpdateInProgressError:
+        return "unreadable"
+
+
+def _installation_status(git: str, local_hash: str) -> dict:
+    marker = _marker_state()
+    if marker != "absent" or not local_hash:
+        return {"marker": marker, "integrity": "unverified"}
+    try:
+        manifest = _run([git, "rev-parse", "--verify", f"{local_hash}:DEPLOY_MANIFEST.json"], timeout=15)
+        manifest_oid = _parse_git_object_id(manifest.stdout) if manifest.returncode == 0 else ""
+        if not manifest_oid:
+            raise ValueError("Verified Git manifest is unavailable")
+        _managed_payload(ROOT, manifest_oid=manifest_oid)
+        current = _run([git, "rev-parse", "HEAD"], timeout=15)
+        integrity = (
+            "payload_verified"
+            if current.returncode == 0 and _parse_git_object_id(current.stdout) == local_hash
+            else "unverified"
+        )
+    except Exception:
+        integrity = "failed"
+    marker = _marker_state()
+    return {"marker": marker, "integrity": integrity if marker == "absent" else "unverified"}
+
+
+def _effective_last_update_status(*, local_hash: str, remote_hash: str, branch: str,
+                                  installation: dict, last_update: dict) -> dict:
+    if last_update.get("status") == "running":
+        return last_update
+    message = ""
+    if installation["marker"] != "absent":
+        message = "Update-Recovery erforderlich: Der lokale Update-Marker ist noch vorhanden oder nicht lesbar."
+    elif local_hash and installation["integrity"] != "payload_verified":
+        message = "Integritaet der installierten Update-Dateien konnte nicht bestaetigt werden."
+    if message:
+        previous = last_update.get("message") if last_update.get("status") == "failed" else ""
+        return {**last_update, "status": "failed", "returncode": 1,
+                "message": f"{message} {previous}" if previous else message}
+    if last_update.get("status") in {"failed", "success"}:
+        return last_update
+    if local_hash and local_hash == remote_hash:
         return {
             "status": "current",
             "message": "Lokaler Stand ist aktuell.",
@@ -173,7 +219,31 @@ def _effective_last_update_status(*, local_hash: str, remote_hash: str,
             "remote": remote_hash,
             "branch": branch,
         }
-    return _last_update_status()
+    return last_update
+
+
+def _local_head(git: str) -> str:
+    if not is_valid_git_worktree(ROOT, raise_on_error=True):
+        return ""
+    local = _run([git, "rev-parse", "HEAD"], timeout=15)
+    return _parse_git_object_id(local.stdout) if local.returncode == 0 else ""
+
+
+def _remote_failure(git: str, branch: str, reason: str, message: str) -> dict:
+    try:
+        local_hash = _local_head(git)
+    except Exception:
+        local_hash = ""
+    installation = _installation_status(git, local_hash)
+    return {
+        "ok": False,
+        "reason": reason,
+        "message": message,
+        "installation": installation,
+        "last_update": _effective_last_update_status(
+            local_hash=local_hash, remote_hash="", branch=branch,
+            installation=installation, last_update=_last_update_status()),
+    }
 
 
 def check_update() -> dict:
@@ -200,68 +270,33 @@ def check_update() -> dict:
     try:
         remote = _run([git, "ls-remote", repo, f"refs/heads/{branch}"])
     except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "reason": "remote_unreachable",
-            "message": "Update-Check Timeout beim Git-Remote.",
-            "last_update": _last_update_status(),
-        }
+        return _remote_failure(git, branch, "remote_unreachable", "Update-Check Timeout beim Git-Remote.")
     except Exception as exc:
-        return {
-            "ok": False,
-            "reason": "remote_unreachable",
-            "message": _redact_text(str(exc))[:300],
-            "last_update": _last_update_status(),
-        }
+        return _remote_failure(git, branch, "remote_unreachable", _redact_text(str(exc))[:300])
     if remote.returncode != 0:
         detail = _redact_text(remote.stderr or remote.stdout or "Remote nicht erreichbar")
-        return {
-            "ok": False,
-            "reason": "remote_unreachable",
-            "message": detail.strip()[:300],
-            "last_update": _last_update_status(),
-        }
+        return _remote_failure(git, branch, "remote_unreachable", detail.strip()[:300])
     remote_hash = _parse_ls_remote_output(
         remote.stdout,
         f"refs/heads/{branch}",
     )
     if not remote_hash:
-        return {
-            "ok": False,
-            "reason": "branch_missing",
-            "message": f"Branch {branch} nicht gefunden",
-            "last_update": _last_update_status(),
-        }
+        return _remote_failure(git, branch, "branch_missing", f"Branch {branch} nicht gefunden")
 
-    local_hash = ""
     local_ahead = False
     try:
-        valid_worktree = is_valid_git_worktree(ROOT, raise_on_error=True)
+        local_hash = _local_head(git)
+        if local_hash and local_hash != remote_hash:
+            ahead = _run([git, "merge-base", "--is-ancestor", remote_hash, "HEAD"], timeout=15)
+            local_ahead = ahead.returncode == 0
     except subprocess.TimeoutExpired:
         return _local_unavailable(
             "Update-Check Timeout beim lokalen Git-Stand."
         )
     except Exception as exc:
         return _local_unavailable(_safe_local_error_text(exc))
-    if valid_worktree:
-        try:
-            local = _run([git, "rev-parse", "HEAD"], timeout=15)
-            if local.returncode == 0:
-                local_hash = _parse_git_object_id(local.stdout)
-            if local_hash and local_hash != remote_hash:
-                ahead = _run(
-                    [git, "merge-base", "--is-ancestor", remote_hash, "HEAD"],
-                    timeout=15,
-                )
-                local_ahead = ahead.returncode == 0
-        except subprocess.TimeoutExpired:
-            return _local_unavailable(
-                "Update-Check Timeout beim lokalen Git-Stand."
-            )
-        except Exception as exc:
-            return _local_unavailable(_safe_local_error_text(exc))
-
     update_available = ((not local_hash) or local_hash != remote_hash) and not local_ahead
+    installation = _installation_status(git, local_hash)
     return {
         "ok": True,
         "repo": _redact_repo_url(repo),
@@ -271,8 +306,10 @@ def check_update() -> dict:
         "update_available": update_available,
         "bootstrap_required": not bool(local_hash),
         "local_ahead": local_ahead,
+        "installation": installation,
         "last_update": _effective_last_update_status(
-            local_hash=local_hash, remote_hash=remote_hash, branch=branch),
+            local_hash=local_hash, remote_hash=remote_hash, branch=branch,
+            installation=installation, last_update=_last_update_status()),
     }
 
 
@@ -286,6 +323,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if result.get("ok") and result.get("update_available"):
             print("Update verfuegbar")
+        elif result.get("ok") and result["last_update"].get("status") in {"failed", "running"}:
+            print(result["last_update"].get("message") or result["last_update"]["status"])
         elif result.get("ok"):
             print("Keine Updates")
         else:

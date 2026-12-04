@@ -34,6 +34,7 @@ from env_setup_files import (  # noqa: E402 - project root bootstrap above
     harden_windows_private_file,
     unlink_env_temp,
 )
+from config import resolve_ccxt_exchange  # noqa: E402 - project root bootstrap above
 
 try:
     assert_process_start_allowed(_PROJECT_ROOT)
@@ -256,6 +257,14 @@ def _valid_proxy_port(port):
 
 
 # -- Wizard App ----------------------------------------------------------------
+
+def _credential_error(data):
+    if not data["api_key"] or not data["api_secret"]:
+        return "API key and secret are required"
+    if EXCHANGES[data["exchange"]]["passphrase"] and not data["passphrase"]:
+        return "Passphrase required for this exchange"
+    return None
+
 
 class SetupWizard(ctk.CTk):
     def __init__(self):
@@ -537,7 +546,8 @@ class SetupWizard(ctk.CTk):
         return card
 
     def _select_exchange(self, key):
-        self.data["exchange"] = key
+        if key != self.data["exchange"]:
+            self.data.update(exchange=key, api_key="", api_secret="", passphrase="")
         self._highlight_exchange(key)
         self.exchange_info_lbl.configure(
             text=f"i  {EXCHANGES[key]['tested_with']}"
@@ -897,16 +907,10 @@ class SetupWizard(ctk.CTk):
         if n == 2:
             self.data["api_key"]    = self.entry_key.get().strip()
             self.data["api_secret"] = self.entry_secret.get().strip()
-            if self.entry_pass:
-                self.data["passphrase"] = self.entry_pass.get().strip()
-
-            if not self.data["api_key"] or not self.data["api_secret"]:
-                self._show_error("API key and secret are required")
-                return False
-
-            ex = EXCHANGES[self.data["exchange"]]
-            if ex["passphrase"] and not self.data["passphrase"]:
-                self._show_error("Passphrase required for this exchange")
+            self.data["passphrase"] = self.entry_pass.get().strip() if self.entry_pass else ""
+            credential_error = _credential_error(self.data)
+            if credential_error:
+                self._show_error(credential_error)
                 return False
             return True
 
@@ -994,13 +998,9 @@ class SetupWizard(ctk.CTk):
         def _test():
             ex = None
             try:
-                if not data["api_key"] or not data["api_secret"]:
-                    _publish("X  API key or secret missing - check Step 2", COLORS["danger"])
-                    return
-
-                ex_info = EXCHANGES[data["exchange"]]
-                if ex_info["passphrase"] and not data["passphrase"]:
-                    _publish("X  Passphrase missing - check Step 2", COLORS["danger"])
+                credential_error = _credential_error(data)
+                if credential_error:
+                    _publish(f"X  {credential_error} - check Step 2", COLORS["danger"])
                     return
                 if data.get("use_proxy") and not _valid_proxy_port(data.get("proxy_port")):
                     _publish("X  Proxy port must be an integer from 1 to 65535", COLORS["danger"])
@@ -1012,7 +1012,8 @@ class SetupWizard(ctk.CTk):
                     _publish("WARN  ccxt not installed. Run install.bat first.", COLORS["warning"])
                     return
 
-                exchange_class = getattr(ccxt, data["exchange"])
+                exchange_class = resolve_ccxt_exchange(ccxt, data["exchange"])
+                ex_info = EXCHANGES[data["exchange"]]
                 opts = {
                     "apiKey":          data["api_key"],
                     "secret":          data["api_secret"],
@@ -1056,6 +1057,10 @@ class SetupWizard(ctk.CTk):
     # -- Finish ----------------------------------------------------------------
 
     def _finish(self):
+        credential_error = _credential_error(self.data)
+        if credential_error:
+            self._show_error(credential_error)
+            return
         try:
             self._write_env_file()
             self._show_success_dialog()

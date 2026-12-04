@@ -32,6 +32,7 @@ from core.logger import log_event
 
 _BOT_NAME = "FUTURES"
 SUPPORTS_SCAN_DEADLINE = True
+SUPPORTS_NEWS_SCAN_DEADLINE = True
 SUPPORTS_CHALLENGE_SCAN_DEADLINE = True
 
 # Prompts live in PROJECT_ROOT/prompts/.

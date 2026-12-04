@@ -1271,6 +1271,8 @@ class TrendBot(SpotBot):
             if self.safe_mode is None or self.safe_mode.is_active():
                 return
             info = get_today_pnl(self.BOT_NAME, mode_is_sim=self.simulation)
+            if info.get("profit_available", True) is not True:
+                return
             today = info.get("total_profit", 0.0)
             max_loss = safe_daily_loss_limit(
                 self.C("MAX_DAILY_LOSS", -50.0), -50.0

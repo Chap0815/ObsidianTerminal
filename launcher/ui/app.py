@@ -266,7 +266,8 @@ def _scan_active_bot_processes(
     process_iter=None,
     current_pid: int | None = None,
     snapshot_provider=None,
-) -> dict[str, dict[str, int]]:
+    include_pids: bool = False,
+) -> dict[str, dict]:
     """Return bot processes in this runtime root or fail closed.
 
     Runtime-status files are telemetry, not proof that no process exists. A
@@ -301,7 +302,7 @@ def _scan_active_bot_processes(
     incomplete_candidate_owners: list[str] = []
     unknown_identity_candidates: list[tuple[int, str]] = []
     seen_pids: set[int] = set()
-    found: dict[str, dict[str, int]] = {}
+    found: dict[str, dict] = {}
     python_name = re.compile(r"python(?:w|[0-9.]*)?(?:\.exe)?$")
 
     def normalized_owner(value) -> str:
@@ -469,7 +470,9 @@ def _scan_active_bot_processes(
                     if script_proven or (
                         module_seen and process_root == expected_root
                     ):
-                        found.setdefault(bot, {"pid": pid})
+                        evidence = found.setdefault(bot, {"pid": pid})
+                        if include_pids:
+                            evidence.setdefault("pids", []).append(pid)
                     elif relative_script_without_cwd or (
                         module_seen and not process_root
                     ):
@@ -1145,25 +1148,21 @@ class ObsidianApp(ctk.CTk):
         # ACCOUNT  gerahmte Karte
         _c = self._sb_card(inner)
         self._sb_section(_c, "ACCOUNT")
-        self.sb_balance_live = self._sb_metric_big(_c, "Available Capital", "", COLORS["balanced"])
-        # Tooltip: explain that this is full equity, NOT just free balance.
-        # The number now includes: free USDT + margin tied up in open
-        # positions + unrealized PnL. So even with 0 free USDT, this shows
-        # the real "money on the exchange" answer.
+        self.sb_balance_live = self._sb_metric_big(_c, "Live Wallet Equity", "", COLORS["balanced"])
+        self.sb_balance_free = self._sb_metric(_c, "Available (USDT eq.)", "", COLORS["text_dim"])
         attach_tooltip(
             self.sb_balance_live._lbl,
-            "Total equity across all live wallets:\n"
-            "  free USDT  +  margin in open positions  +  unrealized PnL\n\n"
-            "This is the REAL number  what the exchange shows as your\n"
-            "wallet balance. Refreshed live every 30 s.\n"
-            "If a required coin price is unavailable, the total is unknown\n"
-            "until a complete wallet snapshot is available.",
+            "Equity includes open-position margin and unrealized PnL in futures,\n"
+            "and priced holdings in spot. The total requires every active wallet.",
             delay_ms=500
         )
+        attach_tooltip(self.sb_balance_free._lbl,
+                       "Free cash and eligible stablecoins reported by the active wallets, valued in USDT.",
+                       delay_ms=500)
         # Separate spot/futures wallet rows. Shown only when both wallet types
         # are relevant; otherwise the main Available Capital row is enough.
-        self.sb_balance_spot  = self._sb_metric(_c, "  Spot Wallet",  "", COLORS["text_dim"])
-        self.sb_balance_futures = self._sb_metric(_c, "  Futures Wallet", "", COLORS["text_dim"])
+        self.sb_balance_spot  = self._sb_metric(_c, "  Spot Wallet Equity",  "", COLORS["text_dim"])
+        self.sb_balance_futures = self._sb_metric(_c, "  Futures Wallet Equity", "", COLORS["text_dim"])
         attach_tooltip(
             self.sb_balance_spot._lbl,
             "Spot wallet equity:\n"
@@ -1189,6 +1188,7 @@ class ObsidianApp(ctk.CTk):
         # Initially hidden; refresh shows them when needed.
         self.sb_balance_spot._wrap.pack_forget()
         self.sb_balance_futures._wrap.pack_forget()
+        self.sb_balance_free._wrap.pack_forget()
 
         # Virtual Capital row with reset button.
         sim_header_row = ctk.CTkFrame(_c, fg_color="transparent")
@@ -1561,6 +1561,7 @@ class ObsidianApp(ctk.CTk):
 
     def _start_research_serving_gui(self):
         """Explicit LAB GUI process using the existing Research tree owner."""
+        from hashlib import sha256
         from tkinter import filedialog
         from research_serving import current_binding, read_lab_manifest
         if current_binding() is not None:
@@ -1576,7 +1577,8 @@ class ObsidianApp(ctk.CTk):
                 filetypes=[("LAB JSON", "*.json")])
             if not manifest:
                 return
-            read_lab_manifest(manifest)
+            _, _, lab_raw = read_lab_manifest(manifest)
+            lab_sha256 = sha256(lab_raw).hexdigest()
             workspace = filedialog.askdirectory(parent=self, title="Research-Arbeitsbereich in B/tmp waehlen", mustexist=True)
             if (not workspace or getattr(self, "_ui_dispatch_closed", False)
                     or getattr(self, "_clean_shutdown_completed", False)):
@@ -1585,7 +1587,7 @@ class ObsidianApp(ctk.CTk):
                 from research_process_manager import ResearchProcessManager
                 manager = ResearchProcessManager(PROJECT_ROOT)
                 self._research_manager = manager
-            manager.start(Path(workspace), gui_lab_manifest=Path(manifest))
+            manager.start(Path(workspace), gui_lab_manifest=Path(manifest), gui_lab_sha256=lab_sha256)
         except Exception as error:
             self.status_text.set("Research-Oberflaeche nicht gestartet (" + type(error).__name__ + ")")
         self._refresh_training_status()
@@ -3149,41 +3151,97 @@ class ObsidianApp(ctk.CTk):
         from launcher.ui.dialogs.shutdown import emergency_close_futures
         emergency_close_futures(self)
 
+    def _cross_rebalance_runtime(self):
+        """Read the current, exclusively owned CROSS runtime in its actual mode."""
+        bot = self.bots["CROSS"]
+        process = bot.proc
+        identity = bot.current_running_identity()
+        if process is None or type(identity) is not tuple:
+            return None
+        active = self._externally_active_bots()
+        if not isinstance(active, dict) or "CROSS" in active:
+            return None
+        status = read_runtime_status(BOT_META["CROSS"]["log_dir"])
+        age = _runtime_monotonic_age(status) if isinstance(status, dict) else None
+        if (not isinstance(status, dict) or status.get("bot") != "CROSS"
+                or status.get("run_id") != identity[1]
+                or type(status.get("simulation")) is not bool
+                or type(status.get("pid")) is not int or status["pid"] <= 0
+                or status.get("status") not in {"started", "ready", "running", "degraded"}
+                or age is None or not -5.0 <= age <= 45.0):
+            return None
+        pid = status["pid"]
+        if pid != identity[0] and not bot.owns_windows_runtime(process, identity[1], pid):
+            return None
+        if (self.bots["CROSS"] is not bot or bot.proc is not process
+                or bot.current_running_identity() != identity):
+            return None
+        return bot, process, pid, identity[1], status["simulation"]
+
     def _force_cross_rebalance(self):
-        """Manual-rebalance button (CROSS card): write a FORCE_REBALANCE token
-        the running CROSS bot polls. Cross-process via bot_params; the bot acts
-        within ~60s without a restart. No-op if CROSS isn't running (the bot
-        seeds the token on start, so a press while stopped won't fire later)."""
+        """Publish a manual request for the current CROSS card's owned run."""
+        if getattr(self, "_cross_rebalance_dispatching", False):
+            return
         card = self.cards.get("CROSS")
+        self._cross_rebalance_dispatching = True
         try:
-            running = False
-            try:
-                running = self.bots["CROSS"].is_running()
-            except Exception:
-                pass
-            if not running:
+            from core.database import set_param
+            from trading.cross_manual_rebalance import REQUEST_PARAM, CrossRebalanceRequest, read_scoped_requests
+
+            preview = self._cross_rebalance_runtime()
+            if preview is None:
                 if card:
                     self._log_to_card(card, "warn",
-                        "Rebalance ignored  CROSS is not running.")
+                        "Rebalance unavailable. CROSS runtime ownership or mode could not be verified.")
                 return
-            import time as _t
-            from core.database import set_param
-            set_param("CROSS", "FORCE_REBALANCE", _t.time(),
-                      reason="manual UI rebalance button")
+            bot, process, pid, run_id, simulation = preview
+            previous_raw, acknowledged_raw = read_scoped_requests()
+            previous = CrossRebalanceRequest.decode(previous_raw)
+            if (previous is not None and previous.matches(pid, run_id, simulation)
+                    and acknowledged_raw != previous_raw):
+                return
+            if not simulation:
+                from tkinter import messagebox
+
+                if not messagebox.askyesno(
+                    "CROSS LIVE Rebalance",
+                    f"Rebuild the CROSS LIVE long/short book for the running process "
+                    f"(PID {pid})?\n\nThis may close positions and open new futures orders.",
+                    parent=self,
+                ):
+                    return
+            current = self._cross_rebalance_runtime()
+            if (current is None or current[0] is not bot or current[1] is not process
+                    or current[2:] != preview[2:]):
+                if card:
+                    self._log_to_card(card, "warn", "CROSS runtime changed. Confirm Rebalance again.")
+                return
+            token = time.time()
+            if previous is not None and previous.token == token:
+                import math
+
+                token = math.nextafter(token, math.inf)
+            request = CrossRebalanceRequest(pid, run_id, simulation, token)
+            set_param("CROSS", REQUEST_PARAM, request.encode(), reason="manual UI rebalance button")
             if card:
                 self._log_to_card(card, "system",
-                    " Rebalance requested  CROSS rebuilds its book within ~60s.")
+                    f"{'SIM' if simulation else 'LIVE'} Rebalance requested for CROSS.")
         except Exception as e:
             if card:
                 self._log_to_card(card, "warn", f"Rebalance request failed: {e}")
+        finally:
+            self._cross_rebalance_dispatching = False
 
     def _async_emergency_close(self, card, bot_was_running, update):
         from launcher.core.bot_controller import async_emergency_close
         async_emergency_close(self, card, bot_was_running, update)
 
-    def _start_bot(self, name):
-        from launcher.core.bot_controller import start_bot
-        start_bot(self, name)
+    def _start_bot(self, name, *, owned_restart=False):
+        from launcher.core.bot_controller import start_bot, start_precheck_pending
+        start_bot(self, name, background=True, owned_restart=owned_restart)
+        if start_precheck_pending(self, name):
+            self.cards[name]["start_btn"].configure(state="disabled")
+            self.cards[name]["stop_btn"].configure(state="normal")
 
     def _stop_bot(self, name):
         from launcher.core.bot_controller import stop_bot
@@ -3314,7 +3372,7 @@ class ObsidianApp(ctk.CTk):
         return f"http://127.0.0.1:{int(self._dashboard_port or 8501)}"
 
     @staticmethod
-    def _dashboard_health_ok(port: int) -> bool:
+    def _dashboard_health_ok(port: int, *, timeout: float = 0.35) -> bool:
         if (
             not isinstance(port, int)
             or isinstance(port, bool)
@@ -3326,7 +3384,7 @@ class ObsidianApp(ctk.CTk):
             response = get(
                 f"http://127.0.0.1:{port}/_stcore/health",
                 profile='loopback',
-                timeout=0.35,
+                timeout=timeout,
             )
             try:
                 return response.status_code == 200
@@ -3538,7 +3596,7 @@ class ObsidianApp(ctk.CTk):
         except Exception:
             pass
 
-    def _open_existing_dashboard_if_healthy(self) -> bool | None:
+    def _open_existing_dashboard_if_healthy(self, cancelled=None) -> dict | bool | None:
         """Reuse a current dashboard, or prove stale dashboards are gone.
 
         ``None`` is a fail-closed stop barrier: at least one root-scoped
@@ -3547,6 +3605,8 @@ class ObsidianApp(ctk.CTk):
         seen: set[tuple[int, int]] = set()
         reusable: dict[str, int | float] | None = None
         for entry in self._running_dashboard_processes():
+            if cancelled is not None and cancelled.is_set():
+                return False
             key = (int(entry.get("pid") or 0), int(entry.get("port") or 0))
             if key in seen:
                 continue
@@ -3556,86 +3616,131 @@ class ObsidianApp(ctk.CTk):
             healthy = bool(port) and self._dashboard_health_ok(port)
             if (
                 healthy
+                and pid > 0 and _ui_finite_float(entry.get("create_time"), 0.0) > 0
                 and self._dashboard_process_matches_current_build(entry)
                 and reusable is None
             ):
                 reusable = entry
                 continue
+            if cancelled is not None and cancelled.is_set():
+                return False
             if pid <= 0 or not self._terminate_dashboard_process(entry):
                 return None
-        if reusable is not None:
-            self._dashboard_port = int(reusable.get("port") or 0)
-            webbrowser.open(self._dashboard_url())
-            return True
-        return False
+        return reusable if reusable is not None else False
 
-    def _open_dashboard_when_ready(self, url: str, attempt: int = 0) -> None:
-        """Open only the dashboard process this launcher started."""
-        if self.streamlit is None or self.streamlit.poll() is not None:
-            stderr = sys.stderr
-            if stderr is not None:
-                try:
-                    stderr.write("[Dashboard] process is not running\n")
-                except Exception:
-                    pass
-            return
+    @staticmethod
+    def _dashboard_generation_is_current(entry: dict) -> bool:
         try:
-            from config.native_http_policy import get
-            response = get(f"{url}/_stcore/health", profile='loopback', timeout=0.6)
-            try:
-                ready = response.status_code == 200
-            finally:
-                response.close()
-            if ready:
-                webbrowser.open(url)
-                return
+            import psutil
+
+            process = psutil.Process(entry["pid"])
+            created = _ui_finite_float(process.create_time(), 0.0)
+            expected = _ui_finite_float(entry.get("create_time"), 0.0)
+            return expected > 0 and created > 0 and math.isclose(
+                created, expected, rel_tol=0.0, abs_tol=1e-6
+            ) and process.is_running()
         except Exception:
-            pass
-        if attempt < 30:
-            self.after(500, lambda: self._open_dashboard_when_ready(url, attempt + 1))
+            return False
+
+    def _cancel_dashboard_open(self) -> None:
+        request = getattr(self, "_dashboard_open_request", None)
+        if request is not None:
+            request.set()
+
+    def _wait_for_owned_dashboard(self, cancelled, proc, port) -> bool:
+        for attempt in range(31):
+            if cancelled.is_set():
+                return False
+            if proc.poll() is not None:
+                raise RuntimeError("dashboard process exited before readiness")
+            if self._dashboard_health_ok(port, timeout=0.6):
+                if proc.poll() is not None:
+                    raise RuntimeError("dashboard process exited during readiness probe")
+                return not cancelled.is_set()
+            if attempt < 30 and cancelled.wait(0.5):
+                return False
+        raise RuntimeError("dashboard readiness probe timed out")
+
+    def _apply_dashboard_open_result(self, request, result, problem) -> None:
+        if getattr(self, "_dashboard_open_request", None) is not request:
             return
-        stderr = sys.stderr
-        if stderr is not None:
+        self._dashboard_open_request = None
+        if (request.is_set() or self._ui_dispatch_closed
+                or getattr(self, "_inflight_update_process", None) is not None):
+            return
+        if problem is not None:
+            self.status_text.set(f"Dashboard: {problem}")
+        elif result is not None:
+            port, owned, reused = result
+            if self.streamlit is not owned or (reused is not None and not self._dashboard_generation_is_current(reused)):
+                self.status_text.set("Dashboard: process changed before opening")
+                return
+            if reused is None and (owned is None or owned.poll() is not None
+                                   or int(self._dashboard_port or 8501) != port):
+                self.status_text.set("Dashboard: process exited before opening")
+                return
+            self._dashboard_port = port
             try:
-                stderr.write(f"[Dashboard] not ready at {url}\n")
+                opened = webbrowser.open(self._dashboard_url())
             except Exception:
-                pass
+                opened = False
+            self.status_text.set("Dashboard ready" if opened else "Dashboard: browser could not open")
 
     def _open_dashboard(self):
-        """Open the streamlit dashboard with a process-identifiable path."""
-        if self.streamlit is None or self.streamlit.poll() is not None:
-            existing_dashboard = self._open_existing_dashboard_if_healthy()
-            if existing_dashboard is None:
-                stderr = sys.stderr
-                if stderr is not None:
-                    try:
-                        stderr.write(
-                            "[Dashboard] existing process could not be "
-                            "stopped; replacement blocked\n"
-                        )
-                    except Exception:
-                        pass
-                return
-            if existing_dashboard:
-                self.streamlit = None
-                return
+        """Request one owned Dashboard open without running probes on Tk."""
+        if (getattr(self, "_dashboard_open_request", None) is not None
+                or self._ui_dispatch_closed or getattr(self, "_inflight_update_process", None) is not None):
+            return
+        cancelled = self._dashboard_open_request = threading.Event()
+        bind_address = self._dashboard_bind_address()
+
+        def run() -> None:
+            result = problem = None
             try:
-                self._dashboard_port = self._find_dashboard_port(8501)
-            except Exception as e:
-                stderr = sys.stderr
-                if stderr is not None:
-                    try:
-                        stderr.write(f"[Dashboard] failed to allocate port: {e}\n")
-                    except Exception:
-                        pass
-                return
+                result = self._open_dashboard_worker(cancelled, bind_address)
+            except Exception as exc:
+                problem = f"{type(exc).__name__}: {str(exc)[:180]}"
+            finally:
+                posted = False
+                try:
+                    posted = self.post_ui_lifecycle(
+                        lambda: self._apply_dashboard_open_result(cancelled, result, problem))
+                finally:
+                    if not posted:
+                        cancelled.set()
+                        if self._dashboard_open_request is cancelled:
+                            self._dashboard_open_request = None
+
+        try:
+            self.critical_workers.start(run, name="dashboard-open", daemon=True)
+        except Exception:
+            cancelled.set()
+            if "dashboard-open" not in self.critical_workers.active_names():
+                self._dashboard_open_request = None
+            self.status_text.set("Dashboard: worker could not start")
+
+    def _open_dashboard_worker(self, cancelled, bind_address):
+        """Discover, replace, and probe the exact Dashboard generation."""
+        owned = self.streamlit
+        spawned_dashboard = None
+        if cancelled.is_set():
+            return None
+        if owned is None or owned.poll() is not None:
+            existing_dashboard = self._open_existing_dashboard_if_healthy(cancelled)
+            if cancelled.is_set():
+                return None
+            if existing_dashboard is None:
+                raise RuntimeError("existing dashboard could not be stopped")
+            if existing_dashboard:
+                return int(existing_dashboard["port"]), owned, existing_dashboard
+            port = self._find_dashboard_port(8501)
             kw = subprocess_no_window_kwargs()
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
-            env["OBSIDIAN_DASHBOARD_PORT"] = str(self._dashboard_port)
+            env["OBSIDIAN_DASHBOARD_PORT"] = str(port)
             env["OBSIDIAN_DASHBOARD_BUILD_ID"] = self._current_dashboard_build_id()
-            env["OBSIDIAN_DASHBOARD_BIND_ADDRESS"] = self._dashboard_bind_address()
+            env["OBSIDIAN_DASHBOARD_BIND_ADDRESS"] = bind_address
             dashboard_script = os.path.join(
                 PROJECT_ROOT, "tools", "dashboard.py"
             )
@@ -3643,19 +3748,20 @@ class ObsidianApp(ctk.CTk):
             try:
                 from update_barrier import process_start_guard
 
-                spawned_dashboard = None
                 with process_start_guard(PROJECT_ROOT):
                     # Another launcher may have spawned after our outer scan
                     # but before this serialized start point. Any root-scoped
                     # dashboard here is a singleton barrier; a later click can
                     # reuse it once healthy.
                     if self._running_dashboard_processes():
-                        return
+                        raise RuntimeError("another dashboard started; retry opening it")
+                    if cancelled.is_set() or self.streamlit is not owned:
+                        return None
                     spawned_dashboard = subprocess.Popen(
                         [_get_python_exe(), "-m", "streamlit", "run",
                          dashboard_script,
-                         "--server.port", str(self._dashboard_port),
-                         "--server.address", self._dashboard_bind_address(),
+                         "--server.port", str(port),
+                         "--server.address", bind_address,
                          "--server.enableXsrfProtection", "true",
                          "--server.enableCORS", "true",
                          "--server.headless", "true"],
@@ -3674,9 +3780,10 @@ class ObsidianApp(ctk.CTk):
                             "dashboard process registry rejected the start"
                         )
                     self.streamlit = spawned_dashboard
+                    self._dashboard_port = port
                     self._write_dashboard_process_status()
-            except Exception as e:
-                if "spawned_dashboard" in locals() and spawned_dashboard is not None:
+            except Exception:
+                if spawned_dashboard is not None:
                     stopped = self._stop_owned_dashboard_process(
                         spawned_dashboard,
                         getattr(self, "_dashboard_processes", None),
@@ -3688,17 +3795,18 @@ class ObsidianApp(ctk.CTk):
                         # startup failure remains ours until a future shutdown
                         # can prove it exited.
                         self.streamlit = spawned_dashboard
-                stderr = sys.stderr
-                if stderr is not None:
-                    try:
-                        stderr.write(f"[Dashboard] failed to start: {e}\n")
-                    except Exception:
-                        pass
-                return
-
-            self.after(500, lambda: self._open_dashboard_when_ready(self._dashboard_url()))
+                raise
+            owned = spawned_dashboard
         else:
-            self._open_dashboard_when_ready(self._dashboard_url())
+            port = int(self._dashboard_port or 8501)
+        try:
+            if self._wait_for_owned_dashboard(cancelled, owned, port):
+                return port, owned, None
+        finally:
+            if cancelled.is_set() and spawned_dashboard is self.streamlit and spawned_dashboard is not None:
+                if self._stop_owned_dashboard_process(spawned_dashboard, self._dashboard_processes):
+                    self.streamlit = None
+        return None
 
     def _check_for_updates_async(self) -> None:
         """Check private Git updates without blocking the launcher startup."""
@@ -3811,7 +3919,13 @@ class ObsidianApp(ctk.CTk):
                     msg = "Update-Check fehlgeschlagen" + (f": {detail[:180]}" if detail else ".")
                 else:
                     msg = ""
-                if msg:
+                if reason in {"remote_unreachable", "branch_missing"} and last_update.get("status") == "failed":
+                    detail = str(last_update.get("message") or "").strip()
+                    local_msg = detail or "Letztes lokales Update fehlgeschlagen."
+                    self._set_update_status_override(
+                        f"{local_msg[:106]} | Remotecheck fehlgeschlagen.", ttl_sec=45.0,
+                    )
+                elif msg:
                     self._set_update_status_override(msg, ttl_sec=30.0)
                     if reason not in {"repo_missing", "git_missing", "remote_unreachable"} and not getattr(self, "_update_notice_shown", False):
                         self._update_notice_shown = True
@@ -3908,6 +4022,11 @@ class ObsidianApp(ctk.CTk):
         updater_process = None
         retained_updater_stopped = True
         try:
+            from launcher.core.bot_controller import start_precheck_pending
+            if any(start_precheck_pending(self, name) for name in self.bots):
+                from tkinter import messagebox
+                messagebox.showwarning("Obsidian Update", "Eine Startprüfung läuft noch.")
+                return
             running = [name for name, bot in self.bots.items() if bot.is_running()]
             external = self._externally_active_bots()
             blockers = running + [b for b in external if b not in running]
@@ -4924,12 +5043,22 @@ class ObsidianApp(ctk.CTk):
         unreadable status file cannot prove that no bot process exists.
         """
         if not telemetry:
-            active = _scan_active_bot_processes()
-            return {
-                bot: evidence
-                for bot, evidence in active.items()
-                if not self.bots[bot].is_running()
-            }
+            active = _scan_active_bot_processes(include_pids=True)
+            external = {}
+            for bot_name, evidence in active.items():
+                bot = self.bots[bot_name]
+                proc = getattr(bot, "proc", None) if bot.is_running() else None
+                opener_pid = getattr(proc, "pid", None)
+                owns_runtime = getattr(bot, "owns_windows_runtime", None)
+                for pid in evidence["pids"]:
+                    if pid == opener_pid:
+                        continue
+                    if (proc is not None and callable(owns_runtime)
+                            and owns_runtime(proc, bot.run_id, pid)):
+                        continue
+                    external[bot_name] = {"pid": pid}
+                    break
+            return external
         out: dict[str, dict] = {}
         for bot in BOT_ORDER:
             rs = self._external_runtime_status(bot)
@@ -5103,9 +5232,11 @@ class ObsidianApp(ctk.CTk):
         global_llm_online = bool(global_llm.get("online"))
 
         # Pro Bot
+        from launcher.core.bot_controller import start_precheck_pending
         for bot in BOT_ORDER:
             card = self.cards[bot]
             running = self.bots[bot].is_running()
+            checking_start = start_precheck_pending(self, bot)
             if bot == "FUTURES":
                 self._refresh_capture_quality(cache,
                     expected_run_id=getattr(self.bots[bot], "run_id", None) if running else None)
@@ -5198,28 +5329,28 @@ class ObsidianApp(ctk.CTk):
                                               border_width=2,
                                               border_color="#4b4664",
                                               text_color=COLORS["text_muted"])
-                card["stop_btn"].configure(state="disabled",
+                card["stop_btn"].configure(state="normal" if checking_start else "disabled",
                                            fg_color="transparent",
                                            hover_color=COLORS["panel_hover"],
-                                           text_color=COLORS["text_muted"],
+                                           text_color=COLORS["danger"] if checking_start else COLORS["text_muted"],
                                            border_width=2,
                                            border_color=COLORS["border"])
             else:
-                card["status"].set("Stopped")
+                card["status"].set("Checking startup" if checking_start else "Stopped")
                 try:
                     self._set_card_led_color(card, COLORS["danger"])
                 except Exception:
                     pass
-                card["start_btn"].configure(state="normal",
-                                              fg_color=COLORS["success"],
+                card["start_btn"].configure(state="disabled" if checking_start else "normal",
+                                              fg_color=COLORS["border"] if checking_start else COLORS["success"],
                                               hover_color="#1ea350",
                                               border_width=2,
                                               border_color="#a7f3d0",
                                               text_color=COLORS["bg"])
-                card["stop_btn"].configure(state="disabled",
+                card["stop_btn"].configure(state="normal" if checking_start else "disabled",
                                            fg_color="transparent",
                                            hover_color=COLORS["panel_hover"],
-                                           text_color=COLORS["text_muted"],
+                                           text_color=COLORS["danger"] if checking_start else COLORS["text_muted"],
                                            border_width=2,
                                            border_color=COLORS["border"])
 
@@ -5417,254 +5548,8 @@ class ObsidianApp(ctk.CTk):
             self.sb_fg.set("Unknown")
             self.sb_fg._lbl.configure(text_color=COLORS["text_muted"])
 
-        # Sidebar Account  Dynamisches Ein-/Ausblenden je nach Bot-Modus
-        live_bal = cache.get("balance_live",  "")
-
-        mode_cache = cache.get("mode_is_sim") or {}
-
-        def _cache_sim(bot: str) -> bool:
-            if bot in mode_cache:
-                return bool(mode_cache[bot])
-            return bool(self.config.get(bot, {}).get("SIMULATION", True))
-
-        any_live = any(not _cache_sim(b) for b in BOT_ORDER)
-        any_sim  = any(_cache_sim(b) for b in BOT_ORDER)
-
-        # Live-Guthaben Sektion
-        if any_live:
-            self._safe_pack_before(self.sb_balance_live._wrap,
-                                    self.sb_balance_sim._wrap.master,
-                                    fill="x", pady=(0, 4))
-            if "Error" in live_bal:
-                self.sb_balance_live.set(live_bal)
-                self.sb_balance_live._lbl.configure(text_color=COLORS["danger"])
-            elif live_bal == "":
-                self.sb_balance_live.set("Connecting...")
-                self.sb_balance_live._lbl.configure(text_color=COLORS["text_muted"])
-            else:
-                self.sb_balance_live.set(live_bal)
-                self.sb_balance_live._lbl.configure(text_color=COLORS["balanced"])
-
-            # Aufschluesselung Spot/Futures anzeigen, wenn:
-            #  Beide Wallets LIVE (Trennung sinnvoll), ODER
-            #  Ein Wallet hat OFFENE POSITIONEN (equity > free  User
-            #     sollte sehen, dass das Geld in Trades steckt, nicht
-            #     "verschwunden" ist).
-            spot_active    = cache.get("live_spot_active",    False)
-            futures_active = cache.get("live_futures_active", False)
-            spot_eq    = cache.get("spot_equity")    or {}
-            futures_eq = cache.get("futures_equity") or {}
-            spot_has_positions    = bool(spot_eq.get("open_count", 0))
-            futures_has_positions = bool(futures_eq.get("open_count", 0))
-
-            show_breakdown = (
-                (spot_active and futures_active)
-                or spot_has_positions
-                or futures_has_positions
-            )
-
-            if show_breakdown:
-                # Nur Wallets zeigen, die WIRKLICH aktiv sind
-                if spot_active:
-                    self._safe_pack_before(self.sb_balance_spot._wrap,
-                                            self.sb_balance_sim._wrap.master,
-                                            fill="x", pady=0)
-                    self.sb_balance_spot.set(cache.get("balance_live_spot", ""))
-                else:
-                    self.sb_balance_spot._wrap.pack_forget()
-
-                if futures_active:
-                    self._safe_pack_before(self.sb_balance_futures._wrap,
-                                            self.sb_balance_sim._wrap.master,
-                                            fill="x", pady=(0, 4))
-                    self.sb_balance_futures.set(cache.get("balance_live_futures", ""))
-
-                    # Live-Update des Tooltip-Textes mit der Positions-Aufschluesselung
-                    tip = getattr(self, "_futures_wallet_tooltip", None)
-                    if tip is not None and futures_eq:
-                        try:
-                            positions = futures_eq.get("positions") or []
-                            free_v   = futures_eq.get("free", 0.0)
-                            in_pos_v = futures_eq.get("in_positions", 0.0)
-                            upnl_v   = futures_eq.get("unrealized", 0.0)
-                            equity_v = futures_eq.get("equity", 0.0)
-
-                            lines = [f"Futures wallet equity: {equity_v:.2f} USDT", ""]
-                            if positions:
-                                lines.append(f"Open positions ({len(positions)}):")
-                                # Fixed-width columns: symbol(8) side(5) margin(8) upnl(8)
-                                for p in positions:
-                                    sym = (p.get("symbol") or "?")[:8].ljust(8)
-                                    side = (p.get("side") or "?")[:5].ljust(5)
-                                    m = p.get("margin", 0.0)
-                                    u = p.get("unrealized", 0.0)
-                                    sign = "+" if u >= 0 else ""
-                                    lines.append(
-                                        f"  {sym} {side} {m:>6.2f}  {sign}{u:.2f}"
-                                    )
-                                lines.append("  " + "" * 30)
-                                lines.append(f"  Free margin:   {free_v:>6.2f}")
-                                lines.append(f"  in positions: {in_pos_v:>6.2f}")
-                                sign_u = "+" if upnl_v >= 0 else ""
-                                lines.append(f"  unrealized:  {sign_u}{upnl_v:>5.2f}")
-                            else:
-                                lines.append("No open positions.")
-                                lines.append("")
-                                lines.append(f"  Free margin:   {free_v:.2f} USDT")
-
-                            tip.update_text("\n".join(lines))
-                        except Exception:
-                            # Bei jedem Fehler: statischer Default-Text bleibt aktiv
-                            pass
-                else:
-                    self.sb_balance_futures._wrap.pack_forget()
-            else:
-                self.sb_balance_spot._wrap.pack_forget()
-                self.sb_balance_futures._wrap.pack_forget()
-        else:
-            self.sb_balance_live._wrap.pack_forget()
-            self.sb_balance_spot._wrap.pack_forget()
-            self.sb_balance_futures._wrap.pack_forget()
-
+        self._refresh_account_sidebar(cache)
         metrics_error = str(cache.get("metrics_error") or "").strip()
-
-        # Virtual Capital Sektion (nur sichtbar wenn mind. 1 Bot auf SIM steht)
-        # Local price failures do not invalidate realized DB aggregates/counts.
-        if cache.get("metrics_error_scope") == "bot":
-            metrics_error = ""
-        if any_sim:
-            self.sb_balance_sim._wrap.master.pack(fill="x", pady=0)
-            # Offset abziehen damit die Anzeige nach Reset bei 1000 USDT startet.
-            # Only SIM bots count toward the paper Virtual Capital  a LIVE
-            # bot's realized PnL must not leak into it (separate worlds).
-            if metrics_error:
-                self.sb_balance_sim.set("DB ERR")
-            else:
-                all_stats = cache.get("stats", {})
-                raw_pnl = _ui_pnl_total(
-                    [all_stats.get(bot, {}) for bot in BOT_ORDER if _cache_sim(bot)], "pnl")
-                offset = _ui_finite_float(self._vc_offset, default=None)
-                vc_value = None if raw_pnl is None or offset is None else 1000.0 + raw_pnl - offset
-                if vc_value is None or not math.isfinite(vc_value):
-                    self.sb_balance_sim.set("Unavailable")
-                else:
-                    self.sb_balance_sim.set(f"{vc_value:.2f} USDT")
-        else:
-            self.sb_balance_sim._wrap.master.pack_forget()
-
-        # Sidebar performance follows the active money scope: LIVE when at
-        # least one live bot exists, otherwise SIM. This avoids mixing paper
-        # and real PnL in one headline number.
-        all_stats = cache.get("stats", {})
-        money_scope_live = any_live
-        scoped_stats = [
-            all_stats.get(bot, {}) for bot in BOT_ORDER
-            if _cache_sim(bot) != money_scope_live
-        ]
-        total = _ui_pnl_total(scoped_stats, "pnl")
-        total_today = _ui_pnl_total(scoped_stats, "today_pnl")
-        total_count = _ui_position_total(scoped_stats)
-        avg_wr = _ui_weighted_win_rate(scoped_stats)
-
-        try:
-            self.sb_total._header_lbl.configure(text=("LIVE PnL" if money_scope_live else "SIM PnL"))
-        except Exception:
-            pass
-        if metrics_error:
-            self.sb_total.set("DB ERR")
-            self.sb_total._lbl.configure(text_color=COLORS["warning"])
-            self.sb_today.set("--")
-            self.sb_today._lbl.configure(text_color=COLORS["warning"])
-            self.sb_trades.set("--")
-            self.sb_winrate.set("")
-        else:
-            total_text, total_color = _ui_pnl_presentation(total, " USDT", unavailable="Unavailable")
-            self.sb_total.set(total_text)
-            self.sb_total._lbl.configure(text_color=total_color)
-
-            today_text, today_color = _ui_pnl_presentation(total_today, " USDT", unavailable="Unavailable")
-            self.sb_today.set(today_text)
-            self.sb_today._lbl.configure(text_color=today_color)
-
-            self.sb_trades.set("Unavailable" if total_count is None else str(total_count))
-            if total_count is not None and total_count > 0 and avg_wr is not None:
-                self.sb_winrate.set(f"{avg_wr:.0f}%")
-                wr_color = COLORS["success"] if avg_wr >= 50 else COLORS["warning"] if avg_wr >= 40 else COLORS["danger"]
-                self.sb_winrate._lbl.configure(text_color=wr_color)
-            else:
-                self.sb_winrate.set("Unavailable" if total_count is None or avg_wr is None else "")
-
-        # Sidebar: total unrealized PnL across all bots.
-        unr_cache = cache.get("unrealized", {})
-        open_cache = cache.get("open", {})
-        total_open = sum(
-            _ui_nonnegative_int(open_cache.get(b))
-            for b in BOT_ORDER
-            if _cache_sim(b) != money_scope_live
-        )
-        unrealized_unknown = bool(metrics_error) or any(
-            (cache.get("metrics_error_bots") or {}).get(b)
-            for b in BOT_ORDER if _cache_sim(b) != money_scope_live
-        )
-        if unrealized_unknown:
-            self.sb_unr_total.set("--")
-            self.sb_unr_total._lbl.configure(text_color=COLORS["warning"])
-        elif total_open > 0:
-            total_unr = sum(
-                _ui_finite_float(unr_cache.get(b))
-                for b in BOT_ORDER
-                if _cache_sim(b) != money_scope_live
-            )
-            sign_u = "+" if total_unr >= 0 else ""
-            self.sb_unr_total.set(f"{sign_u}{total_unr:.2f} USDT")
-            unr_color = (COLORS["success"] if total_unr > 0
-                          else COLORS["danger"] if total_unr < 0
-                          else COLORS["text_muted"])
-            self.sb_unr_total._lbl.configure(text_color=unr_color)
-        else:
-            self.sb_unr_total.set("")
-            self.sb_unr_total._lbl.configure(text_color=COLORS["text_muted"])
-        # Per-bot open counts (same 'open' cache the poller fills for ALL bots,
-        # scoped per bot). Futures-type bots show in their accent colour.
-        for _pos_var, _key, _hl in (
-                (self.sb_trend_pos,   "TREND",   COLORS["balanced"]),
-                (self.sb_spot_pos,    "SPOT",    COLORS["balanced"]),
-                (self.sb_cross_pos,   "CROSS",   COLORS["cross"]),
-                (self.sb_futrend_pos, "FUTREND", COLORS["futrend"])):
-            _n = _ui_nonnegative_int(open_cache.get(_key))
-            _pos_var.set("--" if metrics_error else str(_n))
-            try:
-                _pos_var._lbl.configure(
-                    text_color=COLORS["warning"] if metrics_error
-                    else _hl if _n > 0 else COLORS["text"])
-            except Exception:
-                pass
-        fut_open = _ui_nonnegative_int(open_cache.get("FUTURES"))
-        self.sb_fut_pos.set("--" if metrics_error else str(fut_open))
-        if metrics_error:
-            self.sb_fut_pos._lbl.configure(text_color=COLORS["warning"])
-        elif fut_open > 0:
-            self.sb_fut_pos._lbl.configure(text_color=COLORS["futures"])
-        else:
-            self.sb_fut_pos._lbl.configure(text_color=COLORS["text"])
-
-        for _bot, _count in (
-                ("FUTURES", fut_open),
-                ("CROSS", _ui_nonnegative_int(open_cache.get("CROSS"))),
-                ("FUTREND", _ui_nonnegative_int(open_cache.get("FUTREND")))):
-            _btn = self.emergency_btns.get(_bot)
-            if _btn is None:
-                continue
-            if _count > 0:
-                _btn.configure(
-                    fg_color="#5d1010", hover_color="#7d1818",
-                    text_color="#ffffff"
-                )
-            else:
-                _btn.configure(
-                    fg_color=COLORS["danger"], hover_color="#b91c1c",
-                    text_color="#ffffff"
-                )
 
         # System Monitor
         sys_stats = cache.get("system") or {}
@@ -5693,7 +5578,7 @@ class ObsidianApp(ctk.CTk):
         if sys_stats.get("gpu") is not None:
             self.bar_gpu.update_value(sys_stats["gpu"])
         else:
-            self.bar_gpu.value_var.set("No NVIDIA")
+            self.bar_gpu.value_var.set("N/A")
             self.bar_gpu.bar.set(0)
             self.bar_gpu.bar.configure(progress_color=COLORS["bar_bg"])
         if sys_stats.get("vram_pct") is not None:
@@ -5800,6 +5685,263 @@ class ObsidianApp(ctk.CTk):
         card["led"].configure(text_color=color)
         card["_led_color"] = color
 
+    def _refresh_account_sidebar(self, cache):
+        # Sidebar Account  Dynamisches Ein-/Ausblenden je nach Bot-Modus
+        live_bal = cache.get("balance_live",  "")
+
+        mode_cache = cache.get("mode_is_sim") or {}
+
+        modes = {bot: mode_cache.get(bot, self.config.get(bot, {}).get("SIMULATION", True))
+                 for bot in BOT_ORDER}
+        any_live = any(mode is False for mode in modes.values())
+        any_sim = any(mode is True for mode in modes.values())
+        unknown_mode = any(type(mode) is not bool for mode in modes.values())
+        free_metric = getattr(self, "sb_balance_free", None)
+
+        # Live-Guthaben Sektion
+        if any_live:
+            self._safe_pack_before(self.sb_balance_live._wrap,
+                                    self.sb_balance_sim._wrap.master,
+                                    fill="x", pady=(0, 4))
+            if "Error" in live_bal:
+                self.sb_balance_live.set(live_bal)
+                self.sb_balance_live._lbl.configure(text_color=COLORS["danger"])
+            elif live_bal == "":
+                self.sb_balance_live.set("Unavailable")
+                self.sb_balance_live._lbl.configure(text_color=COLORS["text_muted"])
+            else:
+                self.sb_balance_live.set(live_bal)
+                self.sb_balance_live._lbl.configure(text_color=COLORS["balanced"])
+            if free_metric is not None:
+                self._safe_pack_before(free_metric._wrap, self.sb_balance_sim._wrap.master,
+                                       fill="x", pady=(0, 4))
+                free_metric.set(cache.get("balance_live_free") or "Unavailable")
+
+            # Aufschluesselung Spot/Futures anzeigen, wenn:
+            #  Beide Wallets LIVE (Trennung sinnvoll), ODER
+            #  Ein Wallet hat OFFENE POSITIONEN (equity > free  User
+            #     sollte sehen, dass das Geld in Trades steckt, nicht
+            #     "verschwunden" ist).
+            spot_active    = cache.get("live_spot_active",    False)
+            futures_active = cache.get("live_futures_active", False)
+            spot_eq    = cache.get("spot_equity")    or {}
+            futures_eq = cache.get("futures_equity") or {}
+            spot_has_positions    = bool(spot_eq.get("open_count", 0))
+            futures_has_positions = bool(futures_eq.get("open_count", 0))
+
+            show_breakdown = (
+                (spot_active and futures_active)
+                or spot_has_positions
+                or futures_has_positions
+                or (not live_bal and bool(cache.get("balance_live_spot") or cache.get("balance_live_futures")))
+            )
+
+            if show_breakdown:
+                # Nur Wallets zeigen, die WIRKLICH aktiv sind
+                if spot_active:
+                    self._safe_pack_before(self.sb_balance_spot._wrap,
+                                            self.sb_balance_sim._wrap.master,
+                                            fill="x", pady=0)
+                    self.sb_balance_spot.set(cache.get("balance_live_spot") or "Unavailable")
+                else:
+                    self.sb_balance_spot._wrap.pack_forget()
+
+                if futures_active:
+                    self._safe_pack_before(self.sb_balance_futures._wrap,
+                                            self.sb_balance_sim._wrap.master,
+                                            fill="x", pady=(0, 4))
+                    self.sb_balance_futures.set(cache.get("balance_live_futures") or "Unavailable")
+
+                    # Live-Update des Tooltip-Textes mit der Positions-Aufschluesselung
+                    tip = getattr(self, "_futures_wallet_tooltip", None)
+                    if tip is not None and futures_eq:
+                        try:
+                            positions = futures_eq.get("positions") or []
+                            free_v   = futures_eq.get("free")
+                            in_pos_v = futures_eq.get("in_positions")
+                            upnl_v   = futures_eq.get("unrealized")
+                            equity_v = futures_eq.get("equity")
+
+                            lines = [f"Futures wallet equity: {equity_v:.2f} USDT" if equity_v is not None
+                                     else "Futures wallet equity unavailable", ""]
+                            if positions:
+                                lines.append(f"Open positions ({len(positions)}):")
+                                # Fixed-width columns: symbol(8) side(5) margin(8) upnl(8)
+                                for p in positions:
+                                    sym = (p.get("symbol") or "?")[:8].ljust(8)
+                                    side = (p.get("side") or "?")[:5].ljust(5)
+                                    m = p.get("margin", 0.0)
+                                    u = p.get("unrealized", 0.0)
+                                    sign = "+" if u >= 0 else ""
+                                    lines.append(
+                                        f"  {sym} {side} {m:>6.2f}  {sign}{u:.2f}"
+                                    )
+                                lines.append("  " + "" * 30)
+                                lines.append(f"  Free margin:   {free_v:>6.2f}")
+                                lines.append(f"  in positions: {in_pos_v:>6.2f}")
+                                sign_u = "+" if upnl_v >= 0 else ""
+                                lines.append(f"  unrealized:  {sign_u}{upnl_v:>5.2f}")
+                            elif equity_v is not None:
+                                lines.append("No open positions.")
+                                lines.append("")
+                                lines.append(f"  Free margin:   {free_v:.2f} USDT")
+                            elif free_v is not None:
+                                lines.append(f"Available USDT: {free_v:.2f}")
+
+                            tip.update_text("\n".join(lines))
+                        except Exception:
+                            # Bei jedem Fehler: statischer Default-Text bleibt aktiv
+                            pass
+                else:
+                    self.sb_balance_futures._wrap.pack_forget()
+            else:
+                self.sb_balance_spot._wrap.pack_forget()
+                self.sb_balance_futures._wrap.pack_forget()
+        else:
+            self.sb_balance_live._wrap.pack_forget()
+            if free_metric is not None:
+                free_metric._wrap.pack_forget()
+            self.sb_balance_spot._wrap.pack_forget()
+            self.sb_balance_futures._wrap.pack_forget()
+
+        metrics_error = str(cache.get("metrics_error") or "").strip()
+
+        # Virtual Capital Sektion (nur sichtbar wenn mind. 1 Bot auf SIM steht)
+        # Local price failures do not invalidate realized DB aggregates/counts.
+        if cache.get("metrics_error_scope") == "bot":
+            metrics_error = ""
+        if any_sim:
+            self.sb_balance_sim._wrap.master.pack(fill="x", pady=0)
+            # Offset abziehen damit die Anzeige nach Reset bei 1000 USDT startet.
+            # Only SIM bots count toward the paper Virtual Capital  a LIVE
+            # bot's realized PnL must not leak into it (separate worlds).
+            if metrics_error:
+                self.sb_balance_sim.set("DB ERR")
+            elif unknown_mode:
+                self.sb_balance_sim.set("OFFEN")
+            else:
+                all_stats = cache.get("stats", {})
+                raw_pnl = _ui_pnl_total(
+                    [all_stats.get(bot, {}) for bot in BOT_ORDER if modes[bot] is True], "pnl")
+                offset = _ui_finite_float(self._vc_offset, default=None)
+                vc_value = None if raw_pnl is None or offset is None else 1000.0 + raw_pnl - offset
+                if vc_value is None or not math.isfinite(vc_value):
+                    self.sb_balance_sim.set("Unavailable")
+                else:
+                    self.sb_balance_sim.set(f"{vc_value:.2f} USDT")
+        else:
+            self.sb_balance_sim._wrap.master.pack_forget()
+
+        # Sidebar performance follows the active money scope: LIVE when at
+        # least one live bot exists, otherwise SIM. This avoids mixing paper
+        # and real PnL in one headline number.
+        all_stats = cache.get("stats", {})
+        scoped_bots = [bot for bot in BOT_ORDER if modes[bot] is (not any_live)]
+        scoped_stats = [all_stats.get(bot, {}) for bot in scoped_bots]
+        total = None if unknown_mode else _ui_pnl_total(scoped_stats, "pnl")
+        total_today = None if unknown_mode else _ui_pnl_total(scoped_stats, "today_pnl")
+        total_count = None if unknown_mode else _ui_position_total(scoped_stats)
+        avg_wr = None if unknown_mode else _ui_weighted_win_rate(scoped_stats)
+
+        try:
+            self.sb_total._header_lbl.configure(
+                text="PnL (mode unknown)" if unknown_mode else "LIVE PnL" if any_live else "SIM PnL")
+        except Exception:
+            pass
+        if metrics_error:
+            self.sb_total.set("DB ERR")
+            self.sb_total._lbl.configure(text_color=COLORS["warning"])
+            self.sb_today.set("--")
+            self.sb_today._lbl.configure(text_color=COLORS["warning"])
+            self.sb_trades.set("--")
+            self.sb_winrate.set("")
+        else:
+            total_text, total_color = _ui_pnl_presentation(total, " USDT", unavailable="Unavailable")
+            self.sb_total.set(total_text)
+            self.sb_total._lbl.configure(text_color=total_color)
+
+            today_text, today_color = _ui_pnl_presentation(total_today, " USDT", unavailable="Unavailable")
+            self.sb_today.set(today_text)
+            self.sb_today._lbl.configure(text_color=today_color)
+
+            self.sb_trades.set("Unavailable" if total_count is None else str(total_count))
+            if total_count is not None and total_count > 0 and avg_wr is not None:
+                self.sb_winrate.set(f"{avg_wr:.0f}%")
+                wr_color = COLORS["success"] if avg_wr >= 50 else COLORS["warning"] if avg_wr >= 40 else COLORS["danger"]
+                self.sb_winrate._lbl.configure(text_color=wr_color)
+            else:
+                self.sb_winrate.set("Unavailable" if total_count is None or avg_wr is None else "")
+
+        # Sidebar: total unrealized PnL across all bots.
+        unr_cache = cache.get("unrealized", {})
+        open_cache = cache.get("open", {})
+        total_open = sum(
+            _ui_nonnegative_int(open_cache.get(b))
+            for b in scoped_bots
+        )
+        unrealized_unknown = unknown_mode or bool(metrics_error) or any(
+            (cache.get("metrics_error_bots") or {}).get(b)
+            for b in scoped_bots
+        )
+        if unrealized_unknown:
+            self.sb_unr_total.set("--")
+            self.sb_unr_total._lbl.configure(text_color=COLORS["warning"])
+        elif total_open > 0:
+            total_unr = sum(
+                _ui_finite_float(unr_cache.get(b))
+                for b in scoped_bots
+            )
+            sign_u = "+" if total_unr >= 0 else ""
+            self.sb_unr_total.set(f"{sign_u}{total_unr:.2f} USDT")
+            unr_color = (COLORS["success"] if total_unr > 0
+                          else COLORS["danger"] if total_unr < 0
+                          else COLORS["text_muted"])
+            self.sb_unr_total._lbl.configure(text_color=unr_color)
+        else:
+            self.sb_unr_total.set("")
+            self.sb_unr_total._lbl.configure(text_color=COLORS["text_muted"])
+        # Per-bot open counts (same 'open' cache the poller fills for ALL bots,
+        # scoped per bot). Futures-type bots show in their accent colour.
+        for _pos_var, _key, _hl in (
+                (self.sb_trend_pos,   "TREND",   COLORS["balanced"]),
+                (self.sb_spot_pos,    "SPOT",    COLORS["balanced"]),
+                (self.sb_cross_pos,   "CROSS",   COLORS["cross"]),
+                (self.sb_futrend_pos, "FUTREND", COLORS["futrend"])):
+            _n = _ui_nonnegative_int(open_cache.get(_key))
+            _pos_var.set("--" if metrics_error else str(_n))
+            try:
+                _pos_var._lbl.configure(
+                    text_color=COLORS["warning"] if metrics_error
+                    else _hl if _n > 0 else COLORS["text"])
+            except Exception:
+                pass
+        fut_open = _ui_nonnegative_int(open_cache.get("FUTURES"))
+        self.sb_fut_pos.set("--" if metrics_error else str(fut_open))
+        if metrics_error:
+            self.sb_fut_pos._lbl.configure(text_color=COLORS["warning"])
+        elif fut_open > 0:
+            self.sb_fut_pos._lbl.configure(text_color=COLORS["futures"])
+        else:
+            self.sb_fut_pos._lbl.configure(text_color=COLORS["text"])
+
+        for _bot, _count in (
+                ("FUTURES", fut_open),
+                ("CROSS", _ui_nonnegative_int(open_cache.get("CROSS"))),
+                ("FUTREND", _ui_nonnegative_int(open_cache.get("FUTREND")))):
+            _btn = self.emergency_btns.get(_bot)
+            if _btn is None:
+                continue
+            if _count > 0:
+                _btn.configure(
+                    fg_color="#5d1010", hover_color="#7d1818",
+                    text_color="#ffffff"
+                )
+            else:
+                _btn.configure(
+                    fg_color=COLORS["danger"], hover_color="#b91c1c",
+                    text_color="#ffffff"
+                )
+
     def _pulse(self):
         self._pulse_step = (self._pulse_step + 1) % 20
         phase = abs(10 - self._pulse_step) / 10.0
@@ -5852,6 +5994,11 @@ class ObsidianApp(ctk.CTk):
           2. If bots running but no positions  ask Stop & Quit or Background
           3. If nothing running  close immediately
         """
+        from launcher.core.bot_controller import start_precheck_pending
+        if any(start_precheck_pending(self, name) for name in self.bots):
+            from tkinter import messagebox
+            messagebox.showwarning("Obsidian Shutdown", "Eine Startprüfung läuft noch.")
+            return
         running = [name for name, bot in self.bots.items() if bot.is_running()]
         try:
             external = self._externally_active_bots()
@@ -5863,10 +6010,6 @@ class ObsidianApp(ctk.CTk):
                 f"nicht vollstaendig war:\n{exc}",
             )
             return
-        if not running and not external:
-            self._shutdown_clean()
-            return
-
         if external:
             from tkinter import messagebox
             names = ", ".join(external.keys())
@@ -5880,28 +6023,19 @@ class ObsidianApp(ctk.CTk):
             )
             return
 
-        # Check if any bot has open positions
-        open_summary = {}  # bot_name  {"count": int, "modes": set[str]}
+        from launcher.core.bot_controller import read_close_stop_preview
+        from launcher.config.settings import BOT_ORDER as _ORDER
+
+        previews = {}
+        open_summary = {}
         state_read_errors = []
-        # Count per bot using the SAME source the close path uses: futures-type
-        # bots (FUTURES, CROSS) from their scoped futures_state, spot bots from
-        # their trades.json. Keeps the quit summary consistent with what each
-        # bot's close path actually flattens.
-        from launcher.config.settings import BOT_META as _BM, BOT_ORDER as _ORDER
         for _bot in _ORDER:
             try:
-                if _BM[_bot].get("is_futures"):
-                    positions = self._get_open_futures_positions(_bot)
-                else:
-                    positions = self._get_open_spot_positions(_bot)
-                n_open = len(positions)
-                if n_open > 0:
-                    modes = {
-                        str(p.get("mode") or "").upper()
-                        for p in positions
-                        if isinstance(p, dict) and p.get("mode")
-                    }
-                    open_summary[_bot] = {"count": n_open, "modes": modes}
+                preview = read_close_stop_preview(self, _bot)
+                previews[_bot] = preview
+                count = len(preview.sim_positions) + len(preview.live_positions)
+                if count:
+                    open_summary[_bot] = {"count": count}
             except Exception as exc:
                 state_read_errors.append(f"{_bot}: {exc}")
 
@@ -5912,9 +6046,11 @@ class ObsidianApp(ctk.CTk):
             return
 
         if open_summary:
-            self._show_quit_with_positions_dialog(open_summary)
-        else:
+            self._show_quit_with_positions_dialog(open_summary, previews=previews)
+        elif running:
             self._show_quit_no_positions_dialog()
+        else:
+            self._shutdown_clean()
 
     def _stop_registered_tools_for_shutdown(self) -> bool:
         """Fail closed unless every owned research tree and tool is stopped."""
@@ -5981,6 +6117,7 @@ class ObsidianApp(ctk.CTk):
 
     def _shutdown_clean(self, *, tools_stopped: bool = False):
         """Clean shutdown after every owned process tree is proven stopped."""
+        ObsidianApp._cancel_dashboard_open(self)
         if getattr(self, "_poller_shutdown_waiting", False):
             return False
         from research_serving import current_binding
@@ -6212,6 +6349,6 @@ class ObsidianApp(ctk.CTk):
         from launcher.ui.dialogs.shutdown import show_quit_no_positions_dialog
         show_quit_no_positions_dialog(self)
 
-    def _show_quit_with_positions_dialog(self, open_summary):
+    def _show_quit_with_positions_dialog(self, open_summary, *, previews):
         from launcher.ui.dialogs.shutdown import show_quit_with_positions_dialog
-        show_quit_with_positions_dialog(self, open_summary)
+        show_quit_with_positions_dialog(self, open_summary, previews=previews)

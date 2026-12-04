@@ -15,7 +15,8 @@ from trading.original_close_capture import (
     resolve_native_close_attribute as _close_attr, observe_native_close_context as _close_context,
 )
 
-def run_futrend_close_position(host, services, base: str, d: dict, reason: str, *,
+def run_futrend_close_position(host, services, base: str, d: dict, reason: str, *,
+
                                protective_mark_deadline: float | None = None) -> None:
     log_event = _close_attr('resolve.service.log_event', services, 'log_event')
     send_telegram = _close_attr('resolve.service.send_telegram', services, 'send_telegram')
@@ -26,12 +27,18 @@ def run_futrend_close_position(host, services, base: str, d: dict, reason: str, 
     price_move_pct = _close_attr('resolve.service.math_price_move_pct', services, 'math_price_move_pct')
     TELEGRAM_TOKEN = _close_attr('resolve.service.TELEGRAM_TOKEN', services, 'TELEGRAM_TOKEN')
     TELEGRAM_CHAT_ID = _close_attr('resolve.service.TELEGRAM_CHAT_ID', services, 'TELEGRAM_CHAT_ID')
-    timeout = 5.0
-    if protective_mark_deadline is not None:
-        now = _close_call('clock.protective_close_monotonic', time.monotonic, ())
-        timeout = min(timeout, protective_mark_deadline - now)
-        if timeout <= 0:
-            return
+    timeout = 5.0
+
+    if protective_mark_deadline is not None:
+
+        now = _close_call('clock.protective_close_monotonic', time.monotonic, ())
+
+        timeout = min(timeout, protective_mark_deadline - now)
+
+        if timeout <= 0:
+
+            return
+
     with _close_context(close_lock, (base,), {'timeout': timeout, 'bot_name': host.BOT_NAME}, role='core.symbol_locks.close_lock') as got:
         if not got:
             return
@@ -783,7 +790,161 @@ def _native_physical_position_quantity(response, *, native_symbol, expected_side
     return matching[0] if matching else 0.0
 
 
+class _BitgetPhysicalNotSent(ValueError):
+    """A local guard failed before the native Bitget submit was called."""
+
+
+def _bitget_physical_io(host, base):
+    """Pin one native Classic linear swap receiver for position/order I/O."""
+    from ccxt.bitget import bitget
+    from bot_utils.thread_exchange import ThreadLocalExchange
+    from bot_utils.api_budget import ApiCallReservation, record_api_error, try_consume_api_call
+    from bot_utils.futures_order import FuturesOrderDeadlineExpired
+    from config.exchange_config import enable_single_rpc_source_mode
+    from trading.futrend_cash_sources import _require_idle_thread_database
+    from trading.futrend_cash_worker import _settings, _warm_market
+    from trading.original_close_capture import _position_request_target
+    import re
+
+    wrapper = host.ex
+    if (not is_futrend_physical_scope(host) or type(wrapper) is not ThreadLocalExchange
+            or type(wrapper.base) is not bitget):
+        raise ValueError('Bitget physical close requires the original Classic TLS client')
+    base_client = wrapper.base
+    client = ThreadLocalExchange._get_clone(wrapper)
+    base_session, session = base_client.session, client.session
+    settings = _settings(base_client)
+    credentials = (base_client.apiKey, base_client.secret, base_client.password)
+    if any(type(value) is not str or not value for value in credentials):
+        raise ValueError('Bitget Classic private account credentials are unavailable')
+
+    def current():
+        return (host.ex is wrapper and wrapper.base is base_client and type(client) is bitget
+                and client is not base_client and session is not None and session is not base_session
+                and client.session is session and base_client.session is base_session
+                and (client.apiKey, client.secret, client.password) == credentials
+                and (base_client.apiKey, base_client.secret, base_client.password) == credentials
+                and _settings(client) == _settings(base_client) == settings
+                and _position_request_target(host, client.request))
+
+    if not current() or client.options.get('uta', False) is not False:
+        raise ValueError('Bitget physical close receiver or Classic mode is unavailable')
+    full = base + '/USDT:USDT'
+    _warm_market(client, full)
+    market = client.markets[full]
+    if (market.get('symbol') != full or market.get('swap') is not True
+            or market.get('linear') is not True or market.get('settleId') != 'USDT'
+            or market.get('contractSize') != 1
+            or not re.fullmatch(r'[A-Z0-9]{1,64}USDT', str(market.get('id', '')))):
+        raise ValueError('Bitget physical close market is not a Classic USDT linear swap')
+
+    def request(endpoint, path, method, params, *, deadline=None, before_submit=None):
+        try:
+            if host._shutdown_event.is_set() or not current():
+                raise ValueError('Bitget physical request is stopping or stale')
+            _require_idle_thread_database()
+            reservation = _close_call('service.try_consume_api_call', try_consume_api_call,
+                (endpoint,), {'critical': True, 'return_reservation': True})
+            if type(reservation) is not ApiCallReservation or reservation.allowed is not True:
+                raise ValueError('Bitget physical request budget denied')
+            _require_idle_thread_database()
+            if host._shutdown_event.is_set() or not current():
+                raise ValueError('Bitget physical request stopped after budget admission')
+            if before_submit is not None:
+                before_submit()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise FuturesOrderDeadlineExpired('Bitget protective close expired before native submit')
+            prior_rpc_mode = getattr(client, '_nonce_selfheal_single_rpc', None)
+            enable_single_rpc_source_mode(client)
+        except FuturesOrderDeadlineExpired:
+            raise
+        except Exception as error:
+            if before_submit is not None:
+                raise _BitgetPhysicalNotSent(str(error)) from error
+            raise
+        try:
+            response = client.request(path, ['private', 'mix'], method,
+                {'productType': 'USDT-FUTURES', **params, 'maxRetriesOnFailure': 0},
+                config={'cost': 1})
+            if not current():
+                raise ValueError('Bitget physical request receiver changed after transport')
+            if type(response) is not dict or response.get('code') != '00000':
+                raise ValueError('Bitget physical request lacks a successful native envelope')
+            return response
+        except Exception:
+            _close_call('service.record_api_error', record_api_error, (endpoint, reservation), {})
+            raise
+        finally:
+            client._nonce_selfheal_single_rpc = prior_rpc_mode
+
+    return client, market, request
+
+
+def _bitget_physical_position(response, native_symbol, side):
+    from trading.position_funding import _decimal, _raw
+    import re
+
+    rows = response.get('data')
+    if (type(rows) is not list or len(rows) > 5000
+            or set(response) - {'code', 'msg', 'requestTime', 'data'}):
+        raise ValueError('Bitget complete Classic positions envelope is unavailable')
+    _raw(response, 8 * 1024 * 1024)
+    positions, modes = {}, {}
+    for row in rows:
+        if type(row) is not dict:
+            raise ValueError('Bitget Classic position is unavailable')
+        symbol, leg = row.get('symbol'), row.get('holdSide')
+        mode, margin = row.get('posMode'), row.get('marginMode')
+        if (type(symbol) is not str or not re.fullmatch(r'[A-Z0-9]{1,64}USDT', symbol)
+                or leg not in ('long', 'short') or row.get('marginCoin') != 'USDT'
+                or mode not in ('hedge_mode', 'one_way_mode')
+                or margin not in ('crossed', 'isolated') or (symbol, leg) in positions
+                or symbol in modes and (modes[symbol] != mode or mode == 'one_way_mode')):
+            raise ValueError('Bitget Classic symbol, mode or position leg is ambiguous')
+        total, available, locked = (_decimal(row.get(key)) for key in ('total', 'available', 'locked'))
+        if min(total, available, locked) < 0 or total != available + locked:
+            raise ValueError('Bitget Classic position quantity is contradictory')
+        modes[symbol] = mode
+        positions[symbol, leg] = total, available, margin
+    total, available, margin = positions.get((native_symbol, side), (0, 0, None))
+    quantity = _physical_number(float(total))
+    if total > 0 and quantity == 0:
+        raise ValueError('Positive Bitget position quantity cannot become zero')
+    return quantity, available, modes.get(native_symbol), margin
+
+
+def _bitget_physical_remaining(host, base, position_side, *, io=None):
+    from trading.original_persistence_receipts import digest
+    if position_side not in ('LONG', 'SHORT'):
+        raise ValueError('Bitget physical position leg is unavailable')
+    row = host.state.get(base)
+    if (type(row) is not dict or row.get('position_type') != position_side
+            or row.get('entry_position_identity_v1') is not None
+            or row.get('entry_contract_size', row.get('contract_size')) != 1):
+        raise ValueError('Bitget existing physical position basis is unavailable')
+    _, market, request = io if io is not None else _bitget_physical_io(host, base)
+    symbol, side = market['id'], position_side.lower()
+    reads, snapshots = [], []
+    for endpoint in ('fetch_positions:scoped', 'fetch_positions:global'):
+        _, before = _physical_close_observation()
+        response = request(endpoint, 'v2/mix/position/all-position', 'GET', {'marginCoin': 'USDT'})
+        snapshot = _bitget_physical_position(response, symbol, side)
+        _, after = _physical_close_observation()
+        snapshots.append(snapshot)
+        reads.append(dict(endpoint=endpoint, response_sha256=digest(response),
+            native_symbol=symbol, side=side, position_mode=snapshot[2],
+            remaining_contracts=snapshot[0], observation_interval_ms=[before[0], after[1]]))
+    if snapshots[0] != snapshots[1]:
+        raise ValueError('Bitget complete Classic position snapshots contradict')
+    amount, available, mode, margin = snapshots[1]
+    return dict(remaining_contracts=amount, available_contracts=available,
+                position_mode=mode, margin_mode=margin, reads=reads)
+
+
 def _fresh_physical_remaining(host, base, position_side, *, with_evidence=False):
+    if getattr(host.ex, 'id', None) == 'bitget':
+        observed = _bitget_physical_remaining(host, base, position_side)
+        return observed if with_evidence else observed['remaining_contracts']
     from trading.futrend_cash_sources import _require_idle_thread_database
     from trading.original_persistence_receipts import digest
     evidence = []
@@ -924,6 +1085,9 @@ def checkpoint_futrend_zero_terminal(host, base, row, order, *, kind):
         return False
     _physical_claim_mirror(host, base, current)
     observed = _fresh_physical_remaining(host, base, current['position_type'], with_evidence=True)
+    if (getattr(host.ex, 'id', None) == 'bitget'
+            and observed.get('position_mode') != order['info']['posMode']):
+        return False
     remaining = current[FIELD]['remaining_contracts']
     reads = observed['reads']
     if (len(reads) != 2 or observed['remaining_contracts'] != remaining
@@ -962,12 +1126,82 @@ def require_futrend_physical_submit(host, base, row, requested_amount):
     reserve_physical_capacity(current, bot_name=host.BOT_NAME, mode_is_sim=False,
                               symbol=base, runtime_scope=runtime_scope(host))
     remaining = current[FIELD]['remaining_contracts']
-    if (_physical_number(requested_amount, positive=True) > remaining + _physical_qty_tolerance(remaining)
-            or not _physical_qty_equal(_fresh_physical_remaining(host, base, current['position_type']), remaining)):
+    if _physical_number(requested_amount, positive=True) > remaining + _physical_qty_tolerance(remaining):
+        raise ValueError('physical submission exceeds the durable residual')
+    bitget = getattr(host.ex, 'id', None) == 'bitget'
+    io = _bitget_physical_io(host, base) if bitget else None
+    observed = (_bitget_physical_remaining(host, base, current['position_type'], io=io)
+                if bitget else None)
+    exchange_remaining = (observed['remaining_contracts'] if observed is not None else
+                          _fresh_physical_remaining(host, base, current['position_type']))
+    if not _physical_qty_equal(exchange_remaining, remaining):
         raise ValueError('fresh private residual differs before physical submission')
+    if observed is not None:
+        from decimal import Decimal
+        if (observed['position_mode'] is None
+                or observed['available_contracts'] < Decimal(str(requested_amount))):
+            raise ValueError('Bitget Classic leg or available reduction quantity is unavailable')
     # The network read above cannot license a stale same-generation carrier.
     _physical_live_row(host, base, current)
     _physical_claim_mirror(host, base, current)
+    return (io, observed) if bitget else None
+
+
+def _bitget_physical_detail(host, base, row, kind, *, io=None, expected_order_id=None, expected_mode=None):
+    client, market, request = io if io is not None else _bitget_physical_io(host, base)
+    cid = row.get(kind + '_exit_client_order_id')
+    if type(cid) is not str or not cid:
+        raise ValueError('Bitget physical detail lacks a durable client ID')
+    native_id = market['id']
+    detail = request('fetch_order', 'v2/mix/order/detail', 'GET',
+                     {'symbol': native_id, 'clientOid': cid}).get('data')
+    if (type(detail) is not dict
+            or (expected_order_id is not None and detail.get('orderId') != expected_order_id)
+            or (expected_mode is not None and detail.get('posMode') != expected_mode)):
+        raise ValueError('Bitget physical detail differs from the original submit')
+    if detail.get('symbol') != native_id:
+        return None
+    order = client.parse_order(detail, market)
+    return order if _positive_physical_order(
+        host, base, row, order, kind, bitget_market_id=native_id) else None
+
+
+def _submit_bitget_physical_reduce(host, base, row, kind, amount, preflight, *, deadline=None):
+    from trading.position_funding import _decimal
+    from decimal import Decimal
+    io, observed = preflight
+    client, market, request = io
+    side, mode = row['position_type'], observed['position_mode']
+    cid = row[kind + '_exit_client_order_id']
+    try:
+        size = client.amount_to_precision(market['symbol'], amount)
+        if _decimal(size) != Decimal(str(amount)):
+            raise ValueError('Bitget physical close precision differs from its durable intent')
+    except Exception as error:
+        raise _BitgetPhysicalNotSent(str(error)) from error
+    params = {'symbol': market['id'], 'marginCoin': 'USDT',
+              'marginMode': observed['margin_mode'], 'orderType': 'market',
+              'size': size, 'clientOid': cid}
+    if mode == 'hedge_mode':
+        params.update(side='buy' if side == 'LONG' else 'sell', tradeSide='close')
+    elif mode == 'one_way_mode':
+        params.update(side='sell' if side == 'LONG' else 'buy', reduceOnly='YES')
+    else:
+        raise _BitgetPhysicalNotSent('Bitget physical close mode is unavailable')
+
+    def before_submit():
+        _physical_live_row(host, base, row)
+        _physical_claim_mirror(host, base, row)
+
+    ack = request('create_order', 'v2/mix/order/place-order', 'POST', params,
+                  deadline=deadline, before_submit=before_submit).get('data')
+    if type(ack) is not dict or ack.get('clientOid') not in (None, cid):
+        raise ValueError('Bitget physical submit acknowledgment conflicts with its durable intent')
+    oid = ack.get('orderId')
+    if oid is not None and (type(oid) is not str or not oid):
+        raise ValueError('Bitget physical submit acknowledgment order ID is invalid')
+    return _bitget_physical_detail(host, base, row, kind, io=io,
+                                  expected_order_id=oid, expected_mode=mode)
 
 
 def _physical_observed_fee(order):
@@ -992,7 +1226,7 @@ def _physical_qty_equal(left, right):
     return abs(left - right) <= _physical_qty_tolerance(max(left, right))
 
 
-def _positive_physical_order(host, base, row, order, kind):
+def _positive_physical_order(host, base, row, order, kind, *, bitget_market_id=None):
     """Positive native response fields, in addition to original conflict checks."""
     from bot_utils.futures_order import (_explicit_order_ids, _explicit_client_order_ids,
         _order_refresh_conflicts, _exchange_id, _mexc_contract_action,
@@ -1016,9 +1250,36 @@ def _positive_physical_order(host, base, row, order, kind):
     if not _physical_qty_equal(amount, requested) or filled > requested + _physical_qty_tolerance(requested):
         return False
     venue = _exchange_id(host.ex)
+    info = order.get('info') if type(order.get('info')) is dict else {}
+    if venue == 'bitget':
+        from trading.position_funding import _decimal
+        from decimal import Decimal
+        if bitget_market_id is None:
+            # Checkpoint revalidates the native identifier of the canonical market.
+            _, market, _ = _bitget_physical_io(host, base)
+            bitget_market_id = market['id']
+        leg = row['position_type'].lower()
+        mode = info.get('posMode')
+        wire_side, intent = info.get('side'), info.get('tradeSide')
+        if mode == 'hedge_mode':
+            is_close = (info.get('posSide') == leg and intent == 'close'
+                        and wire_side == ('buy' if leg == 'long' else 'sell')
+                        and info.get('reduceOnly') in ('NO', 'YES'))
+        else:
+            is_close = (mode == 'one_way_mode' and info.get('posSide') == 'net'
+                        and wire_side == expected_side and info.get('reduceOnly') == 'YES'
+                        and intent in (None, '', 'close'))
+        try:
+            return (is_close and info.get('symbol') == bitget_market_id
+                    and info.get('orderType') == 'market'
+                    and info.get('orderId') == order.get('id')
+                    and info.get('clientOid') == cid
+                    and _decimal(info.get('size')) == Decimal(str(requested))
+                    and _decimal(info.get('baseVolume')) == Decimal(str(filled)))
+        except (ValueError, TypeError, ArithmeticError):
+            return False
     if _normalize_order_side(order.get('side'), venue) != expected_side:
         return False
-    info = order.get('info') if type(order.get('info')) is dict else {}
     action = _mexc_contract_action(info.get('side')) if venue == 'mexc' else None
     expected_leg = row['position_type'].lower()
     action_proves_close = action == (expected_side, expected_leg, True)
@@ -1027,10 +1288,7 @@ def _positive_physical_order(host, base, row, order, kind):
     reduces = [_normalize_order_bool(source.get(key)) for source in (order, info)
                for key in ('reduceOnly', 'reduce_only') if source.get(key) not in (None, '')]
     explicit_close = expected_leg in legs and True in reduces
-    classic_bitget_close = (venue == 'bitget' and info.get('posSide') == 'net'
-        and info.get('posMode') == 'one_way_mode' and info.get('reduceOnly') in ('YES', 'yes')
-        and info.get('side') == order.get('side') == expected_side)
-    if not (action_proves_close or explicit_close or classic_bitget_close):
+    if not (action_proves_close or explicit_close):
         return False
     return not _order_refresh_conflicts(order, order, base + '/USDT:USDT', expected_side,
         row['position_type'], venue, expected_reduce_only=True, allow_one_way_position_side=True,
@@ -1041,6 +1299,8 @@ def _recover_positive_physical_order(host, base, row, order, kind, log_event):
     """Incomplete native ACK must be recovered by its ORIGINAL persisted CID."""
     if _positive_physical_order(host, base, row, order, kind):
         return order
+    if getattr(host.ex, 'id', None) == 'bitget':
+        return _bitget_physical_detail(host, base, row, kind)
     from bot_utils.futures_order import _find_order_by_client_id, _exchange_id
     from core.futures_bot_exits import _futures_full_exit_lookup_since_ms
     from trading.futures_partial_exit_policy import _futures_partial_exit_lookup_since_ms
@@ -1120,7 +1380,13 @@ def checkpoint_futrend_physical_exit(host, base, row, order, *, kind,
     if filled > carrier['remaining_contracts'] + _physical_qty_tolerance(carrier['remaining_contracts']):
         return False
     oid, cid = next(iter(_explicit_order_ids(order))), current[prefix + 'client_order_id']
-    remaining = _fresh_physical_remaining(host, base, current['position_type'])
+    if getattr(host.ex, 'id', None) == 'bitget':
+        post = _fresh_physical_remaining(host, base, current['position_type'], with_evidence=True)
+        if post.get('position_mode') not in (None, order['info']['posMode']):
+            return False
+        remaining = post['remaining_contracts']
+    else:
+        remaining = _fresh_physical_remaining(host, base, current['position_type'])
     expected_remaining = carrier['remaining_contracts'] - filled
     if abs(remaining - expected_remaining) > _physical_qty_tolerance(carrier['remaining_contracts']):
         return False
@@ -1185,6 +1451,22 @@ def checkpoint_futrend_physical_exit(host, base, row, order, *, kind,
     return True
 
 
+def _clear_proven_unsent_futrend_intent(host, base, row, kind):
+    from trading.futures_reduce_fill_ledger import runtime_scope
+    from trading.futures_physical_close_pending import FIELD
+
+    # Both callers have unwound the registry-order guard and still hold their
+    # symbol close lock. The state owner compares the exact intent and mirror.
+    try:
+        clear = (host.state.clear_futrend_locally_unsent_full_intent if kind == 'full'
+                 else host.state.clear_futrend_locally_unsent_partial_intent)
+        return clear(base, expected_row=row, expected_carrier_revision=row[FIELD]['revision'],
+                     client_order_id=row[kind + '_exit_client_order_id'], runtime_scope=runtime_scope(host))
+    except Exception as error:
+        host._log_error('trend physical non-submit cleanup ' + base, error)
+        return False
+
+
 def run_futrend_physical_full_exit(host, services, base, row, reason, log_event, *,
                                   protective_mark_deadline=None):
     """Original full-submit ABI, with physical checkpoint instead of funding tail."""
@@ -1234,18 +1516,24 @@ def run_futrend_physical_full_exit(host, services, base, row, reason, log_event,
                 reason='Trend ' + reason, trigger_move_pct=None,
                 liquidation_price=fresh.get('liquidation_price'), origin='trigger')
             try:
-                require_futrend_physical_submit(host, base, fresh, requested)
+                preflight = require_futrend_physical_submit(host, base, fresh, requested)
             except Exception as error:
+                unsent_row = fresh
                 if protective_mark_deadline is None or _close_call(
                         'clock.protective_preflight_failed', time.monotonic, (),
                 ) < protective_mark_deadline:
                     raise
-                unsent_row = fresh
                 raise FuturesOrderDeadlineExpired("protective close expired in private preflight") from error
             if protective_mark_deadline is not None:
                 kwargs["submission_deadline"] = protective_mark_deadline
             try:
+                if preflight is not None:
+                    return _submit_bitget_physical_reduce(host, base, fresh, 'full', requested,
+                        preflight, deadline=protective_mark_deadline)
                 return create_order_with_retry(ex, symbol, side, requested, **kwargs)
+            except _BitgetPhysicalNotSent:
+                unsent_row = fresh
+                raise
             except FuturesOrderDeadlineExpired:
                 if protective_mark_deadline is not None:
                     unsent_row = fresh
@@ -1261,21 +1549,10 @@ def run_futrend_physical_full_exit(host, services, base, row, reason, log_event,
             return
         checkpoint_futrend_physical_exit(host, base, host.state.get(base), order,
             kind='full', log_event=log_event)
-    except FuturesOrderDeadlineExpired as error:
-        if unsent_row is None:
-            host._log_error('trend physical close ' + base, error)
-            return
-        from trading.futures_reduce_fill_ledger import runtime_scope
-        from trading.futures_physical_close_pending import FIELD
-
-        # The registry order guard has unwound. The enclosing symbol close lock
-        # still owns the intent. An exact CAS protects any intervening update.
-        if not host.state.clear_futrend_locally_unsent_full_intent(
-            base, expected_row=unsent_row, expected_carrier_revision=unsent_row[FIELD]['revision'],
-            client_order_id=unsent_row['full_exit_client_order_id'], runtime_scope=runtime_scope(host),
-        ):
-            host._log_error('trend physical close ' + base, error)
     except Exception as error:
+        if unsent_row is not None and _clear_proven_unsent_futrend_intent(host, base, unsent_row, 'full'):
+            if isinstance(error, FuturesOrderDeadlineExpired):
+                return
         host._log_error('trend physical close ' + base, error)
 
 
@@ -1287,6 +1564,7 @@ def run_futrend_physical_partial_tp(host, services, base, row, curr,
     precede the existing terminal-filled/native-residual carrier checkpoint.
     """
     log_event, = services.resolve('core.logger', 'log_event')
+    unsent_row = None
     try:
         from bot_utils import create_order_with_retry
         from bot_utils.trade_state import registry_order_guard, update_many_if_current
@@ -1364,13 +1642,28 @@ def run_futrend_physical_partial_tp(host, services, base, row, curr,
                     or fresh.get('partial_exit_position_side') != pos_type
                     or fresh.get('partial_exit_mode') != 'LIVE'):
                 return False
-            require_futrend_physical_submit(host, base, fresh, requested)
-            order = create_order_with_retry(host.ex, full, close_side, requested,
-                params=params, shutdown_event=host._shutdown_event, max_attempts=1,
-                action_label='partial-TP ' + base, log_event=log_event)
+            try:
+                preflight = require_futrend_physical_submit(host, base, fresh, requested)
+            except Exception:
+                unsent_row = fresh
+                raise
+            if preflight is not None:
+                try:
+                    order = _submit_bitget_physical_reduce(host, base, fresh, 'partial', requested, preflight)
+                except _BitgetPhysicalNotSent:
+                    unsent_row = fresh
+                    raise
+                if order is None:
+                    return False
+            else:
+                order = create_order_with_retry(host.ex, full, close_side, requested,
+                    params=params, shutdown_event=host._shutdown_event, max_attempts=1,
+                    action_label='partial-TP ' + base, log_event=log_event)
         return checkpoint_futrend_physical_exit(host, base, host.state.get(base), order,
             kind='partial', log_event=log_event)
     except Exception as error:
+        if unsent_row is not None:
+            _clear_proven_unsent_futrend_intent(host, base, unsent_row, 'partial')
         host._log_error('trend physical partial ' + base, error)
         return False
 

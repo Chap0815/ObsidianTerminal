@@ -25,6 +25,10 @@ def _run_futrend_scan(host, services) -> None:
     is_bot_paused = services.is_bot_paused
     p = params_from_cfg(host.C)
     need = host._bars_needed(p)
+    vt_on = str(host.C('TREND_VOL_TARGET', 0)).strip().lower() in ('1', 'true', 'yes', 'on')
+    lookback = host._i('TREND_VOL_TARGET_LOOKBACK', 30)
+    if vt_on:
+        need = max(need, lookback + 1)
     held = dict(host.state.get_all())
     max_open = host._i('MAX_OPEN_TRADES', 6)
     slots_available = max(0, max_open - len(held))
@@ -33,7 +37,6 @@ def _run_futrend_scan(host, services) -> None:
     signals: Dict[str, bool] = {}
     vols: Dict[str, float] = {}
     signal_meta: Dict[str, dict] = {}
-    lookback = host._i('TREND_VOL_TARGET_LOOKBACK', 30)
     signal_failures = getattr(host, '_signal_failures', None)
     if signal_failures is None:
         signal_failures = host._signal_failures = {}
@@ -105,7 +108,6 @@ def _run_futrend_scan(host, services) -> None:
     if paused:
         log_event(f'[{host.BOT_NAME}] paused: {why}', 'WAIT')
         return
-    vt_on = str(host.C('TREND_VOL_TARGET', 0)).strip().lower() in ('1', 'true', 'yes', 'on')
     med = basket_median_vol(list(vols.values())) if vt_on else None
     if vt_on and med is None:
         seen = getattr(host, '_vol_target_warned', False)

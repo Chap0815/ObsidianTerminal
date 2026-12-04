@@ -1206,11 +1206,42 @@ def _offline_trade_future_ceiling_ms() -> int | None:
     return milliseconds + 60_000 if milliseconds > 0 else None
 
 
+def _bound_close_trade_order(trade, order_id, client_id):
+    from bot_utils.futures_order import _explicit_client_order_ids
+
+    info = trade.get("info")
+    info = info if isinstance(info, dict) else {}
+    order_ids = {
+        value for value in (
+            order_id_text_or_none(trade.get("order")),
+            *(order_id_text_or_none(source.get(key)) for source in (trade, info)
+              for key in ("orderId", "order_id", "orderID", "ordId")),
+        ) if value is not None
+    }
+    client_ids = _explicit_client_order_ids(trade)
+    matches_order = order_id is not None and order_id in order_ids
+    matches_client = client_id is not None and client_id in client_ids
+    if not (matches_order or matches_client):
+        return None
+    if (len(order_ids) != 1 or (order_id is not None and not matches_order)
+            or (client_ids and (len(client_ids) != 1 or (client_id is not None and not matches_client)))):
+        raise ValueError("conflicting frozen close history order identity")
+    fill_id = order_id_text_or_none(trade.get("id"))
+    native_fill_ids = {
+        value for key in ("id", "tradeId", "trade_id", "execId")
+        if (value := order_id_text_or_none(info.get(key))) is not None
+    }
+    if fill_id is None or (native_fill_ids and native_fill_ids != {fill_id}):
+        raise ValueError("conflicting frozen close history fill identity")
+    return next(iter(order_ids))
+
+
 def _aggregate_futures_reduce_trades(bot, symbol_full: str,
                                      target_contracts: float,
                                      pos_type: str | None,
                                      buy_time: str, *, state_row=None,
-                                     allocation_id=None, with_allocations=False):
+                                     allocation_id=None, with_allocations=False,
+                                     history_through_ms=None, frozen_order=None):
     # Legacy callers retain their three-tuple. Writers explicitly request the
     # original selector's actual allocation ledger, never a recomputation.
     ledger = None
@@ -1324,6 +1355,8 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
             return finish(0.0, 0.0, "unavailable")
         if timestamp_ms is None or timestamp_ms < boundary_ms:
             continue
+        if history_through_ms is not None and timestamp_ms > history_through_ms:
+            continue
         if (
             rejected_side_evidence is None
             and (not _trade_side(trade, exchange_id)
@@ -1343,7 +1376,8 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
                 "raw_side": info.get("side"),
             }
         eligible_trades.append((timestamp_ms, trade))
-    eligible_trades.sort(key=lambda item: item[0], reverse=True)
+    # Frozen reconstruction uses an exact prefix for its priced observation.
+    eligible_trades.sort(key=lambda item: item[0], reverse=frozen_order is None)
 
     # All relevant deals are checked before any other deal may be allocated.
     if state_row is not None and 'futrend_original_order_coverage_v1' in state_row:
@@ -1361,14 +1395,35 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
     fee_usdt = 0.0
     fees_known = True
     used_side_fallback = False
+    frozen_venue_id = None
+    priced_prefix_seen = frozen_order is None or frozen_order[2] == 0
+    tolerance = max(1e-12, target * 1e-9)
     for _timestamp_ms, t in eligible_trades:
         is_reduce = _is_reduce_only_trade(t)
+        if frozen_order is not None:
+            order_id, client_id, _, _, start_ms = frozen_order
+            try:
+                found_order = _bound_close_trade_order(t, order_id, client_id)
+            except ValueError:
+                return finish(0.0, 0.0, "unavailable")
+            if found_order is None:
+                continue
+            native_action, native_valid = (
+                _mexc_private_trade_action(t) if exchange_id == "mexc" else (None, True)
+            )
+            if (not native_valid or not (is_reduce or (native_action and native_action[2] is True))
+                    or _timestamp_ms < start_ms
+                    or frozen_venue_id not in (None, found_order)):
+                return finish(0.0, 0.0, "unavailable")
+            frozen_venue_id = found_order
         if not _is_close_trade_for_position(
             t,
             pos_type,
             hedge_mode=hedge_mode,
             exchange_id=exchange_id,
         ):
+            if frozen_order is not None:
+                return finish(0.0, 0.0, "unavailable")
             continue
         if state_row is not None and 'futrend_original_order_coverage_v1' in state_row:
             try:
@@ -1393,7 +1448,12 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
             except (TypeError, ValueError, OverflowError):
                 return finish(0.0, 0.0, "unavailable")
         take = min(available, max(0.0, target - qty))
-        if take <= 0:
+        if frozen_order is not None:
+            if (not math.isclose(available, amt, rel_tol=1e-9, abs_tol=1e-12)
+                    or qty + amt > target + tolerance):
+                return finish(0.0, 0.0, "unavailable")
+            take = amt
+        elif take <= 0:
             continue
         used_side_fallback = used_side_fallback or not is_reduce
         try:
@@ -1415,9 +1475,17 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
             and math.isfinite(fee_usdt)
         ):
             return finish(0.0, 0.0, "unavailable")
-        if qty + 1e-12 >= target:
+        if not priced_prefix_seen:
+            _, _, known_amount, known_notional, _ = frozen_order
+            if math.isclose(qty, known_amount, rel_tol=1e-9, abs_tol=1e-12):
+                if not math.isclose(notional, known_notional, rel_tol=1e-9, abs_tol=1e-12):
+                    return finish(0.0, 0.0, "unavailable")
+                priced_prefix_seen = True
+            elif qty > known_amount + tolerance:
+                return finish(0.0, 0.0, "unavailable")
+        if frozen_order is None and qty + 1e-12 >= target:
             break
-    if qty + 1e-12 < target or qty <= 0:
+    if not priced_prefix_seen or qty + (tolerance if frozen_order else 1e-12) < target or qty <= 0:
         if rejected_side_evidence is not None:
             try:
                 from core.logger import log_struct
@@ -1447,7 +1515,8 @@ def _find_futures_external_close_price(bot, symbol_full: str,
                                        allow_ticker: bool = True,
                                        pos_type: str | None = None,
                                        buy_time: str = "", *, state_row=None,
-                                       allocation_id=None, with_allocations=False):
+                                        allocation_id=None, with_allocations=False,
+                                        history_through_ms=None, frozen_order=None):
     def finish(price, fee, source, ledger=None):
         return (price, fee, source, ledger) if with_allocations else (price, fee, source)
     ledger = None
@@ -1458,7 +1527,9 @@ def _find_futures_external_close_price(bot, symbol_full: str,
     else:
         price, fee, source, ledger = _recovery_call('service._aggregate_futures_reduce_trades', _aggregate_futures_reduce_trades,
             (bot, symbol_full, contracts, pos_type, buy_time,),
-            dict(state_row=state_row, allocation_id=allocation_id, with_allocations=True))
+            dict(state_row=state_row, allocation_id=allocation_id, with_allocations=True,
+                 **({"history_through_ms": history_through_ms, "frozen_order": frozen_order}
+                    if history_through_ms is not None else {})))
     if price > 0:
         return finish(price, fee, source, ledger)
     if state_row is not None:
@@ -4387,12 +4458,28 @@ class FuturesReconcileMixin:
             buy_time = state_row.get("buy_time", "")
             receipt_sell_time = None
             receipt_order_id = None
+            history_through_ms = None
+            frozen_order = None
             raw_amount = 0.0
-            if state_row.get("verified_flat_pending_accounting") is True:
+            frozen_flat = state_row.get("verified_flat_pending_accounting") is True
+            live_futures = self.BOT_NAME == "FUTURES" and not accounting_mode_is_sim
+            pending_accounting = bool(state_row.get("accounting_pending"))
+            pending_price = (
+                _positive_float_or_none(state_row.get("accounting_pending_sell_price"))
+                if pending_accounting else None
+            )
+            cid = state_row.get("full_exit_client_order_id") if live_futures else None
+            flat_context = state_row.get("verified_flat_full_exit_v1") if live_futures else None
+            if cid and not pending_accounting and not (frozen_flat and flat_context):
+                return False
+            if frozen_flat:
                 from bot_utils.close_fragments import pending_close_values
 
                 raw_amount, raw_price, raw_fee, raw_oid = _recovery_call('service.pending_close_values', pending_close_values, (state_row,), {})
-                if raw_amount > 0:
+                if live_futures and raw_amount == 0 and flat_context is None and pending_price is None:
+                    # Legacy flatness alone cannot scope fills to this close.
+                    return False
+                if raw_amount > 0 or flat_context is not None:
                     raw_time = _safe_identifier(
                         state_row.get("verified_flat_at") or state_row.get("verified_flat_time"),
                         max_length=64,
@@ -4400,14 +4487,45 @@ class FuturesReconcileMixin:
                     parsed_time = _utc_datetime_or_none(raw_time)
                     opened_time = _utc_datetime_or_none(buy_time)
                     ceiling_ms = _recovery_call('service._offline_trade_future_ceiling_ms', _offline_trade_future_ceiling_ms, (), {})
-                    if (amount is None or not math.isclose(raw_amount, amount, rel_tol=1e-9, abs_tol=1e-12)
-                            or raw_price <= 0 or raw_oid is None
+                    if (amount is None
+                            or (raw_amount > 0 and (raw_price <= 0 or raw_oid is None))
                             or parsed_time is None or opened_time is None
                             or parsed_time < opened_time or ceiling_ms is None
                             or parsed_time.timestamp() * 1000 > ceiling_ms):
                         return False
-                    receipt_order_id = raw_oid
                     receipt_sell_time = parsed_time.strftime("%Y-%m-%d %H:%M:%S")
+                    if math.isclose(raw_amount, amount, rel_tol=1e-9, abs_tol=1e-12):
+                        receipt_order_id = raw_oid
+                    elif live_futures and raw_amount < amount:
+                        started_ms = _entry_trade_boundary_ms(buy_time)
+                        oid = raw_oid
+                        if flat_context is not None:
+                            from core.futures_bot_exits import _futures_order_lookup_since_ms
+
+                            if (type(flat_context) is not dict
+                                    or flat_context.get("entry_id") != state_row.get("entry_id")
+                                    or order_id_text_or_none(cid) is None
+                                    or flat_context.get("client_order_id") != cid
+                                    or state_row.get("full_exit_position_side") != pos_type
+                                    or state_row.get("full_exit_mode") != "LIVE"
+                                    or state_row.get("full_exit_base_filled_amount") != 0.0):
+                                return False
+                            oid = order_id_text_or_none(flat_context.get("order_id"))
+                            if raw_amount > 0 and oid != raw_oid:
+                                return False
+                            intent_start = _futures_order_lookup_since_ms(
+                                state_row.get("full_exit_created_at")
+                            )
+                            if started_ms is None or intent_start is None:
+                                return False
+                            started_ms = max(started_ms, intent_start)
+                        if started_ms is None or (oid is None and cid is None):
+                            return False
+                        history_through_ms = round(parsed_time.timestamp() * 1000)
+                        frozen_order = (oid, cid, raw_amount, raw_amount * raw_price, started_ms)
+                        raw_amount = 0.0
+                    else:
+                        return False
             initial_entry_fee = _finite_float_or_none(state_row.get(
                 "initial_entry_fee", state_row.get("fees_paid", 0))) or 0.0
             funding_total = _finite_float_or_none(
@@ -4471,7 +4589,6 @@ class FuturesReconcileMixin:
             close_fee_actual = 0.0
             close_source = "estimate"
             history_ledger = None
-            pending_accounting = bool(state_row.get("accounting_pending"))
             order_coverage_complete = False
             if pending_accounting and self.BOT_NAME == 'FUTREND' and not accounting_mode_is_sim:
                 try:
@@ -4502,12 +4619,9 @@ class FuturesReconcileMixin:
                         return False
                 except (TypeError, ValueError, OverflowError):
                     return False
-            if pending_accounting:
-                pending_price = _positive_float_or_none(
-                    state_row.get("accounting_pending_sell_price"))
-                if pending_price is not None:
-                    close_price = pending_price
-                    close_source = "accounting_pending"
+            if pending_price is not None:
+                close_price = pending_price
+                close_source = "accounting_pending"
             if close_price <= 0 and raw_amount > 0:
                 # Preserve the stored fee (including estimates/rebates), not
                 # a newly inferred venue fee, and the exact durable identity.
@@ -4517,7 +4631,9 @@ class FuturesReconcileMixin:
                 history = _recovery_call('service._find_futures_external_close_price', _find_futures_external_close_price,
                     (self, symbol_full, amount,), dict(allow_ticker=False, pos_type=pos_type, buy_time=buy_time,
                         state_row=state_row, allocation_id=f"offline-final:{state_row.get('entry_id')}:{amount:.12g}",
-                        with_allocations=True))
+                         with_allocations=True,
+                         **({"history_through_ms": history_through_ms, "frozen_order": frozen_order}
+                            if history_through_ms is not None else {})))
                 if type(history) is tuple and len(history) == 4:
                     close_price, close_fee_actual, close_source, history_ledger = history
                     if close_price > 0:

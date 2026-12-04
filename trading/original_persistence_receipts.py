@@ -64,6 +64,21 @@ def _hash(value):
     return value
 
 
+@contextmanager
+def receipt_admission_lock(lock, deadline_monotonic):
+    if deadline_monotonic is None:
+        with lock:
+            yield True
+        return
+    remaining = deadline_monotonic - time.monotonic()
+    acquired = remaining > 0 and lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))
+    try:
+        yield acquired and time.monotonic() < deadline_monotonic
+    finally:
+        if acquired:
+            lock.release()
+
+
 class ReceiptQueue:
     """Bounded enqueue only. Consumers perform all SQLite I/O after dequeue."""
     def __init__(self, *, max_items=256, max_bytes=32 * 1024 * 1024):
@@ -76,22 +91,43 @@ class ReceiptQueue:
         self._maximum_bytes, self._bytes = max_bytes, 0
         self._closed, self._accepted, self._dropped = False, 0, 0
 
-    def submit(self, record):
+    def submit(self, record, *, deadline_monotonic=None):
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return False
         try:
             raw = canonical(record)
         except Exception:
-            with self._lock:
-                self._dropped += 1
+            with receipt_admission_lock(self._lock, deadline_monotonic) as acquired:
+                if acquired:
+                    self._dropped += 1
             return False
-        with self._lock:
+        with receipt_admission_lock(self._lock, deadline_monotonic) as acquired:
+            if not acquired:
+                return False
             if self._closed or len(raw) + self._bytes > self._maximum_bytes:
                 self._dropped += 1
                 return False
-            try:
-                self._queue.put_nowait(raw)
-            except Full:
-                self._dropped += 1
-                return False
+            if deadline_monotonic is None:
+                try:
+                    self._queue.put_nowait(raw)
+                except Full:
+                    self._dropped += 1
+                    return False
+            else:
+                # Queue.put_nowait still waits for its own mutex. Keep the
+                # standard Queue enqueue and unfinished-task protocol under
+                # that mutex, with the same absolute bound as the byte ledger.
+                queue = self._queue
+                if type(queue) is not Queue:
+                    return False
+                with receipt_admission_lock(queue.mutex, deadline_monotonic) as ready:
+                    if (not ready or queue._qsize() >= queue.maxsize
+                            or time.monotonic() >= deadline_monotonic):
+                        self._dropped += 1
+                        return False
+                    queue._put(raw)
+                    queue.unfinished_tasks += 1
+                    queue.not_empty.notify()
             self._bytes += len(raw)
             self._accepted += 1
             return True

@@ -717,6 +717,7 @@ class ScanMixin:
                     cb_backoff = min(cb_backoff * 2, self.CB_MAX_BACKOFF)
                     continue
 
+            scan_interval = int(self.C("SCAN_INTERVAL"))
             if self._shutdown_event.wait(timeout=scan_interval):
                 return
 
@@ -1023,10 +1024,29 @@ class ScanMixin:
             log_event(f"Analyzing {sym} ...", "INFO")
             try:
                 news = self._news.get_latest_news(sym)
+                try:
+                    position = self.state.get(sym)
+                except Exception:
+                    current_position = None
+                else:
+                    if position is None:
+                        current_position = 0.0
+                    elif isinstance(position, dict):
+                        from bot_utils.trade_state import state_row_is_accounting_remainder
+
+                        if (position.get("verified_flat_pending_accounting") is True
+                                or state_row_is_accounting_remainder(position)):
+                            current_position = 0.0
+                        else:
+                            current_position = position.get("amount")
+                    else:
+                        current_position = None
                 ans = self._news.analyze_sentiment(
                     sym, r["change_percent"],
                     r["rsi_15m"], r["rsi_1h"], r["rsi_4h"], news,
                     market_regime=regime,
+                    vol_24h_usdt=r.get("volume"), vol_ratio=r.get("vol_surge"),
+                    current_position=current_position,
                 )
             except Exception as e:
                 log_event(f"Analysis {sym} failed: {e}", "WARN")

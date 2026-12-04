@@ -12,7 +12,8 @@ import math
 FIELD = 'futures_physical_close_pending_v1'
 ABORT_FIELD = 'futrend_cash_abort_fence_v1'
 REPORT_FIELD = 'futrend_exit_reporting_v1'
-ZERO_FIELD = 'futrend_zero_terminal_checkpoint_v1'
+ZERO_FIELD = 'futrend_zero_terminal_checkpoint_v1'
+
 UNSENT_FIELD = 'futrend_locally_unsent_full_checkpoint_v1'
 RETIRED_FIELD = 'futrend_cash_retired_batch_v1'
 RETIRED_FIELDS = frozenset(('schema','scope','entry_id','batch_sha256','plan_sha256','prior_carrier_revision','actual_bookings_sha256','actual_events_sha256','held_carrier_sha256'))
@@ -264,51 +265,144 @@ def clear_zero_terminal_reporting_intent(row, *, expected_revision, zero_evidenc
         mode_is_sim=mode_is_sim,symbol=symbol,runtime_scope=runtime_scope)
     return patch
 
-def validate_locally_unsent_full_checkpoint(value, *, row, runtime_scope):
-    _shape(value, frozenset(('schema', 'entry_id', 'symbol', 'scope', 'client_id',
-                             'prior_carrier_revision', 'marker_sha256')))
-    carrier = row[FIELD]
-    _revision(value['prior_carrier_revision'])
-    _hash(value['marker_sha256'])
-    if (type(value['schema']) is not int or value['schema'] != 1
-            or value['scope'] != runtime_scope
-            or any(_bytes(value[key]) != _bytes(carrier[key]) for key in ('entry_id', 'symbol', 'scope'))
-            or type(value['client_id']) is not str
-            or re.fullmatch(r'[A-Za-z0-9_-]{1,32}', value['client_id']) is None
-            or value['prior_carrier_revision'] > carrier['revision']
-            or row.get('full_exit_client_order_id') == value['client_id']):
-        raise ValueError('local non-submit checkpoint differs from the live carrier')
-    return value
-
-
-def clear_locally_unsent_full_intent(row, *, expected_revision, client_order_id,
-        bot_name, mode_is_sim, symbol, runtime_scope):
-    """Build the metadata-only undo for this process's unsubmitted full close."""
-    carrier = validate_physical_pending(
-        row[FIELD], row=row, bot_name=bot_name, mode_is_sim=mode_is_sim,
-        symbol=symbol, runtime_scope=runtime_scope,
-    )
-    marker = validate_reporting_intent(row.get(REPORT_FIELD), row=row)
-    if (carrier['revision'] != expected_revision or marker['kind'] != 'full'
-            or marker['basis'] != 'trigger' or marker['client_id'] != client_order_id
-            or row.get('full_exit_outcome_uncertain') not in (None, False)):
-        raise ValueError('local undo differs from the newly created full intent')
-    if any(_num(row.get('full_exit_' + key), nonnegative=True) != 0
-           for key in ('base_filled_amount', 'base_notional_sum', 'base_fee')):
-        raise ValueError('local undo requires an unused full exit baseline')
-    suffixes = ('client_order_id', 'requested_amount', 'position_side', 'mode',
-                'created_at', 'base_filled_amount', 'base_notional_sum', 'base_fee')
-    patch = {'full_exit_' + key: None for key in suffixes}
-    patch[REPORT_FIELD] = None
-    patch[UNSENT_FIELD] = validate_locally_unsent_full_checkpoint({
-        'schema': 1, 'entry_id': carrier['entry_id'], 'symbol': carrier['symbol'],
-        'scope': deepcopy(carrier['scope']), 'client_id': client_order_id,
-        'prior_carrier_revision': carrier['revision'],
-        'marker_sha256': sha256(_bytes(marker)).hexdigest(),
-    }, row={**row, **patch}, runtime_scope=runtime_scope)
-    return patch
-
-
+def validate_locally_unsent_checkpoint(value, *, row, runtime_scope):
+
+    fields = frozenset(('schema', 'entry_id', 'symbol', 'scope', 'client_id',
+
+                        'prior_carrier_revision', 'marker_sha256'))
+
+    schema = value.get('schema') if type(value) is dict else None
+
+    if type(schema) is not int or schema not in (1, 2):
+
+        raise ValueError('unsupported local non-submit checkpoint schema')
+
+    kind = 'full' if schema == 1 else 'partial'
+
+    _shape(value, fields if schema == 1 else fields | {'kind'})
+
+    carrier = row[FIELD]
+
+    _revision(value['prior_carrier_revision'])
+
+    _hash(value['marker_sha256'])
+
+    if ((schema == 2 and value['kind'] != kind)
+
+            or value['scope'] != runtime_scope
+
+            or any(_bytes(value[key]) != _bytes(carrier[key]) for key in ('entry_id', 'symbol', 'scope'))
+
+            or type(value['client_id']) is not str
+
+            or re.fullmatch(r'[A-Za-z0-9_-]{1,32}', value['client_id']) is None
+
+            or value['prior_carrier_revision'] > carrier['revision']
+
+            or row.get(kind + '_exit_client_order_id') == value['client_id']):
+
+        raise ValueError('local non-submit checkpoint differs from the live carrier')
+
+    return value
+
+
+
+
+
+def validate_locally_unsent_full_checkpoint(value, *, row, runtime_scope):
+
+    value = validate_locally_unsent_checkpoint(value, row=row, runtime_scope=runtime_scope)
+
+    if value['schema'] != 1:
+
+        raise ValueError('expected a full local non-submit checkpoint')
+
+    return value
+
+
+
+
+
+def clear_locally_unsent_intent(row, *, kind, expected_revision, client_order_id,
+
+        bot_name, mode_is_sim, symbol, runtime_scope):
+
+    """Build the metadata-only undo for a fresh intent proven locally unsent."""
+
+    if kind not in ('full', 'partial'):
+
+        raise ValueError('unsupported local undo intent')
+
+    carrier = validate_physical_pending(
+
+        row[FIELD], row=row, bot_name=bot_name, mode_is_sim=mode_is_sim,
+
+        symbol=symbol, runtime_scope=runtime_scope,
+
+    )
+
+    marker = validate_reporting_intent(row.get(REPORT_FIELD), row=row)
+
+    prefix = kind + '_exit_'
+
+    if (carrier['revision'] != expected_revision or marker['kind'] != kind
+
+            or marker['basis'] != 'trigger' or marker['client_id'] != client_order_id
+
+            or row.get(prefix + 'outcome_uncertain') not in (None, False)):
+
+        raise ValueError('local undo differs from the newly created intent')
+
+    accounting_fields = (('base_filled_amount', 'base_notional_sum', 'base_fee')
+
+                         if kind == 'full' else ('observed_filled',))
+
+    if any(_num(row.get(prefix + key), nonnegative=True) != 0 for key in accounting_fields):
+
+        raise ValueError('local undo requires an unused exit baseline')
+
+    suffixes = ('client_order_id', 'requested_amount', 'position_side', 'mode', 'created_at')
+
+    patch = {prefix + key: None for key in suffixes + accounting_fields}
+
+    patch[REPORT_FIELD] = None
+
+    checkpoint = {
+
+        'schema': 1 if kind == 'full' else 2, 'entry_id': carrier['entry_id'],
+
+        'symbol': carrier['symbol'], 'scope': deepcopy(carrier['scope']), 'client_id': client_order_id,
+
+        'prior_carrier_revision': carrier['revision'], 'marker_sha256': sha256(_bytes(marker)).hexdigest(),
+
+    }
+
+    if kind == 'partial':
+
+        checkpoint['kind'] = kind
+
+    patch[UNSENT_FIELD] = validate_locally_unsent_checkpoint(checkpoint, row={**row, **patch}, runtime_scope=runtime_scope)
+
+    return patch
+
+
+
+
+
+def clear_locally_unsent_full_intent(row, *, expected_revision, client_order_id,
+
+        bot_name, mode_is_sim, symbol, runtime_scope):
+
+    return clear_locally_unsent_intent(row, kind='full', expected_revision=expected_revision,
+
+        client_order_id=client_order_id, bot_name=bot_name, mode_is_sim=mode_is_sim,
+
+        symbol=symbol, runtime_scope=runtime_scope)
+
+
+
+
+
 def validate_retired_batch_checkpoint(value, *, row, runtime_scope):
     """Bounded retained DATA; only the actual SQL reader can prove completion."""
     if type(value) is dict and type(value.get('schema')) is int and value['schema'] == 2:

@@ -56,6 +56,8 @@ from bot_utils.order_utils import explicit_trade_symbol_matches
 from bot_utils.trade_state import state_exposure_count
 from trading.entry_quality import EntryQuality, score_futures_entry
 
+_FUTURES_SCAN_BUDGET_SECONDS = 120.0
+
 
 def _checkpoint_futures_entry_basis(state, sym: str, row: dict) -> bool:
     from bot_utils.trade_state import promote_position_generation
@@ -497,15 +499,26 @@ class FuturesScanMixin:
         while not self._shutdown_event.is_set():
             try:
                 self._scan_tick()
+                if getattr(self, "_futures_scan_circuit_health", None):
+                    self._futures_scan_circuit_health = {}
                 if cb_failures > 0:
                     if cb_failures >= self.CB_FAILURE_THRESHOLD:
                         log_event(" Circuit breaker reset after recovery", "INFO")
                     cb_failures = 0
                     cb_backoff = self.CB_INITIAL_BACKOFF
             except Exception as e:
+                cb_failures += 1
+                if cb_failures >= self.CB_FAILURE_THRESHOLD:
+                    self._futures_scan_circuit_health = {
+                        "ok": False,
+                        "component": "futures_scan",
+                        "state": "circuit_open",
+                        "reason": "scan_circuit_breaker",
+                        "consecutive_errors": cb_failures,
+                        "backoff_seconds": cb_backoff,
+                    }
                 log_event(f"Scan tick error: {e}", "WARN")
                 self._log_error("Scan loop", e)
-                cb_failures += 1
                 if cb_failures >= self.CB_FAILURE_THRESHOLD:
                     log_event(
                         f"  Circuit breaker: {cb_failures} consecutive failures  "
@@ -526,13 +539,17 @@ class FuturesScanMixin:
                     cb_backoff = min(cb_backoff * 2, self.CB_MAX_BACKOFF)
                     continue
 
+            scan_interval = int(self.C("SCAN_INTERVAL"))
             if self._shutdown_event.wait(timeout=scan_interval):
                 return
 
     #  One scan tick 
 
     def _scan_tick(self, *, deadline_monotonic=None) -> None:
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        started = time.monotonic()
+        if deadline_monotonic is None:
+            deadline_monotonic = started + _FUTURES_SCAN_BUDGET_SECONDS
+        elif started >= deadline_monotonic:
             return
 
         from core.logger import log_event
@@ -601,7 +618,9 @@ class FuturesScanMixin:
         # candidate  that asymmetric logic is already in place. Without
         # allow_shorts=True, a BEAR regime silently blocked ALL futures
         # entries even though BEAR is exactly when shorts should be active.
-        deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+        deadline_options = {"deadline_monotonic": deadline_monotonic}
+        if time.monotonic() >= deadline_monotonic:
+            return
         allowed, reason = can_buy_now(
             self.ex, bot_name=self.BOT_NAME, open_symbols=open_syms,
             allow_shorts=True, **deadline_options,
@@ -609,10 +628,14 @@ class FuturesScanMixin:
         if not allowed:
             log_event(f"[{self.BOT_NAME}] Markt-Filter: {reason}", "WAIT")
             return
+        if time.monotonic() >= deadline_monotonic:
+            return
 
         try:
             regime = get_market_regime(self.ex, **deadline_options)
         except MarketRegimeDeadlineExpired:
+            return
+        if time.monotonic() >= deadline_monotonic:
             return
         from trading.original_futures_market_capture import record_original_futures_regime
         record_original_futures_regime(self.ex,regime)
@@ -654,7 +677,7 @@ class FuturesScanMixin:
         self._llm_calls_this_tick = 0
 
         for _, r in cand.iterrows():
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            if time.monotonic() >= deadline_monotonic:
                 return
             if self._shutdown_event.is_set():
                 return
@@ -675,7 +698,7 @@ class FuturesScanMixin:
                 log_event(f"[{self.BOT_NAME}] Kill-switch mid-scan ({_pr})  "
                           f"stopping further entries this cycle", "WAIT")
                 break
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            if time.monotonic() >= deadline_monotonic:
                 return
             try:
                 from trading.original_futures_market_capture import invoke_original_futures_scan_entry
@@ -860,7 +883,10 @@ class FuturesScanMixin:
             # LLM analysis: in veto-only mode a failure must NOT block the trade.
             try:
                 news_brain = self._news
-                news = news_brain.get_latest_news(sym)
+                if deadline_monotonic is None:
+                    news = news_brain.get_latest_news(sym)
+                elif getattr(news_brain, "SUPPORTS_NEWS_SCAN_DEADLINE", False) is True:
+                    news = news_brain.get_latest_news(sym, deadline_monotonic=deadline_monotonic)
                 if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                     return
                 analysis_options = {}
@@ -1836,10 +1862,16 @@ class FuturesScanMixin:
                 # Claim before changing exchange-side leverage/margin state.
                 # The initial coexistence read is not atomic; another bot can
                 # win the symbol between that read and this commit boundary.
+                def require_entry_budget():
+                    if (entry_submit_until is not None
+                            and time.monotonic() >= entry_submit_until):
+                        raise FuturesOrderNotSubmitted("entry scan deadline expired before submit")
+
                 entry_notional_ceiling = self._oversize_notional_ceiling(
                     leverage
                 )
                 from core.database import claim_symbol_for_entry
+                require_entry_budget()
                 entry_claim_attempted = True
                 if not claim_symbol_for_entry(
                     self.BOT_NAME,
@@ -1866,10 +1898,16 @@ class FuturesScanMixin:
                 # must_set_leverage raises on failure  ABORT trade. Do this
                 # only after all local sizing/precision gates and the atomic
                 # ownership claim have passed.
+                admin_deadline_options = (
+                    {"deadline_monotonic": entry_submit_until}
+                    if entry_submit_until is not None else {}
+                )
+                require_entry_budget()
                 try:
                     must_set_leverage(self.ex, leverage, symbol_full,
                                       direction=direction, margin_mode=margin_mode,
-                                      shutdown_event=self._shutdown_event)
+                                      shutdown_event=self._shutdown_event,
+                                      **admin_deadline_options)
                 except LeverageNotSetError as lev_e:
                     log_event(
                         f"set_leverage failed for {sym} at {leverage}x  "
@@ -1898,9 +1936,12 @@ class FuturesScanMixin:
                                 cleanup_exc,
                             )
                     return
+                require_entry_budget()
                 safe_set_margin_mode(self.ex, margin_mode, symbol_full,
                                      leverage=leverage, direction=direction,
-                                     shutdown_event=self._shutdown_event)
+                                     shutdown_event=self._shutdown_event,
+                                     **admin_deadline_options)
+                require_entry_budget()
                 entry_basis_checkpoint_attempted = True
                 if not _checkpoint_futures_entry_basis(
                     self.state, sym, {
@@ -1921,6 +1962,7 @@ class FuturesScanMixin:
                     entry_id, bot=self.BOT_NAME, symbol=sym,
                     stage="order_attempt", mode=entry_mode,
                     direction=direction)
+                require_entry_budget()
                 entry_submission_attempted = True
                 order = execute_entry_order(
                     exchange=self.ex,

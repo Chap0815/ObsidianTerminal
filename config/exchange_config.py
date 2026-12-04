@@ -17,6 +17,7 @@ from decimal import Decimal, ROUND_DOWN
 import ccxt
 from typing import Optional, Tuple
 from dotenv import load_dotenv
+from config import resolve_ccxt_exchange
 
 from bot_utils.api_budget import (
     ApiCallReservation,
@@ -645,7 +646,7 @@ def _finalize_connection(ex):
 
 def _ccxt_exchange_class(exchange_name: str):
     """Keep configured venue labels while resolving CCXT's canonical class."""
-    return getattr(ccxt, {"gateio": "gate"}.get(exchange_name, exchange_name))
+    return resolve_ccxt_exchange(ccxt, exchange_name)
 
 
 def get_exchange_connection():
@@ -1030,7 +1031,8 @@ def _throttle_admin(*, shutdown_event=None, deadline=None) -> None:
 
 
 def try_set_leverage(ex, leverage, symbol=None, direction=None,
-                     margin_mode="isolated", *, shutdown_event=None
+                     margin_mode="isolated", *, shutdown_event=None,
+                     deadline_monotonic=None,
                        ) -> Tuple[bool, Optional[BaseException]]:
     """Attempt to set leverage. Returns (success, last_exception).
 
@@ -1107,10 +1109,14 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
     import time as _time
     try:
         scoped_admin_endpoint = _admin_budget_endpoint(ex, symbol, 'futures_set_leverage')
+        if deadline_monotonic is not None:
+            _admin_pause(shutdown_event, deadline_monotonic, 0.)
     except Exception as error:
         return False, error
     admin_deadline = (_time.monotonic()+_ADMIN_BUDGET_WAIT_SECONDS
         if scoped_admin_endpoint != 'futures_set_leverage' or shutdown_event is not None else None)
+    if deadline_monotonic is not None and (admin_deadline is None or deadline_monotonic < admin_deadline):
+        admin_deadline = deadline_monotonic
     authentication_failed = False
     for params in attempts:
         # MEXC code 510 rate-limits bursty set_leverage during a multi-leg
@@ -1124,6 +1130,8 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
                     leverage_reservation = _reserve_admin_call(ex, symbol,
                         "futures_set_leverage", shutdown_event=shutdown_event,
                         deadline=admin_deadline)
+                    if leverage_reservation and deadline_monotonic is not None:
+                        _admin_pause(shutdown_event, admin_deadline, 0.)
                 except Exception as budget_exc:
                     return False, budget_exc
                 if not leverage_reservation:
@@ -1198,15 +1206,17 @@ def safe_set_leverage(ex, leverage, symbol=None, direction=None,
 
 
 def must_set_leverage(ex, leverage, symbol=None, direction=None,
-                      margin_mode="isolated", *, shutdown_event=None) -> None:
+                      margin_mode="isolated", *, shutdown_event=None,
+                      deadline_monotonic=None) -> None:
     """Raise LeverageNotSetError with the underlying cause attached.
 
     The raised exception includes the real exchange-side exception via the
     `cause` attribute (and in the message text), so debugging "why did
     leverage fail?" doesn't require log mining.
     """
+    deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     ok, cause = try_set_leverage(ex, leverage, symbol, direction, margin_mode,
-        shutdown_event=shutdown_event)
+        shutdown_event=shutdown_event, **deadline_options)
     if not ok:
         cause_text = (f"{type(cause).__name__}: {cause}"
                        if cause is not None else "no exchange response")
@@ -1219,7 +1229,8 @@ def must_set_leverage(ex, leverage, symbol=None, direction=None,
 
 
 def safe_set_margin_mode(ex, mode: str = "isolated", symbol=None,
-                         leverage=None, direction=None, *, shutdown_event=None) -> bool:
+                         leverage=None, direction=None, *, shutdown_event=None,
+                         deadline_monotonic=None) -> bool:
     if type(leverage) not in (int, float, str):
         return False
     if type(leverage) is str:
@@ -1291,9 +1302,11 @@ def safe_set_margin_mode(ex, mode: str = "isolated", symbol=None,
                     "positionType": 2 if direction == "SHORT" else 1,
                 }
         margin_reservation = _reserve_admin_call(ex, symbol,
-            "futures_set_margin_mode", shutdown_event=shutdown_event)
+            "futures_set_margin_mode", shutdown_event=shutdown_event, deadline=deadline_monotonic)
         if not margin_reservation:
             return False
+        if deadline_monotonic is not None:
+            _admin_pause(shutdown_event, deadline_monotonic, 0.)
         request_issued = True
         if native_request is not None:
             response = invoke_native_close_leaf('exchange.contractPrivatePostPositionChangeLeverage', native_setter, (native_request,))
@@ -1709,6 +1722,34 @@ def safe_fetch_funding_rate(
     return funding_rate
 
 
+def _fetch_positions_before_deadline(ex, args, deadline_monotonic):
+    from bot_utils.funding_schedule import _native_receiver
+
+    fetch_positions = ex.fetch_positions
+    receiver, local, generation = _native_receiver(ex)
+    remaining_ms = int((deadline_monotonic - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+        raise TimeoutError("position snapshot deadline expired before SDK dispatch")
+    if local is None:
+        # Raw clients can be shared with other callers. Keep their transport
+        # settings intact and discard any response that misses the deadline.
+        return invoke_native_close_leaf('exchange.fetch_positions', fetch_positions, args)
+    if getattr(fetch_positions, '__self__', None) is not receiver:
+        raise ValueError("position snapshot receiver changed before SDK dispatch")
+    timeout = receiver.timeout
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("position snapshot receiver timeout unavailable")
+    receiver.timeout = min(timeout, remaining_ms)
+    try:
+        result = invoke_native_close_leaf('exchange.fetch_positions', fetch_positions, args)
+        current, current_local, current_generation = _native_receiver(ex)
+        if current is not receiver or current_local is not local or current_generation != generation:
+            raise ValueError("position snapshot receiver changed during SDK dispatch")
+        return result
+    finally:
+        receiver.timeout = timeout
+
+
 def safe_fetch_positions(
     ex,
     symbols=None,
@@ -1719,11 +1760,18 @@ def safe_fetch_positions(
     transient_retry: bool = False,
     raise_on_error: bool = False,
     shutdown_event=None,
+    deadline_monotonic=None,
 ):
     if any(type(value) is not bool for value in (
         raise_on_budget_denied, transient_retry, raise_on_error,
     )):
         return None
+    if deadline_monotonic is not None:
+        try:
+            if type(deadline_monotonic) not in (int, float) or not math.isfinite(deadline_monotonic):
+                return None
+        except OverflowError:
+            return None
     expected_symbols = None
     if symbols is None:
         pass
@@ -1760,21 +1808,37 @@ def safe_fetch_positions(
             if raise_on_error:
                 raise RuntimeError("position snapshot cancelled by shutdown")
             return None
-        if monitor_session is None:
-            reservation = _safe_fetch_reservation(endpoint, critical=critical)
-        else:
-            reservation = _safe_fetch_reservation(
-                endpoint, critical=critical, _monitor_position_session=monitor_session,
-            )
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            if raise_on_error:
+                raise TimeoutError("position snapshot deadline expired before API admission")
+            return None
+        admission_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+        try:
+            if monitor_session is None:
+                reservation = _safe_fetch_reservation(endpoint, critical=critical, **admission_options)
+            elif deadline_monotonic is None:
+                reservation = _safe_fetch_reservation(
+                    endpoint, critical=critical, _monitor_position_session=monitor_session,
+                )
+            else:
+                reservation = observe_native_close_call('service.try_consume_api_call', try_consume_api_call,
+                    (endpoint,), {'critical': critical, 'return_reservation': True, **admission_options})
+        except FuturesScanFundingDeadlineExpired as exc:
+            if raise_on_error:
+                raise TimeoutError("position snapshot deadline expired during API admission") from exc
+            return None
         if not reservation:
             if raise_on_budget_denied:
                 raise SafeFetchBudgetUnavailable(endpoint)
             return None
         try:
-            if expected_symbols is not None:
-                positions = invoke_native_close_leaf('exchange.fetch_positions', ex.fetch_positions, (list(expected_symbols), ))
+            args = () if expected_symbols is None else (list(expected_symbols),)
+            if deadline_monotonic is None:
+                positions = invoke_native_close_leaf('exchange.fetch_positions', ex.fetch_positions, args)
             else:
-                positions = invoke_native_close_leaf('exchange.fetch_positions', ex.fetch_positions, ())
+                if time.monotonic() >= deadline_monotonic:
+                    raise TimeoutError("position snapshot deadline expired after API admission")
+                positions = _fetch_positions_before_deadline(ex, args, deadline_monotonic)
             if type(positions) not in (list, tuple):
                 raise TypeError("fetch_positions returned no position list")
             if any(type(position) is not dict for position in positions):
@@ -1789,6 +1853,8 @@ def safe_fetch_positions(
                 raise ValueError(
                     "fetch_positions returned a position outside requested symbols"
                 )
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError("position snapshot returned after its deadline")
             return positions
         except Exception as exc:
             if isinstance(reservation, ApiCallReservation):
@@ -1807,10 +1873,15 @@ def safe_fetch_positions(
                 from bot_utils.network_retry import is_transient_network
 
                 if is_transient_network(exc):
+                    delay = 0.5 if deadline_monotonic is None else min(0.5, deadline_monotonic - time.monotonic())
+                    if delay <= 0.0:
+                        if raise_on_error:
+                            raise TimeoutError("position snapshot deadline expired before retry") from exc
+                        return None
                     if shutdown_event is not None:
-                        shutdown_event.wait(0.5)
+                        shutdown_event.wait(delay)
                     else:
-                        time.sleep(0.5)
+                        time.sleep(delay)
                     continue
             if raise_on_error:
                 raise

@@ -9,6 +9,7 @@ and the child PID, so a stale file can never stop a later bot generation.
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from itertools import islice
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import stat
 import threading
 import time
 import uuid
+from typing import NamedTuple
 
 
 SHUTDOWN_CONTROL_ENV = "OBSIDIAN_SHUTDOWN_CONTROL_PATH"
@@ -24,7 +26,7 @@ CLOSE_POSITIONS = "close_positions"
 PRESERVE_POSITIONS = "preserve_positions"
 _VALID_MODES = {CLOSE_POSITIONS, PRESERVE_POSITIONS}
 _CONTROL_DIR = Path("logs") / ".shutdown-control"
-_MAX_REQUEST_BYTES = 4096
+_MAX_REQUEST_BYTES = 32768
 _STALE_ARTIFACT_MIN_AGE_SEC = 3600.0
 _STALE_ARTIFACT_SCAN_LIMIT = 256
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -38,6 +40,58 @@ _CONTROL_ARTIFACT_RE = re.compile(
 _PENDING_CLAIMS_LOCK = threading.Lock()
 _PENDING_CLAIMS: dict[str, tuple[Path, int]] = {}
 _CLAIM_EPOCHS: dict[str, int] = {}
+_CLOSE_GENERATION_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ShutdownRequest(NamedTuple):
+    mode: str
+    close_scope: dict[str, frozenset[str]] | None
+
+
+def close_generation_token(symbol: str, generation: tuple) -> str:
+    encoded = json.dumps((symbol, generation), ensure_ascii=True, allow_nan=False,
+                         separators=(",", ":")).encode("ascii")
+    return sha256(encoded).hexdigest()
+
+
+def _validated_close_scope(value) -> dict[str, frozenset[str]]:
+    if not isinstance(value, dict) or set(value) != {"SIM", "LIVE"}:
+        raise ValueError("shutdown close scope must contain both runtime modes")
+    result = {}
+    for mode, generations in value.items():
+        if (not isinstance(generations, (list, tuple, frozenset)) or len(generations) > 128
+                or any(not isinstance(token, str) or _CLOSE_GENERATION_RE.fullmatch(token) is None
+                       for token in generations) or len(set(generations)) != len(generations)):
+            raise ValueError("shutdown close scope contains invalid generations")
+        result[mode] = frozenset(generations)
+    return result
+
+
+def consume_launcher_shutdown_mode(owner) -> str | None:
+    request = consume_shutdown_request(include_close_scope=True)
+    if request is None:
+        return None
+    if request.close_scope is not None:
+        mode_is_sim = getattr(owner, "simulation", None)
+        if type(mode_is_sim) is not bool:
+            raise ValueError("runtime mode is unavailable for scoped close")
+        with owner._shutdown_request_publish_lock:
+            owner._launcher_close_generations = request.close_scope["SIM" if mode_is_sim else "LIVE"]
+    return request.mode
+
+
+def active_launcher_close_generations(owner) -> frozenset[str] | None:
+    generation = getattr(owner, "_emergency_close_generation", None)
+    if generation is not None and generation.get("runner") is threading.current_thread():
+        return generation.get("launcher_generations")
+    return None
+
+
+def is_approved_close_generation(symbol: str, row: dict, authorized: frozenset[str]) -> bool:
+    from bot_utils.trade_state import _position_generation_key
+
+    generation = _position_generation_key(row)
+    return generation is not None and close_generation_token(symbol, generation) in authorized
 
 
 def _log_cleanup_failure(context: str, exc: BaseException) -> None:
@@ -367,6 +421,7 @@ def publish_shutdown_request(
     pid: int,
     mode: str,
     project_root: str | os.PathLike[str] | None = None,
+    close_scope: dict[str, frozenset[str]] | None = None,
 ) -> None:
     """Atomically publish one exact request for the current child generation."""
     target = _validate_target(path, project_root=project_root)
@@ -381,6 +436,12 @@ def publish_shutdown_request(
         "run_id": run,
         "schema_version": 1,
     }
+    if close_scope is not None:
+        if mode != CLOSE_POSITIONS:
+            raise ValueError("shutdown close scope requires a close request")
+        payload["close_scope"] = {
+            key: sorted(tokens) for key, tokens in _validated_close_scope(close_scope).items()
+        }
     encoded = json.dumps(
         payload,
         allow_nan=False,
@@ -470,7 +531,8 @@ def consume_shutdown_request(
     run_id: str | None = None,
     pid: int | None = None,
     project_root: str | os.PathLike[str] | None = None,
-) -> str | None:
+    include_close_scope: bool = False,
+) -> str | ShutdownRequest | None:
     """Consume and return a valid request mode, otherwise return ``None``."""
     raw_path = path if path is not None else os.getenv(SHUTDOWN_CONTROL_ENV, "")
     if not raw_path:
@@ -561,9 +623,8 @@ def consume_shutdown_request(
                 ValueError(f"non-standard JSON constant: {value}")
             ),
         )
-        if not isinstance(payload, dict) or set(payload) != {
-            "mode", "pid", "run_id", "schema_version"
-        }:
+        required = {"mode", "pid", "run_id", "schema_version"}
+        if not isinstance(payload, dict) or set(payload) not in (required, required | {"close_scope"}):
             raise ValueError("shutdown control request shape is invalid")
         expected_run = _validate_run_id(
             run_id if run_id is not None else os.getenv("BOT_RUN_ID", "")
@@ -581,8 +642,14 @@ def consume_shutdown_request(
             or payload.get("mode") not in _VALID_MODES
         ):
             raise ValueError("shutdown control request identity is invalid")
+        mode = payload["mode"]
+        scope = None
+        if "close_scope" in payload:
+            if mode != CLOSE_POSITIONS or not include_close_scope:
+                raise ValueError("shutdown close scope is not supported by this request consumer")
+            scope = _validated_close_scope(payload["close_scope"])
         discard_claim = True
-        return str(payload["mode"])
+        return ShutdownRequest(mode, scope) if include_close_scope else mode
     except ValueError:
         # Oversized, malformed, or identity-invalid requests are permanently
         # unusable and must be consumed exactly once.

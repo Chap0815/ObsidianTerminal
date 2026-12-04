@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import Mapping
+from typing import Callable, Mapping
 
 import numpy as np
 
@@ -362,7 +362,8 @@ def _split_grouped_fit_calibration(rows, *, calibration_fraction, min_calibratio
 
 def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purge,
                               ridge, calibration_fraction, min_calibration,
-                              final_as_of, skip_unready_folds):
+                              final_as_of, skip_unready_folds, checkpoint=None):
+    fit_options = {"checkpoint": checkpoint} if checkpoint is not None else {}
     _validate_grouped_identities(rows)
     rows = sorted(rows, key=lambda row: (row.candidate_time, row.entry_id))
     units = _grouped_units(rows)
@@ -372,6 +373,8 @@ def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purg
         start += 1
     folds, predictions, skipped, audits = [], [], [], []
     while start < len(units):
+        if checkpoint is not None:
+            checkpoint()
         end, count = start, 0
         while end < len(units) and count < test_size:
             count += len(units[end])
@@ -382,8 +385,12 @@ def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purg
         except OverflowError as exc:
             raise ValueError("purge exceeds candidate timestamp range") from exc
         prior = units[:start]
-        eligible = [unit for unit in prior
-                    if max(_label_ready_time(row) for row in unit) < cutoff]
+        eligible = []
+        for index, unit in enumerate(prior):
+            if checkpoint is not None and index % 64 == 0:
+                checkpoint()
+            if max(_label_ready_time(row) for row in unit) < cutoff:
+                eligible.append(unit)
         training = [row for unit in eligible for row in unit]
         _grouped_disjoint(training, test_rows)
         audit = dict(attempt=len(audits) + 1, test_start=test_rows[0].candidate_time,
@@ -420,7 +427,7 @@ def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purg
                     test_rows[-1].candidate_time, len(test_rows), len(training), cutoff, reason))
             start = end
             continue
-        model = _fit_model(fitting, calibration, feature_order, ridge)
+        model = _fit_model(fitting, calibration, feature_order, ridge, **fit_options)
         for row in test_rows:
             expected, probability = _predict(model, row)
             predictions.append(GroupedExpectancyPrediction(row.candidate_time,
@@ -434,13 +441,15 @@ def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purg
         start = end
     if not folds:
         raise ValueError("purge leaves no valid grouped walk-forward folds")
+    if checkpoint is not None:
+        checkpoint()
     final_audit = dict(training_rows=len(rows), training_clusters=len(units),
         training_cutoff=final_as_of, calibration_fraction=calibration_fraction,
         requested_min_calibration_rows=min_calibration, required_min_fitting_rows=30,
         status="fitted", reason=None)
     final_fitting, final_calibration = _split_grouped_fit_calibration(rows,
         calibration_fraction=calibration_fraction, min_calibration=min_calibration, audit=final_audit)
-    final_model = _fit_model(final_fitting, final_calibration, feature_order, ridge)
+    final_model = _fit_model(final_fitting, final_calibration, feature_order, ridge, **fit_options)
     return GroupedWalkForwardResult(tuple(folds), tuple(predictions), final_model,
         _calibration_metrics(predictions), tuple(skipped),
         cold_start_policy=("skip_unready_calibration_v1" if skip_unready_folds else "require_ready_calibration_v1"),
@@ -452,7 +461,11 @@ def _fit_model(
     calibration_rows: list[CandidateLabel],
     feature_order: tuple[str, ...],
     ridge: float,
+    *,
+    checkpoint: Callable[[], None] | None = None,
 ) -> LinearExpectancyModel:
+    if checkpoint is not None:
+        checkpoint()
     matrix = np.asarray(
         [
             [float(row.features[name]) for name in feature_order]
@@ -487,12 +500,16 @@ def _fit_model(
     augmented_targets = np.concatenate(
         [scaled_targets, np.zeros(design.shape[1])]
     )
+    if checkpoint is not None:
+        checkpoint()
     try:
         scaled_coefficients = np.linalg.lstsq(
             augmented_design, augmented_targets, rcond=None
         )[0]
     except np.linalg.LinAlgError as exc:
         raise ValueError("ridge least-squares fit failed") from exc
+    if checkpoint is not None:
+        checkpoint()
     coefficients = scaled_coefficients * target_divisor
     if not np.all(np.isfinite(coefficients)):
         raise ValueError("ridge coefficients must remain finite")
@@ -518,8 +535,9 @@ def _fit_model(
     labels = np.asarray(
         [float(row.net_return_bps) > 0.0 for row in calibration_rows], dtype=float
     )
+    platt_options = {"checkpoint": checkpoint} if checkpoint is not None else {}
     platt_intercept, scaled_platt_scale = _fit_platt(
-        raw_scores_scaled, labels
+        raw_scores_scaled, labels, **platt_options
     )
     platt_scale = scaled_platt_scale / target_divisor
     fingerprint = hashlib.sha256(
@@ -574,7 +592,9 @@ def _fit_model(
     return model
 
 
-def _fit_platt(scores: np.ndarray, labels: np.ndarray) -> tuple[float, float]:
+def _fit_platt(
+    scores: np.ndarray, labels: np.ndarray, *, checkpoint: Callable[[], None] | None = None,
+) -> tuple[float, float]:
     if (
         scores.ndim != 1
         or labels.ndim != 1
@@ -592,12 +612,16 @@ def _fit_platt(scores: np.ndarray, labels: np.ndarray) -> tuple[float, float]:
     intercept = math.log((labels.sum() + 1.0) / ((1.0 - labels).sum() + 1.0))
     scale = 0.0
     learning_rate = 0.01 / max(1.0, float(np.std(normalized_scores)))
-    for _ in range(1_000):
+    for iteration in range(1_000):
+        if checkpoint is not None and iteration % 32 == 0:
+            checkpoint()
         logits = np.clip(intercept + scale * normalized_scores, -35.0, 35.0)
         probabilities = 1.0 / (1.0 + np.exp(-logits))
         errors = probabilities - labels
         intercept -= learning_rate * float(errors.mean())
         scale -= learning_rate * float((errors * normalized_scores).mean())
+    if checkpoint is not None:
+        checkpoint()
     return float(intercept), float(scale / score_divisor)
 
 
@@ -683,7 +707,11 @@ def expanding_walk_forward_fit(
     final_as_of: datetime | None = None,
     skip_unready_folds: bool = False,
     grouping_policy: str | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> WalkForwardResult:
+    """Fit with optional cooperative checkpoints that may abort the entire fit."""
+    if checkpoint is not None:
+        checkpoint()
     if type(skip_unready_folds) is not bool:
         raise ValueError("skip_unready_folds must be boolean")
     if grouping_policy is not None and (type(grouping_policy) is not str or grouping_policy != GROUPED_UTC_DAY_POLICY):
@@ -706,18 +734,23 @@ def expanding_walk_forward_fit(
         if final_as_of is None
         else _validate_rows(rows, feature_order, final_as_of=final_as_of)
     )
+    if checkpoint is not None:
+        checkpoint()
     if len(validated) < min_train + test_size:
         raise ValueError("insufficient labeled candidates for walk-forward")
     if grouping_policy is not None:
         return _grouped_walk_forward_fit(validated, feature_order=feature_order,
             min_train=min_train, test_size=test_size, purge=purge, ridge=ridge_value,
             calibration_fraction=calibration_fraction, min_calibration=min_calibration,
-            final_as_of=final_as_of, skip_unready_folds=skip_unready_folds)
+            final_as_of=final_as_of, skip_unready_folds=skip_unready_folds, checkpoint=checkpoint)
+    fit_options = {"checkpoint": checkpoint} if checkpoint is not None else {}
     folds = []
     predictions = []
     skipped = []
     test_start_index = min_train
     while test_start_index < len(validated):
+        if checkpoint is not None:
+            checkpoint()
         test_rows = validated[test_start_index : test_start_index + test_size]
         if not test_rows:
             break
@@ -754,7 +787,7 @@ def expanding_walk_forward_fit(
             ))
             test_start_index += test_size
             continue
-        model = _fit_model(fitting, calibration, feature_order, ridge_value)
+        model = _fit_model(fitting, calibration, feature_order, ridge_value, **fit_options)
         for row in test_rows:
             expected, probability = _predict(model, row)
             predictions.append(
@@ -783,13 +816,15 @@ def expanding_walk_forward_fit(
         test_start_index += test_size
     if not folds:
         raise ValueError("purge leaves no valid walk-forward folds")
+    if checkpoint is not None:
+        checkpoint()
     final_fitting, final_calibration = _split_fit_calibration(
         validated,
         calibration_fraction=calibration_fraction,
         min_calibration=min_calibration,
     )
     final_model = _fit_model(
-        final_fitting, final_calibration, feature_order, ridge_value
+        final_fitting, final_calibration, feature_order, ridge_value, **fit_options
     )
     metrics = _calibration_metrics(predictions)
     if skip_unready_folds:

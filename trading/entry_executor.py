@@ -23,7 +23,7 @@ from bot_utils.futures_order import (
     _order_request_conflicts,
     _requested_position_side,
 )
-from bot_utils.order_utils import explicit_trade_symbol_matches
+from bot_utils.order_utils import explicit_trade_symbol_matches, order_id_text_or_none
 from bot_utils.silent_log import silent_log
 from core import clock as exchange_clock
 from core.constants import DEFAULT_TAKER_FEE
@@ -1636,7 +1636,7 @@ def execute_entry_order(
             critical=True,
             response_validator=_validate_maker_cancel_verification,
         )
-        _verified_final_canceled_fill(canceled)
+        canceled_filled = _verified_final_canceled_fill(canceled)
         if any(
             _has_fill_notional_without_amount(snapshot)
             for snapshot in (maker_order, latest, canceled)
@@ -1655,9 +1655,20 @@ def execute_entry_order(
         if filled > 0.0 and maker_notional is None:
             raise RuntimeError("canceled maker fill notional unavailable")
         canceled = dict(canceled)
-        canceled["filled"] = filled
         if maker_notional is not None:
+            merged_fill = filled != canceled_filled or maker_notional != _recovered_fill_notional(
+                canceled, canceled_filled, exchange=exchange, symbol=symbol,
+            )
+            if merged_fill or _number(canceled.get("average")) <= 0:
+                contract_size = _fill_contract_size(exchange, symbol)
+                if contract_size is not None:
+                    canceled["average"] = _positive_finite_float(
+                        maker_notional / (filled * contract_size), "canceled maker fill average",
+                    )
+                elif merged_fill:
+                    raise RuntimeError("missing contract size for merged maker fill price")
             canceled["cost"] = maker_notional
+        canceled["filled"] = filled
         maker_fee, maker_fee_known = _max_known_order_fee(
             maker_order,
             latest,
@@ -1719,6 +1730,8 @@ def execute_entry_order(
             and len(fallback_order_ids) != 1
         ):
             raise RuntimeError("market fallback changed order id")
+        if order_id in fallback_order_ids:
+            raise RuntimeError("market fallback reused the maker order id")
         fallback_filled = _number(fallback.get("filled"))
         if fallback_filled > residual + fill_tolerance:
             raise RuntimeError("market fallback exceeded verified residual")
@@ -1742,16 +1755,11 @@ def execute_entry_order(
         if not fallback_fee_known:
             fallback_fee = fallback_cost * DEFAULT_TAKER_FEE
         total_filled = filled + fallback_filled
-        total_cost = (maker_notional or 0.0) + fallback_cost
-        total_average = _aggregate_fill_average(exchange, symbol, [canceled, fallback])
-        if total_filled < amount * (1.0 - 1e-9):
-            raise RuntimeError("market fallback did not fill verified residual")
-        fallback_recorder = getattr(
-            journal,
-            "record_fallback_evidence",
-            None,
-        )
-        if callable(fallback_recorder):
+        fallback_incomplete = total_filled < amount * (1.0 - 1e-9)
+        incomplete_error = "market fallback did not fill verified residual"
+        fallback_recorder = getattr(journal, "record_fallback_evidence", None)
+        if fallback_filled > 0.0 and callable(fallback_recorder):
+            # Persist this order's evidence before residual or combined-fill checks.
             fallback_recorder(
                 intent_id,
                 fallback_exchange_order_id=_order_id(fallback),
@@ -1759,8 +1767,12 @@ def execute_entry_order(
                 fallback_filled_notional=fallback_cost,
                 fallback_notional_complete=True,
                 fallback_fee_usdt=fallback_fee,
-                error="fallback fill verified before finalization",
+                error=incomplete_error if fallback_incomplete else "fallback fill verified before finalization",
             )
+        if fallback_incomplete:
+            raise RuntimeError(incomplete_error)
+        total_cost = (maker_notional or 0.0) + fallback_cost
+        total_average = _aggregate_fill_average(exchange, symbol, [canceled, fallback])
         filled_fields = {
             "exchange_order_id": _order_id(fallback),
             "filled_amount": total_filled,
@@ -2066,6 +2078,18 @@ def recover_nonterminal_order_intents(
                 target_amount - persisted_maker_amount,
             )
         expected_order_ids = _explicit_order_ids(order)
+        recorded_fallback_id = intent.get("fallback_exchange_order_id")
+        if fallback_client_order_id and (current == "FILLED" or recorded_fallback_id is not None):
+            persisted_fallback_id = order_id_text_or_none(recorded_fallback_id)
+            if (
+                persisted_fallback_id is None
+                or expected_order_ids != {persisted_fallback_id}
+                or _explicit_client_order_ids(order) != {fallback_client_order_id}
+            ):
+                if recovery_report is not None and intent_id in recovery_report:
+                    recovery_report[intent_id]["evidence_state"] = "conflict"
+                unresolved.append(persisted_snapshot(intent_id, intent))
+                continue
         expected_side = "buy" if direction == "LONG" else "sell"
         native_response = order
 
@@ -2140,6 +2164,17 @@ def recover_nonterminal_order_intents(
             )
         elif expected_order_ids and refreshed_order_ids != expected_order_ids:
             refresh_identity_error = "startup refresh changed order id"
+        elif (
+            fallback_client_order_id
+            and current != "FILLED"
+            # Before FILLED, the primary ID still refers to the maker order.
+            and (
+                intent.get("exchange_order_id") != intent.get("fallback_exchange_order_id")
+                or persisted_total_amount < target_amount - max(1e-12, target_amount * 1e-9)
+            )
+            and intent.get("exchange_order_id") in refreshed_order_ids
+        ):
+            refresh_identity_error = "startup fallback reused the maker order id"
         elif _order_client_id_conflicts(
             refreshed_order,
             lookup_client_order_id,

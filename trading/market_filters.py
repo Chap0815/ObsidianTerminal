@@ -222,12 +222,12 @@ class MarketRegimeDeadlineExpired(TimeoutError):
     """A market read ran out of its caller's absolute scan budget."""
 
 
-def _cached(key: str, fetch_fn, *, deadline_monotonic=None):
+def _cached(key: str, fetch_fn, *, deadline_monotonic=None, require_fresh=False):
     """Fetch with TTL cache and progressive stale-on-error grace period."""
     lock = _cache_key_lock(key)
     if deadline_monotonic is None:
         with lock:
-            return _cached_locked(key, fetch_fn)
+            return _cached_locked(key, fetch_fn, require_fresh=require_fresh)
     acquired = False
     try:
         remaining = deadline_monotonic - time.monotonic()
@@ -235,13 +235,13 @@ def _cached(key: str, fetch_fn, *, deadline_monotonic=None):
             acquired = lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))
         if not acquired or time.monotonic() >= deadline_monotonic:
             raise MarketRegimeDeadlineExpired("market regime cache wait exceeded scan deadline")
-        return _cached_locked(key, fetch_fn, deadline_monotonic=deadline_monotonic)
+        return _cached_locked(key, fetch_fn, deadline_monotonic=deadline_monotonic, require_fresh=require_fresh)
     finally:
         if acquired:
             lock.release()
 
 
-def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None):
+def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None, require_fresh=False):
     entry = _lru.get(key)
     now = time.monotonic()
     if deadline_monotonic is not None and now >= deadline_monotonic:
@@ -251,7 +251,8 @@ def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None):
         expires = float(entry.get("expires", 0)) if entry else 0.0
     except Exception:
         expires = 0.0
-    if entry and math.isfinite(expires) and expires > now:
+    if (entry and math.isfinite(expires) and expires > now
+            and not (require_fresh and entry.get("served_stale"))):
         return entry["value"]
     try:
         value = fetch_fn()
@@ -276,6 +277,8 @@ def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None):
         now = time.monotonic()
         if deadline_monotonic is not None and now >= deadline_monotonic:
             raise MarketRegimeDeadlineExpired("market cache fallback exceeded scan deadline")
+        if require_fresh:
+            raise
         try:
             stale_until = float(entry.get("stale_until", 0)) if entry else 0.0
         except Exception:
@@ -300,6 +303,7 @@ def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None):
                         "stale": entry["stale"],
                         "expires": now + actual_grace,
                         "stale_until": stale_until,
+                        "served_stale": True,
                     },
                     **options,
                 )
@@ -329,9 +333,11 @@ class _ExchangeCachedValue:
         self.value = value
 
 
-def _cached_for_exchange(key: str, exchange, fetch_fn, *, deadline_monotonic=None):
+def _cached_for_exchange(key: str, exchange, fetch_fn, *, deadline_monotonic=None, require_fresh=False):
     scoped_key = f"{key}@exchange:{id(exchange)}"
     options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    if require_fresh:
+        options["require_fresh"] = True
     wrapped = _cached(
         scoped_key,
         lambda: _ExchangeCachedValue(exchange, fetch_fn()),
@@ -385,10 +391,10 @@ def get_btc_change(
 ) -> float:
     """Return BTC price change % over the last X hours.
 
-    Callers needing a safety decision set raise_on_failure=True. Safety/flatten
-    and kill-switch gates also set closed_only=True so an intra-bar wick on the
-    still-forming candle can't trip a flatten or pause; entry context uses the
-    live forming candle for real-time change.
+    ``raise_on_failure=True`` requires a fresh observation or a successful
+    refresh, raising BTCPriceUnavailable on failure. Default callers can use
+    bounded cached values during a feed outage. ``closed_only`` excludes the
+    forming candle for callers such as the entry kill switch.
     """
     if type(hours) is not int or hours <= 0:
         raise ValueError("hours must be a positive integer")
@@ -526,26 +532,27 @@ def get_btc_change(
         # kill-switch calls hours=4. The closed_only variant is a SEPARATE key
         # so a safety gate never reads a live forming-candle cached value.
         suffix = "_closed" if closed_only else ""
+        cache_options = dict(options, require_fresh=True) if raise_on_failure else options
         if hours == 1:
             return _cached_for_exchange(
                 f"btc_trend{suffix}",
                 exchange,
                 fetch,
-                **options,
+                **cache_options,
             )
         elif hours == 24:
             return _cached_for_exchange(
                 f"btc_24h{suffix}",
                 exchange,
                 fetch,
-                **options,
+                **cache_options,
             )
         else:
             return _cached_for_exchange(
                 f"btc_trend_{hours}h{suffix}",
                 exchange,
                 fetch,
-                **options,
+                **cache_options,
             )
     except BTCPriceUnavailable:
         if raise_on_failure:

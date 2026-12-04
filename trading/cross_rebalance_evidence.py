@@ -140,9 +140,18 @@ def cross_epoch_local_blockers(conn, *, simulation: bool) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True)
+class ClosedSlotLeg:
+    entry_id: str | None
+    base: str
+    side: str
+    price: float | None
+
+
+@dataclass(frozen=True)
 class ClosedTradeEvidence:
     through_id: int
     moves: tuple[tuple[float, float], ...]
+    full_closes: tuple[ClosedSlotLeg, ...] = ()
 
 
 def _nonnegative_int(value, name: str) -> int:
@@ -168,7 +177,7 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
     Unknown mode rows are ambiguous evidence and fail closed. Rows committed
     after this snapshot stay beyond its cursor for the next decision.
     """
-    from core.database import get_connection
+    from core.database import _base_symbol, get_connection
 
     _nonnegative_int(cursor, "trade cursor")
     if not isinstance(simulation, bool):
@@ -198,7 +207,7 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
             raise ValueError("unconsumed CROSS trade evidence exceeds bound")
         rows = conn.execute(
             """SELECT id,buy_price,sell_price,invested_usdt,position_type,
-                      leverage,is_sim,is_futures,is_partial,reason,bot_name
+                      leverage,is_sim,is_futures,is_partial,reason,bot_name,entry_id,symbol
                FROM trades WHERE bot_name IN ('CROSS','CROSS (SIM)') AND id>? AND id<=?
                ORDER BY id LIMIT ?""",
             (cursor, through_id, MAX_CLOSED_TRADES + 1),
@@ -206,6 +215,7 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
         if len(rows) != count:
             raise ValueError("incomplete trade evidence snapshot")
         moves = []
+        full_closes = []
         previous_id = cursor
         for item in rows:
             trade_id = _nonnegative_int(item["id"], "trade id")
@@ -223,7 +233,14 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
                 raise ValueError("ambiguous CROSS market class")
             if type(item["is_partial"]) is not int or item["is_partial"] not in (0, 1):
                 raise ValueError("ambiguous CROSS partial-close flag")
-            if item["is_partial"] or item["reason"] not in _EARLY_CLOSE_REASONS:
+            if item["is_partial"]:
+                continue
+            identity = item["entry_id"]
+            full_closes.append(ClosedSlotLeg(
+                identity if type(identity) is str and 1 <= len(identity) <= 64 else None,
+                _base_symbol(item["symbol"]), item["position_type"], item["sell_price"],
+            ))
+            if item["reason"] not in _EARLY_CLOSE_REASONS:
                 continue
             entry = _positive_number(item["buy_price"], "entry price")
             closed = _positive_number(item["sell_price"], "close price")
@@ -239,7 +256,7 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
             if not math.isfinite(move) or not math.isfinite(weight) or weight <= 0:
                 raise ValueError("invalid CROSS weighted close")
             moves.append((move, weight))
-        return ClosedTradeEvidence(through_id, tuple(moves))
+        return ClosedTradeEvidence(through_id, tuple(moves), tuple(full_closes))
     finally:
         # Read-only transaction: never commit a caller's writes or leave a lock.
         conn.rollback()

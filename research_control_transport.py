@@ -402,11 +402,16 @@ def open_serving_child_endpoint(read_handle, write_handle):
         raise
 
 
-def duplicate_serving_reader(reader):
+def handoff_serving_reader(reader):
+    """Transfer unread bytes after the bootstrap thread's final frame read."""
+    if reader._closed or reader._reader_thread is not threading.current_thread():
+        raise RuntimeError('serving reader handoff requires the active reader thread')
     owned = _OwnedServingFD(os.dup(reader._fd))
     try:
         os.set_inheritable(owned._fd, False)
         result = PipeReader(owned._fd, own_fd=True)
+        result._buffer, reader._buffer = reader._buffer, result._buffer
+        reader._closed = True
         owned._own = False
         return result
     except BaseException as primary:

@@ -254,7 +254,7 @@ def fetch_history(exchange, symbol: str, days: int) -> pd.DataFrame:
 
         # Cache-backed, rate-limit-safe fetch (full series), then window it.
         series = get_series(exchange, symbol, timeframe, since)
-        bars = [b for b in series if since <= b[0] <= now_ms]
+        bars = [b for b in series if since <= b[0] and b[0] + tf_ms <= now_ms]
         if not bars:
             return pd.DataFrame()
 
