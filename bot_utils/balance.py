@@ -8,6 +8,8 @@ retries instead of treating the wallet as empty.
 from __future__ import annotations
 
 import math
+import time
+from contextlib import contextmanager
 from itertools import islice
 from typing import Optional, Callable
 
@@ -60,8 +62,37 @@ def _finite_nonnegative_float(value) -> Optional[float]:
     return None
 
 
+@contextmanager
+def _balance_transport_timeout(exchange, fetch_balance, deadline_monotonic):
+    if deadline_monotonic is None:
+        yield True
+        return
+    from bot_utils.funding_schedule import _native_receiver
+
+    receiver, local, _ = _native_receiver(exchange)
+    remaining_ms = int((deadline_monotonic - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+        yield False
+        return
+    if local is None:
+        # Only the calling thread's owned clone may be changed.
+        yield True
+        return
+    if getattr(fetch_balance, '__self__', None) is not receiver:
+        raise ValueError('balance receiver changed before dispatch')
+    timeout = receiver.timeout
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('balance receiver timeout unavailable')
+    receiver.timeout = min(timeout, remaining_ms)
+    try:
+        yield True
+    finally:
+        receiver.timeout = timeout
+
+
 def safe_fetch_balance_usdt(ex,
                              error_logger: Optional[Callable] = None,
+                             *, deadline_monotonic: float | None = None,
                              ) -> Optional[float]:
     """Robust USDT free-balance fetch.
 
@@ -72,6 +103,10 @@ def safe_fetch_balance_usdt(ex,
     error_logger : callable(context, exception) | None
         Optional callback for diagnostic logging (e.g. bot_utils.errors.log_error
         bound to a bot name).
+    deadline_monotonic : float | None
+        Bounds API-ledger waits, caps the owned thread clone's transport
+        timeout for the fetch, and discards late responses. Shared receivers
+        retain their transport settings.
 
     Returns
     -------
@@ -85,36 +120,56 @@ def safe_fetch_balance_usdt(ex,
     fallback is refused (could be e.g. a BTC or USDC balance misread as
     spendable USDT).
     """
+    if deadline_monotonic is not None and (
+        type(deadline_monotonic) not in (int, float) or not math.isfinite(deadline_monotonic)
+    ):
+        raise ValueError('finite balance deadline required')
+
+    def _expired():
+        return deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+
     def _log(ctx, exc):
-        if error_logger:
+        if error_logger and not _expired():
             try:
                 error_logger(ctx, exc)
             except Exception:
                 pass
 
+    if _expired():
+        return None
+    budget_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    error_options = {} if deadline_monotonic is None else {"reservation_deadline_monotonic": deadline_monotonic}
     try:
         reservation = try_consume_api_call(
             "entry_fetch_balance",
             return_reservation=True,
+            **budget_options,
         )
     except Exception as exc:
         _log("entry_fetch_balance API budget", exc)
         return None
-    if not reservation:
+    if not reservation or _expired():
         return None
 
     def _record_response_error() -> None:
         if not isinstance(reservation, ApiCallReservation):
             return
         try:
-            record_api_error("entry_fetch_balance", reservation)
+            record_api_error("entry_fetch_balance", reservation, **error_options)
         except Exception:
             pass
 
+    dispatched = False
     try:
-        bal = ex.fetch_balance()
+        fetch_balance = ex.fetch_balance
+        with _balance_transport_timeout(ex, fetch_balance, deadline_monotonic) as ready:
+            if not ready or _expired():
+                return None
+            dispatched = True
+            bal = fetch_balance()
     except Exception as e:
-        _record_response_error()
+        if dispatched or deadline_monotonic is None:
+            _record_response_error()
         # Transient network blips (DNS fail, SSL EOF, timeout) are not bugs.
         # Skip the full-traceback error log for them; caller retries on None.
         try:
@@ -126,6 +181,8 @@ def safe_fetch_balance_usdt(ex,
         _log("fetch_balance", e)
         return None
 
+    if _expired():
+        return None
     if not isinstance(bal, dict):
         _record_response_error()
         _log("fetch_balance",

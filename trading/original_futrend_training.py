@@ -1533,7 +1533,7 @@ def train_original_futrend(connections, *, scope, as_of, cost_policy, fit=False,
     sources = _sources_for_policy(cost_policy)
     if fit and native_training_qualification_callback is not None:
         from trading.original_futrend_artifact import resolve_strict_reader_compatibility
-        if resolve_strict_reader_compatibility(sources) is None:
+        if resolve_strict_reader_compatibility(sources, scope=_scope(scope), cost_policy=cost_policy) is None:
             raise ValueError('native original fit has no accepted strict reader source profile')
     qualification = None
     partition_workflow = None

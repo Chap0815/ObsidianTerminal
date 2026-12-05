@@ -131,7 +131,7 @@ def _current(state):
 @contextmanager
 def native_owner_write_session(host, *, connection, journal_capability,
         owner_journal_capability, expected_scope, entry_id, symbol, direction,
-        deadline, receipt_context=None):
+        deadline, receipt_context=None, admission_deadline_monotonic=None):
     (_native_type, _native_len, _native_any, _native_zip, _native_error,
      _native_getattr, _native_str, _native_bool, _native_entries,
      _native_caller_namespace, _native_builtin_namespace, _native_function_type) = _CREDENTIAL_CALLER_NATIVE
@@ -144,6 +144,12 @@ def native_owner_write_session(host, *, connection, journal_capability,
     if (type(deadline) not in (int, float) or not math.isfinite(deadline)
             or deadline <= time.monotonic()):
         raise ValueError('finite future native owner deadline required')
+    options = {}
+    if admission_deadline_monotonic is not None:
+        from sqlite_safety import remaining_sqlite_timeout
+
+        remaining_sqlite_timeout(admission_deadline_monotonic)
+        options['deadline_monotonic'] = min(deadline, admission_deadline_monotonic)
     from trading.native_finance_receipt_contract import _scope, _text
     if type(expected_scope) is not dict:
         raise ValueError('explicit native owner scope required')
@@ -179,8 +185,8 @@ def native_owner_write_session(host, *, connection, journal_capability,
     _host(state)
     from trading.native_finance_journal import inspect_native_finance_journal
     from trading.native_owner_write_journal import inspect_native_owner_write_journal
-    base = inspect_native_finance_journal(journal_capability, connection=connection).to_native()
-    own = inspect_native_owner_write_journal(owner_journal_capability, connection=connection).to_native()
+    base = inspect_native_finance_journal(journal_capability, connection=connection, **options).to_native()
+    own = inspect_native_owner_write_journal(owner_journal_capability, connection=connection, **options).to_native()
     # Both capabilities must identify this same original physical generation.
     registration = own['generation_registration']
     for key in ('generation_id', 'registration_ref', 'registry_namespace_sha256',
@@ -190,7 +196,9 @@ def native_owner_write_session(host, *, connection, journal_capability,
     if receipt_context is not None:
         from trading.native_finance_receipt_producer import bind_native_finance_receipts
         state['receipt_binding'] = bind_native_finance_receipts(receipt_context,
-            journal_capability=journal_capability, finance_connection=connection)
+            journal_capability=journal_capability, finance_connection=connection, **options)
+    if options:
+        remaining_sqlite_timeout(options['deadline_monotonic'])
     session = NativeOwnerWriteSession(_SEAL); _SESSIONS[session] = state
     active = _ACTIVE.set(session)
     try:

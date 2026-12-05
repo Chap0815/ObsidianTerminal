@@ -30,11 +30,12 @@ from __future__ import annotations
 import os
 import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Optional
 
 from shared_limits import API_RATE_HARD_MAX_PER_MINUTE
-from sqlite_safety import remaining_sqlite_timeout
+from sqlite_safety import remaining_sqlite_timeout, retry_sqlite_busy_before_deadline
 
 
 def _read_limit_from_env(default: int = 300) -> int:
@@ -332,8 +333,10 @@ def record_api_call(endpoint: str = "") -> None:
 def record_api_error(
     endpoint: str = "",
     reservation: Optional[ApiCallReservation] = None,
+    *,
+    reservation_deadline_monotonic: float | None = None,
 ) -> None:
-    """Like ``record_api_call`` but ``ok=0`` for error-rate tracking."""
+    """Record an error, optionally bounding the update of an existing row."""
     endpoint = _validated_endpoint(endpoint)
     if reservation is not None and not isinstance(
         reservation, ApiCallReservation
@@ -351,17 +354,26 @@ def record_api_error(
     # slot. Reclassify that row instead of recording the same network request
     # a second time.
     if reservation is not None and reservation.row_id is not None:
+        if reservation_deadline_monotonic is not None and now_mono >= reservation_deadline_monotonic:
+            return
         if not _db_available():
             return
+        deadline_options = (
+            {} if reservation_deadline_monotonic is None
+            else {"deadline_monotonic": reservation_deadline_monotonic}
+        )
         try:
             from core.database import mark_global_api_call_error
             marked = mark_global_api_call_error(
                 reservation.row_id,
                 _resolve_bot_name(),
                 endpoint=ledger_endpoint,
+                **deadline_options,
             )
             if marked is None:
-                _mark_db_failed()
+                # Short caller budgets can expire on a healthy, busy ledger.
+                if reservation_deadline_monotonic is None:
+                    _mark_db_failed()
                 return
             if marked:
                 return
@@ -370,7 +382,8 @@ def record_api_error(
             # outcome is safer than consuming the budget twice.
             return
         except Exception:
-            _mark_db_failed()
+            if reservation_deadline_monotonic is None:
+                _mark_db_failed()
             return
 
     if already_counted:
@@ -395,7 +408,7 @@ def record_api_error(
         _mark_db_failed()
 
 
-def budget_remaining() -> int:
+def budget_remaining(*, deadline_monotonic: float | None = None) -> int:
     """Approximate API calls remaining in the current 60s window.
 
     Queries the shared SQLite counter when available. The launcher poller AND
@@ -404,12 +417,17 @@ def budget_remaining() -> int:
     conservative share, matching ``try_consume_api_call``.
     """
     now_mono = time.monotonic()
+    if deadline_monotonic is not None:
+        try:
+            remaining_sqlite_timeout(deadline_monotonic)
+        except TimeoutError:
+            return 0
 
     if not _db_available():
         return _fallback_remaining(now_mono)
 
     try:
-        from core.database import _tight_connection
+        from core.database import _idle_tight_connection, _tight_connection
         from datetime import datetime, timezone, timedelta
         from core.constants import (
             API_LEDGER_CLOCK_ROLLBACK_TOLERANCE_SECONDS,
@@ -428,22 +446,44 @@ def budget_remaining() -> int:
                 seconds=API_LEDGER_CLOCK_ROLLBACK_TOLERANCE_SECONDS
             )
         ).strftime("%Y-%m-%d %H:%M:%S")
-        conn = _tight_connection()
-        row = conn.execute(
+        statement = (
             "SELECT COUNT(*) FROM api_rate_global "
-            "WHERE called_at >= ? AND called_at <= ?",
-            (cutoff, latest_recent),
-        ).fetchone()
+            "WHERE called_at >= ? AND called_at <= ?"
+        )
+        parameters = (cutoff, latest_recent)
+        if deadline_monotonic is None:
+            row = _tight_connection().execute(statement, parameters).fetchone()
+        else:
+            from core.constants import API_RATE_DB_TIMEOUT_SEC
+
+            read_until = min(deadline_monotonic, now_mono + API_RATE_DB_TIMEOUT_SEC)
+            connection = _idle_tight_connection(deadline=read_until, operation="API budget read")
+
+            def count_recent_calls():
+                with closing(connection.execute(statement, parameters)) as cursor:
+                    return cursor.fetchone()
+
+            connection.set_progress_handler(lambda: int(time.monotonic() >= read_until), 1000)
+            try:
+                row = retry_sqlite_busy_before_deadline(
+                    connection, read_until, count_recent_calls, in_transaction=False,
+                )
+            finally:
+                connection.set_progress_handler(None, 0)
         count = row[0] if row else 0
         return max(0, MAX_API_CALLS_PER_MINUTE - count)
     except Exception:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return 0
         _mark_db_failed()
         return _fallback_remaining(now_mono)
 
 
-def budget_exhausted() -> bool:
+def budget_exhausted(*, deadline_monotonic: float | None = None) -> bool:
     """True if we're at/over the per-minute budget (cross-process)."""
-    return budget_remaining() == 0
+    if deadline_monotonic is None:
+        return budget_remaining() == 0
+    return budget_remaining(deadline_monotonic=deadline_monotonic) == 0
 
 
 #  atomic check-and-consume 

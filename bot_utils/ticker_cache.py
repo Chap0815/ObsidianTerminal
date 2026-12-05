@@ -20,7 +20,7 @@ import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FutTimeout
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from queue import SimpleQueue
 from weakref import WeakValueDictionary
 
@@ -1280,14 +1280,27 @@ class TickerCache:
                                 # that state into an unobserved SDK dispatch.
                                 if capture_aborted:
                                     raise RuntimeError("aborted ticker capture cannot dispatch")
-                                worker_progress[0] = fetch_call_progress
-                                try:
-                                    worker_result = original_fetch(symbol_full)
-                                except Exception:
-                                    venue_failed = True
-                                    raise
-                                fetch_returned = True
-                                received_at = time.monotonic()
+                                transport = nullcontext(True)
+                                if deadline_monotonic is not None and quote_timing is not None and not critical:
+                                    from trading.screener import owned_public_transport_timeout
+
+                                    transport = owned_public_transport_timeout(ex, original_fetch, deadline_monotonic)
+                                with transport as admitted:
+                                    if not admitted or (
+                                        deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+                                    ):
+                                        dispatch_veto = TimeoutError(f"entry ticker deadline expired for {symbol_full}")
+                                        if native_trace is not None:
+                                            native_trace.scan_dispatch_veto = dispatch_veto
+                                        raise dispatch_veto
+                                    worker_progress[0] = fetch_call_progress
+                                    try:
+                                        worker_result = original_fetch(symbol_full)
+                                    except Exception:
+                                        venue_failed = True
+                                        raise
+                                    fetch_returned = True
+                                    received_at = time.monotonic()
                                 try:
                                     worker_progress[0] = ("public_post", entered_ns, _TICKER_CLOCK_NS(), True)
                                 except Exception:

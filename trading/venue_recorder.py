@@ -12,6 +12,7 @@ import stat
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -1978,6 +1979,7 @@ class VenueRecorder:
     GAP_WARNING_INTERVAL_SEC = 60.0
     GAP_WARNING_KEYS_MAX = 64
     METADATA_REFRESH_INTERVAL_SEC = 900.0
+    METADATA_REFRESH_RETRY_SEC = 30.0
 
     def __init__(
         self,
@@ -2073,13 +2075,12 @@ class VenueRecorder:
         self._gap_warning_seen_at: dict[str, float] = {}
         self._health_callback = health_callback
         self._metadata_refresh_needed = False
-        self._metadata_refresh_attempt_at = None
+        self._next_metadata_refresh_at = 0.0
         self._metadata_observed_unknown_ids: set[str] = set()
         self._metadata_confirmed_unknown_ids: set[str] = set()
         self._priority_loader = priority_loader
         self._last_priority_symbols: list[str] = []
         self._universe: list[str] = []
-        self._cursor = 0
         self._next_retention_check = 0.0
         self._rest_health_lock = threading.Lock()
         self._rest_health: dict[tuple[str, str], dict] = {}
@@ -2583,6 +2584,9 @@ class VenueRecorder:
                     return False
         return True
 
+    def _metadata_refresh_due(self, now: float) -> bool:
+        return self._metadata_refresh_needed and now >= self._next_metadata_refresh_at
+
     def _refresh_missing_market_metadata(self) -> None:
         """Re-read authoritative metadata, without inventing unknown markets.
 
@@ -2590,17 +2594,16 @@ class VenueRecorder:
         Keep coverage degraded in that case and bound refresh traffic even if
         the catalogue or transport remains unavailable.
         """
-        if not self._metadata_refresh_needed:
-            return
         now = time.monotonic()
-        last = self._metadata_refresh_attempt_at
-        if last is not None and now - last < self.METADATA_REFRESH_INTERVAL_SEC:
+        if not self._metadata_refresh_due(now):
             return
-        self._metadata_refresh_attempt_at = now
         self._metadata_confirmed_unknown_ids = set()
         loader = getattr(self.exchange, "load_markets", None)
         if not callable(loader):
+            self._next_metadata_refresh_at = now + self.METADATA_REFRESH_INTERVAL_SEC
             return
+        # A failed fetch or budget reservation has supplied no new catalog.
+        self._next_metadata_refresh_at = now + self.METADATA_REFRESH_RETRY_SEC
         endpoint = "venue_recorder_refresh_market_metadata"
         reservation = self._reserve_rest_request(endpoint)
         self._check_rest_stop()
@@ -2619,6 +2622,7 @@ class VenueRecorder:
         except Exception:
             self._record_api_failure(endpoint, reservation)
             raise
+        self._next_metadata_refresh_at = now + self.METADATA_REFRESH_INTERVAL_SEC
 
     def capture_overview(self) -> int:
         self._refresh_missing_market_metadata()
@@ -2780,7 +2784,8 @@ class VenueRecorder:
                     return False
             index = self._finite_number_or_none(info.get("indexPrice"))
             fair = self._finite_number_or_none(info.get("fairPrice"))
-            if index is None or index <= 0.0 or fair != index:
+            # MEXC can publish distinct reference prices after delisting.
+            if index is None or index <= 0.0 or fair is None or fair <= 0.0:
                 return False
             timestamp = self._finite_number_or_none(info.get("timestamp"))
             if (
@@ -3081,16 +3086,23 @@ class VenueRecorder:
 
     def capture_microstructure(self, symbol: str) -> tuple[Path, Path]:
         book_endpoint = "venue_recorder_fetch_order_book"
-        book_reservation = self._reserve_rest_request(book_endpoint)
-        started_book = _capture_now_ms()
-        self._check_rest_stop()
+        book_reservation = None
         try:
+            book_reservation = self._reserve_rest_request(book_endpoint)
+            started_book = _capture_now_ms()
+            self._check_rest_stop()
             book = self.exchange.fetch_order_book(
                 symbol,
                 limit=self.depth_levels,
             )
+        except _RestCaptureStopped:
+            raise
         except Exception:
-            self._record_api_failure(book_endpoint, book_reservation)
+            self._record_rest_observation(
+                symbol, "depth", ("depth_request_failed",), keep_last_valid=True,
+            )
+            if book_reservation is not None:
+                self._record_api_failure(book_endpoint, book_reservation)
             raise
         ended_book = _capture_now_ms()
         if isinstance(book, dict) and type(book) is not dict:
@@ -3347,13 +3359,20 @@ class VenueRecorder:
         flags,
         *,
         details: dict | None = None,
+        keep_last_valid: bool = False,
     ) -> None:
         now = time.monotonic()
         normalized_flags = tuple(sorted({str(flag) for flag in flags if flag}))
         with self._rest_health_lock:
-            self._rest_health[(str(symbol), str(stream))] = {
+            key = (str(symbol), str(stream))
+            last_valid = None if normalized_flags else now
+            if keep_last_valid:
+                # A failed request leaves previously stored depth usable only
+                # until its original freshness deadline.
+                last_valid = self._rest_health.get(key, {}).get("last_valid_monotonic")
+            self._rest_health[key] = {
                 "last_attempt_monotonic": now,
-                "last_valid_monotonic": None if normalized_flags else now,
+                "last_valid_monotonic": last_valid,
                 "flags": normalized_flags,
                 "details": dict(details or {}),
             }
@@ -3511,7 +3530,7 @@ class VenueRecorder:
                     + ",".join(invalid_days)
                 )[:160]
 
-    def _schedule_integrity_check(self, writer_root) -> None:
+    def _schedule_integrity_check(self, writer_root) -> bool:
         with self._integrity_lock:
             shutdown_event = getattr(
                 self,
@@ -3522,12 +3541,12 @@ class VenueRecorder:
                 shutdown_event = threading.Event()
                 self._integrity_shutdown_event = shutdown_event
             if shutdown_event.is_set():
-                return
+                return False
             state = getattr(self, "_integrity_worker_state", None)
             if state is not None and not state["done"].is_set():
-                return
+                return False
             if self._integrity_thread and self._integrity_thread.is_alive():
-                return
+                return False
             state = {
                 "done": threading.Event(),
                 "thread": None,
@@ -3566,6 +3585,7 @@ class VenueRecorder:
                 # Keep the exact state authoritative until the target confirms
                 # completion; shutdown must not close the shared writer early.
                 raise
+            return True
 
     def _schedule_integrity_retry_if_due(
         self,
@@ -3578,7 +3598,9 @@ class VenueRecorder:
             if retry_at <= 0.0 or now < retry_at:
                 return False
         try:
-            self._schedule_integrity_check(writer_root)
+            if not self._schedule_integrity_check(writer_root):
+                # Preserve the deadline while the previous worker is exiting.
+                return False
         except BaseException:
             with self._integrity_lock:
                 if self._integrity_retry_at <= now:
@@ -3951,6 +3973,9 @@ class VenueRecorder:
                 raise RuntimeError("venue recorder run owner already active")
             self._run_state = run_state
         next_overview = 0.0
+        overview_retry_delay = max(self.micro_interval, min(self.overview_interval, 30.0))
+        rest_rotation: deque[str] = deque()
+        depth_retry_symbol = None
         l2_started = False
         next_l2_start_attempt = 0.0
         capture_errors_consecutive = 0
@@ -4384,9 +4409,13 @@ class VenueRecorder:
                         )
                 except Exception as exc:
                     self._log_gap("capture integrity retry gap", exc)
+                retry_symbol, depth_retry_symbol = depth_retry_symbol, None
+                regular_depth_symbol = None
                 try:
                     overview_error = None
+                    overview_finished_at = None
                     if now >= next_overview or not self._universe:
+                        metadata_refresh_at = self._next_metadata_refresh_at
                         try:
                             self.capture_overview()
                         except _RestCaptureStopped:
@@ -4400,17 +4429,30 @@ class VenueRecorder:
                                 # Keep sampling the last validated universe,
                                 # but do not hammer the overview endpoint once
                                 # per micro cycle throughout a network outage.
-                                retry_delay = max(
-                                    self.micro_interval,
-                                    min(self.overview_interval, 30.0),
-                                )
-                                next_overview = (
-                                    time.monotonic() + retry_delay
-                                )
+                                finished_at = time.monotonic()
+                                next_overview = finished_at + overview_retry_delay
+                                if (self._next_metadata_refresh_at != metadata_refresh_at
+                                        and self._metadata_observed_unknown_ids
+                                        - self._metadata_confirmed_unknown_ids):
+                                    # A failed catalog refresh already set its
+                                    # retry deadline before making the request.
+                                    next_overview = min(next_overview, max(
+                                        finished_at + self.micro_interval,
+                                        self._next_metadata_refresh_at,
+                                    ))
                         else:
+                            overview_finished_at = time.monotonic()
                             overview_captures_total += 1
                             last_overview_error = ""
                             next_overview = now + self.overview_interval
+                            if (self._metadata_observed_unknown_ids
+                                    - self._metadata_confirmed_unknown_ids):
+                                # Check newly discovered IDs as soon as a
+                                # recorder cycle can reload the catalog.
+                                next_overview = min(next_overview, max(
+                                    now + self.micro_interval,
+                                    self._next_metadata_refresh_at,
+                                ))
                             if l2_started and not shutdown_requested():
                                 try:
                                     updated = self._l2_collector.update_symbols(
@@ -4429,8 +4471,23 @@ class VenueRecorder:
                     if shutdown_requested():
                         break
                     if self._universe:
-                        symbol = self._universe[self._cursor % len(self._universe)]
-                        self._cursor += 1
+                        if retry_symbol in self._universe:
+                            symbol = retry_symbol
+                        else:
+                            queued = set(rest_rotation)
+                            selected = set(self._universe)
+                            if queued != selected:
+                                # Keep each surviving market's turn when the
+                                # overview changes its ranking or membership.
+                                rest_rotation = deque(
+                                    market for market in rest_rotation if market in selected
+                                )
+                                rest_rotation.extend(
+                                    market for market in self._universe if market not in queued
+                                )
+                            symbol = rest_rotation[0]
+                            rest_rotation.rotate(-1)
+                            regular_depth_symbol = symbol
                         try:
                             self.capture_microstructure(symbol)
                         except _RestCaptureStopped:
@@ -4484,6 +4541,23 @@ class VenueRecorder:
                         },
                         "markets": {},
                     }
+                if (
+                    overview_finished_at is not None
+                    and rest_data_health.get("overview", {}).get("valid") is False
+                ):
+                    # A durably recorded but invalid overview needs the same
+                    # bounded retry window as other overview failures.
+                    next_overview = min(
+                        next_overview, overview_finished_at + overview_retry_delay,
+                    )
+                depth = (
+                    rest_data_health["markets"].get(regular_depth_symbol, {}).get("depth")
+                )
+                if depth is not None and (
+                    depth["valid"] is False or "depth_request_failed" in depth["flags"]
+                ):
+                    # Spend one existing slot on recovery, then resume the rotation.
+                    depth_retry_symbol = regular_depth_symbol
                 (
                     integrity_health,
                     integrity_errors_total,

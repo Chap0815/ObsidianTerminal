@@ -111,6 +111,56 @@ def _check_receipts(paths, identities):
             raise ValueError('original SIM receipt replaced during read')
 
 
+def _campaign_export_sources():
+    workspace = Path(__file__).resolve().parents[1]
+    paths = ('trading/original_spot_sim_training_job.py', 'trading/native_spot_data_publication.py')
+    return {name: hashlib.sha256((workspace / name).read_bytes()).hexdigest() for name in paths}
+
+
+def _campaign_manifest_bytes(value):
+    """Keep canonical batch bytes within the original report-manifest budget."""
+    from tools.simulation_workspace import MANIFEST_MAX_BYTES
+
+    encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    result = bytearray()
+    for chunk in encoder.iterencode(value):
+        encoded = chunk.encode('utf-8')
+        if len(encoded) > MANIFEST_MAX_BYTES - len(result):
+            raise ValueError('original SIM campaign DATA byte budget exceeded')
+        result.extend(encoded)
+    return bytes(result)
+
+
+def _publish_sim_campaign_export(output, exports, *, deadline, checkpoint, sources):
+    from tempfile import TemporaryDirectory
+    from sqlite_safety import remaining_sqlite_timeout
+    from tools.original_futrend_train import _export_digest
+    from tools.simulation_workspace import _atomic_write, _fsync_directory, _mkdir_with_parent_fsync
+    from trading.file_paths import checked_path, io_path
+
+    _mkdir_with_parent_fsync(output.parent)
+    with TemporaryDirectory(prefix='.spot-campaign-', dir=io_path(output.parent)) as path:
+        stage = checked_path(path, label='original SIM campaign staging')
+        for name, raw in exports.items():
+            _checkpoint(checkpoint)
+            remaining_sqlite_timeout(deadline)
+            _atomic_write(stage / name, raw, existing='veto')
+        staged_sha = _export_digest(stage, exports)
+        _checkpoint(checkpoint)
+        remaining_sqlite_timeout(deadline)
+        if _campaign_export_sources() != sources:
+            raise ValueError('original campaign export source changed')
+        output = checked_path(output, label='original SIM campaign publication')
+        if io_path(output).exists():
+            raise FileExistsError('original SIM export must be fresh')
+        os.rename(io_path(stage), io_path(output))
+        _fsync_directory(output.parent)
+    export_sha = _export_digest(output, exports)
+    if export_sha != staged_sha:
+        raise ValueError('original campaign export differs from its staged bytes')
+    return export_sha
+
+
 def _release(connection):
     """Close only our private handle, preserving a rollback failure."""
     primary = None
@@ -216,7 +266,7 @@ def run_original_spot_sim_training_job(receipt_paths, *, subjects, scope, as_of_
         min_train=1000, test_size=200, purge_seconds=691200., ridge=1.,
         calibration_fraction=.20, min_calibration=30, registry_root=None,
         trial_id=None, raw_policy_sha256=None, native_training_qualification_callback=None,
-        checkpoint=None):
+        checkpoint=None, export_campaign_data=False):
     """Run the original trainer once; publish its report as advisory DATA."""
     return _run_original_spot_sim_training_job(
         _original_sim_input_context(receipt_paths, subjects, scope, closed_owner_services),
@@ -224,7 +274,8 @@ def run_original_spot_sim_training_job(receipt_paths, *, subjects, scope, as_of_
         fit=fit, min_train=min_train, test_size=test_size, purge_seconds=purge_seconds,
         ridge=ridge, calibration_fraction=calibration_fraction, min_calibration=min_calibration,
         registry_root=registry_root, trial_id=trial_id, raw_policy_sha256=raw_policy_sha256,
-        native_training_qualification_callback=native_training_qualification_callback, checkpoint=checkpoint)
+        native_training_qualification_callback=native_training_qualification_callback, checkpoint=checkpoint,
+        export_campaign_data=export_campaign_data)
 
 
 def run_original_trend_sim_training_job(host, *, connection, journal_capability,
@@ -233,7 +284,7 @@ def run_original_trend_sim_training_job(host, *, connection, journal_capability,
         min_train=1000, test_size=200, purge_seconds=691200., ridge=1.,
         calibration_fraction=.20, min_calibration=30, registry_root=None,
         trial_id=None, raw_policy_sha256=None, native_training_qualification_callback=None,
-        checkpoint=None):
+        checkpoint=None, export_campaign_data=False):
     """Train from the genuine Main closed-source scope; export after its exit."""
     return _run_original_spot_sim_training_job(
         _original_trend_sim_input_context(host, connection, journal_capability,
@@ -242,7 +293,8 @@ def run_original_trend_sim_training_job(host, *, connection, journal_capability,
         fit=fit, min_train=min_train, test_size=test_size, purge_seconds=purge_seconds,
         ridge=ridge, calibration_fraction=calibration_fraction, min_calibration=min_calibration,
         registry_root=registry_root, trial_id=trial_id, raw_policy_sha256=raw_policy_sha256,
-        native_training_qualification_callback=native_training_qualification_callback, checkpoint=checkpoint)
+        native_training_qualification_callback=native_training_qualification_callback, checkpoint=checkpoint,
+        export_campaign_data=export_campaign_data)
 
 
 def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
@@ -250,7 +302,7 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
         min_train=1000, test_size=200, purge_seconds=691200., ridge=1.,
         calibration_fraction=.20, min_calibration=30, registry_root=None,
         trial_id=None, raw_policy_sha256=None, native_training_qualification_callback=None,
-        checkpoint=None):
+        checkpoint=None, export_campaign_data=False):
     """Shared pipeline; only the input scope differs between original callers."""
     from sqlite_safety import remaining_sqlite_timeout
     from trading.file_paths import io_path
@@ -266,10 +318,14 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
     remaining_sqlite_timeout(deadline)
     if type(fit) is not bool:
         raise ValueError('explicit SIM fit mode required')
+    if type(export_campaign_data) is not bool or (export_campaign_data and fit):
+        raise ValueError('explicit corpus-only campaign DATA export required')
     job = None
     status_published = review_published = False
     ui_export_sha = None
     primary = None
+    campaigns = None
+    campaign_sources = _campaign_export_sources() if export_campaign_data else None
     cleanup = dict(connections=[], job=None, pending=None)
     try:
         _checkpoint(checkpoint)
@@ -278,6 +334,12 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
             subjects = selection['subjects']
             scope = selection['scope']
             closed_owner_services = selection['closed_owner_services']
+            if export_campaign_data and (scope.get('bot') not in ('SPOT', 'TREND') or scope.get('mode') != 'SIM'
+                    or type(closed_owner_services) is not tuple
+                    or not 1 <= len(closed_owner_services) <= (6 if scope['bot'] == 'TREND' else 1)
+                    or any(service.scope != scope for service in closed_owner_services)):
+                raise ValueError('campaign DATA export requires original closed SIM owners')
+            worker_export = export_campaign_data and len(closed_owner_services) > 1
             paths, output, identities = _paths(receipt_paths, output, ui_status_root, registry_root)
             sources = _sources()
             if ui_status_root is not None:
@@ -301,6 +363,23 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
                     ridge=ridge, calibration_fraction=calibration_fraction, min_calibration=min_calibration,
                     registry_root=registry_root, trial_id=trial_id, raw_policy_sha256=raw_policy_sha256,
                     native_training_qualification_callback=native_training_qualification_callback)
+                if export_campaign_data:
+                    from trading.native_spot_data_publication import (
+                        collect_closed_same_actor_sim_campaigns_data, collect_closed_trend_sim_campaigns_data,
+                    )
+                    _checkpoint(checkpoint)
+                    projections = report['corpus']['campaign_projections']
+                    if worker_export:
+                        campaigns = collect_closed_trend_sim_campaigns_data(services=closed_owner_services,
+                            subjects=subjects, projections=projections, scope=scope, receipt_paths=paths,
+                            deadline=deadline, checkpoint=checkpoint)
+                    else:
+                        campaigns = collect_closed_same_actor_sim_campaigns_data(connections,
+                            service=closed_owner_services[0], subjects=subjects, as_of_ms=as_of_ms,
+                            deadline=deadline, raw_policy_sha256=raw_policy_sha256, checkpoint=checkpoint)
+                    expected = {item['entry_id']: item for item in projections}
+                    if {item['projection']['entry_id']: item['projection'] for item in campaigns} != expected:
+                        raise ValueError('campaign DATA differs from the original job corpus')
                 _check_receipts(paths, identities)
                 if _sources() != sources or report['sources'] != sources:
                     raise ValueError('original SIM source changed before export')
@@ -316,16 +395,29 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
         if len(encoded) > 16 * 1024 * 1024:
             raise ValueError('original SIM report byte budget exceeded')
         report_sha = hashlib.sha256(encoded).hexdigest()
+        campaign_bytes = None
+        if campaigns is not None:
+            version = 3 if worker_export else 2
+            kind = f"closed_{scope['bot'].lower()}_sim_campaign_batch_data_v{version}"
+            campaign_bytes = _campaign_manifest_bytes(dict(kind=kind,
+                schema_version=version, report_sha256=report_sha, source_pins=campaign_sources,
+                campaigns=list(campaigns)))
         if job is not None:
             try:
                 job.stage_exporting()
             except Exception:
                 pass
         _checkpoint(checkpoint)
-        io_path(output).mkdir(parents=True, exist_ok=False)
         report_path = output / 'original_spot_sim.report.json'
-        _atomic_write(report_path, encoded, existing='veto')
-        export_sha = _export_digest(output, {report_path.name: encoded})
+        if campaign_bytes is None:
+            io_path(output).mkdir(parents=True, exist_ok=False)
+            _atomic_write(report_path, encoded, existing='veto')
+            export_sha = _export_digest(output, {report_path.name: encoded})
+        else:
+            campaign_path = output / 'original_spot_sim.campaigns.json'
+            export_sha = _publish_sim_campaign_export(
+                output, {report_path.name: encoded, campaign_path.name: campaign_bytes},
+                deadline=deadline, checkpoint=checkpoint, sources=campaign_sources)
         remaining_sqlite_timeout(deadline)
         _checkpoint(checkpoint)  # Before export ACK, outside advisory exception suppression.
         if job is not None:
@@ -369,7 +461,11 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
                 pending = SIMJobCleanupError((), job)
                 _note(pending, 'Advisory job close: ' + type(error).__name__)
                 raise pending from (primary if primary is not None else error)
-    return dict(report=report, report_path=str(report_path), report_sha256=report_sha,
+    result = dict(report=report, report_path=str(report_path), report_sha256=report_sha,
         export_sha256=export_sha, ui_export_sha256=ui_export_sha,
         status_published=status_published, model_review_published=review_published,
         cleanup_ticket=None)
+    if campaign_bytes is not None:
+        result.update(campaign_data_path=str(campaign_path),
+            campaign_data_sha256=hashlib.sha256(campaign_bytes).hexdigest())
+    return result

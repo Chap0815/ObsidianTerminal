@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
@@ -14,6 +15,7 @@ from bot_utils.api_budget import (
 )
 from bot_utils.futures_order import (
     FuturesOrderNotSubmitted,
+    FuturesOrderOutcomeUnknown,
     _TradeRecoveryOrder,
     _exchange_id,
     _explicit_client_order_ids,
@@ -409,6 +411,10 @@ class _OrderSnapshotConflict(ValueError):
     """Conflicting cumulative fill evidence must not be retried away."""
 
 
+class _OrderBookNotDispatched(FuturesOrderNotSubmitted):
+    pass
+
+
 class _MalformedExchangeResponse(RuntimeError):
     """A budgeted exchange call returned no usable response object."""
 
@@ -502,6 +508,9 @@ def _budgeted_exchange_call(
     dispatch_veto: Exception | None = None,
 ):
     options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    error_options = {} if deadline_monotonic is None else {
+        "reservation_deadline_monotonic": deadline_monotonic,
+    }
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         raise denied_exception(f"deadline expired before API reservation: {endpoint}")
     try:
@@ -526,9 +535,10 @@ def _budgeted_exchange_call(
     try:
         response = call()
     except Exception as error:
-        if error is not dispatch_veto and isinstance(reservation, ApiCallReservation):
+        if (error is not dispatch_veto and not isinstance(error, _OrderBookNotDispatched)
+                and isinstance(reservation, ApiCallReservation)):
             try:
-                record_api_error(endpoint, reservation)
+                record_api_error(endpoint, reservation, **error_options)
             except Exception:
                 pass
         raise
@@ -544,7 +554,7 @@ def _budgeted_exchange_call(
         if not response_valid:
             if isinstance(reservation, ApiCallReservation):
                 try:
-                    record_api_error(endpoint, reservation)
+                    record_api_error(endpoint, reservation, **error_options)
                 except Exception:
                     pass
             if validation_error is not None:
@@ -630,9 +640,22 @@ def _finalize_pre_submit_rejection(
     filled_amount: float = 0.0,
     filled_notional: float = 0.0,
     fee_usdt: float = 0.0,
+    deadline_monotonic: float | None = None,
+    reject_before_dispatch: bool = False,
 ) -> None:
     """Preserve the proven no-submit outcome if journal cleanup fails."""
     try:
+        if deadline_monotonic is not None or reject_before_dispatch:
+            options = ({"reject_before_dispatch": True} if reject_before_dispatch
+                       else {"deadline_monotonic": deadline_monotonic})
+            journal.transition(
+                intent_id,
+                "FINALIZED",
+                release_terminal_zero_claim=True,
+                error=f"entry order not submitted: {blocked}",
+                **options,
+            )
+            return
         _finalize_not_submitted_intent(
             journal,
             intent_id,
@@ -644,6 +667,8 @@ def _finalize_pre_submit_rejection(
         )
     except Exception as cleanup_error:
         blocked.intent_finalization_failed = True
+        if reject_before_dispatch:
+            blocked.dispatch_rejection_intent = intent_id
         try:
             blocked.add_note(
                 "pre-submit intent finalization failed: "
@@ -991,6 +1016,9 @@ def execute_entry_order(
         venue = getattr(exchange, "id", None)
         if isinstance(venue, str) and venue.isascii() and venue.isalnum() and len(venue) <= 64:
             origin_options["markout_venue"] = venue
+    prepare_options = {}
+    if type(journal) is _DatabaseJournal and mode == "LIVE" and bot_name == "FUTURES" and deadline_monotonic is not None:
+        prepare_options["deadline_monotonic"] = deadline_monotonic
     try:
         journal.create(
             intent_id,
@@ -1003,8 +1031,11 @@ def execute_entry_order(
             client_order_id=client_order_id,
             **({'episode_prepare': episode_prepare} if is_futrend_live else {}),
             **origin_options,
+            **prepare_options,
         )
     except Exception as journal_error:
+        if prepare_options and isinstance(journal_error, TimeoutError):
+            raise FuturesOrderNotSubmitted("entry intent preparation deadline expired") from journal_error
         if not is_futrend_live:
             raise
         # This invocation has not reached the first submit. A failed create
@@ -1032,42 +1063,107 @@ def execute_entry_order(
     try:
         _require_pre_submit_guard()
     except FuturesOrderNotSubmitted as blocked:
-        _finalize_pre_submit_rejection(journal, intent_id, blocked)
+        _finalize_pre_submit_rejection(journal, intent_id, blocked, **prepare_options)
         raise
-    journal.transition(intent_id, "SUBMITTING")
+    try:
+        journal.transition(intent_id, "SUBMITTING", **prepare_options)
+    except Exception as exc:
+        if not prepare_options:
+            raise
+        reason = ("deadline expired" if isinstance(exc, TimeoutError) else "failed")
+        blocked = FuturesOrderNotSubmitted(f"entry intent submission checkpoint {reason}")
+        blocked.intent_finalization_failed = True
+        raise blocked from exc
 
     arrival = None
     book = None
     book_budget_denied = False
+    book_veto = None if deadline_monotonic is None else FuturesOrderNotSubmitted(
+        "entry deadline expired during order book read"
+    )
+    book_budget_options = {} if book_veto is None else {"deadline_monotonic": deadline_monotonic}
+    book_error_options = {} if book_veto is None else {
+        "reservation_deadline_monotonic": deadline_monotonic,
+    }
+
+    def _fetch_book():
+        if book_veto is None:
+            return exchange.fetch_order_book(symbol, limit=config.depth_levels)
+
+        from ccxt.base.errors import RequestTimeout
+        from trading.screener import owned_public_transport_timeout
+
+        started = None
+        capped_timeout = None
+        try:
+            fetch = exchange.fetch_order_book
+            receiver = getattr(fetch, "__self__", None)
+            original_timeout = getattr(receiver, "timeout", None)
+            with owned_public_transport_timeout(exchange, fetch, deadline_monotonic) as within_deadline:
+                if not within_deadline or time.monotonic() >= deadline_monotonic:
+                    raise book_veto
+                active_timeout = getattr(receiver, "timeout", None)
+                if active_timeout != original_timeout:
+                    capped_timeout = active_timeout / 1000
+                started = time.perf_counter()
+                response = fetch(symbol, limit=config.depth_levels)
+        except Exception as exc:
+            if exc is book_veto:
+                raise
+            if time.monotonic() >= deadline_monotonic or (
+                isinstance(exc, RequestTimeout) and started is not None
+                and capped_timeout is not None and time.perf_counter() - started >= capped_timeout
+            ):
+                raise book_veto from exc
+            if started is None:
+                raise _OrderBookNotDispatched("entry order book receiver unavailable before dispatch") from exc
+            raise
+        if time.monotonic() >= deadline_monotonic:
+            raise book_veto
+        return response
+
     if config.tca_enabled or config.mode == "enforce":
         try:
+            if book_veto is not None and time.monotonic() >= deadline_monotonic:
+                raise book_veto
             book_reservation = try_consume_api_call(
                 "entry_executor_fetch_order_book",
                 return_reservation=True,
+                **book_budget_options,
             )
+            if book_veto is not None and time.monotonic() >= deadline_monotonic:
+                raise book_veto
             if not book_reservation:
                 book_budget_denied = True
             else:
                 try:
-                    book = exchange.fetch_order_book(
-                        symbol, limit=config.depth_levels
-                    )
+                    book = _fetch_book()
                     if not _is_two_sided_order_book_response(book, symbol):
                         raise _MalformedExchangeResponse(
                             "malformed exchange response: "
                             "entry_executor_fetch_order_book"
                         )
-                except Exception:
-                    if isinstance(book_reservation, ApiCallReservation):
+                except Exception as exc:
+                    if (exc is not book_veto and not isinstance(exc, _OrderBookNotDispatched)
+                            and isinstance(book_reservation, ApiCallReservation)):
                         try:
                             record_api_error(
                                 "entry_executor_fetch_order_book",
                                 book_reservation,
+                                **book_error_options,
                             )
                         except Exception:
                             pass
                     raise
         except Exception as exc:
+            if book_veto is not None and (exc is book_veto or time.monotonic() >= deadline_monotonic):
+                _finalize_pre_submit_rejection(
+                    journal, intent_id, book_veto, current_status="SUBMITTING",
+                    reject_before_dispatch=bool(prepare_options),
+                )
+                if exc is book_veto:
+                    raise
+                raise book_veto from exc
             silent_log("entry arrival TCA", exc)
             book = None
         if book is not None:
@@ -1092,6 +1188,7 @@ def execute_entry_order(
                         intent_id,
                         blocked,
                         current_status="SUBMITTING",
+                        reject_before_dispatch=bool(prepare_options),
                     )
                     raise blocked from exc
             else:
@@ -1216,6 +1313,7 @@ def execute_entry_order(
                 intent_id,
                 exc,
                 current_status="SUBMITTING",
+                reject_before_dispatch=bool(prepare_options) and order is None,
             )
             raise
         except Exception as exc:
@@ -1246,6 +1344,7 @@ def execute_entry_order(
 
     fallback_not_submitted_fields = None
     fallback_not_submitted_order = None
+    maker_order = None
     try:
         if not book:
             if book_budget_denied:
@@ -1255,13 +1354,13 @@ def execute_entry_order(
             try:
                 book = _budgeted_exchange_call(
                     "entry_executor_fetch_order_book",
-                    lambda: exchange.fetch_order_book(
-                        symbol, limit=config.depth_levels
-                    ),
+                    _fetch_book,
                     denied_exception=FuturesOrderNotSubmitted,
                     response_validator=lambda response: (
                         _is_two_sided_order_book_response(response, symbol)
                     ),
+                    dispatch_veto=book_veto,
+                    **book_budget_options,
                 )
             except _MalformedExchangeResponse as exc:
                 raise FuturesOrderNotSubmitted(
@@ -1355,7 +1454,7 @@ def execute_entry_order(
             if consume is not no_send_owner.consume_actual_no_send_before_order or not consume_proof.matches(consume):
                 raise FuturesOrderNotSubmitted('actual no-send Order consumer changed')
         maker_veto = None if deadline_monotonic is None else FuturesOrderNotSubmitted(
-            "entry scan deadline expired before maker SDK submission"
+            "entry scan deadline expired before maker order dispatch"
         )
 
         def _submit_maker():
@@ -1367,14 +1466,14 @@ def execute_entry_order(
                 raise
             if maker_veto is not None and time.monotonic() >= deadline_monotonic:
                 raise maker_veto
-            return create(
-                symbol,
-                "limit",
-                side,
-                amount,
-                maker_price,
-                params=maker_params,
-            )
+            transport = nullcontext()
+            if maker_veto is not None:
+                from config.native_tls_policy import bound_entry_order_transport
+
+                unknown = FuturesOrderOutcomeUnknown(client_order_id)
+                transport = bound_entry_order_transport(create, deadline_monotonic, maker_veto, unknown)
+            with transport:
+                return create(symbol, "limit", side, amount, maker_price, params=maker_params)
 
         maker_order = _budgeted_exchange_call(
             "entry_executor_create_maker",
@@ -1806,6 +1905,7 @@ def execute_entry_order(
                 if fallback_not_submitted_fields is not None
                 else "SUBMITTING"
             ),
+            reject_before_dispatch=bool(prepare_options) and maker_order is None,
             **resolution_fields,
         )
         if (
@@ -1966,6 +2066,9 @@ def recover_nonterminal_order_intents(
     for intent in list_nonterminal_order_intents(bot_name):
         intent_id = intent["intent_id"]
         if selected_ids is not None and intent_id not in selected_ids:
+            continue
+        if intent.get("pre_submit_deadline_epoch") is not None:
+            unresolved.append(intent)
             continue
         current = intent["status"]
         raw_direction = intent.get("direction")

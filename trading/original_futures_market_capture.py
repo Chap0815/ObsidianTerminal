@@ -407,12 +407,12 @@ def _participant_urllib_prepare(native,phase,functions):
     if first!=second:raise ValueError('urlencode changed between fresh descriptions')
     rows['urlencode']=dict(function=function,code=function.__code__,namespace=namespace,
         source_code=source_code,manifest=first)
-    value=dict(module=module,namespace=namespace,rows=rows)
+    value=dict(module=module,namespace=namespace,rows=rows,source_phase=phase,source_receiver=native['receiver'])
     if not functions['_participant_urllib_current'][0](value,native):raise ValueError('original urllib binding changed')
     return value
 
 
-def _participant_urllib_current(value,native):
+def _participant_urllib_current(value,native,*,check_name=False):
     """Fresh live defaults/aliases, no source or full Code walk in callback."""
     module=value['module'];namespace=value['namespace'];rows=value['rows']
     if(type(module)is not ModuleType or sys.modules.get('urllib.parse')is not module
@@ -424,6 +424,8 @@ def _participant_urllib_current(value,native):
                 or type(function.__module__)is not str or function.__module__!='urllib.parse'
                 or type(function.__qualname__)is not str or function.__qualname__!=name
                 or function.__closure__ is not None):return False
+        if check_name and (type(function.__name__)is not str or (name!='urlencode'and function.__name__!=name)):
+            return False
         if name!='urlencode'and not _native_frame_matches(row['snapshot'],function,native['identity_current']):return False
     function=rows['urlencode']['function'];defaults=function.__defaults__
     if(type(defaults)is not tuple or len(defaults)!=5 or defaults[0]is not False
@@ -702,13 +704,21 @@ def _disabled_debug_prepare(native,phase,functions):
     if(lock_type is not _DEBUG_RLOCK_TYPE or type(lock)is not _DEBUG_RLOCK_TYPE
             or type(manager)is not classes['Manager']):raise ValueError('original logging manager/native lock required')
     bank=dict(data=data,manifest=data['manifest'],module=module,classes=classes,layouts=layouts,logger=logger,manager=manager,
+        source_phase=phase,source_receiver=native['receiver'],
         lock=lock,lock_type=lock_type,thread_module=thread_module,scopes={},complete=0,
         bindings={key:functions['_native_frame_binding'][0](row['function'],row['binding'],native['identity'])for key,row in data['rows'].items()})
     if not functions['_disabled_debug_current'][0](native,bank,functions):raise ValueError('original SDK DEBUG must be disabled')
     return bank
 
 
-def _disabled_debug_current(native,bank,functions):
+def _disabled_debug_current(native,bank,functions,*,check_fetch_alias=False):
+    if check_fetch_alias:
+        sdk_module=sys.modules.get('ccxt.base.exchange')
+        fetch=bank['data']['rows']['ccxt.base.exchange:Exchange.fetch']['function']
+        owner=vars(sdk_module).get('Exchange') if type(sdk_module)is ModuleType else None
+        if (type(owner)is not type or vars(sdk_module)is not fetch.__globals__
+                or vars(owner).get('fetch')is not fetch):
+            return False
     return functions['_disabled_debug_logger_current'][0](native,bank,functions,sdk=True)
 
 
@@ -1171,9 +1181,18 @@ def _transport_debug_source_data(phase):
     return data
 
 
-def _transport_debug_prepare(native,phase,functions):
+def _transport_debug_prepare(native,phase,functions,sdk_debug=None):
+    if sdk_debug is not None and (
+        sdk_debug['source_phase'] is not phase or sdk_debug['source_receiver'] is not native['receiver']
+    ):
+        raise ValueError('original SDK debug source phase/receiver changed')
     data=functions['_transport_debug_source_data'][0](phase)
-    bank=dict(functions['_disabled_debug_prepare'][0](native,phase,functions))
+    if sdk_debug is None:
+        sdk_debug=functions['_disabled_debug_prepare'][0](native,phase,functions)
+    elif not functions['_disabled_debug_current'][0](native,sdk_debug,functions,check_fetch_alias=True):
+        raise ValueError('original SDK debug state changed during HTTPS preparation')
+    # The phase source bindings are shared; each observer owns its occurrences.
+    bank=dict(sdk_debug)
     module=data['module'];namespace=data['namespace']
     if type(module)is not ModuleType or any(type(key)is not str for key in namespace):raise ValueError('native pool logger namespace required')
     bank.update(logger=namespace.get('log'),parent_data=data,active={},parents={},counts={},parent_counts={},calls=0,returns=0,complete=0,scopes={})
@@ -2907,7 +2926,7 @@ def _participant_event(state,frame,event,arg=None):
     ledger['chain']=sha(ledger['chain']+token).digest()
 
 
-def _participant_qualify(state,phase,*,post_header=None,post_debug=None,post_cookie=None,post_requests=None):
+def _participant_qualify(state,phase,*,post_header=None,post_debug=None,post_cookie=None,post_requests=None,post_transport=None,post_urllib=None):
     """Original full double-description/source qualification OUTSIDE callback."""
     from trading.original_futures_phase_snapshot import resolve_phase
     from trading.native_training_qualification import _origin
@@ -2941,12 +2960,15 @@ def _participant_qualify(state,phase,*,post_header=None,post_debug=None,post_coo
     transport_debug=native['transport_debug']
     if deadline is not None and time.monotonic() >= deadline:
         raise _MarketPostDeadlineExpired
-    post_transport=functions['_transport_debug_prepare'][0](native,phase,functions)
-    if deadline is not None and time.monotonic() >= deadline:
-        raise _MarketPostDeadlineExpired
-    if(transport_debug['scopes']or transport_debug['active']or transport_debug['parents']
+    if(type(post_transport)is not dict or post_transport is transport_debug
+            or post_transport['source_phase'] is not phase
+            or post_transport['source_receiver'] is not native['receiver']
+            or post_transport['data'] is not post_logging['data']
+            or transport_debug['scopes']or transport_debug['active']or transport_debug['parents']
             or transport_debug['calls']!=transport_debug['returns']
+            or not functions['_disabled_debug_current'][0](native,post_logging,functions,check_fetch_alias=True)
             or not functions['_transport_debug_current'][0](native,transport_debug,functions)
+            or not functions['_transport_debug_current'][0](native,post_transport,functions)
             or post_transport['parent_data']['manifest']!=transport_debug['parent_data']['manifest']
             or any(post_transport[key]is not transport_debug[key]for key in('logger','manager','lock','pool_class','adapter_class','connection_class'))
             or any(post_transport['parent_data']['rows'][name]['function']is not item['function']
@@ -2957,10 +2979,13 @@ def _participant_qualify(state,phase,*,post_header=None,post_debug=None,post_coo
     qualified={};code_seen={}
     if deadline is not None and time.monotonic() >= deadline:
         raise _MarketPostDeadlineExpired
-    urllib_post=functions['_participant_urllib_prepare'][0](native,phase,functions)
+    urllib_post=post_urllib
     if not functions['_participant_lease_current'][0](native,native['lease']):
         raise ValueError('actual original TLS lease changed before final qualification')
-    if(urllib_post['module']is not native['urllib']['module']or urllib_post['namespace']is not native['urllib']['namespace']
+    if(type(urllib_post)is not dict or urllib_post is native['urllib']
+            or urllib_post['source_phase']is not phase or urllib_post['source_receiver']is not native['receiver']
+            or not functions['_participant_urllib_current'][0](urllib_post,native,check_name=True)
+            or urllib_post['module']is not native['urllib']['module']or urllib_post['namespace']is not native['urllib']['namespace']
             or any(row['function']is not native['urllib']['rows'][key]['function']for key,row in urllib_post['rows'].items())
             or urllib_post['rows']['urlencode']['manifest']!=native['urllib']['rows']['urlencode']['manifest']):
         raise ValueError('original urllib final double description differs from PRE')
@@ -3074,7 +3099,7 @@ def _participant_qualify(state,phase,*,post_header=None,post_debug=None,post_coo
         successful_check_cache_used=False,source_authority_verified=False)
 
 
-def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False,*,ticker_trace=None):
+def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False,*,ticker_trace=None,heads_deadline=None):
     from trading.native_training_qualification import _origin
     from trading.original_futures_public_capture import _source_receiver
     receiver,local,generation,resolver,resolver_sha=_source_receiver(exchange)
@@ -3126,17 +3151,26 @@ def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False
         key='Precise.'+name;functions[key]=_loaded_row(function,binding);aliases[key]=(Precise,name)
         profiles[key]=(dict(kind='unqualified_loaded_participant_DATA_v1',module='ccxt.base.precise',qualname='Precise.'+name)
             if binding is None else dict(module='ccxt.base.precise',qualname='Precise.'+name,manifest_sha256=binding.sha256))
+    if heads_deadline is not None and time.monotonic() >= heads_deadline:
+        return None
     identity=helpers['_native_identity_encoder_sources'][0](compiled)
     frame_bindings={name:helpers['_native_frame_binding'][0](row[0],row[3],identity,
         candidate_data=participants and row[3]is None)
         for name,row in functions.items()if not isinstance(row[3],_ClassCellBinding)}
-    if ticker_trace is not None:
-        task=ticker_trace.owner
-        if (task['dispatch_expired'] is True and task['worker_deadline_bound'] is True
-                and task['work_future'] is task['future'] and time.monotonic is _MONOTONIC):
-            # The published timeout belongs to the original, already bound
-            # request. The original worker still owns its final dispatch check.
-            return None
+    if heads_deadline is not None and time.monotonic() >= heads_deadline:
+        return None
+    ticker_task = ticker_trace.owner if ticker_trace is not None else None
+
+    def ticker_wait_expired():
+        # Only the published timeout for this original request can stop its
+        # source checks early. The worker still owns the final dispatch check.
+        return (ticker_task['dispatch_expired'] is True
+                and ticker_task['worker_deadline_bound'] is True
+                and ticker_task['work_future'] is ticker_task['future']
+                and time.monotonic is _MONOTONIC)
+
+    if ticker_task is not None and ticker_wait_expired():
+        return None
     for key,row in identity['heads'].items():
         profiles['identity_encoder.'+key]=dict(module=row[0].__module__,qualname=row[0].__qualname__,manifest_sha256=row[3].sha256)
     for key,row in identity['prefix_heads'].items():
@@ -3155,10 +3189,19 @@ def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False
             ('bot_utils.api_budget','record_api_error'))}
         result['lease']=helpers['_participant_lease_snapshot'][0](result)
         result['urllib']=helpers['_participant_urllib_prepare'][0](result,phase,helpers)
+        if ((heads_deadline is not None and time.monotonic() >= heads_deadline)
+                or (ticker_task is not None and ticker_wait_expired())):
+            return None
         result['header_mapping']=helpers['_header_mapping_prepare'][0](result,phase,helpers)
         result['requests_mapping']=helpers['_requests_mapping_prepare'][0](result,helpers)
+        if ((heads_deadline is not None and time.monotonic() >= heads_deadline)
+                or (ticker_task is not None and ticker_wait_expired())):
+            return None
         result['disabled_debug']=helpers['_disabled_debug_prepare'][0](result,phase,helpers)
-        result['transport_debug']=helpers['_transport_debug_prepare'][0](result,phase,helpers)
+        result['transport_debug']=helpers['_transport_debug_prepare'][0](result,phase,helpers,result['disabled_debug'])
+        if ((heads_deadline is not None and time.monotonic() >= heads_deadline)
+                or (ticker_task is not None and ticker_wait_expired())):
+            return None
         result['transport_headers']=helpers['_transport_header_prepare'][0](consumer=True)
         result['cookie_clear']=helpers['_cookie_clear_prepare'][0](result,phase,helpers)
     return result
@@ -3628,11 +3671,14 @@ def _market_post(state):
             raise _MarketPostDeadlineExpired
         try:tick=_diag_start(diagnostic,'post_heads')
         except Exception:tick=None
-        try:current=functions['_native_market_heads'][0](native['exchange'],compiled,functions,phase=phase,participants=True)
+        try:
+            current = functions['_native_market_heads'][0](
+                native['exchange'], compiled, functions, phase=phase, participants=True,
+                heads_deadline=deadline)
         finally:
             try:_diag_finish(diagnostic,'post_heads',tick)
             except Exception:pass
-        if deadline is not None and time.monotonic() >= deadline:
+        if deadline is not None and (current is None or time.monotonic() >= deadline):
             raise _MarketPostDeadlineExpired
         headers = native['transport_headers']
         if (headers['copies'] or headers['requests'] or headers['active'] or headers['calls'] != headers['returns']
@@ -3656,7 +3702,10 @@ def _market_post(state):
             raise ValueError('original decoder bootstrap POST changed')
         if deadline is not None and time.monotonic() >= deadline:
             raise _MarketPostDeadlineExpired
-        state['participant_policy']=functions['_participant_qualify'][0](state,phase,post_header=current['header_mapping'],post_debug=current['disabled_debug'],post_cookie=current['cookie_clear'],post_requests=current['requests_mapping'])
+        state['participant_policy']=functions['_participant_qualify'][0](
+            state,phase,post_header=current['header_mapping'],post_debug=current['disabled_debug'],
+            post_cookie=current['cookie_clear'],post_requests=current['requests_mapping'],
+            post_transport=current['transport_debug'],post_urllib=current['urllib'])
         if deadline is not None and time.monotonic() >= deadline:
             raise _MarketPostDeadlineExpired
         state['post_phase']=end_phase(phase);phase=None
@@ -3725,8 +3774,9 @@ class _NativeTrace:
         self.pre_dispatch_aborted = False
         self.regime_pre_deadline = None
         self.regime_post_deadline = None
-        self.screener_post_deadline = None
+        self.screener_scan_deadline = None
         self.spread_book_pre_deadline = None
+        self.spread_book_post_deadline = None
         self.spread_book_bound = None
         self.ohlcv_scan_deadline = None
         self.ohlcv_post_aborted = False
@@ -3740,17 +3790,21 @@ class _NativeTrace:
         except Exception:self.diagnostic=None
         from trading.original_futures_phase_snapshot import begin_phase, direct_market_roles, end_phase, abort_phase, participant_phase
         compiled={};phase=None
-        ohlcv_deadline = self.ohlcv_scan_deadline
+        deadline = self.ohlcv_scan_deadline
+        if deadline is None:
+            deadline = self.regime_pre_deadline
+        if deadline is None:
+            deadline = self.screener_scan_deadline
         try:
-            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 self.pre_dispatch_aborted = True
                 return self
             roles = direct_market_roles(self.exchange,participants=True)
-            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 self.pre_dispatch_aborted = True
                 return self
             phase=begin_phase('PRE',roles)
-            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 self.pre_dispatch_aborted = True
                 return self
             participant_phase(phase)
@@ -3760,9 +3814,6 @@ class _NativeTrace:
             finally:
                 try:_diag_finish(self.diagnostic,'pre_group',tick)
                 except Exception:pass
-            deadline = self.regime_pre_deadline
-            if deadline is None:
-                deadline = self.ohlcv_scan_deadline
             book_deadline = self.spread_book_pre_deadline
             if book_deadline is not None and time.monotonic() >= book_deadline:
                 bound = self.spread_book_bound
@@ -3786,21 +3837,24 @@ class _NativeTrace:
             try:
                 ticker_trace=self if self.method=='fetch_ticker' and 'dispatch_expired' in owner else None
                 native=functions['_native_market_heads'][0](self.exchange,compiled,functions,
-                    phase=phase,participants=True,ticker_trace=ticker_trace)
+                    phase=phase,participants=True,ticker_trace=ticker_trace,heads_deadline=deadline)
             finally:
                 try:_diag_finish(self.diagnostic,'pre_heads',tick)
                 except Exception:pass
-            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 self.pre_dispatch_aborted = True
                 return self
             if native is None:
+                if deadline is not None:
+                    self.pre_dispatch_aborted = True
+                    return self
                 if ticker_trace is not self:
                     raise ValueError('unexpected empty native market PRE')
                 owner['pre_dispatch_aborted']=True
                 self.pre_dispatch_aborted=True
                 return self
             pre_phase=end_phase(phase);phase=None
-            if ohlcv_deadline is not None and time.monotonic() >= ohlcv_deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 self.pre_dispatch_aborted = True
                 return self
         finally:
@@ -4034,15 +4088,19 @@ class _NativeTrace:
         state=self.state
         dispatch_veto = self.scan_dispatch_veto
         ohlcv_deadline = self.ohlcv_scan_deadline
-        screener_deadline = self.screener_post_deadline
-        deadline = screener_deadline
+        screener_deadline = self.screener_scan_deadline
+        book_deadline = self.spread_book_pre_deadline
+        if book_deadline is not None and self.spread_book_post_deadline is not None:
+            book_deadline = min(book_deadline, self.spread_book_post_deadline)
+        deadline = screener_deadline if screener_deadline is not None else book_deadline
         if deadline is None and primary is None:
             deadline = ohlcv_deadline if ohlcv_deadline is not None else self.regime_post_deadline
         self.ohlcv_scan_deadline = None
         self.scan_dispatch_veto = None
         self.regime_post_deadline = None
-        self.screener_post_deadline = None
+        self.screener_scan_deadline = None
         self.spread_book_pre_deadline = None
+        self.spread_book_post_deadline = None
         self.spread_book_bound = None
         if state is None:
             if self.pre_dispatch_aborted:
@@ -4055,6 +4113,8 @@ class _NativeTrace:
                             self.owner['losses'].add('original_spread_book_scan_deadline_before_dispatch')
                         elif self.method == 'fetch_ohlcv' and type(primary) is OriginalFuturesOhlcvDeadlineExpired:
                             self.owner['losses'].add('original_ohlcv_scan_deadline_before_dispatch')
+                        elif self.method == 'fetch_tickers' and type(primary) is TimeoutError:
+                            self.owner['losses'].add('original_ticker_scan_deadline_before_dispatch')
                         else:
                             self.owner['losses'].add('original_entry_ticker_deadline_before_dispatch')
                     else:
@@ -4095,7 +4155,17 @@ class _NativeTrace:
                         state['post_deadline'] = deadline
                         if time.monotonic() >= deadline:
                             raise _MarketPostDeadlineExpired
-                    state['functions']['_market_post'][0](state)
+                    from trading.native_training_qualification import OriginalQuoteSourceDeadlineExpired, original_quote_source_deadline
+                    try:
+                        with original_quote_source_deadline(deadline):
+                            state['functions']['_market_post'][0](state)
+                    except OriginalQuoteSourceDeadlineExpired as error:
+                        if deadline is None:
+                            raise
+                        expired = _MarketPostDeadlineExpired()
+                        for note in getattr(error, '__notes__', ()):
+                            expired.add_note(note)
+                        raise expired from error
                     if deadline is not None and time.monotonic() >= deadline:
                         raise _MarketPostDeadlineExpired
                     clock_after=state['functions']['runtime.sample'][0]()
@@ -4105,11 +4175,22 @@ class _NativeTrace:
                     try:tick=_diag_start(self.diagnostic,'descriptor')
                     except Exception:tick=None
                     try:
-                        self.facts=state['functions']['_native_trace_descriptor'][0](state)
                         from trading.original_futures_phase_snapshot import seal_pair
+                        with original_quote_source_deadline(deadline):
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise _MarketPostDeadlineExpired
+                            self.facts=state['functions']['_native_trace_descriptor'][0](state)
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise _MarketPostDeadlineExpired
+                            pair=seal_pair(state['pre_phase'],state['post_phase'],self.facts)
                         if deadline is not None and time.monotonic() >= deadline:
                             raise _MarketPostDeadlineExpired
-                        self.phase_pair=seal_pair(state['pre_phase'],state['post_phase'],self.facts)
+                        self.phase_pair=pair
+                    except TimeoutError as error:
+                        if (not isinstance(error,_MarketPostDeadlineExpired)
+                                and deadline is not None and time.monotonic() >= deadline):
+                            raise _MarketPostDeadlineExpired from error
+                        raise
                     finally:
                         try:_diag_finish(self.diagnostic,'descriptor',tick)
                         except Exception:pass
@@ -4117,6 +4198,8 @@ class _NativeTrace:
                     self.facts=None;self.phase_pair=None
                     if screener_deadline is not None:
                         _ordinary_loss(state['owner'], 'original_screener_ticker_scan_deadline_during_post')
+                    elif book_deadline is not None:
+                        state['owner']['losses'].add('original_spread_book_scan_deadline_during_post')
                     elif ohlcv_deadline is not None and deadline is ohlcv_deadline:
                         self.ohlcv_post_aborted = True
                         state['owner']['losses'].add('original_ohlcv_scan_deadline_during_post')
@@ -4124,8 +4207,12 @@ class _NativeTrace:
                         state['owner']['losses'].add('original_market_regime_scan_deadline_during_post')
                     if (screener_deadline is None and not self.ohlcv_post_aborted
                             and interruption is None and primary is None):
-                        from trading.market_filters import MarketRegimeDeadlineExpired
-                        interruption = MarketRegimeDeadlineExpired('market regime scan deadline expired during POST')
+                        if book_deadline is not None:
+                            interruption = OriginalFuturesSpreadBookDeadlineExpired(
+                                'spread order book deadline expired during POST')
+                        else:
+                            from trading.market_filters import MarketRegimeDeadlineExpired
+                            interruption = MarketRegimeDeadlineExpired('market regime scan deadline expired during POST')
                         if getattr(expired, '__notes__', None):
                             for note in expired.__notes__:
                                 interruption.add_note(note)
@@ -4390,7 +4477,7 @@ def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,p
     # Canonical fragments preserve the complete observed source, not a DTO
     # containing only the selected result or a digest with missing operands.
     deadline = root['deadline'] if phase == 'screener_tickers' else deadline_monotonic
-    options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+    options = {} if deadline is None else {'deadline_monotonic': deadline}
     if deadline is not None and time.monotonic() >= deadline:
         raise _MarketPostDeadlineExpired
     encoded=canonical(facts)
@@ -4435,10 +4522,22 @@ def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,p
         **options)
 
 
-def _node_reference(node):
+def _node_reference(node, *, deadline_monotonic=None):
     token,body=node[:2]
     from trading.original_futures_runtime_capture import inspect_original_futures_observation
-    actual=inspect_original_futures_observation(token).to_native()
+    if deadline_monotonic is None:
+        actual=inspect_original_futures_observation(token).to_native()
+    else:
+        from trading.native_training_qualification import original_quote_source_deadline
+        if time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
+        try:
+            with original_quote_source_deadline(deadline_monotonic):
+                actual=inspect_original_futures_observation(token).to_native()
+        except TimeoutError:
+            if time.monotonic() >= deadline_monotonic:
+                raise _MarketPostDeadlineExpired from None
+            raise
     if canonical(actual)!=canonical(body):raise ValueError('retained original market source DATA changed')
     return dict(observation_id=actual['observation_id'],sha256=digest(actual),phase=actual['phase'])
 
@@ -4456,9 +4555,27 @@ class _OptionalNativeTrace:
     def __init__(self,owner,exchange,method):
         self.owner=owner;self.inner=_NativeTrace(owner,exchange,method);self.entered=False
     def __enter__(self):
+        from trading.native_training_qualification import OriginalQuoteSourceDeadlineExpired, original_quote_source_deadline
+        deadline = self.inner.ohlcv_scan_deadline
+        if deadline is None:
+            deadline = self.inner.regime_pre_deadline
+        if deadline is None:
+            deadline = self.inner.screener_scan_deadline
+        if deadline is None:
+            deadline = self.inner.spread_book_pre_deadline
         try:
-            self.inner.__enter__();self.entered=True
+            if deadline is None:
+                self.inner.__enter__()
+            else:
+                with original_quote_source_deadline(deadline):
+                    self.inner.__enter__()
+            self.entered=True
         except BaseException as primary:
+            if (type(primary)is OriginalQuoteSourceDeadlineExpired and deadline is not None
+                    and self.inner.state is None):
+                self.inner.pre_dispatch_aborted=True
+                self.entered=True
+                return self.inner
             if self.inner.state is None:
                 try:_diag_flush(self.inner.diagnostic)
                 except Exception:pass
@@ -4500,7 +4617,7 @@ class _PublicCallScope:
                     and _actual_head(frame, root['roles']['screener_body'])
                     and frame.f_locals.get('exchange') is root['exchange'] is self.exchange
                     and frame.f_locals.get('deadline_monotonic') is root['deadline']):
-                self.manager.inner.screener_post_deadline = root['deadline']
+                self.manager.inner.screener_scan_deadline = root['deadline']
             if (self.task is None and self.method in ('fetch_ticker', 'fetch_ohlcv')
                     and frame.f_code is root.get('regime_fetch_code')
                     and frame.f_globals is root['roles']['regime'][2]
@@ -4578,7 +4695,12 @@ def invoke_original_futures_scan_entry(host,row,regime,*,deadline_monotonic=None
         raise ValueError('actual original scan-selected FUTURES entry required')
     # Original finance/state operation and its private-read cap remain one
     # actual entry each, irrespective of how many candidates the scan tried.
-    result,operation=service.invoke_entry(function,args=(row,regime),kwargs=options,deadline=root['deadline'])
+    from core.original_spot_capture_service import OriginalEntryCapturePreparationDeadlineExpired
+    try:
+        result,operation=service.invoke_entry(function,args=(row,regime),kwargs=options,deadline=root['deadline'])
+    except OriginalEntryCapturePreparationDeadlineExpired:
+        _ordinary_loss(root, 'original_entry_capture_setup_scan_deadline')
+        return None
     if len(root['operations'])>=30:raise ValueError('bounded original scan operation roster')
     root['operations'].append(operation)
     return result
@@ -4591,33 +4713,44 @@ class _ScanScope:
         self.deferred_ticker_clone_birth=None
     def __enter__(self):
         from trading.original_futures_runtime_capture import _begin_original_futures_market_scope
-        frame=inspect.currentframe().f_back;roles=_scope_source_roles();service=self.service
-        if (not _actual_head(frame,roles['service.scan'])or frame.f_locals.get('self')is not service
-                or _SCAN.get()is not None or service._operation is not None
-                or getattr(service,'_market_sources_enabled',False)is not True):
-            raise ValueError('original explicit idle FUTURES scan service required')
-        service._host()
-        if type(self.deadline)not in(int,float)or not math.isfinite(self.deadline)or self.deadline<=time.monotonic():
-            raise ValueError('live unchanged original scan deadline required')
-        functions,profiles=_market_group();start=time.monotonic_ns()
-        root=dict(active=True,pid=os.getpid(),thread=threading.get_ident(),scan_id=uuid4().hex,
-            service_ref=ref(service),host_ref=ref(service.host),exchange=service._exchange,
-            scope=dict(service.scope),roles=roles,functions=functions,helper_profiles=profiles,
-            deadline=self.deadline,start=start,before=functions['runtime.sample'][0](),
-            caller=roles['scan'],actor_local='self',actor=service.host,
-            losses=set(),local_losses=set(),nodes=[],calls=[],operations=[],cache_uses=[],
-            clone_uses=[],selected_rows=[],quality=[],entry_tickers=[],catalog=None,
-            prior_ticker_clone=_TICKER_CLONE_BIRTHS.get(service))
-        root['regime_fetch_code']=_nested_code(roles['regime'][0],'fetch')
-        self.scope_token=_begin_original_futures_market_scope(root)
+        from trading.native_training_qualification import (
+            OriginalQuoteSourceDeadlineExpired, _require_quote_source_time, original_quote_source_deadline,
+        )
+        frame=inspect.currentframe().f_back;service=self.service
+        with original_quote_source_deadline(self.deadline):
+            roles=_scope_source_roles()
+            if (not _actual_head(frame,roles['service.scan'])or frame.f_locals.get('self')is not service
+                    or _SCAN.get()is not None or service._operation is not None
+                    or getattr(service,'_market_sources_enabled',False)is not True):
+                raise ValueError('original explicit idle FUTURES scan service required')
+            service._host()
+            functions,profiles=_market_group();start=time.monotonic_ns()
+            root=dict(active=True,pid=os.getpid(),thread=threading.get_ident(),scan_id=uuid4().hex,
+                service_ref=ref(service),host_ref=ref(service.host),exchange=service._exchange,
+                scope=dict(service.scope),roles=roles,functions=functions,helper_profiles=profiles,
+                deadline=self.deadline,start=start,before=functions['runtime.sample'][0](),
+                caller=roles['scan'],actor_local='self',actor=service.host,
+                losses=set(),local_losses=set(),nodes=[],calls=[],operations=[],cache_uses=[],
+                clone_uses=[],selected_rows=[],quality=[],entry_tickers=[],catalog=None,
+                prior_ticker_clone=_TICKER_CLONE_BIRTHS.get(service))
+            root['regime_fetch_code']=_nested_code(roles['regime'][0],'fetch')
+            self.scope_token=_begin_original_futures_market_scope(root)
         root['scope_token_ref']=ref(self.scope_token)
         self.root=root;self.context=_SCAN;self.token=self.context.set(root)
         self.observer=None
         try:
-            try:_catalog_bootstrap(root)
-            except Exception:_ordinary_loss(root,'original_catalogue_setup_unavailable')
-            try:self.observer=_install_scan_policy_observer(root)
-            except Exception:_ordinary_loss(root,'original_scan_observer_setup_unavailable')
+            with original_quote_source_deadline(self.deadline):
+                _require_quote_source_time(self.deadline)
+                try:_catalog_bootstrap(root)
+                except _MarketPostDeadlineExpired as error:
+                    raise OriginalQuoteSourceDeadlineExpired('original FUTURES catalog setup deadline expired') from error
+                except OriginalQuoteSourceDeadlineExpired:raise
+                except Exception:_ordinary_loss(root,'original_catalogue_setup_unavailable')
+                _require_quote_source_time(self.deadline)
+                try:self.observer=_install_scan_policy_observer(root)
+                except OriginalQuoteSourceDeadlineExpired:raise
+                except Exception:_ordinary_loss(root,'original_scan_observer_setup_unavailable')
+                _require_quote_source_time(self.deadline)
         except BaseException as primary:
             root['active']=False
             try:
@@ -4638,19 +4771,26 @@ class _ScanScope:
         try:
             if self.observer is not None:_close_scan_policy_observer(self.observer,primary)
             try:
-                expired = time.monotonic() >= root['deadline']
-                if not expired:
-                    _, profiles = _market_group()
-                    expired = time.monotonic() >= root['deadline']
-                    if not expired:
-                        roles = _scope_source_roles()
+                from trading.native_training_qualification import (
+                    OriginalQuoteSourceDeadlineExpired, original_quote_source_deadline,
+                )
+                try:
+                    with original_quote_source_deadline(root['deadline']):
                         expired = time.monotonic() >= root['deadline']
-                        if not expired and (profiles != root['helper_profiles']
-                                or set(roles) != set(root['roles']) or any(
-                                    roles[key][0] is not root['roles'][key][0]
-                                    or roles[key][3].sha256 != root['roles'][key][3].sha256
-                                    for key in roles)):
-                            raise ValueError('original FUTURES scan source POST changed')
+                        if not expired:
+                            _, profiles = _market_group()
+                            expired = time.monotonic() >= root['deadline']
+                            if not expired:
+                                roles = _scope_source_roles()
+                                expired = time.monotonic() >= root['deadline']
+                                if not expired and (profiles != root['helper_profiles']
+                                        or set(roles) != set(root['roles']) or any(
+                                            roles[key][0] is not root['roles'][key][0]
+                                            or roles[key][3].sha256 != root['roles'][key][3].sha256
+                                            for key in roles)):
+                                    raise ValueError('original FUTURES scan source POST changed')
+                except OriginalQuoteSourceDeadlineExpired:
+                    expired = True
                 if (root.get('pool_tasks') and expired
                         and any(task['started'] is True and not task['consumed'] for task in root['pool_tasks'].values())):
                     _ordinary_loss(root, 'original_ohlcv_scan_deadline_with_unconsumed_workers')
@@ -4818,6 +4958,7 @@ def _catalog_bootstrap(root):
     host=root['host_ref']();service=root['service_ref']()
     token=getattr(host,'_original_futures_market_bootstrap',None)
     if token is None:return None
+    deadline = root['deadline']
     original=_inspect_original_futures_catalog_bootstrap(token,host,service._exchange)
     actual=original['receiver'];snapshot=original['snapshot']
     if(_catalog_snapshot(actual.markets)!=snapshot or actual.markets is not original['markets']
@@ -4827,7 +4968,8 @@ def _catalog_bootstrap(root):
     if retained is None:retained={};service._market_source_data=retained
     saved=retained.get('catalog')
     if saved is None or saved['bootstrap']is not token:
-        node=_emit_native_node(root,'catalog',original['facts'],pairs=(original['phase_pair'],))
+        node=_emit_native_node(root,'catalog',original['facts'],pairs=(original['phase_pair'],),
+            deadline_monotonic=deadline)
         saved=dict(bootstrap=token,node=node,source=actual,markets=original['markets'],snapshot=snapshot)
         retained['catalog']=saved
     root['catalog']=saved
@@ -4835,11 +4977,14 @@ def _catalog_bootstrap(root):
         if(original_row['source']is actual and original_row['markets']is original_row['clone'].markets
                 and _catalog_snapshot(original_row['markets'])==snapshot):
             row=dict(original_row,catalogue=saved['node'],startup_bootstrap=token)
-            root['clone_uses'].append(row)
+            if row['role'] == 'screener_clone':
+                root.setdefault('startup_screener_clones', {})[id(row['clone'])] = row
+            else:
+                root['clone_uses'].append(row)
     for row in retained.get('clone_points',()):
         if(row['source']is actual and row['original_copy_input']is saved['markets']
                 and row['markets']is row['clone'].markets and _catalog_snapshot(row['markets'])==snapshot):
-            _node_reference(row['node'])
+            _node_reference(row['node'], deadline_monotonic=deadline)
             root['clone_uses'].append(row)
     return saved
 
@@ -4989,18 +5134,49 @@ def finish_original_futures_startup_market(host,*,primary=None):
     """Finally of the original connect only; after its own resource cleanup."""
     state=getattr(host,'_original_futures_market_startup_state',None)
     if state is None:return
-    owner=state['root'];owner['active']=False;frame=inspect.currentframe().f_back
+    owner=state['root'];frame=inspect.currentframe().f_back
+    prepared = []
+    complete = False
+    stage_owner = None
     try:
-        _close_scan_policy_observer(state,primary)
-        if(not _actual_head(frame,owner['roles']['startup'])or frame.f_locals.get('self')is not host
-                or frame.f_locals.get('market_startup_primary')is not primary):
-            raise ValueError('actual original connect finally and primary required')
+        try:
+            if(not _actual_head(frame,owner['roles']['startup'])or frame.f_locals.get('self')is not host
+                    or frame.f_locals.get('market_startup_primary')is not primary):
+                raise ValueError('actual original connect finally and primary required')
+            from trading import screener
+            if (primary is None and frame.f_locals.get('connected') is True
+                    and not owner['losses'] and not owner['local_losses']
+                    and screener._CLONE_POOL_KEY['source'] is None):
+                stage_owner = object()
+            if stage_owner is not None and screener._begin_startup_clone_pool(stage_owner):
+                count = min(screener.MAX_PARALLEL_WORKERS, len(screener._SCREENER_TIMEFRAMES))
+                try:
+                    for _ in range(count):
+                        prepared.append(screener._clone_exchange(host.ex))
+                except Exception:
+                    pass  # The ordinary scan can build its pool on demand.
+                else:
+                    complete = True
+        finally:
+            owner['active']=False
+            _close_scan_policy_observer(state,primary if primary is not None else sys.exc_info()[1])
         current=_scope_source_roles()
         if any(current[key][0]is not row[0]or current[key][3].sha256!=row[3].sha256 for key,row in owner['roles'].items()):
             raise ValueError('original startup clone source POST changed')
         if not owner['losses']and not owner['local_losses']:
             from trading.original_futures_runtime_capture import _retain_original_futures_catalog_clones
-            _retain_original_futures_catalog_clones(owner['bootstrap'],owner)
+            witnessed = {id(row['clone']) for row in owner['clone_uses'] if row['role'] == 'screener_clone'}
+            prepared_ids = {id(clone) for clone in prepared}
+            retained = _retain_original_futures_catalog_clones(owner['bootstrap'],owner)
+            if prepared:
+                try:
+                    if complete and prepared_ids <= witnessed:
+                        screener._publish_startup_clone_pool(host.ex, prepared, stage_owner)
+                finally:
+                    if prepared:
+                        retained['startup_clones'] = tuple(
+                            row for row in retained['startup_clones'] if id(row['clone']) not in prepared_ids
+                        )
     except Exception:host._original_futures_market_catalog_unavailable=True
     except BaseException as error:
         if primary is None:raise
@@ -5010,21 +5186,32 @@ def finish_original_futures_startup_market(host,*,primary=None):
         if getattr(host,'_original_futures_market_startup_state',None)is state:
             del host._original_futures_market_startup_state
         owner['clone_uses'].clear();owner.pop('catalog',None)
+        try:
+            if prepared:
+                screener._retire_clones_async(prepared)
+        finally:
+            if stage_owner is not None:
+                screener._end_startup_clone_pool(stage_owner)
 
 
-def _seal_original_market_clones(root):
+def _seal_original_market_clones(root, *, deadline_monotonic=None):
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise _MarketPostDeadlineExpired
     service,_=_scope_actor(root);catalogue=root.get('catalog')
     if catalogue is None:return
     points=service._market_source_data.setdefault('clone_points',[])
+    options={} if deadline_monotonic is None else {'deadline_monotonic':deadline_monotonic}
     for row in root['clone_uses']:
         if 'node'in row:continue
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
         if(row['source']is not catalogue['source']or row['original_copy_input']is not catalogue['markets']
                 or row['clone'].markets is not row['markets']or _catalog_snapshot(row['markets'])!=catalogue['snapshot']):
             raise ValueError('actual original native clone catalogue transition changed')
-        node=_emit_market_node(root,'clone',dict(producer=_node_reference(catalogue['node']),
+        node=_emit_market_node(root,'clone',dict(producer=_node_reference(catalogue['node'],**options),
             original_clone_policy=row['role'],actual_constructor_type_match=True,
             original_deepcopy_input_identity=True,actual_copy_output_consumed=True,
-            actual_clone_market_output=True,original_catalogue_typed_values_equal=True))
+            actual_clone_market_output=True,original_catalogue_typed_values_equal=True),**options)
         row['node']=node
         points[:]=[old for old in points if old['clone']is not row['clone']]
         points.append(row)
@@ -5036,9 +5223,21 @@ def _native_catalogue_receiver_join(owner,receiver):
     if catalogue is None:return False
     if receiver is catalogue['source']:
         return receiver.markets is catalogue['markets']
-    return any(row['clone']is receiver and row['source']is catalogue['source']
-        and row['markets']is receiver.markets and row['original_copy_input']is catalogue['markets']
-        for row in tuple(root['clone_uses'])+tuple(owner.get('clone_uses',())))
+    rows = tuple(root['clone_uses']) + tuple(owner.get('clone_uses', ()))
+    for row in rows:
+        if (row['clone'] is receiver and row['source'] is catalogue['source']
+                and row['markets'] is receiver.markets and row['original_copy_input'] is catalogue['markets']):
+            return True
+    # A prepared screener clone becomes a receipt candidate only when the
+    # native receiver belongs to the active, authenticated indicator worker.
+    if (owner is not root and owner is _TASK.get() and owner['active']
+            and owner['thread'] == threading.get_ident() and owner.get('actor') is receiver):
+        row = root.get('startup_screener_clones', {}).get(id(receiver))
+        if (row is not None and row['clone'] is receiver and row['source'] is catalogue['source']
+                and row['markets'] is receiver.markets and row['original_copy_input'] is catalogue['markets']):
+            owner.setdefault('clone_uses', []).append(row)
+            return True
+    return False
 
 
 def _link_original_futures_catalog(root,frame,feature):
@@ -5172,12 +5371,14 @@ def original_futures_indicator_scan_deadline():
 def consume_original_futures_pool_result(future,result,symbol,timeframe):
     root=_SCAN.get()
     if root is None:return
-    frame=inspect.currentframe().f_back
+    frame=inspect.currentframe().f_back;deadline=root['deadline']
     try:
         _scope_actor(root)
         if not _actual_head(frame,root['roles']['screener_body']):
             raise ValueError('actual original screener Future recipient required')
         task=root.get('pool_tasks',{}).get(future)
+        if time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         from concurrent.futures._base import FINISHED
         if (task is None or task['future']is not future or not task['started']or not task['finished']
                 or task['consumed']or task['active']or future._state!=FINISHED
@@ -5188,9 +5389,9 @@ def consume_original_futures_pool_result(future,result,symbol,timeframe):
                 or not task['future_result'][3].matches(task['future_result'][0])
                 or not task['submit'][3].matches(task['submit'][0])or not task['work'][3].matches(task['work'][0])):
             raise ValueError('same actual completed Future result/recipient required')
+        if time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         task['consumed']=True
-        root['clone_uses'].extend(task.get('clone_uses',()))
-        _seal_original_market_clones(root)
         math_facts=task['math']
         if math_facts is None or len(task['calls'])!=1:
             raise ValueError('one actual native indicator call/math result required')
@@ -5199,17 +5400,27 @@ def consume_original_futures_pool_result(future,result,symbol,timeframe):
             raise ValueError('native bars/math/Future result objects differ')
         if task.get('actual_math_return')is not result:
             raise ValueError('actual original mechanical math return required')
+        for row in task.get('clone_uses', ()):
+            if not any(used is row for used in root['clone_uses']):
+                root['clone_uses'].append(row)
+        _seal_original_market_clones(root,deadline_monotonic=deadline)
         descriptor=dict(native=native,math=math_facts['facts'],
             handoff=dict(actual_work_item=True,original_submit=True,actual_completed_future=True,
                 actual_result_identity=True,original_recipient=True,worker_thread_distinct=task['thread']!=root['thread']),
             reason_codes=sorted(task['losses']|task['local_losses']))
         facts=dict(kind='original_futures_indicators_v1',symbol=symbol,timeframe=timeframe,
             interval=native['interval'],**descriptor)
-        node=_emit_native_node(root,'screener_indicators',facts,symbol=symbol,pairs=(pair,))
+        node=_emit_native_node(root,'screener_indicators',facts,symbol=symbol,pairs=(pair,),deadline_monotonic=deadline)
+        if time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         # Local DATA preserves the very payload that was just sealed (possibly
         # as fragments). It carries no independent token/permission registry.
+        local_facts=dict(full_native=facts,sha256=digest(facts))
+        if time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         root.setdefault('indicator_nodes',{}).setdefault(symbol,{})[timeframe]=(
-            node[0],node[1],dict(full_native=facts,sha256=digest(facts)))
+            node[0],node[1],local_facts)
+    except _MarketPostDeadlineExpired:_ordinary_loss(root,'original_ohlcv_scan_deadline_during_consume')
     except Exception:_ordinary_loss(root,'original_indicator_future_or_math_unavailable')
     finally:
         # The parent keeps the sealed source token, not executor/worker objects.
@@ -5222,8 +5433,10 @@ def consume_original_futures_pool_result(future,result,symbol,timeframe):
 def begin_original_futures_indicator_math(exchange,bars,last_closed):
     task=_TASK.get()
     if task is None:return None
-    frame=inspect.currentframe().f_back
+    frame=inspect.currentframe().f_back;deadline=task.get('scan_deadline')
     try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         if (not _actual_head(frame,task['caller'])or task['thread']!=threading.get_ident()
                 or frame.f_locals.get('exchange')is not exchange or frame.f_locals.get('bars')is not bars
                 or frame.f_locals.get('last_closed')!=last_closed or type(last_closed)is not int
@@ -5256,16 +5469,25 @@ def begin_original_futures_indicator_math(exchange,bars,last_closed):
             compute=(compute[0],compute[3]),policies=policies,bars=bars,last_index=last_closed)
         pending=dict(task=task,roles=roles,bars=bars,last_closed=last_closed,mechanical=math,
             bars_snapshot=_public_data(bars),namespace=namespace,caller=task['caller'])
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         if 'mechanical'in task:raise ValueError('one actual original mechanical call per worker task')
         task['mechanical']=math
         return pending
-    except Exception:task['losses'].add('original_indicator_math_PRE_unavailable');return None
+    except Exception as error:
+        if isinstance(error, TimeoutError) and deadline is not None and time.monotonic() >= deadline:
+            task['losses'].add('original_ohlcv_scan_deadline_during_math_pre')
+        else:
+            task['losses'].add('original_indicator_math_PRE_unavailable')
+        return None
 
 
 def finish_original_futures_indicator_math(pending,bars,last_closed,result):
     if pending is None:return
-    task=pending['task'];frame=inspect.currentframe().f_back
+    task=pending['task'];frame=inspect.currentframe().f_back;deadline=task.get('scan_deadline')
     try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         if (not _actual_head(frame,pending['caller'])or frame.f_locals.get('bars')is not bars
                 or bars is not pending['bars']or last_closed!=pending['last_closed']
                 or result is not frame.f_locals.get('result')or type(result)is not dict
@@ -5300,11 +5522,17 @@ def finish_original_futures_indicator_math(pending,bars,last_closed,result):
         profiles['mechanical']=mechanical_profiles
         from trading.original_futures_runtime_capture import _leaf
         outputs={key:_leaf(value)[0]for key,value in result.items()if type(key)is str}
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         # Preserve actual recursively consumed prefix, not just final bars.
         task['math']=dict(bars_object=bars,result_object=result,facts=dict(
             all_returned_rows=pending['bars_snapshot'],last_closed=last_closed,
             recursive_prefix=pending['bars_snapshot'][:last_closed+1],outputs=outputs,source_profiles=profiles))
-    except Exception:task['losses'].add('original_indicator_math_POST_or_result_unavailable')
+    except Exception as error:
+        if isinstance(error, TimeoutError) and deadline is not None and time.monotonic() >= deadline:
+            task['losses'].add('original_ohlcv_scan_deadline_during_math_post')
+        else:
+            task['losses'].add('original_indicator_math_POST_or_result_unavailable')
     finally:task.pop('mechanical',None)
 
 
@@ -5880,7 +6108,10 @@ def record_original_futures_screener_tickers(exchange,tickers):
         node=_emit_native_node(root,'screener_tickers',facts,pairs=(pair,))
         if time.monotonic() >= root['deadline']:
             raise _MarketPostDeadlineExpired
-        root['screener_tickers']=dict(result=tickers,snapshot=_public_data(tickers,_UNIFIED_KEYS),node=node)
+        snapshot=_public_data(tickers,_UNIFIED_KEYS)
+        if time.monotonic() >= root['deadline']:
+            raise _MarketPostDeadlineExpired
+        root['screener_tickers']=dict(result=tickers,snapshot=snapshot,node=node)
     except _MarketPostDeadlineExpired:
         _ordinary_loss(root, 'original_screener_ticker_scan_deadline_during_record')
     except Exception:_ordinary_loss(root,'screener_native_aggregate_source_unavailable')
@@ -5889,8 +6120,10 @@ def record_original_futures_screener_tickers(exchange,tickers):
 def record_original_futures_regime(exchange,result):
     root=_SCAN.get()
     if root is None:return
-    frame=inspect.currentframe().f_back;stage='consumed_return'
+    frame=inspect.currentframe().f_back;stage='consumed_return';deadline=root['deadline']
     try:
+        if time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         actual_parent=(_actual_head(frame,root['roles']['scan'])
             and frame.f_locals.get('self')is root['host_ref']()and frame.f_locals.get('regime')is result)
         actual_filter=(_actual_head(frame,root['roles']['market_filter'])
@@ -5900,7 +6133,7 @@ def record_original_futures_regime(exchange,result):
                 or result is not root.get('regime_result')or type(result)is not dict or result.get('regime')=='UNKNOWN'):
             raise ValueError('actual original consumed BTC regime required')
         service,_=_scope_actor(root)
-        _seal_original_market_clones(root)
+        _seal_original_market_clones(root,deadline_monotonic=deadline)
         cache=getattr(service,'_market_source_data',None)
         if cache is None:cache={};service._market_source_data=cache
         stage='cache_generation'
@@ -5934,10 +6167,10 @@ def record_original_futures_regime(exchange,result):
                     window='original_native_closed_daily_pair'if producer['percentage_missing']else'original_native_24h_ticker',
                     sentiment_effect_absent=producer['sentiment_effect_absent']))
             node=_emit_market_node(root,'regime',payload,interval=root['functions']['runtime.interval'][0](
-                actual['start'],root['before']),pairs=tuple(pair for _facts,pair in calls),carrier=payload)
-            cache['regime']=dict(generation=generation,result=result,node=node,
-                sentiment_effect_absent=producer['sentiment_effect_absent'])
-            root['regime_sentiment_effect_absent']=producer['sentiment_effect_absent']
+                actual['start'],root['before']),pairs=tuple(pair for _facts,pair in calls),carrier=payload,
+                deadline_monotonic=deadline)
+            cache_node=node
+            sentiment_effect_absent=producer['sentiment_effect_absent']
         else:
             stage='hot_cache_ancestry'
             if(old is None or old['generation']is not use['before']or old['result']is not result
@@ -5945,14 +6178,22 @@ def record_original_futures_regime(exchange,result):
                 raise ValueError('unobserved hot regime cache cannot acquire source origin')
             node=_emit_market_node(root,'regime',dict(result=_public_data(result),calls=[],
                 cache=dict(kind='original_regime_stale_use'if use['used_stale']else'original_regime_cache_hit',
-                    generation_written=False,stale_reuse=use['used_stale'],producer=_node_reference(old['node']))),
-                interval=root['functions']['runtime.interval'][0](actual['start'],root['before']))
+                    generation_written=False,stale_reuse=use['used_stale'],
+                    producer=_node_reference(old['node'],deadline_monotonic=deadline))),
+                interval=root['functions']['runtime.interval'][0](actual['start'],root['before']),
+                deadline_monotonic=deadline)
             # Original stale policy may replace the wrapper generation. Keep
             # that real new object only after an observed original stale use.
-            cache['regime']=dict(generation=generation,result=result,node=old['node'],
-                sentiment_effect_absent=old['sentiment_effect_absent'])
-            root['regime_sentiment_effect_absent']=old['sentiment_effect_absent']
+            cache_node=old['node']
+            sentiment_effect_absent=old['sentiment_effect_absent']
+        if time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
+        cache['regime']=dict(generation=generation,result=result,node=cache_node,
+            sentiment_effect_absent=sentiment_effect_absent)
+        root['regime_sentiment_effect_absent']=sentiment_effect_absent
         root['regime_node']=node
+    except _MarketPostDeadlineExpired:
+        _ordinary_loss(root,'original_btc_regime_scan_deadline_during_record')
     except Exception:
         _ordinary_loss(root,'btc_regime_original_cache_or_producer_unavailable')
         _ordinary_loss(root,'btc_regime_stage_'+stage+'_unavailable')
@@ -6191,7 +6432,7 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
                         or _catalog_snapshot(birth.original_copy_input)!=root['catalog']['snapshot']):
                     raise ValueError('original ticker clone changed before receipt')
                 root['clone_uses'].append(reused)
-                _seal_original_market_clones(root)
+                _seal_original_market_clones(root, **publication_options)
                 if _TICKER_CLONE_BIRTHS.get(service)is birth:
                     del _TICKER_CLONE_BIRTHS[service]
                 root['prior_ticker_clone']=None
@@ -6217,42 +6458,44 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
                 raise ValueError('original cache copy changed spread operands')
             node=_emit_market_node(root,'entry_ticker',dict(cache_use=dict(
                 original_generation=True,stale=used_stale,
-                producer=_node_reference(original['node'])),result=_public_data(result,_UNIFIED_KEYS)),symbol=symbol,
+                producer=_node_reference(original['node'],**publication_options)),result=_public_data(result,_UNIFIED_KEYS)),symbol=symbol,
                 interval=root['functions']['runtime.interval'][0](use_start,use_clock),**publication_options)
         root['clone_uses'].extend(row for row in task['clone_uses'] if row is not reused)
-        if (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
-                and task['calls'] and reused is None and 'deferred_ticker_clone' not in root
+        try:
+            _seal_original_market_clones(root, **publication_options)
+        except _MarketPostDeadlineExpired:
+            if (task['calls'] and reused is None and 'deferred_ticker_clone' not in root
                 and root.get('prior_ticker_clone') is None and service not in _TICKER_CLONE_BIRTHS
                 and not root['losses'] and not root['local_losses']):
-            catalogue = root.get('catalog')
-            offer = task.get('clone_birth_offer')
-            if (catalogue is not None and catalogue['bootstrap'] is not None
-                    and type(offer) is tuple and len(offer) == 2
-                    and offer[0] is task['work_future'] is task['future'] and type(offer[1]) is _TickerCloneBirth):
-                birth = offer[1]
-                pending = [row for row in root['clone_uses'] if 'node' not in row
-                           and row.get('startup_bootstrap') is not catalogue['bootstrap']]
-                if len(pending) == 1 and len(task['clone_uses']) == 1 and pending[0] is task['clone_uses'][0]:
-                    clone_row = pending[0]
-                    wrapper = host.ex
-                    attrs = vars(wrapper)
-                    worker = birth.thread()
-                    if (birth.wrapper is wrapper and worker is not None and worker.is_alive()
-                            and attrs.get('_tls') is birth.local and attrs.get('_base') is birth.source
-                            and attrs.get('_closed') is False and attrs.get('_clone_generation') == birth.generation
-                            and birth.slot.get('clone') is birth.receiver
-                            and birth.slot.get('clone_generation') == birth.generation
-                            and birth.bootstrap is catalogue['bootstrap'] and birth.receiver is clone_row['clone']
-                            and birth.source is clone_row['source'] is catalogue['source']
-                            and birth.markets is clone_row['markets'] is birth.receiver.markets
-                            and birth.original_copy_input is clone_row['original_copy_input'] is catalogue['markets']
-                            and clone_row['catalogue'] is catalogue['node'] and birth.role == clone_row['role']):
-                        root['deferred_ticker_clone'] = (clone_row, birth)
-                        _ordinary_loss(root, 'original_entry_ticker_capture_deadline_before_clone_seal')
-                        return result
+                catalogue = root.get('catalog')
+                offer = task.get('clone_birth_offer')
+                if (catalogue is not None and catalogue['bootstrap'] is not None
+                        and type(offer) is tuple and len(offer) == 2
+                        and offer[0] is task['work_future'] is task['future'] and type(offer[1]) is _TickerCloneBirth):
+                    birth = offer[1]
+                    pending = [row for row in root['clone_uses'] if 'node' not in row
+                               and row.get('startup_bootstrap') is not catalogue['bootstrap']]
+                    if len(pending) == 1 and len(task['clone_uses']) == 1 and pending[0] is task['clone_uses'][0]:
+                        clone_row = pending[0]
+                        wrapper = host.ex
+                        attrs = vars(wrapper)
+                        worker = birth.thread()
+                        if (birth.wrapper is wrapper and worker is not None and worker.is_alive()
+                                and attrs.get('_tls') is birth.local and attrs.get('_base') is birth.source
+                                and attrs.get('_closed') is False and attrs.get('_clone_generation') == birth.generation
+                                and birth.slot.get('clone') is birth.receiver
+                                and birth.slot.get('clone_generation') == birth.generation
+                                and birth.bootstrap is catalogue['bootstrap'] and birth.receiver is clone_row['clone']
+                                and birth.source is clone_row['source'] is catalogue['source']
+                                and birth.markets is clone_row['markets'] is birth.receiver.markets
+                                and birth.original_copy_input is clone_row['original_copy_input'] is catalogue['markets']
+                                and clone_row['catalogue'] is catalogue['node'] and birth.role == clone_row['role']):
+                            root['deferred_ticker_clone'] = (clone_row, birth)
+                            _ordinary_loss(root, 'original_entry_ticker_capture_deadline_before_clone_seal')
+                            return result
+            raise
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise _MarketPostDeadlineExpired
-        _seal_original_market_clones(root)
         snapshot=_public_data(result,_UNIFIED_KEYS)
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise _MarketPostDeadlineExpired

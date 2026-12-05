@@ -1,6 +1,8 @@
 """Explicit DEV orchestration around the original FUTURES LONG/SHORT caller."""
 from contextlib import ExitStack, nullcontext
 from collections import deque
+from functools import partial
+import math
 import time
 
 from core.original_spot_capture_service import OriginalSpotCaptureService
@@ -33,7 +35,7 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
                 or getattr(self._state,'_is_futures',None) is not True):
             raise ValueError('original FUTURES capture host scope changed')
 
-    def _finance_session(self,deadline,context):
+    def _finance_session(self,deadline,context,*,setup_deadline_monotonic=None):
         from trading.native_finance_capture import native_finance_capture_session
         return native_finance_capture_session(self.host,connection=self.connection,
             journal_capability=self.journal_capability,expected_scope=self.scope,
@@ -41,7 +43,8 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             futures_owner_observations=tuple(self._owner_epochs.values()),
             futures_owner_journal_capability=self.owner_journal_capability,
             futures_cost_callback=(self._on_fragment_cost_observation
-                if getattr(self,'_fragment_cost_capture_enabled',False) is True else None))
+                if getattr(self,'_fragment_cost_capture_enabled',False) is True else None),
+            setup_deadline_monotonic=setup_deadline_monotonic)
 
     def _state_session(self,operation):
         from trading.original_futures_state_capture import original_futures_state_capture_session
@@ -58,8 +61,9 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         if enabled and not hasattr(self,'_public_source_cache'):
             from trading.native_training_qualification import _origin
             factory,binding=_origin('trading.original_futures_public_capture','_new_original_futures_source_cache')
-            self._public_source_cache=factory(self)
+            cache=factory(self)
             if not binding.matches(factory):raise ValueError('original FUTURES source cache factory changed')
+            self._public_source_cache=cache
         capture=OriginalFuturesRuntimeCapture(self.host,context=operation.context,
             on_feature=self._on_feature,on_observation=self._on_observation,
             public_source_cache=self._public_source_cache if enabled else None,public_sources_enabled=enabled)
@@ -96,6 +100,11 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
                 raise interruption
         if self.scope['mode']=='SIM':
             return
+        from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+
+        deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError('original FUTURES owner registration deadline expired')
         from trading.original_futures_runtime_capture import inspect_original_futures_observation
         from trading.native_owner_write_capture import (
             native_owner_write_session, native_owner_write_receipt_binding,
@@ -114,9 +123,11 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
                 connection=self.connection,journal_capability=self.journal_capability,
                 owner_journal_capability=self.owner_journal_capability,
                 expected_scope=self.scope,entry_id=facts['entry_id'],symbol=symbol,
-                direction=facts['direction'],deadline=self._deadline,receipt_context=context))
+                direction=facts['direction'], deadline=self._deadline, receipt_context=context,
+                admission_deadline_monotonic=deadline))
             binding=native_owner_write_receipt_binding(session)
-            self.backend.register_binding(binding)
+            options = {} if deadline is None else {'deadline_monotonic': deadline}
+            self.backend.register_binding(binding, **options)
         except BaseException as primary:
             self._close_stack(stack,primary)
             raise
@@ -126,8 +137,16 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         self._owner_stack=stack
 
     def _on_observation(self,observation):
+        from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+
+        deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+        enqueue = enqueue_original_futures_observation
+        if deadline is not None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('original FUTURES observation deadline expired')
+            enqueue = partial(enqueue, deadline_monotonic=deadline)
         self._remember_owner_epochs()
-        self._emit_observation(observation,enqueue_original_futures_observation)
+        self._emit_observation(observation, enqueue)
 
     def _on_state_observation(self,observation):
         self._emit_observation(observation,enqueue_original_futures_state_observation)
@@ -264,10 +283,12 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
 
 
     def enable_market_source_capture(self):
-        """Idle explicit DEV opt-in. Never fetches or reloads native markets."""
+        """Idle explicit DEV opt-in, including writer launch before scan timing."""
         self._host()
         if self._stopping or self._operation is not None or self.connection.in_transaction:
             raise ValueError('idle original FUTURES market service required')
+        if self.start() is not True:
+            raise ValueError('original FUTURES market writer could not launch')
         self.enable_public_source_capture()
         # Diagnostics only; no observation, ACK, price or authority in this ring.
         try:
@@ -284,8 +305,11 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         if getattr(self,'_market_sources_enabled',False)is not True:
             raise ValueError('explicit original FUTURES market capture required')
         from trading.original_futures_market_capture import _ScanScope
-        from trading.native_training_qualification import _origin
-        native,binding=_origin('core.futures_bot_scan','FuturesScanMixin._scan_tick')
+        from trading.native_training_qualification import _origin, original_quote_source_deadline
+        if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= time.monotonic():
+            raise ValueError('live unchanged original scan deadline required')
+        with original_quote_source_deadline(deadline):
+            native,binding=_origin('core.futures_bot_scan','FuturesScanMixin._scan_tick')
         function=self.host._scan_tick
         if getattr(function,'__self__',None)is not self.host or getattr(function,'__func__',None)is not native:
             raise ValueError('actual original own FUTURES scan required')
@@ -303,22 +327,23 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             for operation in operations:
                 operation._futures_market_producer_emissions = roster
         try:
-            self._handoff_scan_market_producers(operations, child_nodes)
+            self._handoff_scan_market_producers(operations, child_nodes, deadline_monotonic=deadline)
         except Exception:
             # A failed handoff must keep the service's evidence for retry.
             self._failures += 1
         return result,operations
 
-    def _sweep_market_producers(self):
+    def _sweep_market_producers(self, *, deadline_monotonic=None):
         retained = getattr(self, '_market_producer_emissions', {})
         reclaimable = getattr(self, '_market_producer_reclaimable', set())
+        options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
         for identity in tuple(reclaimable):
             _, result, _ = retained[identity]
-            if self.backend.delivery_for(result['record_id']) is not None:
+            if self.backend.delivery_for(result['record_id'], **options) is not None:
                 del retained[identity]
                 reclaimable.remove(identity)
 
-    def _handoff_scan_market_producers(self, operations, child_nodes):
+    def _handoff_scan_market_producers(self, operations, child_nodes, *, deadline_monotonic=None):
         """Transfer the original tokens, then retire detached writer-confirmed pairs."""
         from trading.original_futures_market_capture import _market_reference_dependencies
 
@@ -357,7 +382,7 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             parents = parent_roster(roots, children)
             operation._futures_market_producer_emissions = tuple(parents.values())
         self._market_producer_reclaimable = set(retained).difference(pinned)
-        self._sweep_market_producers()
+        self._sweep_market_producers(deadline_monotonic=deadline_monotonic)
 
     def retain_market_producer(self,observation,*,deadline_monotonic=None):
         """Actual existing anchor emission, retaining genuine native delivery."""

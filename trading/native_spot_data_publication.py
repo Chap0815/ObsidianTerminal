@@ -307,3 +307,194 @@ def read_current_spot_data(finance_connection, *, journal_capability, receipt_pa
             or digest is not heads[('trading.original_persistence_receipts','digest')][0]):
         raise ValueError('SPOT DATA digest alias changed')
     return dict(state='current_data', publication_id=publication_id, record_count=len(records), finance_contexts_checked=finance_checked, **_flags())
+
+
+def collect_closed_spot_sim_campaign_data(connections, *, service, subject, as_of_ms, deadline):
+    """Project one verified same-actor SPOT SIM campaign into bounded DATA."""
+    campaigns = collect_closed_spot_sim_campaigns_data(
+        connections, service=service, subjects=(subject,), as_of_ms=as_of_ms, deadline=deadline,
+    )
+    return campaigns[0]
+
+
+def collect_closed_spot_sim_campaigns_data(connections, *, service, subjects, as_of_ms, deadline,
+                                         raw_policy_sha256=None, checkpoint=None):
+    """Read one actual closed owner's corpus and bind each campaign's original deliveries."""
+    from core.original_spot_capture_service import OriginalSpotCaptureService
+
+    if type(service) is not OriginalSpotCaptureService or service.scope.get('bot') != 'SPOT':
+        raise ValueError('actual closed SPOT SIM service required')
+    return collect_closed_same_actor_sim_campaigns_data(connections, service=service, subjects=subjects,
+        as_of_ms=as_of_ms, deadline=deadline, raw_policy_sha256=raw_policy_sha256, checkpoint=checkpoint)
+
+
+def collect_closed_same_actor_sim_campaigns_data(connections, *, service, subjects, as_of_ms, deadline,
+                                                raw_policy_sha256=None, checkpoint=None):
+    """Read one closed original SPOT or TREND SIM owner in the Main actor."""
+    from core.original_spot_capture_service import OriginalSpotCaptureService
+    from sqlite_safety import remaining_sqlite_timeout
+    from trading.original_raw_training import read_original_spot_sim_campaigns
+    from trading.original_spot_sim_training import _closed_owner_basis
+
+    if (type(service) is not OriginalSpotCaptureService or service.scope['bot'] not in ('SPOT', 'TREND')
+            or service.scope['mode'] != 'SIM'):
+        raise ValueError('actual closed same-actor SIM service required')
+    if type(subjects) is not tuple or not 1 <= len(subjects) <= 4096:
+        raise ValueError('bounded explicit original SPOT SIM subjects required')
+    if any(subject['cash_options'].get('owner_receipt') is not None for subject in subjects):
+        raise ValueError('SPOT SIM campaign DATA cannot include a LIVE owner receipt')
+    remaining_sqlite_timeout(deadline)
+    scope = service.scope
+    owners = _closed_owner_basis((service,), subjects, scope)
+    if owners['kind'] != 'original_spot_sim_closed_same_actor_owner_basis_v1':
+        raise ValueError('actual same-actor SIM owner basis required')
+    labels, corpus = read_original_spot_sim_campaigns(
+        connections, subjects=subjects, scope=scope, as_of_ms=as_of_ms, deadline=deadline,
+        raw_policy_sha256=raw_policy_sha256,
+    )
+    projections = {projection['entry_id']: projection for projection in corpus['campaign_projections']}
+    if (len(labels) != len(subjects) or len(projections) != len(subjects)
+            or set(projections) != {subject['entry_id'] for subject in subjects}):
+        raise ValueError('complete original SPOT SIM campaigns required')
+    campaigns = []
+    for subject in subjects:
+        if checkpoint is not None:
+            checkpoint()
+        campaigns.append(_closed_sim_campaign_projection(
+            (service,), subject, projections[subject['entry_id']], owners, deadline))
+    return tuple(campaigns)
+
+
+def collect_closed_trend_sim_campaigns_data(*, services, subjects, projections, scope, receipt_paths,
+                                            deadline, checkpoint=None):
+    """Project the active Main TREND SIM closed-worker selection as advisory DATA."""
+    from sqlite_safety import remaining_sqlite_timeout
+    from trading.native_finance_journal import _identity
+    from trading.original_spot_sim_training import _closed_worker_owner_basis
+    from trading.original_trend_worker_capture import _closed_audit_facts, _current_original_trend_sim_closed_read
+
+    if type(services) is not tuple or type(receipt_paths) is not tuple or not 2 <= len(services) == len(receipt_paths) <= 6:
+        raise ValueError('bounded original TREND SIM worker partitions required')
+    if (type(subjects) is not tuple or not 1 <= len(subjects) <= 4096
+            or type(projections) not in (tuple, list) or len(projections) != len(subjects)):
+        raise ValueError('bounded explicit original TREND SIM subjects and projections required')
+    selected_entries = {subject['entry_id'] for subject in subjects}
+    by_entry = {projection['entry_id']: projection for projection in projections}
+    if (len(by_entry) != len(subjects) or by_entry.keys() != selected_entries
+            or any(projection['scope'] != scope for projection in projections)):
+        raise ValueError('complete original TREND SIM campaign projections required')
+    if any(subject['cash_options'].get('owner_receipt') is not None for subject in subjects):
+        raise ValueError('TREND SIM campaign DATA cannot include a LIVE owner receipt')
+
+    if checkpoint is not None:
+        checkpoint()
+    remaining_sqlite_timeout(deadline)
+    owners = _closed_worker_owner_basis(services, subjects, scope)
+    current = _current_original_trend_sim_closed_read(refresh=True)
+    if current is None or tuple(service for service, _ in current.sources) != services:
+        raise ValueError('original TREND SIM closed worker roster changed')
+    audits = [_closed_audit_facts(audit) for _, audit in current.sources]
+    if [digest(audit) for audit in audits] != owners['closed_source_audit_sha256']:
+        raise ValueError('original TREND SIM worker partition audits changed')
+    roles = [audit['role'] for audit in audits]
+    identities = []
+    for service, path in zip(services, receipt_paths, strict=True):
+        remaining_sqlite_timeout(deadline)
+        identity = _identity(path, directory=False)
+        if identity != service.backend._receipt_identity() or identity in identities:
+            raise ValueError('original TREND SIM worker receipt partition differs')
+        identities.append(identity)
+
+    campaigns = []
+    for subject in subjects:
+        if checkpoint is not None:
+            checkpoint()
+        campaigns.append(_closed_sim_campaign_projection(
+            services, subject, by_entry[subject['entry_id']], owners, deadline,
+            receipt_identities=identities, receipt_roles=roles))
+    if identities != [_identity(path, directory=False) for path in receipt_paths]:
+        raise ValueError('original TREND SIM worker receipt partitions changed')
+    remaining_sqlite_timeout(deadline)
+    return tuple(campaigns)
+
+
+def _closed_sim_campaign_projection(services, subject, projection, owners, deadline, *,
+                                    receipt_identities=None, receipt_roles=None):
+    from datetime import datetime, timezone
+
+    from core.native_finance_receipt_reader import _persistence, _span_upper
+    from sqlite_safety import remaining_sqlite_timeout
+    from trading.native_finance_receipt_producer import inspect_native_finance_receipt_delivery
+
+    scope = services[0].scope
+    options = subject['cash_options']
+    available = datetime.fromisoformat(projection['label_available_time'])
+    elapsed = available - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    if elapsed.microseconds % 1000:
+        raise ValueError('exact original campaign millisecond bound required')
+    available_by_ms = (elapsed.days * 86400 + elapsed.seconds) * 1000 + elapsed.microseconds // 1000
+
+    references = {}
+    for reference in (
+        subject['feature_reference'], subject['upstream_reference'], *subject['producer_references'],
+        *options['observation_receipts'], *options['finance_receipts'],
+    ):
+        prior = references.setdefault(reference.record_id, reference)
+        if (prior.context is not reference.context or prior.observation is not reference.observation
+                or prior.delivery is not reference.delivery):
+            raise ValueError('conflicting original campaign receipt references')
+    if not 2 <= len(references) <= 130:
+        raise ValueError('bounded original campaign receipt inventory required')
+
+    records = []
+    receipt_identity = None
+    for record_id, reference in sorted(references.items()):
+        remaining_sqlite_timeout(deadline)
+        matches = [index for index, service in enumerate(services)
+                   if reference.delivery is not None and service.backend.delivery_for(record_id) is reference.delivery]
+        if len(matches) != 1:
+            raise ValueError('actual closed campaign delivery required')
+        proof = inspect_native_finance_receipt_delivery(reference.delivery).to_native()
+        persistence = _persistence(proof)
+        if (proof['record_id'] != record_id or proof['witness']['witness_kind'] != 'fact_commit_ack'
+                or not persistence['first_fact_commit_verified'] or not persistence['first_witness_commit_verified']):
+            raise ValueError('original campaign requires both first commit observations')
+        observations = {
+            key: persistence[key]
+            for key in ('fact_commit_observation', 'witness_commit_observation', 'readback_observation')
+        }
+        bounds = {key: _span_upper(span) for key, span in observations.items()}
+        if any(type(value) is not int or not 0 < value <= available_by_ms for value in bounds.values()):
+            raise ValueError('original campaign persistence exceeds its availability')
+        witness_upper = proof['witness']['available_by_ms']
+        if witness_upper is not None and witness_upper > available_by_ms:
+            raise ValueError('original campaign persisted witness exceeds its availability')
+        identity = proof['receipt_file_identity']
+        record = dict(record_id=record_id, record_sha256=proof['record_sha256'],
+            witness_sha256=proof['witness_sha256'], persistence_upper_ms=bounds,
+            persistence_observations=observations)
+        if receipt_identities is None:
+            if receipt_identity is None:
+                receipt_identity = identity
+            elif receipt_identity != identity:
+                raise ValueError('original campaign receipt file changed')
+        else:
+            index, = matches
+            if identity != receipt_identities[index] or proof['source_record']['scope'] != scope:
+                raise ValueError('original TREND SIM campaign delivery partition or scope differs')
+            record['receipt_index'] = index
+        records.append(record)
+
+    remaining_sqlite_timeout(deadline)
+    if receipt_identities is None:
+        result = dict(kind=f"closed_{scope['bot'].lower()}_sim_campaign_data_v2", schema_version=2,
+            scope=dict(scope), receipt_identity=receipt_identity)
+    else:
+        result = dict(kind='closed_trend_sim_campaign_data_v3', schema_version=3,
+            scope=dict(scope), receipt_identities=receipt_identities, receipt_roles=receipt_roles)
+    result.update(records=records, writer=owners,
+        projection=projection, available_by_ms=available_by_ms, training_qualified=False,
+        serving_authorized=False)
+    if len(canonical(result)) > 256 * 1024:
+        raise ValueError('bounded original campaign DATA required')
+    return result

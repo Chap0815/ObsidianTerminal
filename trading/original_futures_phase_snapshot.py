@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 import types
 
 _LIMIT = 2 * 1024 * 1024
@@ -99,7 +100,8 @@ def _guard():
             raise ValueError('original phase helper source changed')
         defaults=fn.__defaults__
         if (fn.__kwdefaults__ is not None or
-                (name=='_begin_phase_locked' and (type(defaults) is not tuple or len(defaults)!=1 or defaults[0] is not None)) or
+                (name=='_begin_phase_locked' and (type(defaults) is not tuple or len(defaults)!=2
+                    or defaults[0] is not None or defaults[1] is not None)) or
                 (name=='direct_market_roles' and (type(defaults)is not tuple or len(defaults)!=1 or defaults[0]is not False))or
                 (name not in('_begin_phase_locked','direct_market_roles') and defaults is not None)):
             raise ValueError('original phase helper defaults changed')
@@ -1824,16 +1826,7 @@ def begin_phase(phase, roles):
         manager=manager_frame.f_locals.get('self');native=frame.f_locals.get('self')
         if manager is None or manager.inner is not native or manager.owner is not native.owner or outer is None:
             raise ValueError('actual original native phase manager required')
-        from trading.native_training_qualification import _origin
-        allowed=[]
-        for role in ('_PublicCallScope.__enter__','_CatalogScope.__enter__'):
-            fn,binding=_origin('trading.original_futures_market_capture',role)
-            if outer.f_code is fn.__code__ and outer.f_globals is fn.__globals__ and binding.matches(fn):
-                allowed.append(role)
-        owner=outer.f_locals.get('self')
-        if (len(allowed)!=1 or owner is None or owner.manager is not manager
-                or owner.owner is not native.owner or owner.exchange is not native.exchange):
-            raise ValueError('actual original native scope required')
+        return _begin_phase_locked(phase, roles, guard_profiles, pre_scope=(outer, manager, native))
     else:
         outer=frame.f_back
         _caller('trading.original_futures_market_capture','_NativeTrace.__exit__',outer)
@@ -1844,7 +1837,7 @@ def begin_phase(phase, roles):
     return _begin_phase_locked(phase, roles, guard_profiles)
 
 
-def _begin_phase_locked(phase, roles, guard_profiles=None):
+def _begin_phase_locked(phase, roles, guard_profiles=None, pre_scope=None):
     token = _Token(_SEAL)
     if (_OPENING is not _PIN_OPENING or _LIVE is not _PIN_LIVE or _LIVE_LOCK is not _PIN_LOCK
             or _collect_phase is not _PIN_COLLECT_PHASE
@@ -1858,7 +1851,7 @@ def _begin_phase_locked(phase, roles, guard_profiles=None):
             if len(_PIN_LIVE)+len(_PIN_OPENING)>=_MAX_LIVE:
                 raise ValueError('live source phase budget exceeded')
             _PIN_OPENING[token]=0
-        result = _PIN_COLLECT_PHASE(token,phase,roles,guard_profiles)
+        result = _PIN_COLLECT_PHASE(token,phase,roles,guard_profiles,pre_scope)
         collected = True
         return result
     finally:
@@ -1869,7 +1862,7 @@ def _begin_phase_locked(phase, roles, guard_profiles=None):
                 _PIN_LIVE.pop(token,None)
 
 
-def _read_opening_source(token,path):
+def _read_opening_source(token,path,check_source_time):
     if (_read_source is not _PIN_READ_SOURCE_FN or _read_source.__code__ is not _PIN_READ_SOURCE_CODE
             or _read_source.__globals__ is not _PIN_READ_SOURCE_GLOBALS
             or _read_source.__defaults__ is not None or _read_source.__kwdefaults__ is not None
@@ -1877,13 +1870,16 @@ def _read_opening_source(token,path):
         raise ValueError('original source read helper changed')
     # Reserve the largest single read (including the overflow byte) before
     # releasing the lock. Replace it with the observed byte count before compile.
+    check_source_time()
     limit=_LIMIT+1
     with _PIN_LOCK:
         current=_PIN_OPENING[token]
         if sum(row['total'] for row in _PIN_LIVE.values())+sum(_PIN_OPENING.values())+limit>_MAX_LIVE_BYTES:
             raise ValueError('live source phase budget exceeded')
         _PIN_OPENING[token]=current+limit
+    check_source_time()
     raw,identity=_PIN_READ_SOURCE_FN(path)
+    check_source_time()
     total=current+len(raw)
     if total>_TOTAL:
         raise ValueError('source total byte budget exceeded')
@@ -1892,7 +1888,7 @@ def _read_opening_source(token,path):
     return raw,identity
 
 
-def _collect_phase(token,phase,roles,guard_profiles):
+def _collect_phase(token,phase,roles,guard_profiles,pre_scope):
     if (_read_opening_source is not _PIN_OPENING_SOURCE
             or _read_opening_source.__code__ is not _PIN_OPENING_SOURCE_CODE
             or _read_opening_source.__globals__ is not globals() or _read_opening_source.__defaults__ is not None
@@ -1908,7 +1904,45 @@ def _collect_phase(token,phase,roles,guard_profiles):
     from trading.native_training_qualification import _resolve
     files, role_paths, modules, source_paths, identities, total = {}, {}, {}, {}, {}, 0
     compiled, compile_data = {}, {}
-    for module_name, name in roles:
+    qualification = _PIN_QUALIFICATION_MODULE
+    deadline = qualification._ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+
+    def check_source_time():
+        if deadline is not None:
+            if time.monotonic is not _PIN_MONOTONIC:
+                raise ValueError('original phase deadline clock changed')
+            if _PIN_MONOTONIC() >= deadline:
+                raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
+
+    def check_bound_source(function, *args):
+        if deadline is None:
+            return function(*args)
+        check_source_time()
+        lock = qualification._ORIGIN_SOURCE_COMPILES_LOCK
+        remaining = deadline - _PIN_MONOTONIC()
+        if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
+            raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
+        try:
+            check_source_time()
+            result = function(*args)
+        finally:
+            lock.release()
+        check_source_time()
+        return result
+
+    # Authenticate the PRE scope from the same fresh Market-file read used by
+    # the phase. No other module is resolved and no token is published first.
+    scope_roles = ()
+    scope_matches = 0
+    if pre_scope is not None:
+        scope_roles = tuple(('trading.original_futures_market_capture', name) for name in (
+            '_PublicCallScope.__enter__', '_CatalogScope.__enter__',
+        ))
+        if phase != 'PRE' or any(role not in roles for role in scope_roles):
+            raise ValueError('original PRE source scope roles required')
+    ordered_roles = scope_roles + tuple(role for role in roles if role not in scope_roles) if scope_roles else roles
+    for index, (module_name, name) in enumerate(ordered_roles):
+        check_source_time()
         if (_header_phase_role is not _PIN_HEADER_ROLE or _header_phase_role.__code__ is not _PIN_HEADER_ROLE_CODE
                 or _header_phase_role.__globals__ is not globals()):
             raise ValueError('original header role source dispatch changed')
@@ -1952,7 +1986,7 @@ def _collect_phase(token,phase,roles,guard_profiles):
                     or _read_source.__defaults__ is not None or _read_source.__kwdefaults__ is not None
                     or _read_source.__closure__ is not None):
                 raise ValueError('original source read helper changed')
-            raw, file_identity = _PIN_OPENING_SOURCE(token,path)
+            raw, file_identity = _PIN_OPENING_SOURCE(token, path, check_source_time)
             identities[path] = file_identity
             total += len(raw)
             if total > _TOTAL:
@@ -1966,7 +2000,7 @@ def _collect_phase(token,phase,roles,guard_profiles):
                     or vars(_PIN_QUALIFICATION_MODULE).get('compile',builtins.compile) is not _PIN_COMPILE
                     or type(raw) is not bytes):
                 raise ValueError('original phase compile dispatch required')
-            source_key, root = _PIN_SOURCE_COMPILE(path, raw, compiled)
+            source_key, root = check_bound_source(_PIN_SOURCE_COMPILE, path, raw, compiled)
             if (type(source_key) is not tuple or len(source_key)!=3
                     or source_key[0] is not path or type(source_key[1]) is not str or len(source_key[1])!=64
                     or type(source_key[2]) is not int or source_key[2]!=sys.flags.optimize
@@ -1975,6 +2009,38 @@ def _collect_phase(token,phase,roles,guard_profiles):
                 raise ValueError('original phase compile DATA required')
             files[path] = (raw, root)
             compile_data[path] = (raw, source_key, root)
+        if index < len(scope_roles):
+            outer, manager, native = pre_scope
+            if (_codec_current is not _PIN_CODEC_CHECK
+                    or _codec_current.__code__ is not _PIN_CODEC_CHECK_CODE
+                    or _qualification_current is not _PIN_Q_CHECK
+                    or _qualification_current.__code__ is not _PIN_Q_CHECK_CODE
+                    or not _codec_current() or not _qualification_current()):
+                raise ValueError('original PRE scope loaded checker changed')
+            freeze = vars(_PIN_CODEC_MODULE).get('freeze_function')
+            if (freeze is not _PIN_FREEZE_FN or freeze.__code__ is not _PIN_FREEZE_CODE
+                    or freeze.__globals__ is not _PIN_FREEZE_GLOBALS or freeze.__defaults__ is not None
+                    or freeze.__closure__ is not None):
+                raise ValueError('original PRE scope freeze function changed')
+            defaults = freeze.__kwdefaults__
+            if (type(defaults) is not dict or len(defaults) != 1
+                    or type(next(iter(defaults))) is not str or next(iter(defaults)) != '_code_prefixes'
+                    or next(iter(defaults.values())) is not None):
+                raise ValueError('original PRE scope freeze defaults changed')
+            _, source_key, root = compile_data[path]
+            fn, binding = check_bound_source(
+                _PIN_LOADED_CHECK, module_name, name, module, function, path, source_key,
+                root, compiled, freeze, name,
+            )
+            if outer.f_code is fn.__code__ and outer.f_globals is fn.__globals__ and binding.matches(fn):
+                scope_matches += 1
+            if index + 1 == len(scope_roles):
+                if scope_matches != 1:
+                    raise ValueError('actual original native scope required')
+                owner = outer.f_locals.get('self')
+                if (owner is None or owner.manager is not manager
+                        or owner.owner is not native.owner or owner.exchange is not native.exchange):
+                    raise ValueError('actual original native scope required')
         file_identity = identities.get(path)
         if (file_identity is not None and canonical_spelling is not None
                 and len is _PIN_LEN and len(canonical_spelling) <= 4096
@@ -1982,6 +2048,7 @@ def _collect_phase(token,phase,roles,guard_profiles):
             source_paths[module_name] = (module, module.__file__, canonical_spelling, file_identity, path)
     source_only_modules=()
     if any(module_name=='_collections_abc'for module_name,_name in roles):
+        check_source_time()
         # An alias facade is a real source file, not a fictitious function.
         # Register it before the existing per-phase/live-byte admission.
         facade=sys.modules.get('collections.abc')
@@ -1992,15 +2059,16 @@ def _collect_phase(token,phase,roles,guard_profiles):
         if facade_path not in files:
             if len(files)>=64 or _read_source is not _PIN_READ_SOURCE_FN or _read_source.__code__ is not _PIN_READ_SOURCE_CODE:
                 raise ValueError('bounded original facade source reader required')
-            raw,identity=_PIN_OPENING_SOURCE(token,facade_path)
+            raw,identity=_PIN_OPENING_SOURCE(token,facade_path,check_source_time)
             if not _qualification_current():raise ValueError('original facade source compiler changed')
-            source_key,root=_PIN_SOURCE_COMPILE(facade_path,raw,compiled)
+            source_key,root=check_bound_source(_PIN_SOURCE_COMPILE,facade_path,raw,compiled)
             total+=len(raw)
             if total>_TOTAL:raise ValueError('source total byte budget exceeded')
             files[facade_path]=(raw,root);identities[facade_path]=identity
             compile_data[facade_path]=(raw,source_key,root)
         modules['collections.abc']=(facade,facade_path);source_only_modules=('collections.abc',)
     if any(module_name=='http.cookiejar'for module_name,_name in roles):
+        check_source_time()
         jar_module=sys.modules.get('requests.cookies')
         if(type(jar_module)is not types.ModuleType or any(type(key)is not str for key in vars(jar_module))or type(vars(jar_module).get('__file__'))is not str
                 or not 0<len(vars(jar_module)['__file__'])<=4096):raise ValueError('native Requests jar class source path required')
@@ -2010,20 +2078,24 @@ def _collect_phase(token,phase,roles,guard_profiles):
                     or _read_source.__globals__ is not _PIN_READ_SOURCE_GLOBALS or _read_source.__defaults__ is not None
                     or _read_source.__kwdefaults__ is not None or _read_source.__closure__ is not None or not _qualification_current()):
                 raise ValueError('bounded original Requests class-source reader required')
-            raw,identity=_PIN_OPENING_SOURCE(token,jar_path);source_key,root=_PIN_SOURCE_COMPILE(jar_path,raw,compiled)
+            raw,identity=_PIN_OPENING_SOURCE(token,jar_path,check_source_time)
+            source_key,root=check_bound_source(_PIN_SOURCE_COMPILE,jar_path,raw,compiled)
             total+=len(raw)
             if total>_TOTAL:raise ValueError('source total byte budget exceeded')
             files[jar_path]=(raw,root);identities[jar_path]=identity;compile_data[jar_path]=(raw,source_key,root)
         modules['requests.cookies']=(jar_module,jar_path);source_only_modules=source_only_modules+('requests.cookies',)
     if types.MappingProxyType is not _PIN_MAPPING_PROXY:
         raise ValueError('original immutable phase path map required')
+    check_source_time()
     with _PIN_LOCK:
         if _PIN_OPENING.get(token)!=total:
             raise ValueError('original opening source phase charge differs')
-        _PIN_LIVE[token] = dict(actor=_actor(), phase=phase, roles=roles, role_paths=role_paths,
+        state = dict(actor=_actor(), phase=phase, roles=roles, role_paths=role_paths,
                             files=files, modules=modules, source_paths=types.MappingProxyType(source_paths), total=total, seen=set(), guard_profiles=guard_profiles,
                             compiled=compiled, compile_data=types.MappingProxyType(compile_data),
                             source_only_modules=source_only_modules)
+        check_source_time()
+        _PIN_LIVE[token] = state
         del _PIN_OPENING[token]
     return token
 
@@ -2127,8 +2199,26 @@ def resolve_phase(token, module_name, name):
             or loaded_check.__defaults__ is not None or loaded_check.__kwdefaults__ is not None
             or loaded_check.__closure__ is not None):
         raise ValueError('original shared loaded checker changed')
-    result = loaded_check(module_name, name, module, function, path, source_key,
-                          root, state['compiled'], freeze_function, name.removesuffix('.__wrapped__'))
+    args = (module_name, name, module, function, path, source_key,
+            root, state['compiled'], freeze_function, name.removesuffix('.__wrapped__'))
+    deadline = qualification._ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    if deadline is None:
+        result = loaded_check(*args)
+    else:
+        if time.monotonic is not _PIN_MONOTONIC:
+            raise ValueError('original phase deadline clock changed')
+        lock = qualification._ORIGIN_SOURCE_COMPILES_LOCK
+        remaining = deadline - _PIN_MONOTONIC()
+        if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
+            raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
+        try:
+            if _PIN_MONOTONIC() >= deadline:
+                raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
+            result = loaded_check(*args)
+        finally:
+            lock.release()
+        if _PIN_MONOTONIC() >= deadline:
+            raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
     if state['compiled'].get(path) is not root:
         raise ValueError('source phase compile data changed during loaded check')
     state['seen'].add(role)
@@ -2237,41 +2327,56 @@ def end_phase(token):
         current_guards=_guard()
         if current_guards!=state['guard_profiles']:raise ValueError('phase guard source profiles changed')
         _caller('trading.original_futures_market_capture', '_NativeTrace.__enter__' if state['phase'] == 'PRE' else '_market_post', inspect.currentframe().f_back)
+        qualification = _PIN_QUALIFICATION_MODULE
+        deadline = qualification._ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+        if deadline is not None and time.monotonic is not _PIN_MONOTONIC:
+            raise ValueError('original phase deadline clock changed')
+
+        def check_source_time():
+            if deadline is not None and _PIN_MONOTONIC() >= deadline:
+                raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
+
         coverage=state['seen']|state.get('data_seen',set())
         if state.get('source_only_modules')and state.get('participant_policy')!='phase_endpoint_executed_participants_v2':
             raise ValueError('header facade source is V3 participant-only')
         if coverage!=set(state['roles'])or state.get('participant_policy')is None and state['seen']!=set(state['roles']):
             raise ValueError('source phase role roster incomplete')
         for name, (module, path) in state['modules'].items():
+            check_source_time()
             if (sys.modules.get(name) is not module or type(module)is not types.ModuleType or type(module.__file__) is not str
                     or Path(module.__file__).resolve(strict=True) != path):
                 raise ValueError('source phase module or file mapping changed')
-        entries = []
+        source_entries = {}
         for path, (before, root) in state['files'].items():
+            check_source_time()
             if state['compiled'].get(path) is not root:
                 raise ValueError('source phase compile data changed')
             after = _read(path)
             if before != after:
                 raise ValueError('source changed across phase endpoints')
-            entries.append((hashlib.sha256(str(path).encode()).hexdigest(),
-                            hashlib.sha256(before).hexdigest(),len(before)))
+            check_source_time()
+            # The endpoint bytes matched. Both digests describe these swept bytes.
+            source_entries[path] = (hashlib.sha256(str(path).encode()).hexdigest(),
+                                    hashlib.sha256(before).hexdigest(), len(before))
         from trading.original_persistence_receipts import canonical, digest
         if canonical is not _PIN_CANONICAL or digest is not _PIN_DIGEST:raise ValueError('original phase canonical dispatch changed')
         policy_entries=[]
         for name,(module,path) in sorted(state['modules'].items()):
-            data=state['files'][path][0]
-            policy_entries.append(dict(module=name,source_path_sha256=hashlib.sha256(str(path).encode()).hexdigest(),
-                start_bytes_sha256=hashlib.sha256(data).hexdigest(),end_bytes_sha256=hashlib.sha256(data).hexdigest(),
-                byte_count=len(data),roles=sorted(role for module_name,role in state['roles'] if module_name==name)))
+            path_sha, bytes_sha, byte_count = source_entries[path]
+            policy_entries.append(dict(module=name,source_path_sha256=path_sha,
+                start_bytes_sha256=bytes_sha,end_bytes_sha256=bytes_sha,
+                byte_count=byte_count,roles=sorted(role for module_name,role in state['roles'] if module_name==name)))
         snapshot=dict(phase=state['phase'],snapshot_id=uuid.uuid4().hex,pid=state['actor'][0],
             thread_id=state['actor'][1],entries=policy_entries,roster_sha256=digest(policy_entries),
             guard_profiles=current_guards,end_sweep_verified=True)
         if state.get('participant_policy')is not None:
             snapshot.update(participant_policy=state['participant_policy'],qualified_roles=[list(role)for role in sorted(state['seen'])],special_code_roles=[list(role)for role in sorted(state.get('special_code_roles',set()))])
             if state.get('source_only_modules'):snapshot['source_only_modules']=list(state['source_only_modules'])
+        check_source_time()
         if len(canonical(snapshot))>128*1024:raise ValueError('bounded source phase receipt bytes')
         receipt=_PhaseReceipt(_SEAL)
         with _LIVE_LOCK:
+            check_source_time()
             if len(_PHASES)>=128:raise ValueError('bounded source phase receipt registry')
             _PHASES[receipt]=snapshot
         return receipt
@@ -2295,6 +2400,14 @@ def seal_pair(pre, post, facts):
     state=frame.f_locals.get('state'); owner=frame.f_locals.get('self')
     if type(state) is not dict or owner is None or owner.facts is not facts or state.get('pre_phase') is not pre or state.get('post_phase') is not post:
         raise ValueError('actual native phase pair owner required')
+    deadline_monotonic = state.get('post_deadline')
+    if deadline_monotonic is not None:
+        from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+        active_deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+        if (frame.f_locals.get('deadline') is not deadline_monotonic
+                or active_deadline is None or active_deadline > deadline_monotonic):
+            raise ValueError('actual native phase pair deadline required')
+        deadline_monotonic = active_deadline
     if type(pre) is not _PhaseReceipt or type(post) is not _PhaseReceipt:
         raise ValueError('genuine phase receipts required')
     first=_PHASES.get(pre);second=_PHASES.get(post)
@@ -2353,10 +2466,25 @@ def seal_pair(pre, post, facts):
     raw=canonical(facts)
     if len(raw)>2*1024*1024:raise ValueError('bounded native phase pair bytes')
     pair=_Pair(_SEAL)
-    with _LIVE_LOCK:
-        if len(_PAIRS)>=128 or sum(len(row[2]) for row in _PAIRS.values())+len(raw)>16*1024*1024:
-            raise ValueError('bounded native phase pair registry')
-        _PAIRS[pair]=(pre,post,raw,digest(facts))
+    lock=_LIVE_LOCK
+    if lock is not _PIN_LOCK:raise ValueError('original phase pair registry lock changed')
+    acquired=False
+    try:
+        if deadline_monotonic is not None:
+            remaining=deadline_monotonic-time.monotonic()
+            acquired=remaining>0 and lock.acquire(timeout=min(remaining,threading.TIMEOUT_MAX))
+            if not acquired or time.monotonic() >= deadline_monotonic:
+                raise TimeoutError('native phase pair admission deadline expired')
+        # The bounded path already owns the original reentrant lock.
+        with lock:
+            if len(_PAIRS)>=128 or sum(len(row[2]) for row in _PAIRS.values())+len(raw)>16*1024*1024:
+                raise ValueError('bounded native phase pair registry')
+            facts_sha256=digest(facts)
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError('native phase pair admission deadline expired')
+            _PAIRS[pair]=(pre,post,raw,facts_sha256)
+    finally:
+        if acquired:lock.release()
     return pair
 
 
@@ -2486,12 +2614,14 @@ _PIN_CODEC_GLOBALS=tuple((name,vars(_PIN_CODEC_MODULE)[name]) for name in
     ('CodeType','FunctionType','MethodType','timedelta','LoadedCodeIdentityUnavailable','hashlib','math','struct','sys','json','builtins','_PREFIX_CHECK'))
 _PIN_Q_ALIASES=tuple((name,vars(_PIN_QUALIFICATION_MODULE)[name]) for name in
     ('importlib','sys','sha256','CodeType','FunctionType','ModuleType','MappingProxyType',
-    '_ORIGIN_SOURCE_COMPILE_BUILTIN','_ORIGIN_OCCURRENCE_DISPATCH','_ORIGIN_SOURCE_COMPILES','_ORIGIN_CODE_INDEX','_ORIGIN_CODE_PREFIXES','_ORIGIN_SOURCE_COMPILES_LOCK'))
+    '_ORIGIN_SOURCE_COMPILE_BUILTIN','_ORIGIN_OCCURRENCE_DISPATCH','_ORIGIN_SOURCE_COMPILES','_ORIGIN_CODE_INDEX','_ORIGIN_CODE_PREFIXES','_ORIGIN_SOURCE_COMPILES_LOCK',
+    '_ORIGINAL_QUOTE_SOURCE_DEADLINE','OriginalQuoteSourceDeadlineExpired'))
 _PIN_IMPORT_MODULE=_PIN_QUALIFICATION_MODULE.importlib.import_module
 _PIN_IMPORT_MODULE_CODE=_PIN_IMPORT_MODULE.__code__
 _PIN_IMPORT_MODULE_GLOBALS=_PIN_IMPORT_MODULE.__globals__
 _PIN_IMPORT_MODULE_DEFAULTS=_PIN_IMPORT_MODULE.__defaults__
 _PIN_GETATTR=builtins.getattr
+_PIN_MONOTONIC=time.monotonic
 _PIN_LIMITS_FN=_limits_current
 _PIN_LIMITS_CODE=_limits_current.__code__
 _PIN_STATE_FN=_state

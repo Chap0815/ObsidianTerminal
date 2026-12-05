@@ -40,6 +40,10 @@ class SpotCapturedOperation:
     receipt_emissions: list = field(default_factory=list)
 
 
+class OriginalEntryCapturePreparationDeadlineExpired(TimeoutError):
+    """Capture could not be prepared before starting the candidate operation."""
+
+
 class OriginalSpotCaptureService:
     """One explicit DEV actor, bounded shared queue and supervised writer."""
     def __init__(self,host,*,connection,journal_capability,owner_journal_capability,
@@ -155,13 +159,21 @@ class OriginalSpotCaptureService:
         if self._stopping:return False
         return self.writer.start()
 
-    def _reap(self):
+    def _reap(self, *, deadline_monotonic=None):
+        options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+        pending = self._pending
         retained=[]
-        for binding in self._pending:
-            status=self.backend.binding_status(binding).to_native()
-            if status['sealed'] and status['pending']==0:self.backend.release_binding(binding)
-            else:retained.append(binding)
-        self._pending=retained
+        index = 0
+        try:
+            for binding in pending:
+                status=self.backend.binding_status(binding, **options).to_native()
+                if not status['sealed']:
+                    self.backend.seal_binding(binding, **options)
+                if status['pending']==0:self.backend.release_binding(binding, **options)
+                else:retained.append(binding)
+                index += 1
+        finally:
+            self._pending = retained + pending[index:]
 
     def _on_feature(self,observation):
         self._host()
@@ -215,7 +227,7 @@ class OriginalSpotCaptureService:
         self._emit_observation(observation,enqueue_original_spot_entry_observation)
 
     def _remember_owner_epochs(self):
-        if self._operation is None:return
+        if self._operation is None or not self._operation.owner_sessions:return
         from trading.native_owner_write_capture import native_owner_write_observations
         from trading.native_owner_write_journal import inspect_native_owner_write_observation
         for session in self._operation.owner_sessions:
@@ -250,7 +262,7 @@ class OriginalSpotCaptureService:
         return None
 
     @contextmanager
-    def observe_operation(self,*,deadline,entry_id=None):
+    def observe_operation(self,*,deadline,entry_id=None,prepare_entry_deadline=None):
         """Observe actual entry/exit/recovery calls without owning their txn."""
         self._host()
         if self._stopping or self._operation is not None or self.connection.in_transaction:
@@ -258,24 +270,88 @@ class OriginalSpotCaptureService:
         if (type(deadline) not in (int,float) or not math.isfinite(deadline)
                 or not time.monotonic()<deadline):
             raise ValueError('finite future spot capture deadline required')
-        self._reap()
-        if self.start() is not True:raise ValueError('spot receipt writer could not start')
+        if prepare_entry_deadline is None:
+            self._reap()
+        else:
+            reap_deadline = min(prepare_entry_deadline, deadline)
+            try:
+                self._reap(deadline_monotonic=reap_deadline)
+                if time.monotonic() >= reap_deadline:
+                    raise TimeoutError('original entry deadline expired before writer start')
+            except TimeoutError as error:
+                raise OriginalEntryCapturePreparationDeadlineExpired('original entry receipt reap deadline expired') from error
+        if prepare_entry_deadline is not None and getattr(self, '_market_sources_enabled', False) is True:
+            # The explicit market capture opt-in launched this writer before scan timing.
+            try:
+                started = self.writer.started(deadline_monotonic=reap_deadline)
+            except TimeoutError as error:
+                raise OriginalEntryCapturePreparationDeadlineExpired('original entry writer start confirmation deadline expired') from error
+        else:
+            started = self.start()
+        if started is not True:raise ValueError('spot receipt writer could not start')
         operation=SpotCapturedOperation(self._context('native-operation',entry_id))
         self.last_operation=operation
         self._operation=operation;self._deadline=deadline
         stack=ExitStack();operation_completed=False
         try:
+            prepared_capture = None
+            if prepare_entry_deadline is not None:
+                from trading.native_training_qualification import (
+                    OriginalQuoteSourceDeadlineExpired, _ORIGINAL_QUOTE_SOURCE_DEADLINE,
+                    _require_quote_source_time, original_quote_source_deadline,
+                )
+                # Source proof must finish before finance/state binds any receipts to this operation.
+                try:
+                    with original_quote_source_deadline(min(prepare_entry_deadline, deadline)):
+                        source_deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+                        _require_quote_source_time(source_deadline)
+                        prepared_capture = self._runtime_capture(operation)
+                        _require_quote_source_time(source_deadline)
+                except OriginalQuoteSourceDeadlineExpired as error:
+                    raise OriginalEntryCapturePreparationDeadlineExpired('original entry capture preparation deadline expired') from error
             from trading.native_finance_capture import native_finance_capture_receipt_binding
-            operation.finance_session=stack.enter_context(self._finance_session(deadline,operation.context))
+            if prepare_entry_deadline is None:
+                operation.finance_session=stack.enter_context(self._finance_session(deadline,operation.context))
+            else:
+                with original_quote_source_deadline(source_deadline):
+                    try:
+                        operation.finance_session = stack.enter_context(self._finance_session(
+                            deadline, operation.context, setup_deadline_monotonic=source_deadline))
+                    except TimeoutError as error:
+                        raise OriginalEntryCapturePreparationDeadlineExpired(
+                            'original entry finance session setup deadline expired') from error
+                    # The observer only reads source identity until the actual entry starts.
+                    # Prepare it before admitting the binding so a setup timeout needs no seal.
+                    try:
+                        _require_quote_source_time(source_deadline)
+                        prepared_state = stack.enter_context(self._state_session(operation))
+                        _require_quote_source_time(source_deadline)
+                    except TimeoutError as error:
+                        operation.finance_session = None
+                        raise OriginalEntryCapturePreparationDeadlineExpired(
+                            'original entry state session setup deadline expired') from error
             binding=native_finance_capture_receipt_binding(operation.finance_session)
-            operation.bindings.append(binding);self.backend.register_binding(binding)
-            operation.state_session=stack.enter_context(self._state_session(operation))
+            if prepare_entry_deadline is None:
+                operation.bindings.append(binding);self.backend.register_binding(binding)
+                operation.state_session=stack.enter_context(self._state_session(operation))
+            else:
+                try:
+                    self.backend.register_binding(binding, deadline_monotonic=source_deadline)
+                except TimeoutError as error:
+                    # ExitStack closes the unused session. Only admitted bindings need sealing.
+                    operation.finance_session = None
+                    raise OriginalEntryCapturePreparationDeadlineExpired(
+                        'original entry receipt registration deadline expired') from error
+                operation.bindings.append(binding)
+                operation.state_session=prepared_state
             operation.entry_session=stack.enter_context(self._entry_session(operation))
             if self.scope['bot'] in ('SPOT','TREND'):
                 try:
                     operation.recovery_read_session=stack.enter_context(self._recovery_read_session(operation))
                 except Exception:
                     self._failures+=1
+            if prepared_capture is not None:
+                operation.feature_capture = prepared_capture
             yield operation
             operation_completed=True
             # Explicit FUTURES private family only. No default/legacy RPC and
@@ -331,9 +407,15 @@ class OriginalSpotCaptureService:
             self._operation=None
             for binding in operation.bindings:
                 try:
-                    self.backend.seal_binding(binding)
+                    if prepare_entry_deadline is None:
+                        self.backend.seal_binding(binding)
+                    else:
+                        self.backend.seal_binding(binding, deadline_monotonic=source_deadline)
                     self._pending.append(binding)
                 except BaseException as error:
+                    if prepare_entry_deadline is not None and isinstance(error, TimeoutError):
+                        self._pending.append(binding)
+                        continue
                     self._failures+=1
                     if primary is not None:primary.add_note('Spot capture seal: '+type(error).__name__)
                     elif interruption is not None:interruption.add_note('Spot capture seal: '+type(error).__name__)
@@ -368,9 +450,16 @@ class OriginalSpotCaptureService:
             if primary is None and interruption is not None:raise interruption
 
     def invoke_entry(self,function,args=(),kwargs=None,*,deadline):
-        with self.observe_operation(deadline=deadline) as operation:
-            capture=self._runtime_capture(operation)
-            operation.feature_capture=capture
+        preparation = {}
+        if self.scope['bot'] == 'FUTURES' and type(kwargs) is dict:
+            candidate = kwargs.get('deadline_monotonic')
+            if type(candidate) in (int, float) and -math.inf < candidate < math.inf:
+                preparation['prepare_entry_deadline'] = candidate
+        with self.observe_operation(deadline=deadline, **preparation) as operation:
+            capture = operation.feature_capture
+            if not preparation:
+                capture = self._runtime_capture(operation)
+                operation.feature_capture = capture
             result=capture.invoke_entry(function,args=args,kwargs=kwargs)
         return result,operation
 

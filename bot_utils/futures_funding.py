@@ -1011,7 +1011,14 @@ def get_funding_info(
     _check_candidate_funding_deadline(deadline_monotonic)
     # OI 24h change  compute from cached history
     oi_change: Optional[float] = None
-    with _OI_LOCK:
+    lock = _OI_LOCK
+    if deadline_monotonic is None:
+        lock.acquire()
+    else:
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0 or not lock.acquire(timeout=remaining):
+            raise FuturesScanFundingDeadlineExpired("candidate funding/OI scan deadline expired waiting for history")
+    try:
         _check_candidate_funding_deadline(deadline_monotonic)
         # Only touch _OI_HISTORY when we have a real reading, so we don't
         # leave empty lists hanging.
@@ -1044,5 +1051,7 @@ def get_funding_info(
         # Periodically sweep symbols whose newest data is past retention.
         _maybe_sweep_oi_history(now)
         _finish_original_futures_oi_history(_OI_HISTORY.get(symbol_full))
+    finally:
+        lock.release()
 
     return rate, oi_usdt, oi_change

@@ -5,12 +5,17 @@ It does not claim that CPython/OpenSSL has acquired later native security fixes.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 import hashlib
 import importlib.metadata
 import os
 from pathlib import Path
 import ssl
+import sys
+import time
+from types import MethodType
 from urllib.parse import urlsplit
 
 import certifi
@@ -20,16 +25,131 @@ from requests.sessions import merge_setting
 from requests.utils import get_environ_proxies
 from urllib3.connection import HTTPSConnection
 from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.util.ssltransport import SSLTransport
 
 CERTIFI_VERSION = '2026.10.19'
 CERTIFI_BUNDLE_SHA256 = '50f79f98dac192b20dbf73f35c56f0b0c557ab267ff5199d1117cc1180b70785'
 _PROFILE_CACHE = None
 _RESEARCH_PROFILE = None
 _RESEARCH_BINDING = None
+_ENTRY_ORDER_DISPATCH = ContextVar('native_entry_order_dispatch', default=None)
+_PUBLIC_READ_DEADLINE = ContextVar('native_public_read_deadline', default=None)
 
 
 class NativeTLSPolicyError(RuntimeError):
     """The pinned trust contract is unavailable; no default-trust fallback."""
+
+
+@dataclass(slots=True)
+class _PublicReadDeadline:
+    session: _PinnedSession
+    adapter: _PinnedAdapter
+    deadline: float
+    active: bool = False
+    request: requests.PreparedRequest | None = None
+    sockets: dict = field(default_factory=dict)
+
+    def bind_socket(self, sock):
+        if type(sock) is ssl.SSLSocket:
+            self._bind_receive(sock, 'recv_into')
+        elif type(sock) is SSLTransport and type(sock.socket) is ssl.SSLSocket:
+            self._bind_receive(sock, 'recv_into')
+            self._bind_receive(sock.socket, 'recv')
+
+    def _bind_receive(self, sock, name):
+        namespace = vars(sock)
+        key = (sock, name)
+        existing = self.sockets.get(key)
+        if existing is not None:
+            if namespace.get(name) is not existing[0]:
+                raise NativeTLSPolicyError('bound public TLS receiver changed')
+            self.sockets[key] = (existing[0], self.request)
+            return
+        if name in namespace:
+            raise NativeTLSPolicyError('public TLS receiver was replaced')
+        receive = getattr(sock, name)
+
+        def bounded_receive(*args, **kwargs):
+            current = self.sockets.get(key)
+            if (_PUBLIC_READ_DEADLINE.get() is not self or current is None
+                    or self.request is None or self.request is not current[1]):
+                return receive(*args, **kwargs)
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('public TLS read deadline expired')
+            timeout = sock.gettimeout()
+            if timeout is not None and timeout <= remaining:
+                return receive(*args, **kwargs)
+            sock.settimeout(remaining)
+            try:
+                return receive(*args, **kwargs)
+            finally:
+                if sock.fileno() >= 0:
+                    sock.settimeout(timeout)
+
+        self.sockets[key] = (bounded_receive, self.request)
+        namespace[name] = bounded_receive
+
+
+@contextmanager
+def bound_public_read_transport(client, deadline):
+    """Bound individual native reads for the caller's owned GET receiver."""
+    session = getattr(client, 'session', None)
+    adapter = session.adapters.get('https://') if type(session) is _PinnedSession else None
+    if type(adapter) is not _PinnedAdapter:
+        yield
+        return
+    read = _PublicReadDeadline(session, adapter, deadline)
+    token = _PUBLIC_READ_DEADLINE.set(read)
+    try:
+        yield
+    finally:
+        try:
+            for (sock, name), (receive, _request) in read.sockets.items():
+                namespace = vars(sock)
+                if namespace.get(name) is receive:
+                    del namespace[name]
+            read.sockets.clear()
+        finally:
+            _PUBLIC_READ_DEADLINE.reset(token)
+
+
+@dataclass(slots=True)
+class _EntryOrderDispatch:
+    session: _PinnedSession
+    adapter: _PinnedAdapter
+    deadline: float
+    not_submitted: Exception
+    unresolved: Exception
+    attempted: bool = False
+    request: requests.PreparedRequest | None = None
+    adapter_active: bool = False
+    connection: _PinnedHTTPSConnection | None = None
+    write_phase: str = 'idle'
+
+    def require_time(self):
+        if time.monotonic() >= self.deadline:
+            raise self.unresolved if self.attempted else self.not_submitted
+
+
+@contextmanager
+def bound_entry_order_transport(create, deadline, not_submitted, unresolved):
+    """Bind one native SDK create to its actual pinned HTTPS adapter."""
+    client = create.__self__ if type(create) is MethodType else None
+    session = getattr(client, 'session', None)
+    if type(session) is not _PinnedSession:
+        yield
+        return
+    adapter = session.adapters.get('https://')
+    if type(adapter) is not _PinnedAdapter:
+        yield
+        return
+    dispatch = _EntryOrderDispatch(session, adapter, deadline, not_submitted, unresolved)
+    token = _ENTRY_ORDER_DISPATCH.set(dispatch)
+    try:
+        yield
+    finally:
+        _ENTRY_ORDER_DISPATCH.reset(token)
 
 
 @dataclass(frozen=True)
@@ -237,7 +357,57 @@ class _PinnedHTTPSConnection(HTTPSConnection):
 
     def request(self,*args,**kwargs):
         _check_connection(self)
-        return super().request(*args,**kwargs)
+        dispatch = _ENTRY_ORDER_DISPATCH.get()
+        bounded = dispatch is not None and dispatch.adapter_active and dispatch.request is not None
+        if bounded:
+            if dispatch.connection is not None:
+                raise NativeTLSPolicyError('nested bound entry order connection request')
+            method = args[0] if args else kwargs.get('method')
+            url = args[1] if len(args) > 1 else kwargs.get('url')
+            if method != dispatch.request.method or url != dispatch.request.path_url:
+                raise NativeTLSPolicyError('bound entry order HTTP request changed')
+            dispatch.require_time()
+            dispatch.connection = self
+            dispatch.write_phase = 'headers'
+        try:
+            return super().request(*args,**kwargs)
+        finally:
+            if bounded:
+                dispatch.connection = None
+                dispatch.write_phase = 'idle'
+
+    def getresponse(self):
+        read = _PUBLIC_READ_DEADLINE.get()
+        if read is not None and read.active and read.request is not None:
+            read.bind_socket(self.sock)
+        return super().getresponse()
+
+    def send(self, data):
+        dispatch = _ENTRY_ORDER_DISPATCH.get()
+        if dispatch is None or dispatch.connection is not self or dispatch.write_phase == 'body':
+            return super().send(data)
+        if dispatch.write_phase == 'connecting' and type(data) is bytes and data.startswith(b'CONNECT '):
+            return super().send(data)
+        if dispatch.write_phase != 'headers':
+            raise NativeTLSPolicyError('nested bound entry order header write')
+        dispatch.require_time()
+        if self.sock is None and self.auto_open:
+            dispatch.write_phase = 'connecting'
+            self.connect()
+        sock = self.sock
+        if type(data) is not bytes or sock is None or self.debuglevel > 0:
+            raise NativeTLSPolicyError('bound entry order requires native TLS header bytes')
+        dispatch.write_phase = 'sending'
+        # Keep CPython's original audit event before the first header write.
+        # The audit callback can take time, so the final clock check follows it.
+        sys.audit('http.client.send', self, data)
+        if self.sock is not sock:
+            raise NativeTLSPolicyError('bound entry order TLS socket changed')
+        _check_connection(self)
+        dispatch.require_time()
+        dispatch.attempted = True
+        sock.sendall(data)
+        dispatch.write_phase = 'body'
 
 
 class _PinnedHTTPSConnectionPool(HTTPSConnectionPool):
@@ -327,7 +497,41 @@ class _PinnedAdapter(HTTPAdapter):
             raise NativeTLSPolicyError('native exchange transport requires HTTPS')
         _verify_arguments(kwargs.get('verify',True),kwargs.get('cert'))
         validate_context(self._native_context)
-        return super().send(request,*args,**kwargs)
+        dispatch = _ENTRY_ORDER_DISPATCH.get()
+        if dispatch is not None and dispatch.request is request:
+            if dispatch.adapter is not self:
+                raise NativeTLSPolicyError('bound entry order TLS adapter changed')
+            if dispatch.adapter_active:
+                raise NativeTLSPolicyError('nested bound entry order adapter dispatch')
+            dispatch.require_time()
+            dispatch.adapter_active = True
+            try:
+                response = super().send(request,*args,**kwargs)
+            except BaseException as error:
+                # Only our first-write veto proves this lower path never wrote.
+                if error is not dispatch.not_submitted:
+                    dispatch.attempted = True
+                raise
+            else:
+                dispatch.attempted = True
+                return response
+            finally:
+                dispatch.adapter_active = False
+        if dispatch is not None and dispatch.adapter_active:
+            dispatch.adapter_active = False
+            try:
+                return super().send(request,*args,**kwargs)
+            finally:
+                dispatch.adapter_active = True
+        read = _PUBLIC_READ_DEADLINE.get()
+        if read is None:
+            return super().send(request,*args,**kwargs)
+        previous = read.active
+        read.active = read.adapter is self and read.request is request
+        try:
+            return super().send(request,*args,**kwargs)
+        finally:
+            read.active = previous
 
 
 class _PinnedSession(requests.Session):
@@ -355,7 +559,28 @@ class _PinnedSession(requests.Session):
         adapter = self.get_adapter(request.url)
         if type(adapter) is not _PinnedAdapter:
             raise NativeTLSPolicyError('native TLS adapter was replaced')
-        return super().send(request,**kwargs)
+        dispatch = _ENTRY_ORDER_DISPATCH.get()
+        if (dispatch is None or dispatch.session is not self
+                or request.method not in ('POST', 'PUT', 'PATCH', 'DELETE')):
+            dispatch = None
+        else:
+            if adapter is not dispatch.adapter:
+                raise NativeTLSPolicyError('bound entry order TLS adapter changed')
+            if dispatch.adapter_active:
+                raise NativeTLSPolicyError('nested bound entry order session dispatch')
+            previous = dispatch.request
+            dispatch.request = request
+        read = _PUBLIC_READ_DEADLINE.get()
+        if read is not None:
+            prior_read = read.request
+            read.request = request if read.session is self and request.method == 'GET' else None
+        try:
+            return super().send(request,**kwargs)
+        finally:
+            if dispatch is not None:
+                dispatch.request = previous
+            if read is not None:
+                read.request = prior_read
 
 
 class _BlockedSession:

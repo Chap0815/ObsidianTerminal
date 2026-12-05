@@ -230,6 +230,29 @@ def _run_futrend_open_position(host, services, base: str, full: str, size_mult: 
     emit_expectancy_candidate = services.emit_expectancy_candidate
     invoke_original_port(host, 'service.emit_expectancy_candidate', emit_expectancy_candidate, (),
                          {'bot': host.BOT_NAME, 'entry_id': entry_id, 'symbol': base, 'mode': entry_mode, 'direction': 'LONG', 'features': expectancy_features, 'venue_symbol': full, 'quality_decision': {'score': float(shadow.get('entry_quality_score') or 0.0), 'minimum_score': float(shadow.get('entry_quality_min_score') or 0.0), 'label': str(shadow.get('entry_quality_label') or 'UNKNOWN'), 'reasons': [reason for reason in str(shadow.get('entry_quality_reasons') or '').split(',') if reason], 'would_block': bool(shadow.get('would_block'))}})
+    if host.simulation and getattr(host, '_entry_model_pin_session', None) is not None:
+        from trading.entry_model_pin import (
+            DevEntryModelSession, entry_model_decision_scope, prepare_entry_model_context,
+        )
+        from trading.expectancy_runtime import evaluate_runtime_expectancy
+        from trading.native_entry_namespace import is_dev_native_capture_namespace
+
+        session = host._entry_model_pin_session
+        if (type(session) is DevEntryModelSession and session.source == 'active'
+                and session.native_training_qualification is not None
+                and is_dev_native_capture_namespace(session.native_feature_namespace)):
+            try:
+                context = prepare_entry_model_context(host, entry_id=entry_id,
+                    symbol=full, direction='LONG', execution_mode='SIM')
+                if context is not None:
+                    with entry_model_decision_scope(context):
+                        evaluate_runtime_expectancy(bot_name=host.BOT_NAME, features=expectancy_features, mode='shadow')
+            except Exception as error:
+                # Optional model and journal failures must leave the SIM entry intact.
+                try:
+                    log_event(f'[{host.BOT_NAME}] {base}: SIM model shadow unavailable ({type(error).__name__})', 'WARN')
+                except Exception:
+                    pass
     if not host.simulation and shadow.get('would_block'):
         log_event(f"[{host.BOT_NAME}] {base}: entry blocked by live shadow filter ({shadow.get('reasons')})", 'WAIT')
         emit_entry_lifecycle(entry_id, bot=host.BOT_NAME, symbol=base, stage='blocked', mode=entry_mode, reason='entry_quality', direction='LONG')

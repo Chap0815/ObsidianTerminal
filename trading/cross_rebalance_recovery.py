@@ -44,11 +44,11 @@ def make_plan(host, *, operation_id, kind, target_payload, book, params, sym_map
                   [(base,side) for base,side in target.items()
                    if base not in rows or rows[base].get('position_type','LONG') != side])
     reserved_ids = {row.get('entry_id') for row in state_rows.values() if isinstance(row, dict)}
-    mode = 'SIM' if host.simulation else 'LIVE'
     entries = []
     for base, side in candidates:
         for _ in range(4):
-            entry_id = new_entry_id(bot=host.BOT_NAME, symbol=base, mode=mode, direction=side)
+            # Reserve an identity without starting an entry watchdog.
+            entry_id = new_entry_id()
             if not host.simulation:
                 break
             if entry_id not in reserved_ids and not _has_booked_entry_id(connection, entry_id):
@@ -689,6 +689,29 @@ def plan_close_admitted(host,base,row):
     if len(known)!=1 or row.get('position_type')!=known[0]['side']:return False
     if row.get('accounting_already_booked') or row.get('verified_flat_pending_accounting'):
         return True  # Original accounting/cleanup has its own generation checks.
+    if host.simulation is True:
+        # The exact paper generation has no corresponding private venue position.
+        if row.get('accounting_pending') is True:
+            return row.get('accounting_pending_mode_is_sim') is True
+        from core.cross_bot import CrossBot
+        if (not CrossBot._is_active_leg(row) or row.get('unpriced_external_partials')
+                or row.get('accounting_pending_partials')):
+            return False
+        if any(row.get(field) is not None for field in (
+            'pending_close_filled_amount', 'pending_close_notional_sum', 'pending_close_price',
+            'pending_close_fee', 'pending_close_order_id', 'full_exit_client_order_id',
+            'partial_exit_client_order_id', 'emergency_exit_client_order_id',
+        )):
+            return False
+        amount = row.get('amount')
+        # Planned new entries have no frozen size. Their exact ID and side were
+        # checked above, so the original same-plan neutrality rollback may close them.
+        frozen_amount = known[0].get('amount', amount)
+        return (
+            type(amount) in (int, float) and math.isfinite(amount) and amount > 0.0
+            and type(frozen_amount) in (int, float) and math.isfinite(frozen_amount)
+            and frozen_amount > 0.0 and amount <= frozen_amount + max(1e-12, frozen_amount * 1e-9)
+        )
     from bot_utils.futures_order import fetch_open_position,_position_contracts_abs
     from bot_utils.close_fragments import pending_close_values
     full=base+'/USDT:USDT';side=row.get('position_type')

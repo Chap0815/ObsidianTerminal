@@ -392,12 +392,22 @@ def emit_expectancy_candidate(
     venue_symbol: str | None = None,
     feature_fact_context: FeatureContext | None = None,
     feature_receipt_out: FeatureReceiptOutput | None = None,
+    deadline_monotonic: float | None = None,
 ) -> bool:
     """Persist the exact causal feature vector later joined to a closed trade."""
     if type(feature_receipt_out) is dict:
         feature_receipt_out.clear()
     normalized_bot = str(bot).strip().upper()
     normalized_direction = str(direction).strip().upper()
+    bounded = deadline_monotonic is not None
+    if bounded and (
+        normalized_bot != "FUTURES" or str(mode).strip().upper() != "LIVE"
+        or persist_candidate is not None or feature_fact_context is not None
+    ):
+        raise ValueError("absolute deadline requires default LIVE FUTURES candidate telemetry")
+    if bounded and time.monotonic() >= deadline_monotonic:
+        return False
+    deadline_options = {"deadline_monotonic": deadline_monotonic} if bounded else {}
     schemas = EXPECTANCY_FEATURE_SCHEMAS.get(normalized_bot)
     if (
         not schemas
@@ -491,7 +501,7 @@ def emit_expectancy_candidate(
                     persistence_fields["feature_receipt_out"] = feature_wire_receipt
         if normalized_decision is not None:
             persistence_fields["quality_decision"] = normalized_decision
-        persistence_result = persister(**persistence_fields)
+        persistence_result = persister(**persistence_fields, **deadline_options)
         persisted = (
             persistence_result is True
             if default_persistence
@@ -513,6 +523,8 @@ def emit_expectancy_candidate(
                 expected_fact_sha256=feature_fact_sha256(expected_feature_fact))
         except Exception:
             feature_receipt_out.clear()
+    if bounded and time.monotonic() >= deadline_monotonic:
+        return persisted
     if default_persistence and not persisted:
         _log_telemetry_error(
             "persist expectancy candidate",
@@ -535,7 +547,10 @@ def emit_expectancy_candidate(
                     bot_name=normalized_bot,
                     mode=str(mode).strip().upper(),
                     reason="expectancy_candidate",
+                    **deadline_options,
                 )
+                if bounded and time.monotonic() >= deadline_monotonic:
+                    return persisted
                 if priority_persisted is not True:
                     _log_telemetry_error(
                         "persist candidate venue priority",

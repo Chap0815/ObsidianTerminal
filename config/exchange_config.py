@@ -1548,10 +1548,14 @@ def safe_fetch_binance_oi_quote_history(ex, symbol: str, *, deadline_monotonic=N
     except FuturesScanFundingDeadlineExpired:
         raise
     except Exception as exc:
+        error_options = (
+            {} if deadline_monotonic is None
+            else {"reservation_deadline_monotonic": deadline_monotonic}
+        )
         for admitted in (reservation, retry_reservation):
             if type(admitted) is ApiCallReservation and admitted.row_id is not None:
                 try:
-                    record_api_error(OI_HISTORY_ENDPOINT, admitted)
+                    record_api_error(OI_HISTORY_ENDPOINT, admitted, **error_options)
                 except Exception:
                     pass
         _silent('safe_fetch_binance_oi_quote_history', exc)
@@ -1599,7 +1603,11 @@ def safe_fetch_open_interest(
     except Exception as e:
         if isinstance(reservation, ApiCallReservation):
             try:
-                record_api_error(endpoint, reservation)
+                error_options = (
+                    {} if deadline_monotonic is None
+                    else {"reservation_deadline_monotonic": deadline_monotonic}
+                )
+                record_api_error(endpoint, reservation, **error_options)
             except Exception:
                 pass
         _silent(f"safe_fetch_open_interest({symbol})", e)
@@ -1698,7 +1706,11 @@ def safe_fetch_funding_rate(
         if isinstance(reservation, ApiCallReservation):
             try:
                 if _open_worker_binding is None:
-                    record_api_error(endpoint, reservation)
+                    error_options = (
+                        {} if deadline_monotonic is None
+                        else {"reservation_deadline_monotonic": deadline_monotonic}
+                    )
+                    record_api_error(endpoint, reservation, **error_options)
                 else:
                     observe_native_close_call('service.record_api_error', record_api_error,
                         (endpoint, reservation), {})

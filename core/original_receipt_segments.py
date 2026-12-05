@@ -464,6 +464,79 @@ class SegmentedReceiptBackend:
             del self._segments[meta['path'].name]
             self._health['pruned'] += 1
 
+    def _batch_excludes_sealed_receipts(self, identities):
+        if len(self._segments) == 1:
+            return True
+        placeholders = ','.join('?' for _ in identities)
+        for other in self._segments.values():
+            if other is self._active:
+                continue
+            try:
+                connection = self._open(other)
+                if (not other['sealed'] or other['pending']
+                        or connection.execute(f'SELECT 1 FROM {_FACTS} WHERE record_id IN ({placeholders}) LIMIT 1',
+                                              tuple(identities)).fetchone() is not None):
+                    return False
+            finally:
+                self._release_connection(other)
+        now = self._now()
+        # Let the singleton take its ordinary retention path whenever it could
+        # prune a segment. A speculative batch never deletes a predecessor.
+        return now is None or all(other is self._active or not other['created_ms']
+            or now - other['created_ms'] < self.retention_ms for other in self._segments.values())
+
+    def _try_append_batch(self, raws):
+        self._owned_thread()
+        meta = self._active
+        if (not self._initialized or self._closed or self._close_unconfirmed
+                or meta is None or meta['pending']
+                or not 2 <= len(raws) <= 8 or sum(map(len, raws)) > 512 * 1024):
+            return 0
+
+        facts, seen = [], set()
+        reservations = []
+        for raw in raws:
+            try:
+                record = _validate_record(raw)
+                record_scope = canonical(record['scope'])
+            except Exception:
+                return 0
+            record_id = record['record_id']
+            if record_scope != self.scope_bytes or record_id in seen:
+                return 0
+            seen.add(record_id)
+            facts.append((record_id, raw, hashlib.sha256(raw).hexdigest(), len(raw)))
+            reservations.append(8 * ((len(raw) + _PAGE - 1) // _PAGE) * _PAGE + 65536)
+        self._inventory()
+        self._validate_header(meta)
+        if meta['sealed'] or not self._batch_excludes_sealed_receipts(seen):
+            return 0
+        self._quota()
+        available = self.namespace_bytes - self._health['bytes'] - 2 * self.segment_bytes - _JOURNAL_OVERHEAD
+        if sum(reservations) > available:
+            return 0
+        try:
+            accepted = meta['store']._append_new_batch(
+                facts, reservations=reservations, segment_bytes=self.segment_bytes, page_size=_PAGE)
+        except BaseException as primary:
+            try:
+                placeholders = ','.join('?' for _ in facts)
+                count = meta['connection'].execute(f'''SELECT COUNT(*) FROM {_FACTS} f
+                    LEFT JOIN {_WITNESSES} w USING(record_id)
+                    WHERE f.record_id IN ({placeholders}) AND w.record_id IS NULL''',
+                    tuple(row[0] for row in facts)).fetchone()[0]
+                meta['pending_count'] = count
+                meta['pending'] = self._health['pendingRecovery'] = count > 0
+            except BaseException as cleanup:
+                try:
+                    BaseException.add_note(primary, 'Receipt batch pending readback: ' + type(cleanup).__name__)
+                except BaseException:
+                    pass
+            raise
+        if accepted:
+            self._quota()
+        return accepted
+
     def append(self, raw):
         self._owned_thread()
         if not self._initialized or self._closed or self._close_unconfirmed:

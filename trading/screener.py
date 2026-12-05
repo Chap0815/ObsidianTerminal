@@ -31,9 +31,12 @@ from bot_utils.indicators import (
     atr as _ta_atr,
     ema as _ta_ema,
 )
+from trading.original_persistence_receipts import receipt_admission_lock
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import (
+    CancelledError,
+    Future,
     ThreadPoolExecutor,
     as_completed,
     TimeoutError as FuturesTimeout,
@@ -63,16 +66,19 @@ from core.constants import (
 
 # symbol-tracker for grace period
 try:
-    from trading.symbol_tracker import record_seen, is_in_grace_period
+    from trading.symbol_tracker import SymbolTrackerDeadlineExpired, record_seen, is_in_grace_period
 
     _HAS_TRACKER = True
 except ImportError:
     _HAS_TRACKER = False
 
-    def record_seen(symbol):
+    class SymbolTrackerDeadlineExpired(TimeoutError):
         pass
 
-    def is_in_grace_period(symbol):
+    def record_seen(symbol, *, deadline_monotonic=None):
+        pass
+
+    def is_in_grace_period(symbol, *, deadline_monotonic=None):
         return False
 
 
@@ -80,6 +86,7 @@ MIN_VOLUME_USDT_SPOT = MIN_VOLUME_USDT_SPOT_LIVE
 MIN_VOLUME_USDT_FUTURES = MIN_VOLUME_USDT_FUTURES_LIVE
 MAX_24H_PUMP = MAX_24H_PUMP_PCT
 MAX_PARALLEL_WORKERS = SCREENER_MAX_PARALLEL_WORKERS
+_SCREENER_TIMEFRAMES = ("15m", "1h", "4h")
 
 
 #  Bounded failure cache
@@ -111,6 +118,7 @@ _HARD_FAILURE_TTL = HARD_FAILURE_TTL_SEC
 _SOFT_FAILURE_TTL = SOFT_FAILURE_TTL_SEC
 
 _fail_cache_lock = threading.Lock()
+_fail_cache_persist_lock = threading.Lock()
 _fail_cache: dict = {}
 _fail_cache_hard_deadlines: dict[str, tuple[float, float]] = {}
 _fail_cache_expired_generations: dict[str, float] = {}
@@ -121,6 +129,11 @@ _FAIL_CACHE_JSON_MAX_BYTES = 2 * 1024 * 1024
 _FAIL_CACHE_MAX_ENTRIES = 4096
 _fail_cache_dirty = False
 _fail_cache_last_persist = 0.0
+_fail_cache_flush_future: Future | None = None
+
+
+class _FailureCacheDeadlineExpired(TimeoutError):
+    """The scan expired before the in-memory failure state was accessible."""
 
 
 def _hard_failure_active_locked(
@@ -267,7 +280,6 @@ def _load_fail_cache():
 
 def _save_fail_cache_locked(force: bool = False, *, deadline_monotonic: float | None = None) -> bool:
     """Caller MUST hold _fail_cache_lock. Debounced."""
-    global _fail_cache_dirty, _fail_cache_last_persist
     now = time.time()
     persist_now = time.monotonic()
     if not _fail_cache_dirty:
@@ -280,6 +292,35 @@ def _save_fail_cache_locked(force: bool = False, *, deadline_monotonic: float | 
         < _FAIL_CACHE_PERSIST_INTERVAL
     ):
         return False
+    if not _fail_cache_persist_lock.acquire(blocking=False):
+        return False
+    try:
+        local_cache = _serialize_fail_cache_locked(now, persist_now)
+        merged = _persist_fail_cache(local_cache, _fail_cache_expired_generations, now, deadline_monotonic)
+        if merged is None:
+            return False
+        _adopt_fail_cache_locked(merged, now, persist_now)
+        return True
+    except Exception:
+        return False
+    finally:
+        _fail_cache_persist_lock.release()
+
+
+def _serialize_fail_cache_locked(now: float, persist_now: float) -> dict:
+    local_cache = {}
+    for key, entry in _fail_cache.items():
+        serialized = dict(entry)
+        if _hard_failure_active_locked(key, entry, now, persist_now):
+            deadline = _fail_cache_hard_deadlines[key][1]
+            serialized["hard_until"] = now + min(_HARD_FAILURE_TTL, max(0.0, deadline - persist_now))
+        elif entry.get("hard_until", 0.0):
+            serialized["hard_until"] = 0.0
+        local_cache[key] = serialized
+    return _validated_fail_cache(local_cache, now)
+
+
+def _persist_fail_cache(local_cache, expired_generations, now, deadline_monotonic=None) -> dict | None:
     try:
         os.makedirs(os.path.dirname(_FAIL_CACHE_FILE) or ".", exist_ok=True)
         with portalocker.Lock(
@@ -290,7 +331,7 @@ def _save_fail_cache_locked(force: bool = False, *, deadline_monotonic: float | 
             fail_when_locked=deadline_monotonic is not None,
         ):
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                return False
+                return None
             disk_cache = {}
             try:
                 if os.path.exists(_FAIL_CACHE_FILE):
@@ -298,24 +339,10 @@ def _save_fail_cache_locked(force: bool = False, *, deadline_monotonic: float | 
             except Exception:
                 disk_cache = {}
 
-            local_cache = {}
-            for key, entry in _fail_cache.items():
-                serialized_entry = dict(entry)
-                if _hard_failure_active_locked(
-                    key, entry, now, persist_now
-                ):
-                    deadline = _fail_cache_hard_deadlines[key][1]
-                    serialized_entry["hard_until"] = now + min(
-                        _HARD_FAILURE_TTL,
-                        max(0.0, deadline - persist_now),
-                    )
-                elif entry.get("hard_until", 0.0):
-                    serialized_entry["hard_until"] = 0.0
-                local_cache[key] = serialized_entry
-            merged = _validated_fail_cache(local_cache, now)
+            merged = local_cache
             for key, disk_entry in disk_cache.items():
                 if disk_entry["hard_until"] <= (
-                    _fail_cache_expired_generations.get(key, -1.0)
+                    expired_generations.get(key, -1.0)
                 ):
                     continue
                 local_entry = merged.get(key, {
@@ -343,30 +370,27 @@ def _save_fail_cache_locked(force: bool = False, *, deadline_monotonic: float | 
             merged = _bounded_fail_cache(merged, now)
 
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                return False
+                return None
             if atomic_save_json(_FAIL_CACHE_FILE, merged) is not True:
-                return False
-
-        _fail_cache.clear()
-        _fail_cache.update(merged)
-        _fail_cache_hard_deadlines.clear()
-        _fail_cache_hard_deadlines.update({
-            key: (
-                entry["hard_until"],
-                persist_now + min(
-                    _HARD_FAILURE_TTL,
-                    entry["hard_until"] - now,
-                ),
-            )
-            for key, entry in merged.items()
-            if entry["hard_until"] > now
-        })
-        _fail_cache_expired_generations.clear()
-        _fail_cache_last_persist = persist_now
-        _fail_cache_dirty = False
-        return True
+                return None
+        return merged
     except Exception:
-        return False
+        return None
+
+
+def _adopt_fail_cache_locked(merged: dict, now: float, persist_now: float) -> None:
+    global _fail_cache_dirty, _fail_cache_last_persist
+    _fail_cache.clear()
+    _fail_cache.update(merged)
+    _fail_cache_hard_deadlines.clear()
+    _fail_cache_hard_deadlines.update({
+        key: (entry["hard_until"], persist_now + min(_HARD_FAILURE_TTL, entry["hard_until"] - now))
+        for key, entry in merged.items()
+        if entry["hard_until"] > now
+    })
+    _fail_cache_expired_generations.clear()
+    _fail_cache_last_persist = persist_now
+    _fail_cache_dirty = False
 
 
 def flush_fail_cache_at_exit() -> bool:
@@ -386,13 +410,56 @@ def flush_fail_cache_at_exit() -> bool:
     return persisted
 
 
-def _record_indicator_fail(symbol: str, timeframe: str) -> bool:
+def _flush_fail_cache_from_pool() -> bool:
+    with _fail_cache_persist_lock:
+        with _fail_cache_lock:
+            if not _fail_cache_dirty:
+                return True
+            now, persist_now = time.time(), time.monotonic()
+            local_cache = _serialize_fail_cache_locked(now, persist_now)
+            entries = {key: dict(entry) for key, entry in _fail_cache.items()}
+            hard_deadlines = _fail_cache_hard_deadlines.copy()
+            expired_generations = _fail_cache_expired_generations.copy()
+
+        merged = _persist_fail_cache(local_cache, expired_generations, now)
+        if merged is None:
+            return False
+
+        with _fail_cache_lock:
+            # Keep updates from later workers dirty for the next flush.
+            if (entries == _fail_cache and hard_deadlines == _fail_cache_hard_deadlines
+                    and expired_generations == _fail_cache_expired_generations):
+                _adopt_fail_cache_locked(merged, now, persist_now)
+        return True
+
+
+def _queue_fail_cache_flush(pool, deadline_monotonic: float) -> bool:
+    """Transfer one dirty-cache write to the scan's existing executor."""
+    global _fail_cache_flush_future
+    if not _fail_cache_lock.acquire(blocking=False):
+        return False
+    try:
+        if (not _fail_cache_dirty or time.monotonic() >= deadline_monotonic
+                or (_fail_cache_flush_future is not None and not _fail_cache_flush_future.done())):
+            return False
+        try:
+            _fail_cache_flush_future = pool.submit(_flush_fail_cache_from_pool)
+        except RuntimeError:
+            return False
+        return True
+    finally:
+        _fail_cache_lock.release()
+
+
+def _record_indicator_fail(symbol: str, timeframe: str, *, deadline_monotonic: float | None = None) -> bool:
     """Returns True if symbol should now be hard-suppressed."""
     global _fail_cache_dirty
     key = f"{symbol}|{timeframe}"
     now = time.time()
     monotonic_now = time.monotonic()
-    with _fail_cache_lock:
+    with receipt_admission_lock(_fail_cache_lock, deadline_monotonic) as acquired:
+        if not acquired:
+            raise _FailureCacheDeadlineExpired
         if not _make_fail_cache_room_locked(key, now, monotonic_now):
             return True
         entry = _fail_cache.get(key, {"count": 0, "hard_until": 0})
@@ -409,22 +476,26 @@ def _record_indicator_fail(symbol: str, timeframe: str) -> bool:
                 monotonic_now + _HARD_FAILURE_TTL,
             )
             _fail_cache_dirty = True
-            _save_fail_cache_locked()
+            if deadline_monotonic is None:
+                _save_fail_cache_locked()
             return True
         else:
             entry = {"count": count, "hard_until": 0}
             _fail_cache[key] = entry
             _fail_cache_dirty = True
-            _save_fail_cache_locked()
+            if deadline_monotonic is None:
+                _save_fail_cache_locked()
             return False
 
 
-def _is_hard_suppressed(symbol: str, timeframe: str) -> bool:
+def _is_hard_suppressed(symbol: str, timeframe: str, *, deadline_monotonic: float | None = None) -> bool:
     global _fail_cache_dirty
     key = f"{symbol}|{timeframe}"
     now = time.time()
     monotonic_now = time.monotonic()
-    with _fail_cache_lock:
+    with receipt_admission_lock(_fail_cache_lock, deadline_monotonic) as acquired:
+        if not acquired:
+            raise _FailureCacheDeadlineExpired
         entry = _fail_cache.get(key)
         if not entry:
             return False
@@ -558,19 +629,24 @@ def _compute_indicators(bars, *, last_index: int = -2) -> dict:
     )
 
 
-def _handle_ohlcv_exception(symbol, timeframe, e, bot_name):
+def _handle_ohlcv_exception(symbol, timeframe, e, bot_name, *, deadline_monotonic=None):
     """Severity-bewusster Failure-Handler. Reduziert WARN-Spam."""
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise _FailureCacheDeadlineExpired
     err_str = str(e).lower()
     exc_type = type(e).__name__.lower()
+    failure_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
 
     # 1. Hard errors  Symbol existiert nicht
     if _is_hard_error(err_str):
+        entry = _fail_cache.get(f"{symbol}|{timeframe}", {})
+        first_failure = entry.get("count", 0) == 0
+        if first_failure:
+            _record_indicator_fail(symbol, timeframe, **failure_options)
         _symbol_failure_cache.set(
             (symbol, timeframe), time.monotonic() + _HARD_FAILURE_TTL
         )
-        entry = _fail_cache.get(f"{symbol}|{timeframe}", {})
-        if entry.get("count", 0) == 0:
-            _record_indicator_fail(symbol, timeframe)
+        if first_failure:
             log_event(
                 f"Symbol {symbol} not tradeable on {timeframe}  silenced for 1h", "INFO"
             )
@@ -610,8 +686,9 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name):
     # Per-symbol failure tracking continues below via _record_indicator_fail /
     # _symbol_failure_cache, the correct place for "this symbol has bad data".
 
-    in_grace = is_in_grace_period(symbol)
+    in_grace = is_in_grace_period(symbol, **failure_options)
 
+    hard = _record_indicator_fail(symbol, timeframe, **failure_options)
     base_sym = symbol.split("/")[0]
     scan_key = (bot_name, base_sym)
     with _sym_scan_lock:
@@ -621,11 +698,11 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name):
     # 2+ timeframes fail  likely new listing or dead
     if tf_fails >= 2:
         for _tf in ("15m", "1h", "4h"):
+            for _ in range(3):
+                _record_indicator_fail(symbol, _tf, **failure_options)
             _symbol_failure_cache.set(
                 (symbol, _tf), time.monotonic() + _HARD_FAILURE_TTL
             )
-            for _ in range(3):
-                _record_indicator_fail(symbol, _tf)
         with _sym_scan_lock:
             _sym_scan_fails.pop(scan_key, None)
         if not in_grace:
@@ -636,7 +713,6 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name):
             )
         return
 
-    hard = _record_indicator_fail(symbol, timeframe)
     if hard:
         _symbol_failure_cache.set(
             (symbol, timeframe), time.monotonic() + _HARD_FAILURE_TTL
@@ -666,9 +742,11 @@ def _safe_get_indicators(
 
     upstream_call=upstream_math=None
     bars=last_closed=result=None
-    scan_deadline = original_futures_indicator_scan_deadline()
+    futures_scan_deadline = original_futures_indicator_scan_deadline()
+    scan_deadline = futures_scan_deadline
     if deadline_monotonic is not None and (scan_deadline is None or deadline_monotonic < scan_deadline):
         scan_deadline = deadline_monotonic
+    failure_options = {} if scan_deadline is None else {"deadline_monotonic": scan_deadline}
     try:
         if scan_deadline is not None and time.monotonic() >= scan_deadline:
             result = {}
@@ -680,12 +758,12 @@ def _safe_get_indicators(
                 result={}
                 return result
             _symbol_failure_cache.pop(cache_key, None)
-        if _is_hard_suppressed(symbol, timeframe):
+        if _is_hard_suppressed(symbol, timeframe, **failure_options):
             result={}
             return result
 
         # Track this symbol for grace-period detection
-        record_seen(symbol)
+        record_seen(symbol, **failure_options)
 
         try:
             from bot_utils.api_budget import (
@@ -733,8 +811,9 @@ def _safe_get_indicators(
                     bars = original_ohlcv_fetch(
                         symbol, timeframe=timeframe, limit=SCREENER_OHLCV_LIMIT
                     )
+                    from core.clock import now_ms
                     from trading.ohlcv_validation import validate_recent_ohlcv
-                    last_closed = validate_recent_ohlcv(bars, timeframe)
+                    last_closed = validate_recent_ohlcv(bars, timeframe, now_ms=now_ms())
             if not isinstance(bars, list):
                 raise TypeError("screener OHLCV returned no candle list")
             if any(
@@ -759,24 +838,31 @@ def _safe_get_indicators(
                 return result
             if isinstance(reservation, ApiCallReservation):
                 try:
-                    record_api_error(endpoint, reservation)
+                    error_options = (
+                        {} if scan_deadline is None
+                        else {"reservation_deadline_monotonic": scan_deadline}
+                    )
+                    record_api_error(endpoint, reservation, **error_options)
                 except Exception:
                     pass
-            _handle_ohlcv_exception(symbol, timeframe, e, bot_name)
+            _handle_ohlcv_exception(symbol, timeframe, e, bot_name, **failure_options)
             result={}
             return result
 
         if not bars or len(bars) < 30:
-            in_grace = is_in_grace_period(symbol)
+            if scan_deadline is not None and time.monotonic() >= scan_deadline:
+                result = {}
+                return result
+            in_grace = is_in_grace_period(symbol, **failure_options)
             if in_grace:
                 _symbol_failure_cache.set(
                     cache_key, time.monotonic() + _SOFT_FAILURE_TTL * 3
                 )
             else:
+                _record_indicator_fail(symbol, timeframe, **failure_options)
                 _symbol_failure_cache.set(
                     cache_key, time.monotonic() + _SOFT_FAILURE_TTL
                 )
-                _record_indicator_fail(symbol, timeframe)
             result={}
             return result
 
@@ -786,10 +872,16 @@ def _safe_get_indicators(
 
         try:
             upstream_math=begin_spot_indicator_math(_upstream)
+            from trading.native_training_qualification import original_quote_source_deadline
             from trading.original_futures_market_capture import (begin_original_futures_indicator_math,finish_original_futures_indicator_math)
-            futures_math=begin_original_futures_indicator_math(exchange,bars,last_closed)
-            result=_compute_indicators(bars,last_index=last_closed)
-            finish_original_futures_indicator_math(futures_math,bars,last_closed,result)
+            source_deadline = scan_deadline if futures_scan_deadline is not None else None
+            with original_quote_source_deadline(source_deadline):
+                futures_math=begin_original_futures_indicator_math(exchange,bars,last_closed)
+                if source_deadline is not None and time.monotonic() >= source_deadline:
+                    result = {}
+                else:
+                    result=_compute_indicators(bars,last_index=last_closed)
+                finish_original_futures_indicator_math(futures_math,bars,last_closed,result)
             return result
         except Exception as e:
             _symbol_failure_cache.set(
@@ -799,6 +891,9 @@ def _safe_get_indicators(
             log_event(f"Indicator computation failed for {symbol} {timeframe}: {e}", "WARN")
             result={}
             return result
+    except (_FailureCacheDeadlineExpired, SymbolTrackerDeadlineExpired):
+        result = {}
+        return result
     finally:
         record_spot_indicators(_upstream,upstream_call,bars,last_closed,result,upstream_math)
 
@@ -926,6 +1021,8 @@ def _close_clone(clone) -> bool:
 # (each clone holds its own HTTP connection pool).
 _CLONE_POOL: list = []
 _CLONE_POOL_LOCK = threading.RLock()
+_CLONE_BUILD_LOCK = threading.RLock()
+_CLONE_RETIREMENTS_CHANGED = threading.Condition(_CLONE_POOL_LOCK)
 _CLONE_POOL_KEY = {"source": None, "generation": None}  # strong object identity, never id()
 _CLONE_POOL_TERMINAL = False
 _CLONE_CLOSE_RETRY: list = []
@@ -933,6 +1030,7 @@ _CLONE_RETIREMENTS: set[object] = set()
 _CLONE_EXECUTOR_DRAINS: dict[object, dict] = {}
 _SCREENER_ADMISSION_LOCK = threading.Lock()
 _SCREENER_ACTIVE_SCANS = 0
+_SCREENER_STARTUP_OWNER = None
 _SCREENER_SCAN_LOCAL = threading.local()
 _CLONE_DEFERRED_CLOSE: list = []
 _SCREENER_SHUTDOWN_STATE: dict[str, object] | None = None
@@ -953,22 +1051,33 @@ def _begin_screener_scan() -> bool:
         return True
 
 
+def _finish_clone_retirement(retirement: object) -> None:
+    with _CLONE_RETIREMENTS_CHANGED:
+        _CLONE_RETIREMENTS.discard(retirement)
+        _CLONE_RETIREMENTS_CHANGED.notify_all()
+
+
 def _retire_clones_async(clones: list) -> None:
     """Close a detached generation without blocking the scan that released it."""
     clones = list(clones)
     if not clones:
         return
     retirement = object()
+    claimed = False
     with _CLONE_POOL_LOCK:
         _CLONE_RETIREMENTS.add(retirement)
 
     def _close_generation() -> None:
+        nonlocal claimed
+        with _CLONE_POOL_LOCK:
+            if retirement not in _CLONE_RETIREMENTS:
+                return
+            claimed = True
         try:
             for clone in clones:
                 _close_clone_or_queue(clone)
         finally:
-            with _CLONE_POOL_LOCK:
-                _CLONE_RETIREMENTS.discard(retirement)
+            _finish_clone_retirement(retirement)
 
     try:
         worker = threading.Thread(
@@ -976,20 +1085,17 @@ def _retire_clones_async(clones: list) -> None:
             name="screener-clone-retirement",
             daemon=True,
         )
+        worker.start()
     except BaseException:
+        # A start error can arrive before or after the worker has claimed the
+        # clones. Transfer only unclaimed work to the managed shutdown worker.
         with _CLONE_POOL_LOCK:
-            _CLONE_RETIREMENTS.discard(retirement)
+            if claimed:
+                return
             for clone in clones:
                 if not any(clone is prior for prior in _CLONE_CLOSE_RETRY):
                     _CLONE_CLOSE_RETRY.append(clone)
-        return
-    try:
-        worker.start()
-    except BaseException:
-        # Once start() was invoked, even ident=None cannot prove that no OS
-        # thread exists: Python may still be waiting for bootstrap publication.
-        # Keep the marker authoritative until the candidate's own finally.
-        return
+            _finish_clone_retirement(retirement)
 
 
 def _end_screener_scan() -> None:
@@ -1055,6 +1161,12 @@ def _run_screener_shutdown_generation(state: dict[str, object]) -> None:
                 _CLONE_EXECUTOR_DRAINS[retirement]["worker"] = threading.current_thread()
         for retirement in retries:
             _complete_executor_retirement(retirement)
+        with _CLONE_RETIREMENTS_CHANGED:
+            if not _CLONE_RETIREMENTS_CHANGED.wait_for(
+                lambda: not _CLONE_RETIREMENTS,
+                timeout=max(0.0, state["deadline"] - time.monotonic()),
+            ):
+                return
         with _SCREENER_ADMISSION_LOCK:
             deferred = list(_CLONE_DEFERRED_CLOSE)
             _CLONE_DEFERRED_CLOSE.clear()
@@ -1083,6 +1195,13 @@ def _run_screener_shutdown_generation(state: dict[str, object]) -> None:
         # The failure backoff is part of the screener's restart behavior.
         # Persistence may include a bounded portalocker wait, so it belongs to
         # this owned worker rather than the bot's shutdown caller.
+        with _fail_cache_lock:
+            pending_flush = _fail_cache_flush_future
+        if pending_flush is not None:
+            try:
+                pending_flush.exception()
+            except CancelledError:
+                pass
         cache_persisted = flush_fail_cache_at_exit()
         result = clones_closed and cache_persisted
     finally:
@@ -1132,7 +1251,7 @@ def shutdown_screener_resources(timeout: float = 1.0) -> bool:
         if not _CLONE_POOL_TERMINAL:
             _SCREENER_SHUTDOWN_STATE = None
         _CLONE_POOL_TERMINAL = True
-        if _SCREENER_ACTIVE_SCANS:
+        if _SCREENER_ACTIVE_SCANS or _SCREENER_STARTUP_OWNER is not None:
             return False
 
         state = _SCREENER_SHUTDOWN_STATE
@@ -1145,7 +1264,7 @@ def shutdown_screener_resources(timeout: float = 1.0) -> bool:
 
         if state is None:
             done = threading.Event()
-            state = {"done": done, "result": False}
+            state = {"done": done, "result": False, "deadline": deadline}
             try:
                 worker = threading.Thread(
                     target=_run_screener_shutdown_generation,
@@ -1263,8 +1382,7 @@ def _retire_clone_pool_after(clones: list, futures) -> None:
         if to_close is not None:
             for clone in to_close:
                 _close_clone_or_queue(clone)
-            with _CLONE_POOL_LOCK:
-                _CLONE_RETIREMENTS.discard(retirement)
+            _finish_clone_retirement(retirement)
 
     for future in pending:
         future.add_done_callback(_worker_done)
@@ -1288,7 +1406,7 @@ def _complete_executor_retirement(retirement: object) -> None:
         return
     with _CLONE_POOL_LOCK:
         del _CLONE_EXECUTOR_DRAINS[retirement]
-        _CLONE_RETIREMENTS.discard(retirement)
+        _finish_clone_retirement(retirement)
 
 
 def _retire_clones_after_executor(clones: list, executor) -> None:
@@ -1316,7 +1434,55 @@ def _retire_clones_after_executor(clones: list, executor) -> None:
             raise
 
 
-def _get_clone_pool(exchange, n_workers: int) -> list:
+def _begin_startup_clone_pool(owner):
+    global _SCREENER_STARTUP_OWNER
+    if not _SCREENER_ADMISSION_LOCK.acquire(blocking=False):
+        return False
+    try:
+        if _CLONE_POOL_TERMINAL or _SCREENER_ACTIVE_SCANS or _SCREENER_STARTUP_OWNER is not None:
+            return False
+        _SCREENER_STARTUP_OWNER = owner
+        return True
+    finally:
+        _SCREENER_ADMISSION_LOCK.release()
+
+
+def _end_startup_clone_pool(owner):
+    global _SCREENER_STARTUP_OWNER
+    if _SCREENER_STARTUP_OWNER is owner:
+        with _SCREENER_ADMISSION_LOCK:
+            _SCREENER_STARTUP_OWNER = None
+
+
+def _publish_startup_clone_pool(exchange, prepared, owner):
+    """Transfer witnessed startup clones from the sole admitted owner."""
+    if not prepared or not _SCREENER_ADMISSION_LOCK.acquire(blocking=False):
+        return False
+    try:
+        if not _CLONE_POOL_LOCK.acquire(blocking=False):
+            return False
+        try:
+            if (_CLONE_POOL_TERMINAL or _SCREENER_ACTIVE_SCANS or _SCREENER_STARTUP_OWNER is not owner
+                    or _CLONE_POOL_KEY["source"] is not None or _CLONE_POOL):
+                return False
+            try:
+                _CLONE_POOL[:] = prepared
+                _CLONE_POOL_KEY.update(source=exchange, generation=object())
+                prepared.clear()
+            except BaseException:
+                if prepared:
+                    _CLONE_POOL.clear()
+                    _CLONE_POOL_KEY["source"] = None
+                    _CLONE_POOL_KEY["generation"] = None
+                raise
+            return True
+        finally:
+            _CLONE_POOL_LOCK.release()
+    finally:
+        _SCREENER_ADMISSION_LOCK.release()
+
+
+def _get_clone_pool(exchange, n_workers: int, *, deadline_monotonic: float | None = None) -> list:
     """Return a clone pool of at LEAST ``n_workers`` size, keyed on the source
     exchange identity. Reuses across calls so we don't churn sockets.
 
@@ -1344,36 +1510,64 @@ def _get_clone_pool(exchange, n_workers: int) -> list:
         _SCREENER_SCAN_LOCAL, "active", False
     ):
         raise RuntimeError("screener resources are shutting down")
-    with _CLONE_POOL_LOCK:
-        if _CLONE_POOL_KEY["source"] is not exchange:
-            # Build a replacement generation transactionally. If construction
-            # fails, keep the prior healthy pool indexed and close only the
-            # unused partial replacement batch.
-            replacement = []
-            try:
-                for _ in range(max(0, n_workers)):
-                    replacement.append(_clone_exchange(exchange))
-            except Exception as exc:
-                abandoned = replacement
-                build_error = exc
+
+    def has_scan_time():
+        return deadline_monotonic is None or time.monotonic() < deadline_monotonic
+
+    with receipt_admission_lock(_CLONE_BUILD_LOCK, deadline_monotonic) as may_build:
+        if not may_build:
+            return []
+        with receipt_admission_lock(_CLONE_POOL_LOCK, deadline_monotonic) as may_read:
+            if not may_read:
+                return []
+            source = _CLONE_POOL_KEY["source"]
+            generation = _CLONE_POOL_KEY["generation"]
+            replacing = source is not exchange
+            needed = max(0, n_workers if replacing else n_workers - len(_CLONE_POOL))
+
+        # Constructors can perform substantial SDK work. An admitted scan
+        # returning a lease must remain able to take the pool lock here.
+        built = []
+        try:
+            for _ in range(needed):
+                if not has_scan_time():
+                    break
+                built.append(_clone_exchange(exchange))
+        except Exception as exc:
+            build_error = exc
+        except BaseException:
+            with _CLONE_POOL_LOCK:
+                _CLONE_CLOSE_RETRY.extend(built)
+            raise
+
+        with _CLONE_POOL_LOCK:
+            current = (source is _CLONE_POOL_KEY["source"] and generation is _CLONE_POOL_KEY["generation"]
+                       and (not _CLONE_POOL_TERMINAL or getattr(_SCREENER_SCAN_LOCAL, "active", False)))
+            if not current:
+                abandoned = built
+            elif replacing:
+                # A failed or late replacement leaves the previous generation intact.
+                if build_error is not None or not has_scan_time():
+                    abandoned = built
+                else:
+                    old = list(_CLONE_POOL)
+                    _CLONE_POOL[:] = built
+                    _CLONE_POOL_KEY["source"] = exchange
+                    _CLONE_POOL_KEY["generation"] = object()
             else:
-                old = list(_CLONE_POOL)
-                _CLONE_POOL[:] = replacement
-                _CLONE_POOL_KEY["source"] = exchange
-                _CLONE_POOL_KEY["generation"] = object()
+                # A scan may have returned clones while we built the extension.
+                slots = max(0, n_workers - len(_CLONE_POOL))
+                _CLONE_POOL.extend(built[:slots])
+                abandoned = built[slots:]
+
+            if current and build_error is None and has_scan_time():
                 selected = list(_CLONE_POOL[:n_workers])
-        else:
-            need = max(0, n_workers - len(_CLONE_POOL))
-            try:
-                for _ in range(need):
-                    _CLONE_POOL.append(_clone_exchange(exchange))
-            except Exception as exc:
-                build_error = exc
-            else:
-                selected = list(_CLONE_POOL[:n_workers])
-        if selected and getattr(_SCREENER_SCAN_LOCAL, "active", False):
-            del _CLONE_POOL[:len(selected)]
-            _SCREENER_SCAN_LOCAL.checkout = (_CLONE_POOL_KEY["generation"], selected)
+                if selected and getattr(_SCREENER_SCAN_LOCAL, "active", False):
+                    del _CLONE_POOL[:len(selected)]
+                    _SCREENER_SCAN_LOCAL.checkout = (_CLONE_POOL_KEY["generation"], selected)
+    if abandoned and deadline_monotonic is not None:
+        _retire_clones_async(abandoned)
+        abandoned = []
     for clone in abandoned:
         _close_clone_or_queue(clone)
     if build_error is not None:
@@ -1384,6 +1578,9 @@ def _get_clone_pool(exchange, n_workers: int) -> list:
         with _SCREENER_ADMISSION_LOCK:
             if _SCREENER_ACTIVE_SCANS > 1:
                 _CLONE_DEFERRED_CLOSE.extend(old)
+                old = []
+            elif deadline_monotonic is not None:
+                _retire_clones_async(old)
                 old = []
     # Close old sessions after releasing both ownership locks.
     for clone in old:
@@ -1604,8 +1801,8 @@ def _score_candidates(
 
 
 @contextmanager
-def _screener_ticker_timeout(exchange, bound_fetch, deadline_monotonic):
-    """Cap the owned CCXT clone's transport timeout for one bulk fetch."""
+def owned_public_transport_timeout(exchange, bound_fetch, deadline_monotonic):
+    """Cap the current thread's CCXT clone timeout for one public request."""
     if deadline_monotonic is None:
         yield True
         return
@@ -1617,17 +1814,20 @@ def _screener_ticker_timeout(exchange, bound_fetch, deadline_monotonic):
         yield True
         return
     if getattr(bound_fetch, "__self__", None) is not receiver:
-        raise ValueError("screener ticker receiver changed before dispatch")
+        raise ValueError("public request receiver changed before dispatch")
     remaining_ms = int((deadline_monotonic - time.monotonic()) * 1000)
     if remaining_ms <= 0:
         yield False
         return
     timeout = receiver.timeout
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("screener ticker receiver timeout unavailable")
+        raise ValueError("public request receiver timeout unavailable")
     receiver.timeout = min(timeout, remaining_ms)
     try:
-        yield True
+        from config.native_tls_policy import bound_public_read_transport
+
+        with bound_public_read_transport(receiver, deadline_monotonic):
+            yield True
     finally:
         receiver.timeout = timeout
 
@@ -1721,7 +1921,11 @@ def _get_top_momentum_coins_impl(
         original_tickers_fetch=exchange.fetch_tickers
         with observe_original_futures_public_call(exchange,'fetch_tickers',original_tickers_fetch) as native_trace:
             with observe_public_call(upstream,exchange,'fetch_tickers') as upstream_ticker_call:
-                with _screener_ticker_timeout(exchange, original_tickers_fetch, deadline_monotonic) as within_budget:
+                if getattr(native_trace, "pre_dispatch_aborted", False) is True:
+                    transport = nullcontext(False)
+                else:
+                    transport = owned_public_transport_timeout(exchange, original_tickers_fetch, deadline_monotonic)
+                with transport as within_budget:
                     if not within_budget or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
                         dispatch_veto = TimeoutError("screener scan deadline expired before ticker dispatch")
                         if native_trace is not None:
@@ -1746,7 +1950,10 @@ def _get_top_momentum_coins_impl(
             return pd.DataFrame()
         if isinstance(reservation, ApiCallReservation):
             try:
-                record_api_error("screener_fetch_tickers", reservation)
+                record_api_error(
+                    "screener_fetch_tickers", reservation,
+                    reservation_deadline_monotonic=deadline_monotonic,
+                )
             except Exception:
                 pass
         log_event(f"Ticker fetch failed: {e}", "WARN")
@@ -1779,7 +1986,10 @@ def _get_top_momentum_coins_impl(
             continue
         seen_usdt += 1
 
-        record_seen(symbol)
+        try:
+            record_seen(symbol, **budget_options)
+        except SymbolTrackerDeadlineExpired:
+            return pd.DataFrame()
 
         if _is_stock_token(symbol, markets) or _is_noncrypto(symbol):
             rej_stock += 1
@@ -1861,14 +2071,14 @@ def _get_top_momentum_coins_impl(
     if not short_candidates.empty:
         all_syms.update(short_candidates["symbol"])
 
-    timeframes = ["15m", "1h", "4h"]
-    tasks = [(sym, tf) for sym in all_syms for tf in timeframes]
+    tasks = [(sym, tf) for sym in all_syms for tf in _SCREENER_TIMEFRAMES]
 
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         return pd.DataFrame()
     n_workers = min(MAX_PARALLEL_WORKERS, max(1, len(tasks)))
-    clones = _get_clone_pool(exchange, n_workers)
-    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+    clone_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    clones = _get_clone_pool(exchange, n_workers, **clone_options)
+    if not clones or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
         return pd.DataFrame()
 
     _tls = threading.local()
@@ -1891,9 +2101,16 @@ def _get_top_momentum_coins_impl(
         if upstream is not None:
             try:task=enter_original_spot_pool_data(upstream,sym,tf,clone)
             except Exception:pass
-        result = _safe_get_indicators(
-            clone, sym, tf, bot_name, _upstream=task, deadline_monotonic=deadline_monotonic,
-        )
+        transport = nullcontext()
+        if deadline_monotonic is not None:
+            from config.native_tls_policy import bound_public_read_transport
+
+            # This scan has checked out the clone until the executor drains.
+            transport = bound_public_read_transport(clone, deadline_monotonic)
+        with transport:
+            result = _safe_get_indicators(
+                clone, sym, tf, bot_name, _upstream=task, deadline_monotonic=deadline_monotonic,
+            )
         if task is not None:
             try:finish_original_spot_pool_data(task,result)
             except Exception:pass
@@ -1908,6 +2125,7 @@ def _get_top_momentum_coins_impl(
     )
     future_map = {}
     clones_retired = False
+    flush_queued = False
     try:
         for sym, tf in tasks:
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
@@ -1989,8 +2207,15 @@ def _get_top_momentum_coins_impl(
             # the next scan gets fresh sessions, but close it only after every
             # worker has actually returned.
             retired = _detach_clone_pool_generation(clones, exchange)
-            _retire_clone_pool_after(retired, future_map)
+            if deadline_monotonic is None:
+                _retire_clone_pool_after(retired, future_map)
+            else:
+                # A Future that becomes terminal at the gather timeout runs
+                # add_done_callback inline. Keep clone closure off this scan.
+                _retire_clones_after_executor(retired, pool)
             clones_retired = True
+        elif deadline_monotonic is not None:
+            flush_queued = _queue_fail_cache_flush(pool, deadline_monotonic)
     except BaseException:
         # A submit/as_completed failure can happen after earlier workers have
         # started. They must not remain attached to the reusable clone pool.
@@ -2009,25 +2234,16 @@ def _get_top_momentum_coins_impl(
         raise
     finally:
         try:
-            pool.shutdown(wait=False, cancel_futures=True)
+            pool.shutdown(wait=False, cancel_futures=not flush_queued)
         except TypeError:
             pool.shutdown(wait=False)
 
-    # The existing worker/shutdown flush can retry a dirty cache. A bounded
-    # scan must not wait behind another writer or start a late disk write.
+    # Bounded scans leave file I/O to the executor or the shutdown flush.
     if deadline_monotonic is None:
         with _fail_cache_lock:
             _save_fail_cache_locked(force=True)
-    else:
-        if time.monotonic() >= deadline_monotonic:
-            return pd.DataFrame()
-        if _fail_cache_lock.acquire(blocking=False):
-            try:
-                _save_fail_cache_locked(force=True, deadline_monotonic=deadline_monotonic)
-            finally:
-                _fail_cache_lock.release()
-        if time.monotonic() >= deadline_monotonic:
-            return pd.DataFrame()
+    elif time.monotonic() >= deadline_monotonic:
+        return pd.DataFrame()
 
     #  Apply quality filters per direction
     result_frames = []

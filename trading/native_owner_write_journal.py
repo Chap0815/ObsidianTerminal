@@ -82,8 +82,10 @@ def _operation(conn,deadline,body,**options):
 
 
 def _require_targets(conn,*,borrow,deadline=None):
+    bounded_read = deadline is not None
     if deadline is None:deadline=time.monotonic()+2
-    result=_operation(conn,deadline,lambda:{'target_schema':'main'},borrow=borrow)
+    result=_operation(conn,deadline,lambda:{'target_schema':'main'},borrow=borrow,
+                      bounded_read=bounded_read)
     if result['state']!='ok':raise ValueError('native owner target identity unavailable')
 
 
@@ -129,25 +131,38 @@ def create_dev_owner_write_journal(connection,*,journal_capability,deadline):
     return cap
 
 
-def _cap(cap,connection):
+def _cap(cap,connection,deadline=None):
     if type(cap) is not NativeOwnerWriteJournal or cap not in _CAPS:
         raise ValueError('registered native owner-write capability required')
     state=_CAPS[cap]
     if (state['connection'] is not connection or state['pid']!=os.getpid()
             or state['thread']!=threading.get_ident()):
         raise ValueError('native owner-write capability process/thread/connection differs')
-    finance._cap(state['finance_cap'],connection) # Native namespaces; no SQL.
+    # Native namespaces and target identity are part of the same admission budget.
+    finance._cap(state['finance_cap'], connection, deadline)
     return state
 
 
-def inspect_native_owner_write_journal(capability,*,connection):
-    state=_cap(capability,connection)
-    _require_targets(connection,borrow=connection.in_transaction)
-    registration=finance.inspect_native_finance_journal(state['finance_cap'],connection=connection).to_native()
+def inspect_native_owner_write_journal(capability,*,connection,deadline_monotonic=None):
+    if deadline_monotonic is None:
+        state = _cap(capability, connection)
+        _require_targets(connection, borrow=connection.in_transaction)
+        registration = finance.inspect_native_finance_journal(
+            state['finance_cap'], connection=connection).to_native()
+        deadline = time.monotonic() + 2
+    else:
+        finance.remaining_sqlite_timeout(deadline_monotonic)
+        deadline = min(time.monotonic() + 2, deadline_monotonic)
+        state = _cap(capability, connection, deadline)
+        _require_targets(connection, borrow=connection.in_transaction, deadline=deadline)
+        registration = finance.inspect_native_finance_journal(
+            state['finance_cap'], connection=connection, deadline_monotonic=deadline).to_native()
     if registration['generation_id']!=state['generation_id']:raise ValueError('owner-write generation differs')
-    deadline=time.monotonic()+2
     result=_operation(connection,deadline,lambda:(_schema(connection,deadline)
-        or {'generation_id':state['generation_id']}),borrow=connection.in_transaction)
+        or {'generation_id':state['generation_id']}),borrow=connection.in_transaction,
+        bounded_read=deadline_monotonic is not None)
+    if deadline_monotonic is not None:
+        finance.remaining_sqlite_timeout(deadline)
     if result['state']!='ok':raise ValueError('native owner-write journal read unavailable')
     return _facts(dict(kind='native_owner_write_journal_registration_v1',schema_version=1,
         generation_registration=registration,read_observation=result['observation'],verification_flags=dict(_FALSE)))

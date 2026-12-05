@@ -1529,34 +1529,31 @@ class ObsidianApp(ctk.CTk):
         workspace = ctk.CTkFrame(self, fg_color="transparent")
         workspace.grid(row=1, column=1, sticky="nsew", padx=20, pady=(14, 20))
         workspace.grid_columnconfigure(0, weight=1)
-        workspace.grid_rowconfigure(1, weight=1)
-        self.training_panel = TrainingStatusPanel(
-            workspace, on_research_start=self._start_research,
-            on_research_evaluate=self._evaluate_research,
-            on_research_finish=self._research_finished,
-            on_research_cancel=self._cancel_research)
-        self.training_panel.grid(row=0, column=0, sticky="ew", pady=(0, 14))
-        self.training_panel.set_cards(training_status_cards(None))
+        workspace.grid_rowconfigure(0, weight=1)
         main = ctk.CTkScrollableFrame(
             workspace,
             fg_color=COLORS["bg"],
             scrollbar_button_color=COLORS["border"],
             scrollbar_button_hover_color=COLORS["text_muted"],
         )
-        main.grid(row=1, column=0, sticky="nsew")
+        main.grid(row=0, column=0, sticky="nsew")
         self._current_card_columns = self.MAX_CARD_COLUMNS
         for i in range(self.MAX_CARD_COLUMNS):
             main.grid_columnconfigure(i, weight=1)
-        for i in range((len(BOT_ORDER) + self.MAX_CARD_COLUMNS - 1) // self.MAX_CARD_COLUMNS):
-            main.grid_rowconfigure(i, weight=0)
         self.main_frame = main
-        main.bind("<Configure>", self._on_main_resize)
-        main.bind("<Configure>", self._schedule_main_scrollregion, add="+")
         self._bind_card_area_mousewheel(main)
 
         for col, bot in enumerate(BOT_ORDER):
             self.cards[bot] = self._build_bot_card(main, bot, col)
-        self._schedule_main_scrollregion()
+        self.training_panel = TrainingStatusPanel(
+            main, compact=True, on_research_start=self._start_research,
+            on_research_evaluate=self._evaluate_research,
+            on_research_finish=self._research_finished,
+            on_research_cancel=self._cancel_research)
+        self.training_panel.set_cards(training_status_cards(None))
+        main.bind("<Configure>", self._on_main_resize, add="+")
+        main.bind("<Configure>", self._schedule_main_scrollregion, add="+")
+        self._refresh_visibility_layout()
 
     def _start_research_serving_gui(self):
         """Explicit LAB GUI process using the existing Research tree owner."""
@@ -1742,10 +1739,13 @@ class ObsidianApp(ctk.CTk):
             return
         state = {"inside": False}
 
-        def _is_log_text(widget) -> bool:
-            while widget is not None:
+        def _has_own_scroll(widget, below: bool) -> bool:
+            while widget is not None and widget is not frame:
                 if isinstance(widget, tk.Text):
                     return True
+                if isinstance(widget, ctk.CTkScrollableFrame):
+                    first, last = widget._parent_canvas.yview()
+                    return last < 1.0 if below else first > 0.0
                 widget = getattr(widget, "master", None)
             return False
 
@@ -1764,8 +1764,6 @@ class ObsidianApp(ctk.CTk):
         def _wheel(event):
             if not state["inside"] and not _pointer_over_canvas(event):
                 return None
-            if _is_log_text(getattr(event, "widget", None)):
-                return None
             speed = 36
             if getattr(event, "num", None) == 4:
                 units = -speed
@@ -1777,6 +1775,8 @@ class ObsidianApp(ctk.CTk):
                     return None
                 steps = max(1, abs(delta) // 120) * speed
                 units = -steps if delta > 0 else steps
+            if _has_own_scroll(getattr(event, "widget", None), below=units > 0):
+                return None
             canvas.yview_scroll(units, "units")
             self.after_idle(self._refresh_main_scrollregion)
             return "break"
@@ -2716,7 +2716,8 @@ class ObsidianApp(ctk.CTk):
         Hides/shows each card and re-grids with consistent padding.
         """
         visible = [b for b in BOT_ORDER if self._visible.get(b, True)]
-        visible_count = len(visible)
+        training_index = len(visible)
+        visible_count = training_index + 1
         cols = max(1, int(getattr(self, "_current_card_columns",
                                   self.MAX_CARD_COLUMNS)))
         for idx, bot in enumerate(visible):
@@ -2733,10 +2734,15 @@ class ObsidianApp(ctk.CTk):
             if bot not in visible:
                 self.cards[bot]["frame"].grid_forget()
 
+        padx, pady = self._compute_card_pad(training_index, visible_count)
+        self.training_panel.grid(
+            row=training_index // cols, column=training_index % cols,
+            sticky="new", padx=padx, pady=pady,
+        )
         for i in range(self.MAX_CARD_COLUMNS):
             self.main_frame.grid_columnconfigure(
                 i, weight=1 if i < cols else 0, minsize=0)
-        for i in range(len(BOT_ORDER)):
+        for i in range(len(BOT_ORDER) + 1):
             self.main_frame.grid_rowconfigure(i, weight=0, minsize=0)
 
         # A single idle geometry pass serves this whole visibility change.

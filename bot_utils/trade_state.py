@@ -62,7 +62,7 @@ _CLAIM_EXTRA_FIELDS = frozenset((
     "initial_liq_distance", "margin_mode", "accounting_pending_partials",
     "unpriced_external_partials", "entry_id", "entry_quality_score",
     "entry_quality_label", "entry_quality_reasons", "provisional", "adopted",
-    "claim_release_pending", "entry_intended_notional",
+    "claim_release_pending", "futures_pre_submit_release_v1", "entry_intended_notional",
     "entry_contract_size", "entry_oversize_notional_ceiling",
     "entry_sizing_recovery_pending", "entry_sizing_recovery_unverified",
     "entry_claim_opened_at", "entry_funding_window_unverified",
@@ -2224,6 +2224,7 @@ class TradeState:
                 or base in local_bases
                 or extra is None
                 or extra.get("claim_release_pending") is not True
+                or "futures_pre_submit_release_v1" in extra
             ):
                 continue
             with self._registry_lock:

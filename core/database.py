@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import threading
 import time as _time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from time import monotonic as _steady_monotonic
 from typing import Optional
@@ -748,6 +749,66 @@ def _rollback_api_gate(conn):
         raise
 
 
+def _idle_tight_connection(*, deadline: float, operation: str) -> sqlite3.Connection:
+    existing = getattr(_tight_conn_local, "conn", None)
+    if existing is not None and existing.in_transaction:
+        raise RuntimeError(f"bounded {operation} requires an idle connection")
+    return _tight_connection(deadline=deadline, retry_busy=True)
+
+
+def _read_risk_telemetry(connection, statement, parameters, *, deadline, one=True):
+    if deadline is None:
+        cursor = connection.execute(statement, parameters)
+        return cursor.fetchone() if one else cursor.fetchall()
+
+    def read():
+        with closing(connection.execute(statement, parameters)) as cursor:
+            return cursor.fetchone() if one else cursor.fetchall()
+
+    connection.set_progress_handler(lambda: int(_time.monotonic() >= deadline), 1000)
+    try:
+        return retry_sqlite_busy_before_deadline(connection, deadline, read, in_transaction=False)
+    finally:
+        connection.set_progress_handler(None, 0)
+
+
+def _write_risk_telemetry(statement, parameters, *, deadline, operation):
+    connection = (get_connection() if deadline is None else
+                  _idle_tight_connection(deadline=deadline, operation=operation))
+    try:
+        if deadline is None:
+            connection.execute(statement, parameters)
+            connection.commit()
+            return
+
+        retry_sqlite_busy_before_deadline(
+            connection, deadline, lambda: connection.execute("BEGIN IMMEDIATE").close(),
+            in_transaction=False,
+        )
+        connection.set_progress_handler(lambda: int(_time.monotonic() >= deadline), 1000)
+        try:
+            with closing(connection.execute(statement, parameters)):
+                remaining_sqlite_timeout(deadline)
+        finally:
+            connection.set_progress_handler(None, 0)
+        retry_sqlite_busy_before_deadline(
+            connection, deadline, connection.commit, in_transaction=True,
+            check_completion_deadline=False,
+        )
+    except BaseException as exc:
+        try:
+            if deadline is None:
+                connection.rollback()
+            else:
+                _rollback_api_gate(connection)
+        except BaseException as rollback_error:
+            try:
+                exc.add_note(f"rollback {operation}: {type(rollback_error).__name__}: {rollback_error}")
+            except BaseException:
+                pass
+        raise
+
+
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SQL_DDL_RE   = re.compile(r"^[A-Za-z0-9_ ()'\"\.\-]+$")  # column-type only
 
@@ -855,6 +916,23 @@ def _rollback_transaction_preserving(
     """Attempt one rollback without replacing the authoritative failure."""
     try:
         conn.rollback()
+        return True
+    except BaseException as rollback_error:
+        try:
+            primary.add_note(
+                f"rollback {context}: "
+                f"{type(rollback_error).__name__}: {rollback_error}"
+            )
+        except BaseException:
+            pass
+        return False
+
+
+def _rollback_order_intent_transaction(conn, primary: BaseException, context: str, *, tight: bool) -> bool:
+    if not tight:
+        return _rollback_transaction_preserving(conn, primary, context)
+    try:
+        _rollback_api_gate(conn)
         return True
     except BaseException as rollback_error:
         try:
@@ -2004,6 +2082,42 @@ def _migrate_cross_rebalance_schema28_db(conn) -> None:
         raise
 
 
+def _initialize_bot_params_db(conn) -> None:
+    # Publish the genesis marker with the first product table so migration
+    # retries can still distinguish a new database from an existing one.
+    conn.execute("SAVEPOINT cross_sim_database_genesis")
+    try:
+        fresh_database = conn.execute(
+            "SELECT 1 FROM main.sqlite_master "
+            "WHERE name NOT GLOB 'sqlite_*' AND name<>'advisory_locks' LIMIT 1"
+        ).fetchone() is None
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bot_params (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_name    TEXT    NOT NULL,
+                param_name  TEXT    NOT NULL,
+                param_value TEXT    NOT NULL,
+                updated_at  TEXT    NOT NULL,
+                reason      TEXT,
+                UNIQUE(bot_name, param_name)
+            )""")
+        if fresh_database:
+            conn.execute(
+                """INSERT INTO bot_params(bot_name,param_name,param_value,updated_at,reason)
+                   VALUES('CROSS','SIM_EPOCH_BOOTSTRAP_V1','1',?,'fresh database')""",
+                (_utcnow_str(),),
+            )
+    except BaseException as error:
+        try:
+            conn.execute("ROLLBACK TO SAVEPOINT cross_sim_database_genesis")
+            conn.execute("RELEASE SAVEPOINT cross_sim_database_genesis")
+        except BaseException as cleanup_error:
+            error.add_note(f"CROSS genesis cleanup failed: {type(cleanup_error).__name__}")
+        raise
+    else:
+        conn.execute("RELEASE SAVEPOINT cross_sim_database_genesis")
+
+
 def _run_migrations(conn) -> None:
     from trading.native_training_qualification import _origin
 
@@ -2014,6 +2128,7 @@ def _run_migrations(conn) -> None:
         _origin('core.futrend_cash_day_v4', 'verified_day_schema_extensions_db')
         _origin('core.futrend_cash_publication_sql_v1', 'verified_legacy_publication_schema_extension_db')
         _origin(__name__, '_run_migrations')
+    _initialize_bot_params_db(conn)
     c = conn.cursor()
     c.execute("""
     CREATE TABLE IF NOT EXISTS schema_versions (
@@ -2107,16 +2222,6 @@ def _run_migrations(conn) -> None:
        AND sell_time >= ?
     """, (*_CANONICAL_BOTS, _METRICS_MODE_CUTOVER))
 
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS bot_params (
-        id          INTEGER PRIMARY KEY AUTOINCREMENT,
-        bot_name    TEXT    NOT NULL,
-        param_name  TEXT    NOT NULL,
-        param_value TEXT    NOT NULL,
-        updated_at  TEXT    NOT NULL,
-        reason      TEXT,
-        UNIQUE(bot_name, param_name)
-    )""")
     c.execute("""
     CREATE TABLE IF NOT EXISTS coin_blacklist (
         id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2248,6 +2353,7 @@ def _run_migrations(conn) -> None:
         fallback_filled_notional REAL NOT NULL DEFAULT 0,
         fallback_notional_complete INTEGER NOT NULL DEFAULT 0,
         fallback_fee_usdt  REAL NOT NULL DEFAULT 0,
+        pre_submit_deadline_epoch REAL,
         last_error         TEXT,
         created_at         TEXT NOT NULL,
         updated_at         TEXT NOT NULL
@@ -2290,6 +2396,7 @@ def _run_migrations(conn) -> None:
         "fallback_fee_usdt",
         "REAL NOT NULL DEFAULT 0",
     )
+    _add_column_if_missing(conn, "order_intents", "pre_submit_deadline_epoch", "REAL")
     c.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_order_intents_fallback_client_id "
         "ON order_intents(fallback_client_order_id) "
@@ -4830,6 +4937,58 @@ def _candidate_regime_snapshot_db(
     return ("CAPTURED", "", *next(iter(normalized)), "market_regime_snapshot")
 
 
+def _close_live_futures_telemetry_connection(connection, primary):
+    failures = []
+    try:
+        if connection.in_transaction:
+            rollback_sqlite_without_wait(connection)
+    except BaseException as error:
+        failures.append(error)
+    _retired_tight_conn_local.conn = connection
+    try:
+        connection.close()
+    except BaseException as error:
+        failures.append(error)
+    else:
+        _retired_tight_conn_local.conn = None
+    for error in failures:
+        if primary is not None:
+            primary.add_note("bounded telemetry cleanup: " + type(error).__name__)
+        elif not isinstance(error, Exception):
+            raise error
+
+
+def _open_live_futures_telemetry_connection(deadline):
+    remaining_sqlite_timeout(deadline)
+    if not _INIT_DB_DONE:
+        raise TimeoutError("bounded LIVE FUTURES telemetry requires initialized storage")
+    _drain_retired_core_connection(_retired_tight_conn_local, deadline=deadline)
+    connection = open_sqlite_rw(DB_PATH, deadline=deadline, retry_busy=True)
+    try:
+        connection.row_factory = sqlite3.Row
+        cursor = execute_sqlite_before_deadline(connection, deadline, "PRAGMA foreign_keys=ON")
+        cursor.close()
+        connection.set_progress_handler(lambda: int(_time.monotonic() >= deadline), 1000)
+        return connection
+    except BaseException as error:
+        _close_live_futures_telemetry_connection(connection, error)
+        raise
+
+
+def _begin_live_futures_telemetry_write(connection, deadline):
+    retry_sqlite_busy_before_deadline(
+        connection, deadline, lambda: connection.execute("BEGIN IMMEDIATE").close(),
+        in_transaction=False,
+    )
+
+
+def _commit_live_futures_telemetry_write(connection, deadline):
+    retry_sqlite_busy_before_deadline(
+        connection, deadline, connection.commit, in_transaction=True,
+        check_completion_deadline=False,
+    )
+
+
 def save_expectancy_candidate(
     *,
     entry_id: str,
@@ -4844,6 +5003,7 @@ def save_expectancy_candidate(
     quality_decision: dict | None = None,
     feature_fact_context: dict | None = None,
     feature_receipt_out: dict | None = None,
+    deadline_monotonic: float | None = None,
 ) -> bool:
     """Persist an immutable entry vector and optional feature snapshot atomically."""
     if type(feature_receipt_out) is dict:
@@ -4960,9 +5120,18 @@ def save_expectancy_candidate(
             return False
     if feature_snapshot is not None and encoded_snapshot is None:
         return False
-    if not _INIT_DB_DONE:
-        init_db()
-    conn = get_connection()
+    bounded = deadline_monotonic is not None
+    if bounded:
+        if (normalized_bot, normalized_mode) != ("FUTURES", "LIVE") or feature_fact_context is not None:
+            raise ValueError("bounded candidate write requires original LIVE FUTURES telemetry")
+        try:
+            conn = _open_live_futures_telemetry_connection(deadline_monotonic)
+        except (sqlite3.Error, TimeoutError):
+            return False
+    else:
+        if not _INIT_DB_DONE:
+            init_db()
+        conn = get_connection()
     values = (
         normalized_entry_id,
         normalized_bot,
@@ -4989,12 +5158,15 @@ def save_expectancy_candidate(
     cross_candidate_module = sys.modules.get('trading.original_cross_runtime_capture')
     cross_candidate_ticket = None
     try:
-        if callable(getattr(cross_candidate_module, 'prepare_original_cross_candidate_commit', None)):
+        if not bounded and callable(getattr(cross_candidate_module, 'prepare_original_cross_candidate_commit', None)):
             cross_candidate_ticket = cross_candidate_module.prepare_original_cross_candidate_commit(conn)
     except Exception:
         pass
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        if bounded:
+            _begin_live_futures_telemetry_write(conn, deadline_monotonic)
+        else:
+            conn.execute("BEGIN IMMEDIATE")
         child_scopes = conn.execute(
             """SELECT DISTINCT bot_name, mode, symbol
                  FROM candidate_microstructure WHERE entry_id=?""",
@@ -5171,7 +5343,10 @@ def save_expectancy_candidate(
                 cross_candidate_module.begin_original_cross_candidate_commit(cross_candidate_ticket)
         except Exception:
             pass
-        conn.commit()
+        if bounded:
+            _commit_live_futures_telemetry_write(conn, deadline_monotonic)
+        else:
+            conn.commit()
         try:
             if cross_candidate_ticket is not None:
                 cross_candidate_module.acknowledge_original_cross_candidate_commit(cross_candidate_ticket)
@@ -5191,6 +5366,8 @@ def save_expectancy_candidate(
                     feature_receipt_out.clear()
         return True
     except sqlite3.Error as candidate_sql_error:
+        if bounded:
+            return False
         try:
             conn.rollback()
         except BaseException as rollback_error:
@@ -5221,6 +5398,10 @@ def save_expectancy_candidate(
                 raise cleanup_control
         return False
     except BaseException as candidate_primary_error:
+        if bounded:
+            if isinstance(candidate_primary_error, TimeoutError):
+                return False
+            raise
         # This sink owns BEGIN IMMEDIATE. An interrupted write must not leak
         # into the next user of its cached connection; a completed COMMIT is
         # still durable and rollback cannot turn it into an uncommitted write.
@@ -5232,6 +5413,8 @@ def save_expectancy_candidate(
                                           candidate_primary_error)
         raise
     finally:
+        if bounded:
+            _close_live_futures_telemetry_connection(conn, sys.exception())
         if cross_candidate_ticket is not None:
             primary = sys.exception()
             try:
@@ -5619,6 +5802,7 @@ def request_venue_capture_priority(
     reason: str,
     ttl_seconds: int = 21_600,
     max_rows: int = 256,
+    deadline_monotonic: float | None = None,
 ) -> bool:
     """Request bounded recorder priority without changing the trading universe."""
     try:
@@ -5638,14 +5822,26 @@ def request_venue_capture_priority(
             raise ValueError("capture priority bounds are too large")
     except (TypeError, ValueError, OverflowError):
         return False
-    if not _INIT_DB_DONE:
+    bounded = deadline_monotonic is not None
+    if bounded and (normalized_bot, normalized_mode) != ("FUTURES", "LIVE"):
+        raise ValueError("bounded recorder priority requires original LIVE FUTURES telemetry")
+    if not bounded and not _INIT_DB_DONE:
         init_db()
     now = _utcnow()
     requested_at = now.strftime("%Y-%m-%d %H:%M:%S")
     expires_at = (now + timedelta(seconds=ttl)).strftime("%Y-%m-%d %H:%M:%S")
-    conn = get_connection()
+    if bounded:
+        try:
+            conn = _open_live_futures_telemetry_connection(deadline_monotonic)
+        except (sqlite3.Error, TimeoutError):
+            return False
+    else:
+        conn = get_connection()
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        if bounded:
+            _begin_live_futures_telemetry_write(conn, deadline_monotonic)
+        else:
+            conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "DELETE FROM venue_capture_priority WHERE expires_at <= ?",
             (requested_at,),
@@ -5678,14 +5874,26 @@ def request_venue_capture_priority(
                 )""",
             (row_limit,),
         )
-        conn.commit()
+        if bounded:
+            _commit_live_futures_telemetry_write(conn, deadline_monotonic)
+        else:
+            conn.commit()
         return True
     except sqlite3.Error:
+        if bounded:
+            return False
         try:
             conn.rollback()
         except Exception:
             pass
         return False
+    except TimeoutError:
+        if not bounded:
+            raise
+        return False
+    finally:
+        if bounded:
+            _close_live_futures_telemetry_connection(conn, sys.exception())
 
 
 def list_venue_capture_priorities(limit: int = 8) -> list[str]:
@@ -6296,6 +6504,7 @@ def _complete_trade_positions_from_snapshot(
     strict: bool = False,
     terminal_predicate=None,
     terminal_limit: int | None = None,
+    deadline_monotonic: float | None = None,
 ) -> list[dict]:
     """Return complete positions whose terminal close is inside ``cutoff``.
 
@@ -6334,7 +6543,11 @@ def _complete_trade_positions_from_snapshot(
     if not terminal_rows:
         return []
 
-    candidate_keys = {_trade_position_key(row) for row in terminal_rows}
+    candidate_keys = set()
+    for row in terminal_rows:
+        if deadline_monotonic is not None:
+            remaining_sqlite_timeout(deadline_monotonic)
+        candidate_keys.add(_trade_position_key(row))
     entry_ids = sorted(
         key[1] for key in candidate_keys if key[0] == "entry_id"
     )
@@ -6344,6 +6557,8 @@ def _complete_trade_positions_from_snapshot(
     fragments = []
     chunk_size = 400  # stay well below SQLite's common bind-variable limit
     for offset in range(0, len(entry_ids), chunk_size):
+        if deadline_monotonic is not None:
+            remaining_sqlite_timeout(deadline_monotonic)
         chunk = entry_ids[offset:offset + chunk_size]
         placeholders = ",".join("?" for _ in chunk)
         fragments.extend(conn.execute(
@@ -6353,6 +6568,8 @@ def _complete_trade_positions_from_snapshot(
             (bot_name, *chunk),
         ).fetchall())
     for offset in range(0, len(legacy_buy_times), chunk_size):
+        if deadline_monotonic is not None:
+            remaining_sqlite_timeout(deadline_monotonic)
         chunk = legacy_buy_times[offset:offset + chunk_size]
         placeholders = ",".join("?" for _ in chunk)
         fragments.extend(conn.execute(
@@ -6364,12 +6581,16 @@ def _complete_trade_positions_from_snapshot(
 
     grouped: dict[tuple, list] = {}
     for row in fragments:
+        if deadline_monotonic is not None:
+            remaining_sqlite_timeout(deadline_monotonic)
         key = _trade_position_key(row)
         if key in candidate_keys:
             grouped.setdefault(key, []).append(row)
 
     positions: list[tuple[datetime, int, dict]] = []
     for key in candidate_keys:
+        if deadline_monotonic is not None:
+            remaining_sqlite_timeout(deadline_monotonic)
         rows = grouped.get(key, [])
 
         def reject(reason: str) -> bool:
@@ -6384,6 +6605,8 @@ def _complete_trade_positions_from_snapshot(
         scopes = set()
         invalid = False
         for row in rows:
+            if deadline_monotonic is not None:
+                remaining_sqlite_timeout(deadline_monotonic)
             partial = row["is_partial"]
             if (
                 isinstance(partial, bool)
@@ -6508,6 +6731,8 @@ def _complete_trade_positions_from_snapshot(
             "is_partial": 0,
         })
         positions.append((terminal_dt, terminal_id, position))
+    if deadline_monotonic is not None:
+        remaining_sqlite_timeout(deadline_monotonic)
     positions.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [item[2] for item in positions]
 
@@ -6546,17 +6771,45 @@ def _complete_trade_positions(
 
 def get_recent_trades(bot_name: str, limit: int = 60,
                       days: Optional[int] = None,
-                      mode_is_sim=None) -> list:
+                      mode_is_sim=None, *, deadline_monotonic: float | None = None) -> list:
     bot_name = _validated_metrics_bot_for_mode_db(bot_name, mode_is_sim)
-    conn = get_connection()
+    conn = (get_connection() if deadline_monotonic is None else
+            _idle_tight_connection(deadline=deadline_monotonic, operation="recent trade history read"))
     cutoff = (
         None
         if days is None
         else (_utcnow() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     )
-    return _complete_trade_positions(
-        conn, bot_name, cutoff=cutoff, strict=False
-    )[:limit]
+    if deadline_monotonic is None:
+        return _complete_trade_positions(conn, bot_name, cutoff=cutoff, strict=False)[:limit]
+
+    def read():
+        try:
+            conn.execute("BEGIN").close()
+            conn.set_progress_handler(lambda: int(_time.monotonic() >= deadline_monotonic), 1000)
+            try:
+                positions = _complete_trade_positions_from_snapshot(
+                    conn, bot_name, cutoff=cutoff, strict=False, deadline_monotonic=deadline_monotonic,
+                )
+            finally:
+                conn.set_progress_handler(None, 0)
+            remaining_sqlite_timeout(deadline_monotonic)
+            conn.commit()
+            return positions[:limit]
+        except BaseException as exc:
+            try:
+                _rollback_api_gate(conn)
+            except BaseException as rollback_error:
+                try:
+                    exc.add_note(f"rollback complete trade position snapshot: {type(rollback_error).__name__}")
+                except BaseException:
+                    pass
+                if isinstance(exc, sqlite3.OperationalError) and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+                    # A quarantined handle cannot be inspected or retried.
+                    raise RuntimeError("complete trade position snapshot rollback failed") from exc
+            raise
+
+    return retry_sqlite_busy_before_deadline(conn, deadline_monotonic, read, in_transaction=False)
 
 
 #  Futures state
@@ -6931,7 +7184,7 @@ def _paused_daily_pnl_db() -> dict:
     return {"total_profit": 0.0, "trade_count": 0, "is_paused": 1, "profit_available": False}
 
 
-def get_today_pnl(bot_name: str, mode_is_sim=None) -> dict:
+def get_today_pnl(bot_name: str, mode_is_sim=None, *, deadline_monotonic: float | None = None) -> dict:
     """Returns today's realized PnL for `bot_name`.
 
     ``profit_available`` distinguishes a measured zero from the fail-closed
@@ -6950,11 +7203,12 @@ def get_today_pnl(bot_name: str, mode_is_sim=None) -> dict:
     )
     today = _local_today_str()   # lokal-konsistent mit Bad-Hours
     try:
-        conn = get_connection()
-        row = conn.execute("""
+        conn = (get_connection() if deadline_monotonic is None else
+                _idle_tight_connection(deadline=deadline_monotonic, operation="daily P&L read"))
+        row = _read_risk_telemetry(conn, """
         SELECT total_profit, trade_count, is_paused FROM daily_pnl
         WHERE bot_name=? AND trade_date=?""", (
-            validated_bot, today)).fetchone()
+            validated_bot, today), deadline=deadline_monotonic)
     except Exception:
         return _paused_daily_pnl_db()
     if not row:
@@ -6988,10 +7242,10 @@ def get_today_pnl(bot_name: str, mode_is_sim=None) -> dict:
         return result
 
     try:
-        future_pause = conn.execute("""
+        future_pause = _read_risk_telemetry(conn, """
         SELECT 1 FROM daily_pnl
         WHERE bot_name=? AND trade_date>? AND is_paused=1
-        LIMIT 1""", (validated_bot, today)).fetchone()
+        LIMIT 1""", (validated_bot, today), deadline=deadline_monotonic)
     except Exception:
         # The amount was read successfully, but the future-pause gate is unknown.
         result["is_paused"] = 1
@@ -7001,7 +7255,8 @@ def get_today_pnl(bot_name: str, mode_is_sim=None) -> dict:
     return result
 
 
-def pause_bot_today(bot_name: str, reason: str = "", mode_is_sim=None) -> None:
+def pause_bot_today(bot_name: str, reason: str = "", mode_is_sim=None, *,
+                   deadline_monotonic: float | None = None) -> None:
     namespaced_bot = _validated_metrics_bot_for_mode_db(
         bot_name, mode_is_sim
     )
@@ -7009,32 +7264,18 @@ def pause_bot_today(bot_name: str, reason: str = "", mode_is_sim=None) -> None:
         reason, "reason", max_length=500, allow_empty=True
     )
     today = _local_today_str()   # lokal-konsistent mit Bad-Hours
-    conn = get_connection()
-    try:
-        conn.execute("""
+    _write_risk_telemetry("""
         INSERT INTO daily_pnl
             (bot_name, trade_date, total_profit, trade_count, is_paused)
         VALUES (?, ?, 0.0, 0, 1)
         ON CONFLICT(bot_name, trade_date) DO UPDATE SET is_paused=1
-        """, (namespaced_bot, today))
-        conn.commit()
-    except BaseException as exc:
-        try:
-            conn.rollback()
-        except BaseException as rollback_error:
-            try:
-                exc.add_note(
-                    "rollback daily safety pause: "
-                    f"{type(rollback_error).__name__}: {rollback_error}"
-                )
-            except BaseException:
-                pass
-        raise
+        """, (namespaced_bot, today), deadline=deadline_monotonic, operation="daily safety pause")
     # The safety pause is committed before its audit row deliberately: a
     # transient logging failure must never roll back the kill switch.
+    deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     log_learning(
         namespaced_bot, "BOT_PAUSED", "drawdown", None, "1",
-        validated_reason, 0,
+        validated_reason, 0, **deadline_options,
     )
 
 
@@ -7375,26 +7616,45 @@ _MARKET_REGIMES = frozenset({"BULL", "BEAR", "NEUTRAL", "CACHED_FG"})
 
 
 def log_market_regime(regime: str, btc_24h=None, btc_7d=None,
-                      fear_greed=None) -> None:
+                      fear_greed=None, *, deadline_monotonic: float | None = None) -> None:
     validated_regime = _required_text_db(
         regime, "regime", max_length=32
     ).upper()
     if validated_regime not in _MARKET_REGIMES:
         raise ValueError(f"unknown market regime: {validated_regime}")
-    conn = get_connection()
+    if deadline_monotonic is None:
+        conn = get_connection()
+    else:
+        conn = _idle_tight_connection(deadline=deadline_monotonic, operation="market-regime write")
     try:
-        conn.execute("""
+        statement = """
         INSERT INTO market_regime (timestamp, regime, btc_24h, btc_7d, fear_greed)
-        VALUES (?, ?, ?, ?, ?)""", (
+        VALUES (?, ?, ?, ?, ?)"""
+        parameters = (
             _utcnow_str(), validated_regime,
             _sanitize_float(btc_24h, None) if btc_24h is not None else None,
             _sanitize_float(btc_7d, None) if btc_7d is not None else None,
             _optional_fear_greed_db(fear_greed),
-        ))
-        conn.commit()
+        )
+        if deadline_monotonic is None:
+            conn.execute(statement, parameters)
+            conn.commit()
+        else:
+            retry_sqlite_busy_before_deadline(
+                conn, deadline_monotonic, lambda: conn.execute("BEGIN IMMEDIATE"),
+                in_transaction=False,
+            )
+            execute_sqlite_before_deadline(conn, deadline_monotonic, statement, parameters)
+            retry_sqlite_busy_before_deadline(
+                conn, deadline_monotonic, conn.commit, in_transaction=True,
+                check_completion_deadline=False,
+            )
     except BaseException as exc:
         try:
-            conn.rollback()
+            if deadline_monotonic is None:
+                conn.rollback()
+            else:
+                _rollback_api_gate(conn)
         except BaseException as rollback_error:
             try:
                 exc.add_note(
@@ -7430,7 +7690,8 @@ def _optional_learning_value_db(value) -> str | None:
 
 
 def log_learning(bot_name, action, param_name=None, old_value=None,
-                 new_value=None, reason="", trades_analyzed=0) -> None:
+                 new_value=None, reason="", trades_analyzed=0, *,
+                 deadline_monotonic: float | None = None) -> None:
     validated_bot = _canonical_or_sim_bot_name_db(bot_name)
     validated_action = _required_text_db(
         action, "action", max_length=64
@@ -7451,29 +7712,14 @@ def log_learning(bot_name, action, param_name=None, old_value=None,
         raise ValueError("trades_analyzed must be an integer")
     if not 0 <= trades_analyzed <= 2_147_483_647:
         raise ValueError("trades_analyzed is outside the supported range")
-    conn = get_connection()
-    try:
-        conn.execute("""
+    _write_risk_telemetry("""
         INSERT INTO learning_log
             (timestamp, bot_name, action, param_name,
              old_value, new_value, reason, trades_analyzed)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", (
             _utcnow_str(), validated_bot, validated_action, validated_param,
             validated_old, validated_new, validated_reason, trades_analyzed,
-        ))
-        conn.commit()
-    except BaseException as exc:
-        try:
-            conn.rollback()
-        except BaseException as rollback_error:
-            try:
-                exc.add_note(
-                    "rollback learning-log insert: "
-                    f"{type(rollback_error).__name__}: {rollback_error}"
-                )
-            except BaseException:
-                pass
-        raise
+        ), deadline=deadline_monotonic, operation="learning-log insert")
 
 
 #  Win-rates
@@ -7677,7 +7923,7 @@ def get_historical_winrate_for_setup(bot_name: str, rsi_1h_bucket: int,
 
 #  F&G cache
 
-def get_cached_fear_greed(max_age_sec: int = 290) -> Optional[int]:
+def get_cached_fear_greed(max_age_sec: int = 290, *, deadline_monotonic: float | None = None) -> Optional[int]:
     if isinstance(max_age_sec, bool) or not isinstance(max_age_sec, int):
         raise ValueError("max_age_sec must be an integer")
     if not 1 <= max_age_sec <= 7 * 24 * 3600:
@@ -7686,13 +7932,32 @@ def get_cached_fear_greed(max_age_sec: int = 290) -> Optional[int]:
     original_spot_fg_read=begin_original_spot_fg_read()
     try:
         now = _utcnow()
-        original_spot_fg_connection=get_connection()
-        row = original_spot_fg_connection.execute("""
+        statement = """
         SELECT fear_greed, timestamp FROM market_regime
         WHERE fear_greed IS NOT NULL AND timestamp <= ?
-        ORDER BY timestamp DESC LIMIT 1""", (
-            now.strftime("%Y-%m-%d %H:%M:%S"),
-        )).fetchone()
+        ORDER BY timestamp DESC LIMIT 1"""
+        parameters = (now.strftime("%Y-%m-%d %H:%M:%S"),)
+        if deadline_monotonic is None:
+            original_spot_fg_connection = get_connection()
+            row = original_spot_fg_connection.execute(statement, parameters).fetchone()
+        else:
+            connection = _idle_tight_connection(deadline=deadline_monotonic, operation="Fear & Greed read")
+            connection.set_progress_handler(lambda: int(_time.monotonic() >= deadline_monotonic), 1000)
+            try:
+                apply_remaining_busy_timeout(connection, deadline_monotonic)
+                cursor = connection.execute(statement, parameters)
+                try:
+                    remaining_sqlite_timeout(deadline_monotonic)
+                    row = cursor.fetchone()
+                    remaining_sqlite_timeout(deadline_monotonic)
+                finally:
+                    cursor.close()
+            finally:
+                connection.set_progress_handler(None, 0)
+    except TimeoutError:
+        if deadline_monotonic is not None:
+            raise
+        return None
     except Exception:
         return None
     if not row:
@@ -7713,8 +7978,9 @@ def get_cached_fear_greed(max_age_sec: int = 290) -> Optional[int]:
         return None
 
 
-def set_fear_greed_cache(value: int) -> None:
-    log_market_regime("CACHED_FG", fear_greed=value)
+def set_fear_greed_cache(value: int, *, deadline_monotonic: float | None = None) -> None:
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    log_market_regime("CACHED_FG", fear_greed=value, **options)
 
 
 #  Heatmap
@@ -8864,6 +9130,7 @@ def remove_pending_open_position_claim(bot_name: str, symbol: str) -> bool:
             return False
         if (
             extra.get("claim_release_pending") is not True
+            or "futures_pre_submit_release_v1" in extra
         ):
             conn.execute("ROLLBACK")
             return False
@@ -10023,6 +10290,7 @@ def create_order_intent(
     client_order_id: str,
     episode_prepare=None,
     markout_venue: str | None = None,
+    deadline_monotonic: float | None = None,
 ) -> None:
     """Persist PREPARED before any exchange order is submitted."""
     validated_intent_id = _required_text_db(
@@ -10038,6 +10306,8 @@ def create_order_intent(
     ).upper()
     if normalized_mode not in {"LIVE", "SIM"}:
         raise ValueError("order intent mode must be LIVE or SIM")
+    if deadline_monotonic is not None and (validated_bot, normalized_mode) != ("FUTURES", "LIVE"):
+        raise ValueError("bounded intent preparation requires LIVE FUTURES")
     markout_origin = None
     if markout_venue is not None:
         if normalized_mode != "LIVE" or validated_bot not in {"CROSS", "FUTREND", "FUTURES"}:
@@ -10064,7 +10334,8 @@ def create_order_intent(
         client_order_id, "client_order_id", max_length=32
     )
     now = _utcnow_str()
-    conn = get_connection()
+    conn = (get_connection() if deadline_monotonic is None else
+            _idle_tight_connection(deadline=deadline_monotonic, operation="order intent preparation"))
     episode_insert = None
     if validated_bot == 'FUTREND' and normalized_mode == 'LIVE':
         if episode_prepare is None:
@@ -10076,11 +10347,24 @@ def create_order_intent(
     elif episode_prepare is not None:
         raise ValueError('episode preparation only applies to FUTREND LIVE')
 
+    def _begin() -> None:
+        if deadline_monotonic is None:
+            conn.execute("BEGIN IMMEDIATE")
+        else:
+            _begin_live_futures_telemetry_write(conn, deadline_monotonic)
+
+    def _commit() -> None:
+        if deadline_monotonic is None:
+            conn.commit()
+        else:
+            # A successful commit is durable even if completion crosses the deadline.
+            _commit_live_futures_telemetry_write(conn, deadline_monotonic)
+
     def _insert() -> None:
         previous_sync = _enable_full_sync_for_venue_boundary(conn)
         primary_error = None
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin()
             no_send_ticket = _observe_no_send_db('begin', conn, 'create_order_intent')
             try:
                 reservation = conn.execute(
@@ -10151,6 +10435,12 @@ def create_order_intent(
                     now, now,
                 ),
             )
+            if deadline_monotonic is not None:
+                expires = _time.time() + max(0.0, deadline_monotonic - _time.monotonic())
+                conn.execute(
+                    "UPDATE main.order_intents SET pre_submit_deadline_epoch=? WHERE intent_id=?",
+                    (expires, validated_intent_id),
+                )
             if episode_insert is not None:
                 episode_insert(conn, episode_prepare, intent_id=validated_intent_id,
                     symbol=validated_symbol, client_order_id=validated_client_order_id, created_at=now)
@@ -10159,14 +10449,12 @@ def create_order_intent(
                     conn, validated_intent_id, now, "markout_origin", markout_origin
                 )
             _observe_no_send_db('prepare_commit', conn, no_send_ticket)
-            conn.commit()
+            _commit()
             _observe_no_send_db('committed', conn, no_send_ticket)
         except BaseException as exc:
             primary_error = exc
-            _rollback_transaction_preserving(
-                conn,
-                exc,
-                "order-intent creation",
+            _rollback_order_intent_transaction(
+                conn, exc, "order-intent creation", tight=deadline_monotonic is not None,
             )
             raise
         finally:
@@ -10182,8 +10470,12 @@ def create_order_intent(
         # connection whose init flag predates this migration. Self-heal this
         # one critical journal table before any exchange submission.
         error_text = str(exc).lower()
-        missing_table = "no such table: order_intents" in error_text
+        missing_table = error_text in (
+            "no such table: order_intents",
+            "no such table: main.order_intents",
+        )
         missing_mode = "no column named mode" in error_text
+        missing_pre_submit = "no such column: pre_submit_deadline_epoch" in error_text
         missing_fallback = (
             "no column named fallback_client_order_id" in error_text
             or "no such column: fallback_client_order_id" in error_text
@@ -10204,6 +10496,7 @@ def create_order_intent(
             or missing_mode
             or missing_fallback
             or missing_fallback_evidence
+            or missing_pre_submit
         ):
             raise
         try:
@@ -10221,6 +10514,8 @@ def create_order_intent(
             raise
 
         try:
+            if deadline_monotonic is not None:
+                _begin()
             if missing_table:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS order_intents (
@@ -10239,6 +10534,7 @@ def create_order_intent(
                         fallback_filled_notional REAL NOT NULL DEFAULT 0,
                         fallback_notional_complete INTEGER NOT NULL DEFAULT 0,
                         fallback_fee_usdt REAL NOT NULL DEFAULT 0,
+                        pre_submit_deadline_epoch REAL,
                         last_error TEXT,
                         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                     )""")
@@ -10264,6 +10560,8 @@ def create_order_intent(
                     "fallback_notional_complete": "INTEGER NOT NULL DEFAULT 0",
                     "fallback_fee_usdt": "REAL NOT NULL DEFAULT 0",
                 }
+                if missing_pre_submit:
+                    fallback_evidence_columns["pre_submit_deadline_epoch"] = "REAL"
                 for column_name, declaration in fallback_evidence_columns.items():
                     if column_name not in columns:
                         conn.execute(
@@ -10276,12 +10574,10 @@ def create_order_intent(
                 "ON order_intents(fallback_client_order_id) "
                 "WHERE fallback_client_order_id IS NOT NULL"
             )
-            conn.commit()
+            _commit()
         except BaseException as repair_error:
-            _rollback_transaction_preserving(
-                conn,
-                repair_error,
-                "order-intent schema self-heal",
+            _rollback_order_intent_transaction(
+                conn, repair_error, "order-intent schema self-heal", tight=deadline_monotonic is not None,
             )
             raise
         try:
@@ -10305,6 +10601,9 @@ def transition_order_intent(
     error=None,
     fallback_client_order_id=None,
     release_terminal_zero_claim: bool = False,
+    deadline_monotonic: float | None = None,
+    recover_before_submission: bool = False,
+    reject_before_dispatch: bool = False,
 ) -> None:
     """Atomically apply one valid order-intent state transition."""
     validated_intent_id = _required_text_db(
@@ -10352,7 +10651,32 @@ def transition_order_intent(
         if target == "RECOVERY_REQUIRED"
         else None
     )
-    conn = get_connection()
+    bounded = deadline_monotonic is not None
+    dispatch_recovery = reject_before_dispatch and target == "RECOVERY_REQUIRED"
+    dispatch_no_wait = reject_before_dispatch and target == "FINALIZED"
+    zero_fill_rejection = (
+        (bounded or recover_before_submission or dispatch_no_wait)
+        and target == "FINALIZED" and release_terminal_zero_claim
+    )
+    if reject_before_dispatch and (
+        bounded or recover_before_submission or not (zero_fill_rejection or dispatch_recovery)
+    ):
+        raise ValueError("invalid pre-dispatch rejection transition")
+    if recover_before_submission and (bounded or target != "RECOVERY_REQUIRED" and not zero_fill_rejection):
+        raise ValueError("invalid pre-submit recovery transition")
+    if bounded and target != "SUBMITTING" and not zero_fill_rejection:
+        raise ValueError("bounded transition requires submission or a prepared zero-fill rejection")
+    if dispatch_no_wait:
+        # SUBMITTING already used this thread's validated journal handle.
+        # One immediate attempt can close the journal after an expired quote.
+        conn = getattr(_tight_conn_local, "conn", None)
+        if conn is None or conn.in_transaction:
+            raise RuntimeError("dispatch rejection requires an idle journal connection")
+        conn.execute("PRAGMA busy_timeout=0").close()
+        verify_sqlite_rw_policy(conn)
+    else:
+        conn = (_idle_tight_connection(deadline=deadline_monotonic, operation="order intent transition")
+                if bounded else get_connection())
     durable_venue_boundary = target in {
         "SUBMITTING",
         "CANCELING",
@@ -10361,18 +10685,34 @@ def transition_order_intent(
     }
     previous_sync = (
         _enable_full_sync_for_venue_boundary(conn)
-        if durable_venue_boundary
+        if durable_venue_boundary or zero_fill_rejection
         else None
     )
     primary_error = None
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        if bounded:
+            _begin_live_futures_telemetry_write(conn, deadline_monotonic)
+        else:
+            conn.execute("BEGIN IMMEDIATE")
         no_send_ticket = _observe_no_send_db('begin', conn, 'transition_order_intent')
         row = conn.execute(
             "SELECT * FROM order_intents WHERE intent_id=?", (validated_intent_id,)
         ).fetchone()
         if row is None:
             raise ValueError("order intent does not exist")
+        if (bounded or recover_before_submission or reject_before_dispatch) and (
+            row["bot_name"], row["mode"]
+        ) != ("FUTURES", "LIVE"):
+            raise ValueError("bounded order intent transition requires a LIVE FUTURES intent")
+        pending_deadline = (row["pre_submit_deadline_epoch"]
+                            if "pre_submit_deadline_epoch" in row.keys() else None)
+        if recover_before_submission and (
+            type(pending_deadline) not in (int, float)
+            or not math.isfinite(pending_deadline)
+            or pending_deadline <= 0.0
+            or pending_deadline > _time.time()
+        ):
+            raise ValueError("pre-submit recovery requires an expired durable deadline")
         persisted_target_amount = _required_finite_float_db(
             row["target_amount"],
             "persisted target_amount",
@@ -10396,7 +10736,22 @@ def transition_order_intent(
             minimum=0.0,
         )
         current = str(row["status"])
-        if target not in _ORDER_INTENT_TRANSITIONS.get(current, set()):
+        if reject_before_dispatch and conn.execute(
+            "SELECT 1 FROM order_intent_recovery_state WHERE intent_id=?", (validated_intent_id,),
+        ).fetchone() is not None:
+            raise ValueError("venue reconciliation already owns this intent")
+        if dispatch_recovery:
+            if current != "SUBMITTING" or pending_deadline is not None:
+                raise ValueError("dispatch recovery requires the original SUBMITTING checkpoint")
+        elif recover_before_submission:
+            allowed = {"RECOVERY_REQUIRED"} if zero_fill_rejection else {"PREPARED", "RECOVERY_REQUIRED"}
+            if current not in allowed:
+                raise ValueError("pre-submit recovery lost dispatch ownership")
+        elif zero_fill_rejection:
+            expected = "SUBMITTING" if reject_before_dispatch else "PREPARED"
+            if current != expected:
+                raise ValueError(f"pre-dispatch rejection requires a {expected} intent")
+        elif target not in _ORDER_INTENT_TRANSITIONS.get(current, set()):
             raise ValueError(f"invalid order intent transition {current} -> {target}")
         if current == "RECOVERY_REQUIRED" and target == "PARTIAL":
             if (
@@ -10445,7 +10800,7 @@ def transition_order_intent(
         (
             persisted_fallback_amount,
             persisted_fallback_notional,
-            _persisted_fallback_notional_complete,
+            persisted_fallback_notional_complete,
             persisted_fallback_fee,
         ) = _validated_persisted_fallback_evidence_db(row)
         _validate_fallback_components_within_aggregate_db(
@@ -10555,10 +10910,21 @@ def transition_order_intent(
             fill_tolerance = max(1e-12, target_amount * 1e-9)
             if effective_filled_amount > target_amount + fill_tolerance:
                 raise ValueError("canceled order intent exceeds target amount")
+        if (zero_fill_rejection or recover_before_submission or dispatch_recovery) and (
+            exchange_id is not None
+            or current_exchange_id is not None
+            or persisted_fallback_client_id is not None
+            or persisted_fallback_exchange_id is not None
+            or persisted_fallback_notional_complete
+            or any((persisted_filled_amount, persisted_filled_notional, persisted_fee_usdt,
+                    persisted_fallback_amount, persisted_fallback_notional, persisted_fallback_fee,
+                    effective_filled_amount, effective_filled_notional, normalized_fee_usdt))
+        ):
+            raise ValueError("pre-submit recovery requires an intent without venue evidence")
         delete_terminal_zero_claim = False
         if release_terminal_zero_claim:
             if (
-                current != "CANCELED"
+                (current != "CANCELED" and not zero_fill_rejection)
                 or effective_filled_amount != 0.0
                 or effective_filled_notional != 0.0
             ):
@@ -10569,7 +10935,7 @@ def transition_order_intent(
             if not claim_base:
                 raise ValueError("order intent symbol is invalid")
             claim = conn.execute(
-                """SELECT symbol, state, amount, invested_usdt, extra_json,
+                """SELECT symbol, state, amount, invested_usdt, extra_json, position_type,
                           opened_at
                      FROM bot_open_positions
                     WHERE bot_name=? AND symbol=?""",
@@ -10624,6 +10990,28 @@ def transition_order_intent(
                         "terminal zero-fill claim generation does not match intent"
                     )
                 delete_terminal_zero_claim = placeholder_claim
+                if recover_before_submission and provisional_open_claim:
+                    if not (
+                        claim_extra.get("claim_release_pending") is True
+                        and claim_extra.get("futures_pre_submit_release_v1") == validated_intent_id
+                        and claim_extra.get("futures_entry_client_order_id") == row["client_order_id"]
+                        and claim["position_type"] == row["direction"]
+                        and claim_extra.get("entry_price_unverified") is True
+                        and _required_finite_float_db(
+                            claim_extra.get("futures_entry_observed_amount"), "observed entry fill",
+                        ) == 0.0
+                        and _required_finite_float_db(
+                            claim_extra.get("pending_close_filled_amount", 0.0), "observed close fill",
+                        ) == 0.0
+                        and not any(claim_extra.get(key) for key in (
+                            "futures_entry_order_id", "pending_close_order_id", "claim_conflict",
+                            "entry_basis_pending_closes", "accounting_pending_partials",
+                            "unpriced_external_partials", "verified_flat_pending_accounting",
+                            "accounting_pending", "accounting_already_booked",
+                        ))
+                    ):
+                        raise ValueError("pre-submit recovery claim lacks the staged release")
+                    delete_terminal_zero_claim = True
         if fallback_id is not None:
             collision = conn.execute(
                 """SELECT 1 FROM order_intents
@@ -10716,6 +11104,18 @@ def transition_order_intent(
         )
         if intent_updated.rowcount != 1:
             raise ValueError("order intent transition lost generation")
+        if dispatch_recovery:
+            conn.execute(
+                "UPDATE order_intents SET pre_submit_deadline_epoch=? WHERE intent_id=?",
+                (_time.time(), validated_intent_id),
+            ).close()
+        elif pending_deadline is not None and not (
+            recover_before_submission and target == "RECOVERY_REQUIRED"
+        ):
+            conn.execute(
+                "UPDATE order_intents SET pre_submit_deadline_epoch=NULL WHERE intent_id=?",
+                (validated_intent_id,),
+            ).close()
         if (
             reservation_status is not None
             and reservation is not None
@@ -10740,23 +11140,28 @@ def transition_order_intent(
             if deleted.rowcount != 1:
                 raise ValueError("terminal zero-fill claim release lost generation")
         _observe_no_send_db('prepare_commit', conn, no_send_ticket)
-        conn.commit()
+        if bounded:
+            _commit_live_futures_telemetry_write(conn, deadline_monotonic)
+        else:
+            conn.commit()
         _observe_no_send_db('committed', conn, no_send_ticket)
     except sqlite3.IntegrityError as exc:
-        _rollback_transaction_preserving(
+        _rollback_order_intent_transaction(
             conn,
             exc,
             "order-intent transition",
+            tight=bounded or dispatch_no_wait,
         )
         translated_error = ValueError("order intent identifiers conflict")
         primary_error = translated_error
         raise translated_error from exc
     except BaseException as exc:
         primary_error = exc
-        _rollback_transaction_preserving(
+        _rollback_order_intent_transaction(
             conn,
             exc,
             "order-intent transition",
+            tight=bounded or dispatch_no_wait,
         )
         raise
     finally:
@@ -11188,6 +11593,24 @@ def list_nonterminal_order_intents(
     return [dict(row) for row in conn.execute(query, tuple(params)).fetchall()]
 
 
+def list_expired_futures_pre_submit_intents(
+    limit: int, *, after: tuple[str, str] = ("", ""),
+) -> list[dict]:
+    """List durable FUTURES checkpoints that never advanced to submission."""
+    if type(limit) is not int or not 1 <= limit <= 32:
+        raise ValueError("recovery limit must be between 1 and 32")
+    rows = get_connection().execute(
+        """SELECT * FROM order_intents
+           WHERE bot_name='FUTURES' AND mode='LIVE' AND status!='FINALIZED'
+             AND status IN ('PREPARED', 'RECOVERY_REQUIRED')
+             AND pre_submit_deadline_epoch > 0 AND pre_submit_deadline_epoch <= ?
+             AND (created_at, intent_id) > (?, ?)
+           ORDER BY created_at, intent_id LIMIT ?""",
+        (_time.time(), *after, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 _ORDER_RECOVERY_EVIDENCE_STATES = frozenset({
     "unattempted",
     "attempting",
@@ -11382,6 +11805,8 @@ def claim_due_order_intent_recoveries(
             if len(claimed) >= limit:
                 break
             row = dict(raw_row)
+            if row.get("pre_submit_deadline_epoch") is not None:
+                continue
             raw_attempts = row.get("attempt_count")
             attempts = 0 if raw_attempts is None else raw_attempts
             if (
@@ -16316,18 +16741,117 @@ def get_performance_metrics(bot_name: str, days: int = 30) -> dict:
     }
 
 
+def bootstrap_cross_sim_epoch(scope: str, current_slot: int) -> bool:
+    """Initialize CROSS once on a database created from an empty schema."""
+    from core.cross_bot import _encode_rebalance_state
+    from trading.cross_rebalance_evidence import read_empty_cross_state_evidence
+
+    conn = get_connection()
+    if conn.execute(
+        """SELECT 1 FROM bot_params WHERE bot_name='CROSS'
+           AND param_name='SIM_EPOCH_BOOTSTRAP_V1' AND param_value='1'"""
+    ).fetchone() is None:
+        return False
+    trade_hwm = conn.execute("SELECT COALESCE(MAX(id),0) FROM trades").fetchone()[0]
+    payload = _encode_rebalance_state(
+        max(0, current_slot - 1), [], False, risk_schema=3,
+        risk_evidence={
+            "scope": scope, "cursor": trade_hwm, "reentry_slot": None, "pending": None,
+        },
+    )
+    reset_cross_risk_epoch(
+        payload, mode_is_sim=True,
+        expected_old_sha256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        expected_trade_hwm=trade_hwm, expected_state=read_empty_cross_state_evidence(),
+        reason="First CROSS SIM epoch on a newly initialized database",
+        bootstrap_new_sim_db=True,
+    )
+    return True
+
+
+def _cross_epoch_has_activity(conn) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM trades WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           UNION ALL SELECT 1 FROM cross_rebalance_operations LIMIT 1"""
+    ).fetchone() is not None
+
+
+def _cross_sim_genesis_matches(conn, row, scope: str, current_slot: int) -> bool:
+    import hashlib
+    from core.cross_bot import _encode_rebalance_state
+
+    if (row is None or row["reason"] != "explicit administrative CROSS risk epoch reset"
+            or current_slot <= 0 or _cross_epoch_has_activity(conn)):
+        return False
+    raw = row["param_value"]
+    risk = json.loads(raw)["risk"]
+    expected = _encode_rebalance_state(
+        current_slot, [], False, risk_schema=3,
+        risk_evidence={"scope": scope, "cursor": risk["cursor"],
+                       "reentry_slot": None, "pending": None},
+    )
+    if raw != expected:
+        return False
+    audits = conn.execute(
+        """SELECT old_value,new_value FROM learning_log
+           WHERE bot_name='CROSS (SIM)' AND action='CROSS_RISK_EPOCH_RESET' LIMIT 2"""
+    ).fetchall()
+    return (
+        len(audits) == 1
+        and audits[0]["old_value"] == hashlib.sha256(b"").hexdigest()
+        and audits[0]["new_value"] == hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    )
+
+
+def repair_cross_sim_genesis_slot(scope: str, current_slot: int) -> bool:
+    """Repair the legacy current-slot seed before any CROSS activity."""
+    import hashlib
+    from core.cross_bot import _encode_rebalance_state
+    from trading.cross_rebalance_evidence import (
+        cross_epoch_local_blockers, read_empty_cross_state_evidence,
+    )
+
+    conn = get_connection()
+    row = conn.execute(
+        """SELECT param_value,reason FROM bot_params
+           WHERE bot_name='CROSS' AND param_name='REBALANCE_STATE_V2'"""
+    ).fetchone()
+    if not _cross_sim_genesis_matches(conn, row, scope, current_slot):
+        return False
+    if cross_epoch_local_blockers(conn, simulation=True):
+        return False
+    trade_hwm = conn.execute("SELECT COALESCE(MAX(id),0) FROM trades").fetchone()[0]
+    if json.loads(row["param_value"])["risk"]["cursor"] > trade_hwm:
+        return False
+    payload = _encode_rebalance_state(
+        current_slot - 1, [], False, risk_schema=3,
+        risk_evidence={"scope": scope, "cursor": trade_hwm,
+                       "reentry_slot": None, "pending": None},
+    )
+    reset_cross_risk_epoch(
+        payload, mode_is_sim=True,
+        expected_old_sha256=hashlib.sha256(row["param_value"].encode("utf-8")).hexdigest(),
+        expected_trade_hwm=trade_hwm, expected_state=read_empty_cross_state_evidence(),
+        reason="Correct the initial CROSS SIM slot before the first rebalance",
+        expected_initial_sim_slot=current_slot,
+    )
+    return True
+
+
 def reset_cross_risk_epoch(
     payload: str, *, mode_is_sim: bool, expected_old_sha256: str,
     expected_trade_hwm: int, expected_state: dict, reason: str,
     native_evidence: dict | None = None,
+    bootstrap_new_sim_db: bool = False,
+    expected_initial_sim_slot: int | None = None,
 ) -> None:
     """Administrative epoch reset, never historical-return reconstruction.
 
-    The supported caller must hold the official lifecycle lock and have proved
-    that project processes are stopped. LIVE native evidence is obtained by
-    that caller with the exact credential scope in this new payload. This
-    helper rechecks local files, claims, recovery and cursor under one write
-    transaction and commits the seed and its audit together.
+    The administrative caller holds the lifecycle lock and checks that project
+    processes are stopped. It obtains LIVE evidence for the exact credential
+    scope in the payload. The running CROSS bot may initialize or repair an
+    unused SIM epoch with the additional transaction guards below. The seed and
+    its audit commit together after rechecking local files, claims and cursor.
     """
     import hashlib
     from core.cross_bot import _decode_rebalance_state
@@ -16338,6 +16862,8 @@ def reset_cross_risk_epoch(
 
     if type(mode_is_sim) is not bool:
         raise ValueError("epoch mode must be explicit")
+    if (bootstrap_new_sim_db or expected_initial_sim_slot is not None) and not mode_is_sim:
+        raise ValueError("automatic epoch initialization is SIM only")
     payload = _param_value_text_db(payload)
     slot, history, crash_flat = _decode_rebalance_state(payload)
     parsed = json.loads(payload)
@@ -16346,6 +16872,11 @@ def reset_cross_risk_epoch(
             or risk["pending"] is not None or risk["reentry_slot"] is not None
             or not risk["scope"].startswith("SIM:" if mode_is_sim else "LIVE:")):
         raise ValueError("epoch reset requires a new empty risk history")
+    if expected_initial_sim_slot is not None and (
+        bootstrap_new_sim_db or type(expected_initial_sim_slot) is not int
+        or expected_initial_sim_slot != slot + 1
+    ):
+        raise ValueError("legacy initial slot must advance to its first rebalance")
     if (type(expected_trade_hwm) is not int or expected_trade_hwm < 0
             or expected_trade_hwm > (1 << 63) - 1
             or risk["cursor"] != expected_trade_hwm):
@@ -16384,9 +16915,18 @@ def reset_cross_risk_epoch(
     conn.execute("BEGIN IMMEDIATE")
     try:
         old_row = conn.execute(
-            """SELECT LENGTH(param_value) AS n,SUBSTR(param_value,1,65537) AS param_value
+            """SELECT LENGTH(param_value) AS n,SUBSTR(param_value,1,65537) AS param_value,reason
                FROM bot_params WHERE bot_name='CROSS' AND param_name='REBALANCE_STATE_V2'""",
         ).fetchone()
+        if bootstrap_new_sim_db:
+            marker = conn.execute(
+                """DELETE FROM bot_params WHERE bot_name='CROSS'
+                   AND param_name='SIM_EPOCH_BOOTSTRAP_V1' AND param_value='1'"""
+            )
+            if old_row is not None or marker.rowcount != 1 or _cross_epoch_has_activity(conn) or conn.execute(
+                "SELECT 1 FROM learning_log WHERE action='CROSS_RISK_EPOCH_RESET' LIMIT 1"
+            ).fetchone() is not None:
+                raise ValueError("automatic CROSS epoch requires unused fresh-database evidence")
         old = "" if old_row is None else old_row["param_value"]
         if (type(old) is not str or len(old) > 65_536
                 or (old_row is not None and (type(old_row["n"]) is not int
@@ -16394,9 +16934,15 @@ def reset_cross_risk_epoch(
             raise ValueError("old risk payload is not bounded text")
         if hashlib.sha256(old.encode("utf-8")).hexdigest() != expected_old_sha256:
             raise ValueError("old risk payload changed")
+        if expected_initial_sim_slot is not None and not _cross_sim_genesis_matches(
+            conn, old_row, risk["scope"], expected_initial_sim_slot
+        ):
+            raise ValueError("original CROSS SIM epoch or empty journal changed")
         hwm = conn.execute("SELECT COALESCE(MAX(id),0) FROM trades").fetchone()[0]
         if type(hwm) is not int or hwm != expected_trade_hwm:
             raise ValueError("trade journal changed")
+        if expected_initial_sim_slot is not None and json.loads(old)["risk"]["cursor"] > hwm:
+            raise ValueError("original CROSS SIM epoch cursor is ahead of the trade journal")
         if cross_epoch_local_blockers(conn, simulation=mode_is_sim):
             raise ValueError("local positions or recovery remain")
         if read_empty_cross_state_evidence() != expected_state:
@@ -16408,7 +16954,8 @@ def reset_cross_risk_epoch(
                ON CONFLICT(bot_name,param_name) DO UPDATE SET
                  param_value=excluded.param_value,updated_at=excluded.updated_at,
                  reason=excluded.reason""",
-            (payload, now_text, "explicit administrative CROSS risk epoch reset"),
+            (payload, now_text, "automatic CROSS SIM bootstrap" if bootstrap_new_sim_db
+             else "explicit administrative CROSS risk epoch reset"),
         )
         conn.execute(
             """INSERT INTO learning_log(timestamp,bot_name,action,param_name,

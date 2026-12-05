@@ -7,21 +7,56 @@ snapshot, or an assertion about the state of a bound method's owner.
 from dataclasses import dataclass, field
 import builtins
 from collections import OrderedDict
-from _thread import RLock as _PREFIX_RLOCK_TYPE
+from contextlib import contextmanager
+from _thread import RLock as _PREFIX_RLOCK_TYPE, TIMEOUT_MAX as _LOCK_TIMEOUT_MAX
 from datetime import timedelta
 import hashlib
 import json
 import math
 import struct
 import sys
+from time import monotonic as _lock_monotonic
 from types import CodeType, FunctionType, MethodType
 
+from trading.native_training_qualification import (
+    OriginalQuoteSourceDeadlineExpired,
+    _ORIGINAL_QUOTE_SOURCE_DEADLINE,
+)
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_NODES = 20_000
 MAX_DEPTH = 64
 MAX_ITEMS = 10_000
 MAX_INTEGER_BITS = 16_384
+
+
+@contextmanager
+def _bounded_raw_cache_lock(lock, deadline):
+    remaining = deadline - _lock_monotonic()
+    if remaining <= 0 or not lock.acquire(timeout=min(remaining, _LOCK_TIMEOUT_MAX)):
+        raise OriginalQuoteSourceDeadlineExpired('original loaded code cache deadline expired')
+    try:
+        if _lock_monotonic() >= deadline:
+            raise OriginalQuoteSourceDeadlineExpired('original loaded code cache deadline expired')
+        yield
+    finally:
+        lock.release()
+
+
+def _cache_lock(lock):
+    if lock is _RAW_CODE_LOCK:
+        deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+        if deadline is not None:
+            factory, wrapper_code, cell, generator, generator_code = _CACHE_LOCK_FACTORY
+            closure = factory.__closure__
+            if (_bounded_raw_cache_lock is not factory or factory.__code__ is not wrapper_code
+                    or closure is None or len(closure) != 1 or closure[0] is not cell
+                    or cell.cell_contents is not generator or factory.__wrapped__ is not generator
+                    or generator.__code__ is not generator_code or generator.__defaults__ is not None
+                    or generator.__kwdefaults__ is not None):
+                raise LoadedCodeIdentityUnavailable('original loaded code cache lock factory changed')
+            return _bounded_raw_cache_lock(lock, deadline)
+    return lock
 
 
 class LoadedCodeIdentityUnavailable(ValueError):
@@ -319,7 +354,7 @@ def _raw_code_digest(method, code):
             or type(encoder.mutable_seen) is not dict or encoder.mutable_seen):
         return method(code, code=True)
     cache = _RAW_CODE_CACHE; issued = _RAW_CODE_ISSUED; key = id(code)
-    with _RAW_CODE_LOCK:
+    with _cache_lock(_RAW_CODE_LOCK):
         # No caller tuple or token can claim issuance. Both live maps must hold
         # the identical sealed payload returned through the original frame.
         valid = len(cache) == len(issued); seen_payloads = set()
@@ -359,7 +394,7 @@ def _raw_code_digest(method, code):
             or check[0].__kwdefaults__ is not None or check[0].__closure__ is not None
             or not check[0]()):
         return result
-    with _RAW_CODE_LOCK:
+    with _cache_lock(_RAW_CODE_LOCK):
         payload = _RAW_PAYLOAD_CLASS(code, result, encoder.nodes, encoder.bytes, charge)
         previous = cache.get(key)
         try:
@@ -441,7 +476,7 @@ def _role_code_digest(encoder, base, role, python):
     code = base.__code__; cache = _RAW_CODE_CACHE; issued = _RAW_CODE_ISSUED
     key = ('role', id(code), role['module'], role['qualname'])
     temporary = OrderedDict(); candidate = None
-    with _RAW_CODE_LOCK:
+    with _cache_lock(_RAW_CODE_LOCK):
         valid = len(cache) == len(issued); seen_payloads = set()
         if valid:
             for row in cache.values():
@@ -479,7 +514,7 @@ def _role_code_digest(encoder, base, role, python):
             or check[0].__kwdefaults__ is not None or check[0].__closure__ is not None
             or not check[0]()):
         return result
-    with _RAW_CODE_LOCK:
+    with _cache_lock(_RAW_CODE_LOCK):
         if (cache.get(key) is candidate and type(candidate) is _ROLE_PAYLOAD_CLASS
                 and candidate[1] is retained_key and candidate[2] is retained_row
                 and issued.get(id(candidate)) is candidate):
@@ -738,7 +773,7 @@ def _code_prefix_digest(encoder, base, role, python, prefixes):
         charge_previewed = True
         key = (id(code), role['module'], role['qualname'], python_key)
         before = (encoder.nodes, encoder.bytes)
-        with lock:
+        with _cache_lock(lock):
             entry = cache.get(key)
             if (type(entry) is tuple and len(entry) == 6 and entry[5] is _PREFIX_GENERATION
                     and entry[0] is code and entry[1] == before):
@@ -778,7 +813,7 @@ def _code_prefix_digest(encoder, base, role, python, prefixes):
     if not charge_previewed:
         key = (id(code), role['module'], role['qualname'], python_key)
         before = (encoder.nodes, encoder.bytes)
-        with lock:
+        with _cache_lock(lock):
             entry = cache.get(key)
             if (type(entry) is tuple and len(entry) == 6 and entry[5] is _PREFIX_GENERATION
                     and entry[0] is code and entry[1] == before):
@@ -799,7 +834,7 @@ def _code_prefix_digest(encoder, base, role, python, prefixes):
     if charge > 65_536:
         return digest
     entry = (code, before, (encoder.nodes, encoder.bytes), digest, charge, _PREFIX_GENERATION)
-    with lock:
+    with _cache_lock(lock):
         cache[key] = entry; cache.move_to_end(key)
         # PEP709 inlines these list comprehensions: factory DATA avoids
         # per-row generator resume/yield profile events while holding the lock.
@@ -929,6 +964,8 @@ def freeze_function(function, *, _code_prefixes=None):
 _RAW_CODE_CACHE = OrderedDict()
 _RAW_CODE_ISSUED = {}
 _RAW_CODE_LOCK = _PREFIX_RLOCK_TYPE()
+_CACHE_LOCK_FACTORY = (_bounded_raw_cache_lock, _bounded_raw_cache_lock.__code__, _bounded_raw_cache_lock.__closure__[0],
+                       _bounded_raw_cache_lock.__wrapped__, _bounded_raw_cache_lock.__wrapped__.__code__)
 _RAW_CODE_GENERATION = object()
 _RAW_PAYLOAD_CLASS = _RawCodePayload
 _RAW_CODE_HEAD = (_raw_code_digest, _raw_code_digest.__code__, globals())
@@ -971,7 +1008,8 @@ _PREFIX_GLOBALS = tuple((name, globals()[name]) for name in (
     '_RAW_CODE_CACHE', '_RAW_CODE_ISSUED', '_RAW_CODE_LOCK', '_RAW_CODE_GENERATION',
     '_RAW_PAYLOAD_CLASS', '_RAW_CODE_HEAD', '_RAW_CODE_TYPE', '_RAW_CODE_LEN',
     '_ROLE_PAYLOAD_CLASS', '_ROLE_CODE_HEAD', '_MATCH_ROLE_CONTEXT', '_ROLE_PREFIX_HEAD',
-    '_MATCH_DESCRIBE_HEAD'))
+    '_MATCH_DESCRIBE_HEAD', '_cache_lock', '_bounded_raw_cache_lock', '_CACHE_LOCK_FACTORY', '_lock_monotonic',
+    '_LOCK_TIMEOUT_MAX', '_ORIGINAL_QUOTE_SOURCE_DEADLINE', 'OriginalQuoteSourceDeadlineExpired'))
 _PREFIX_DISPATCH = ((hashlib, 'sha256', hashlib.sha256),
                     (math, 'isfinite', math.isfinite), (struct, 'pack', struct.pack),
                     (sys, 'getsizeof', sys.getsizeof), (sys, '_getframe', sys._getframe))
@@ -980,7 +1018,7 @@ _PREFIX_FUNCTIONS = tuple((owner, name, fn, fn.__code__, fn.__globals__, fn.__mo
         (sys.modules[__name__], ('_python_identity', '_canonical', '_target', '_describe',
             'freeze_function', '_immutable_code_prefix_charge', '_code_prefix_digest', '_prefix_codec_matches',
             '_immutable_raw_code_charge', '_raw_payload_new', '_raw_code_digest',
-            '_role_payload_new', '_role_code_digest')))
+            '_role_payload_new', '_role_code_digest', '_cache_lock')))
     for name in names for fn in (vars(owner)[name],))
 
 # Original immutable factory row tuples; never successful-check results.

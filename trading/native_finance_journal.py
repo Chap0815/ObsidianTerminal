@@ -138,6 +138,7 @@ _FENCED_TARGETS=('trades','daily_pnl','finance_generation_v1','finance_requests_
 def _namespace_fence(connection, deadline=None):
     """Inspect only main/optional existing temp, without owning a caller txn."""
     if not isinstance(connection,sqlite3.Connection):raise ValueError('native SQLite namespace required')
+    bounded_read = deadline is not None and not connection.in_transaction
     deadline=time.monotonic()+2 if deadline is None else deadline
     remaining_sqlite_timeout(deadline)
     existing=_owners._OWNERS.get(id(connection))
@@ -146,21 +147,23 @@ def _namespace_fence(connection, deadline=None):
         raise ValueError('native namespace cursor owner unavailable')
     owner=_owners._new_owner(connection) if existing is None else existing
     if existing is None:owner['finance_backend_owner']=True
+    read_deadline = deadline if bounded_read else None
     previous=set(owner['cursors']);unknown_before=owner['unknown_cursor']
     tracked=_owners._TrackedConnection(connection,owner)
     timeout=None;primary=None
     try:
         timeout=tracked.execute('PRAGMA busy_timeout').fetchone()[0]
-        cursor=_sql(connection,deadline,'PRAGMA database_list')
+        cursor=tracked.execute('PRAGMA database_list', deadline=read_deadline) if bounded_read else _sql(connection,deadline,'PRAGMA database_list')
         rows=cursor._fetch(lambda:cursor.cursor.fetchmany(3))
         names=[row[1] for row in rows]
         if names.count('main')!=1 or len(names)!=len(set(names)) or any(name not in ('main','temp') for name in names):
             raise ValueError('native finance namespace permits only main and optional temp')
         if 'temp' in names:
             marks=','.join('?' for _ in _FENCED_TARGETS)
-            shadow=_sql(connection,deadline,
-                f"SELECT name,type FROM temp.sqlite_master WHERE type IN ('table','view') AND name COLLATE NOCASE IN ({marks}) LIMIT 1",
-                _FENCED_TARGETS).fetchone()
+            statement = f"SELECT name,type FROM temp.sqlite_master WHERE type IN ('table','view') AND name COLLATE NOCASE IN ({marks}) LIMIT 1"
+            cursor = (tracked.execute(statement, _FENCED_TARGETS, deadline=read_deadline)
+                      if bounded_read else _sql(connection, deadline, statement, _FENCED_TARGETS))
+            shadow = cursor.fetchone()
             if shadow is not None:raise ValueError('TEMP table/view shadows a native finance target')
         return rows
     except BaseException as error:
@@ -243,10 +246,14 @@ def _check_context(ctx, deadline=None):
 
 
 def _sql(conn, deadline, statement, parameters=()):
+    owner = _owners._OWNERS[id(conn)]
+    if owner.get('bounded_finance_read'):
+        return _owners._TrackedConnection(conn, owner).execute(statement, parameters, deadline=deadline)
     return _owners._sql(conn, deadline, statement, parameters)
 
 
-def _operation(conn, deadline, body, *, write=False, initialize=False, borrow=False):
+def _operation(conn, deadline, body, *, write=False, initialize=False, borrow=False,
+               bounded_read=False):
     """Use approved owner/cursor primitives; never own a borrowed transaction."""
     remaining_sqlite_timeout(deadline)
     if id(conn) in _owners._OWNERS:
@@ -257,6 +264,9 @@ def _operation(conn, deadline, body, *, write=False, initialize=False, borrow=Fa
         raise ValueError('native finance transaction ownership conflict')
     owner = _owners._new_owner(conn)
     owner['finance_backend_owner'] = True
+    bounded_read = bounded_read and not (write or initialize or borrow)
+    if bounded_read:
+        owner['bounded_finance_read'] = True
     tracked = _owners._TrackedConnection(conn, owner)
     original_timeout = None
     try:
@@ -267,7 +277,7 @@ def _operation(conn, deadline, body, *, write=False, initialize=False, borrow=Fa
         if initialize:
             require_sqlite_rw_policy(tracked, deadline=deadline, close_on_failure=False)
         else:
-            verify_sqlite_rw_policy(tracked, deadline=deadline)
+            verify_sqlite_rw_policy(tracked, deadline=deadline, retry_busy=bounded_read)
         if not borrow:
             owner['transaction_owned'] = True
             _sql(conn, deadline, 'BEGIN IMMEDIATE' if write else 'BEGIN')
@@ -517,7 +527,7 @@ def _original_highlevel_envelope(binding, guard, actual_params, ctx, native_scop
     return raw
 
 
-def _main_generation(ctx, deadline, *, borrow=False):
+def _main_generation(ctx, deadline, *, borrow=False, bounded_read=False):
     conn = ctx['connection']
     def body():
         if not _schema(conn, deadline): return {'generation': None}
@@ -548,10 +558,11 @@ def _main_generation(ctx, deadline, *, borrow=False):
                 primary.add_note('Native finance borrowed timeout cleanup: '+type(cleanup).__name__)
         return dict(state='ok',data=data,owner_retained=False,commit_status='owned_by_original_caller',
             observation=_observe(start,before,'finance_native_read',_hash(data)))
-    return _operation(conn, deadline, body, borrow=borrow)
+    return _operation(conn, deadline, body, borrow=borrow, bounded_read=bounded_read)
 
 
-def _registry_row(ctx, deadline, *, initialize=False, request_id=None, read_capability=None):
+def _registry_row(ctx, deadline, *, initialize=False, request_id=None, read_capability=None,
+                  bounded_read=False):
     conn = ctx['registry_connection']
     identity = dict(registry_file=ctx['registry_identity'], registry_root=ctx['registry_root_identity'])
     def body():
@@ -590,7 +601,8 @@ def _registry_row(ctx, deadline, *, initialize=False, request_id=None, read_capa
             raise ValueError('private registration context differs')
         # The private factory owns this query-only snapshot; never adopt/finish it here.
         return dict(state='ok',data=body(),owner_retained=False,commit_status='owned_by_private_read_factory')
-    return _operation(conn, deadline, body, write=initialize or request_id is not None, initialize=initialize)
+    return _operation(conn, deadline, body, write=initialize or request_id is not None,
+                      initialize=initialize, bounded_read=bounded_read)
 
 
 def inspect_native_finance_read_registration(read_capability, *, deadline):
@@ -728,9 +740,10 @@ def inspect_native_finance_journal(capability, *, connection, deadline_monotonic
         ctx = _cap(capability,connection,deadline)
         remaining_sqlite_timeout(deadline)
     start, before = time.monotonic_ns(), _sample()
-    main = _main_generation(ctx,deadline,borrow=connection.in_transaction)
-    registry = _registry_row(ctx,deadline)
-    if deadline_monotonic is not None:
+    bounded_read = deadline_monotonic is not None
+    main = _main_generation(ctx, deadline, borrow=connection.in_transaction, bounded_read=bounded_read)
+    registry = _registry_row(ctx, deadline, bounded_read=bounded_read)
+    if bounded_read:
         remaining_sqlite_timeout(deadline)
     if main['state']!='ok' or registry['state']!='ok': raise _Unready('native registration read unavailable')
     reg = registry['data']['registration']

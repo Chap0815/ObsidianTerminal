@@ -23,7 +23,8 @@ import uuid
 from sqlite_safety import (
     commit_sqlite_before_deadline, execute_sqlite_before_deadline,
     harden_sqlite_connection, remaining_sqlite_timeout,
-    require_sqlite_rw_policy, rollback_sqlite_without_wait, verify_sqlite_rw_policy,
+    require_sqlite_rw_policy, retry_sqlite_busy_before_deadline,
+    rollback_sqlite_without_wait, verify_sqlite_rw_policy,
 )
 from trading.expectancy_contract_codec import decode_bound_expectancy_artifact
 from trading.file_paths import io_path, is_linklike, is_linklike_metadata, logical_path
@@ -305,7 +306,7 @@ class _TrackedConnection:
     def __getattr__(self, name):
         return getattr(self.connection, name)
 
-    def execute(self, statement, parameters=()):
+    def execute(self, statement, parameters=(), *, deadline=None):
         try:
             cursor = self.connection.cursor()
         except BaseException:
@@ -319,7 +320,13 @@ class _TrackedConnection:
             raise ArtifactStoreError('native cursor factory returned an unowned cursor')
         self.owner['cursors'][id(cursor)] = cursor  # BEFORE the original native execute.
         wrapped = _OwnedCursor(cursor, self.owner)
-        returned = cursor.execute(statement, parameters)
+        if deadline is None:
+            returned = cursor.execute(statement, parameters)
+        else:
+            returned = retry_sqlite_busy_before_deadline(
+                self, deadline, lambda: cursor.execute(statement, parameters),
+                in_transaction=self.connection.in_transaction,
+            )
         if returned is not cursor:
             self.owner['foreign_cursors'].append(returned)
             self.owner['unknown_cursor'] = True
