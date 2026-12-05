@@ -1,6 +1,6 @@
 {
-  "build_id": "47f15e4471f7eb69",
-  "created_at": "2026-12-05 21:02:02",
+  "build_id": "65125e03e1357202",
+  "created_at": "2026-12-05 21:39:31",
   "source": "update_deploy_manifest.py",
   "file_count": 503,
   "files": [
@@ -1266,13 +1266,13 @@
     },
     {
       "path": "tools/release_check.py",
-      "sha256": "9c0367623fe8f296bbb95e9c1ce5d4c79967d9e2338399bc5fa703e5d65f9432",
-      "bytes": 46861
+      "sha256": "ab41b6ba2bee85260f17ad049aac7df36d16ccb3cc263ccbbb37f33bba2a7840",
+      "bytes": 47376
     },
     {
       "path": "tools/release_requirements.py",
-      "sha256": "7d2552da451c21fff1fde9d4b5e4055ade2f969c97577fcc3cd3e20df045d2e3",
-      "bytes": 30132
+      "sha256": "58693f2c371c2c047db8ba3d98a075d1847a33ff8ffa8aa026b30ba9da4c5e10",
+      "bytes": 30356
     },
     {
       "path": "tools/reset_cross_risk_epoch.py",
@@ -1321,8 +1321,8 @@
     },
     {
       "path": "tools/update_from_git.py",
-      "sha256": "7a166b85e23ea45f9e204dead598dd776f71f3c5352f64869bc2dff1cd17b2c5",
-      "bytes": 176462
+      "sha256": "789f4209166bec0147befc2ce555b9a4c38081dfa728eb6b225d44d7da18b6d4",
+      "bytes": 176466
     },
     {
       "path": "tools/update_launcher.py",
@@ -2211,8 +2211,8 @@
     },
     {
       "path": "trading/original_reader_profiles.py",
-      "sha256": "c63b2a73ffc93afa4f8760a9496fc8a911dff82d4cf66c4bed8ae5e7f815cb8d",
-      "bytes": 2096141
+      "sha256": "90a0754bb0fb5c02eca7b0497eb5101dc90b03e6e3351b67094384ee5b5da5cc",
+      "bytes": 966508
     },
     {
       "path": "trading/original_recovery_capture.py",

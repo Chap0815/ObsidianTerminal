@@ -26,6 +26,9 @@ from tools.release_requirements import (  # noqa: E402, I001
     REQUIRED_MANIFEST_FILES,
     REQUIRED_RELEASE_DIRS,
     REQUIRED_RELEASE_ITEMS,
+    UPDATE_SMOKE_FILES,
+    UPDATE_SMOKE_SOURCE_MAX_BYTES,
+    UPDATE_SMOKE_SOURCE_MAX_BYTES_BY_PATH,
     is_release_root_file,
 )
 from tools.update_deploy_manifest import (  # noqa: E402
@@ -1070,6 +1073,12 @@ def check_release(
                         errors.append(
                             f"DEPLOY_MANIFEST.json byte mismatch: {rel_norm}"
                         )
+                    if rel_norm.endswith(".py") and rel_norm in UPDATE_SMOKE_FILES:
+                        smoke_limit = UPDATE_SMOKE_SOURCE_MAX_BYTES_BY_PATH.get(
+                            rel_norm, UPDATE_SMOKE_SOURCE_MAX_BYTES
+                        )
+                        if size > smoke_limit:
+                            errors.append(f"updater smoke source exceeds {smoke_limit} bytes: {rel_norm}")
                     if item.get("sha256") != digest:
                         errors.append(
                             f"DEPLOY_MANIFEST.json hash mismatch: {rel_norm}"

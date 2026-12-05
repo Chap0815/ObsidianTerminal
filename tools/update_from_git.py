@@ -48,7 +48,12 @@ from trading.file_paths import io_path  # noqa: E402
 
 try:
     from tools.ensure_git import find_git
-    from tools.release_requirements import REQUIRED_RELEASE_ITEMS, UPDATE_SMOKE_FILES
+    from tools.release_requirements import (
+        REQUIRED_RELEASE_ITEMS,
+        UPDATE_SMOKE_FILES,
+        UPDATE_SMOKE_SOURCE_MAX_BYTES,
+        UPDATE_SMOKE_SOURCE_MAX_BYTES_BY_PATH,
+    )
     from tools.update_deploy_manifest import (
         PROTECTED_LOCAL_CONFIG_SUFFIXES as PROTECTED_LOCAL_CONFIG_SUFFIXES,
         _is_private_local_config_rel,
@@ -56,7 +61,12 @@ try:
     )
 except ModuleNotFoundError:
     from ensure_git import find_git
-    from release_requirements import REQUIRED_RELEASE_ITEMS, UPDATE_SMOKE_FILES
+    from release_requirements import (
+        REQUIRED_RELEASE_ITEMS,
+        UPDATE_SMOKE_FILES,
+        UPDATE_SMOKE_SOURCE_MAX_BYTES,
+        UPDATE_SMOKE_SOURCE_MAX_BYTES_BY_PATH,
+    )
     from update_deploy_manifest import (
         PROTECTED_LOCAL_CONFIG_SUFFIXES as PROTECTED_LOCAL_CONFIG_SUFFIXES,
         _is_private_local_config_rel,
@@ -120,11 +130,6 @@ PINNED_KNOWN_HOSTS_SHA256 = (
     "ba69972348dbe13a16aaeed854523c8c78bdeb0e04cbcc13c5fadf8e820cecdf"
 )
 REQUIREMENTS_LOCK_MAX_BYTES = 1024 * 1024
-UPDATE_SMOKE_SOURCE_MAX_BYTES = 1024 * 1024
-# The literal research reader catalog retains historical source profiles.
-UPDATE_SMOKE_SOURCE_MAX_BYTES_BY_PATH = {
-    "trading/original_reader_profiles.py": 1280 * 1024,
-}
 SMOKE_FILES = UPDATE_SMOKE_FILES
 BLOCKED_TRACKED_PREFIXES = ("data/", "logs/", "backups/")
 SNAPSHOT_COMPLETE = ".snapshot_complete"
