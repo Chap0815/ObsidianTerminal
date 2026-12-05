@@ -1718,7 +1718,7 @@ def create_order_with_retry(ex,
                 or reduce_only or submission_deadline is not None):
             raise ValueError("entry deadline requires a non-reduce-only order")
         budget_options["deadline_monotonic"] = entry_deadline_monotonic
-        entry_veto = FuturesOrderNotSubmitted("entry scan deadline expired before SDK submission")
+        entry_veto = FuturesOrderNotSubmitted("entry scan deadline expired before order dispatch")
     endpoint = f"create_order:{action_label or 'order'}"
     submission_attempted = False
     for attempt in range(1, attempts_limit + 1):
@@ -1809,8 +1809,12 @@ def create_order_with_retry(ex,
             try:
                 order_args = (order_symbol, "market", order_side, order_amount)
                 if entry_veto is not None:
-                    order = invoke_native_close_leaf('exchange.create_order', create, order_args,
-                                                     {'params': order_params}, before_native=approve_entry)
+                    from config.native_tls_policy import bound_entry_order_transport
+
+                    unknown = FuturesOrderOutcomeUnknown(order_params.get("clientOrderId"))
+                    with bound_entry_order_transport(create, entry_deadline_monotonic, entry_veto, unknown):
+                        order = invoke_native_close_leaf('exchange.create_order', create, order_args,
+                                                         {'params': order_params}, before_native=approve_entry)
                 elif submission_deadline is None:
                     submission_attempted = True
                     order = invoke_native_close_leaf('exchange.create_order', ex.create_order, order_args,

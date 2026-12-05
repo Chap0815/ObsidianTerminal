@@ -694,7 +694,7 @@ def is_bad_hour(bot_name: str) -> bool:
         return True
 
 
-def own_momentum_blocked(bot_name: str, mode_is_sim=None) -> tuple:
+def own_momentum_blocked(bot_name: str, mode_is_sim=None, *, deadline_monotonic: float | None = None) -> tuple:
     """Own-momentum crash overlay (OPT-IN)  block NEW entries when the bot's
     own recent realized PnL is net-negative over a window.
 
@@ -728,12 +728,14 @@ def own_momentum_blocked(bot_name: str, mode_is_sim=None) -> tuple:
             or not 0.0 <= min_loss_pct <= 50.0
         ):
             return True, "Own-momentum config invalid - pausing new entries"
-        # get_recent_trades already returns only fully-closed (is_partial=0) rows.
+        # get_recent_trades returns complete positions with a terminal close.
+        deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
         trades = get_recent_trades(
             bot_name,
             limit=window,
             days=RECENT_TRADES_DAYS,
             mode_is_sim=mode_is_sim,
+            **deadline_options,
         )
         if len(trades) < window:
             return False, ""  # warmup  not enough history, stay open
@@ -768,10 +770,12 @@ def own_momentum_blocked(bot_name: str, mode_is_sim=None) -> tuple:
         return True, "Own-momentum history unavailable - pausing new entries"
 
 
-def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True, *, settlement_host=None, _no_send_admission=None) -> tuple:
+def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True, *, settlement_host=None,
+                  _no_send_admission=None, btc_deadline_monotonic: float | None = None) -> tuple:
     try:
+        btc_options = {} if btc_deadline_monotonic is None else {"btc_deadline_monotonic": btc_deadline_monotonic}
         killed, reason = check_kill_switches(
-            bot_name, exchange=exchange, simulation=simulation)
+            bot_name, exchange=exchange, simulation=simulation, **btc_options)
         if killed:
             return True, reason
     except Exception:
@@ -781,6 +785,7 @@ def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True, *, sett
             "Kill-switch evaluation unavailable",
         )
 
+    deadline_options = {} if btc_deadline_monotonic is None else {"deadline_monotonic": btc_deadline_monotonic}
     if bot_name == 'FUTREND' and simulation is False:
         try:
             from trading.futrend_risk_day_v4 import read_actual_futrend_risk_day
@@ -795,17 +800,25 @@ def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True, *, sett
         if pnl['qualified'] is not True:
             return True, 'Daily settlement incomplete; new entries blocked'
     else:
-        pnl = get_today_pnl(bot_name, mode_is_sim=simulation)
+        pnl = get_today_pnl(bot_name, mode_is_sim=simulation, **deadline_options)
+    if btc_deadline_monotonic is not None and _time.monotonic() >= btc_deadline_monotonic:
+        return True, "Daily risk scan deadline expired"
     if pnl["is_paused"]:
         return True, f"Bot paused today (P&L: {pnl['total_profit']:.2f} USDT)"
 
     max_loss = get_max_daily_loss(bot_name)
     if pnl["total_profit"] <= max_loss:
-        pause_bot_today(
-            bot_name,
-            f"Daily loss {pnl['total_profit']:.2f} USDT reached",
-            mode_is_sim=simulation,
-        )
+        try:
+            pause_bot_today(
+                bot_name,
+                f"Daily loss {pnl['total_profit']:.2f} USDT reached",
+                mode_is_sim=simulation,
+                **deadline_options,
+            )
+        except Exception:
+            if btc_deadline_monotonic is not None and _time.monotonic() >= btc_deadline_monotonic:
+                return True, "Daily pause write deadline expired"
+            raise
         _reason = (f"Daily drawdown limit reached: {pnl['total_profit']:.2f} "
                    f"USDT (limit {max_loss} USDT)")
         log_event(f"[{bot_name}] BOT PAUSED  {_reason}", "WARN")
@@ -817,7 +830,7 @@ def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True, *, sett
         return True, f"Drawdown limit reached ({pnl['total_profit']:.2f} USDT)"
 
     blocked, om_reason = own_momentum_blocked(
-        bot_name, mode_is_sim=simulation
+        bot_name, mode_is_sim=simulation, **deadline_options
     )
     if blocked:
         return True, om_reason
@@ -1491,8 +1504,16 @@ def _cache_entry_telemetry_pause(
     return True, reason
 
 
+def _read_kill_switch_telemetry(statement, parameters, *, deadline, one=False):
+    from core.database import _idle_tight_connection, _read_risk_telemetry, get_connection
+
+    connection = (get_connection() if deadline is None else
+                  _idle_tight_connection(deadline=deadline, operation="kill-switch telemetry read"))
+    return _read_risk_telemetry(connection, statement, parameters, deadline=deadline, one=one)
+
+
 def check_kill_switches(bot_name: str, exchange=None,
-                        simulation: bool = True) -> tuple:
+                        simulation: bool = True, *, btc_deadline_monotonic: float | None = None) -> tuple:
     now = _time.monotonic()
     with _KILL_SWITCH_LOCK:
         cached = _KILL_SWITCH_CACHE.get(bot_name)
@@ -1504,8 +1525,6 @@ def check_kill_switches(bot_name: str, exchange=None,
         # Stop-Losses means the run is a mixed run, not 2-in-a-row losses.
         # (get_recent_trades' public default filters is_partial=0, which would
         # hide a partial-TP between two SLs, so we query the raw events here.)
-        from core.database import get_connection
-        conn = get_connection()
         try:
             from core.clock import now_utc as _now_utc
             streak_now = _now_utc().replace(tzinfo=None)
@@ -1519,7 +1538,7 @@ def check_kill_switches(bot_name: str, exchange=None,
         # cap were applied first, a burst of manual closes could hide an older
         # but still-current five-loss streak from the entry kill-switch.
         # SIM/LIVE is namespaced like every other read.
-        sql_rows = conn.execute("""
+        sql_rows = _read_kill_switch_telemetry("""
             SELECT reason, is_win, profit_usdt, sell_time
             FROM trades
             WHERE bot_name = ? AND sell_time >= ? AND sell_time <= ?
@@ -1530,7 +1549,7 @@ def check_kill_switches(bot_name: str, exchange=None,
             metrics_bot_name_for_mode(bot_name, simulation),
             streak_cutoff.strftime("%Y-%m-%d %H:%M:%S"),
             streak_now.strftime("%Y-%m-%d %H:%M:%S"),
-        )).fetchall()
+        ), deadline=btc_deadline_monotonic)
         recent_all = [dict(r) for r in sql_rows] if sql_rows else []
         streak = 0
         newest_loss_time = None
@@ -1591,6 +1610,8 @@ def check_kill_switches(bot_name: str, exchange=None,
                 bot_name, reason, telegram_enabled=not simulation)
             return True, reason
     except Exception:
+        if btc_deadline_monotonic is not None and _time.monotonic() >= btc_deadline_monotonic:
+            return True, "Kill-switch telemetry scan deadline expired"
         return _cache_entry_telemetry_pause(
             bot_name,
             now,
@@ -1598,8 +1619,6 @@ def check_kill_switches(bot_name: str, exchange=None,
         )
 
     try:
-        from core.database import get_connection
-        conn = get_connection()
         # Read the window with the SAME exchange-anchored clock the rows were
         # written with (core.database writes called_at via core.clock).
         try:
@@ -1614,12 +1633,12 @@ def check_kill_switches(bot_name: str, exchange=None,
                 seconds=C.API_LEDGER_CLOCK_ROLLBACK_TOLERANCE_SECONDS
             )
         ).strftime("%Y-%m-%d %H:%M:%S")
-        row = conn.execute("""
+        row = _read_kill_switch_telemetry("""
             SELECT COUNT(*) AS total,
                    SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) AS errors
             FROM api_rate_global
             WHERE called_at >= ? AND called_at <= ? AND ok IN (0, 1)
-        """, (one_hour_ago, latest_recent)).fetchone()
+        """, (one_hour_ago, latest_recent), deadline=btc_deadline_monotonic, one=True)
         if row and row[0] and row[0] > 10:
             err_rate = (row[1] or 0) / row[0]
             # Threshold read from constants.py (editable in one place).
@@ -1632,6 +1651,8 @@ def check_kill_switches(bot_name: str, exchange=None,
                     bot_name, reason, telegram_enabled=not simulation)
                 return True, reason
     except Exception:
+        if btc_deadline_monotonic is not None and _time.monotonic() >= btc_deadline_monotonic:
+            return True, "Kill-switch telemetry scan deadline expired"
         return _cache_entry_telemetry_pause(
             bot_name,
             now,
@@ -1640,7 +1661,8 @@ def check_kill_switches(bot_name: str, exchange=None,
 
     if exchange is not None:
         try:
-            from trading.market_filters import get_btc_change, BTCPriceUnavailable
+            from trading.market_filters import get_btc_change, BTCPriceUnavailable, MarketRegimeDeadlineExpired
+            btc_options = {} if btc_deadline_monotonic is None else {"deadline_monotonic": btc_deadline_monotonic}
             try:
                 btc_4h = _finite_float_or_none(
                     get_btc_change(
@@ -1648,10 +1670,15 @@ def check_kill_switches(bot_name: str, exchange=None,
                         hours=4,
                         raise_on_failure=True,
                         closed_only=True,
+                        **btc_options,
                     )
                 )
                 if btc_4h is None:
                     raise ValueError("invalid BTC risk telemetry")
+            except MarketRegimeDeadlineExpired:
+                if btc_deadline_monotonic is None:
+                    raise
+                return True, "BTC risk scan deadline expired"
             except BTCPriceUnavailable:
                 reason = "STOP: Kill-Switch: BTC price unavailable  fail-closed"
                 with _KILL_SWITCH_LOCK:

@@ -23,7 +23,7 @@ from trading.original_futrend_training import (
 )
 from trading.original_reader_profiles import (
     APPROVED_RESEARCH_READERS, STRICT_READER_CLOSURES,
-    valid_reader_source_manifest, resolve_reader_compatibility_v2,
+    valid_reader_source_manifest, resolve_reader_compatibility_v2, resolve_futrend_sim_reader_compatibility,
 )
 
 _READER_SHA256 = "06b7c8a1d411ca3b152179a20ba82892c72b59e40a4ad814d8c1dc57d4f985c9"
@@ -52,7 +52,7 @@ _STRICT_READER_CLOSURES = {
 _READER_PATH = "trading/original_futrend_training.py"
 
 
-def resolve_strict_reader_compatibility(sources):
+def resolve_strict_reader_compatibility(sources, *, scope=None, cost_policy=None):
     """Pure pre-fit check of historical V1 or one exact reviewed V2 closure.
 
     Historical profiles retain their original subset rule. V2 separately
@@ -72,7 +72,10 @@ def resolve_strict_reader_compatibility(sources):
             profile_id='historical_strict_'+reader_sha, reader_sha256=reader_sha,
             source_closure_sha256=hashlib.sha256(_canonical(closure)).hexdigest(),
             source_authority_verified=False, serving_authorized=False)
-    return resolve_reader_compatibility_v2(sources)
+    historical = resolve_reader_compatibility_v2(sources)
+    if historical is not None:
+        return historical
+    return resolve_futrend_sim_reader_compatibility(sources, scope=scope, cost_policy=cost_policy)
 
 
 _OUTPUT_UNIT = "net_return_bps_of_final_filled_entry_margin"
@@ -421,7 +424,8 @@ def build_original_futrend_artifact_candidate(report, *, expected_contract):
         reader = original["sources"].get(_READER_PATH, {})
         strict_profile = None
         if original["schema_version"] == 2:
-            strict_profile = resolve_strict_reader_compatibility(original["sources"])
+            strict_profile = resolve_strict_reader_compatibility(
+                original["sources"], scope=native_scope, cost_policy=policy)
             if strict_profile is None:
                 return ArtifactCandidateResult("incomplete_contract", None,
                     ("feature_contract.training_raw_coverage",), ("original_strict_raw_profile_unavailable",), scope_version=version)

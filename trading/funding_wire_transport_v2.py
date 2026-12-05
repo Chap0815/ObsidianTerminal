@@ -231,7 +231,7 @@ def hold_transport(client):
             'get_connection_with_tls_context','build_connection_pool_key_attributes','cert_verify',
             '_check_pool','_check_actual_pool','proxy_manager_for'),adapter),
         ('config.native_tls_policy','_PinnedHTTPSConnectionPool',('_get_conn',),None),
-        ('config.native_tls_policy','_PinnedHTTPSConnection',('request','connect'),None),
+        ('config.native_tls_policy','_PinnedHTTPSConnection',('request','connect','send'),None),
         ('config.native_tls_policy','_PinnedContext',('__new__',),None),
         ('config.native_tls_policy','_PinnedContext',('__init__','__setattr__','_mutable','load_verify_locations',
             'load_default_certs','set_default_verify_paths','load_cert_chain','set_ciphers','set_alpn_protocols',

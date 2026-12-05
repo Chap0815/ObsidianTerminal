@@ -112,7 +112,7 @@ def native_finance_capture_session(host, *, connection, journal_capability,
                                    spot_owner_observations=(), spot_owner_journal_capability=None,
                                    futures_owner_observations=(), futures_owner_journal_capability=None,
                                    cross_owner_observations=(), cross_owner_journal_capability=None,
-                                   futures_cost_callback=None):
+                                   futures_cost_callback=None, setup_deadline_monotonic=None):
     """Observe only this explicitly registered connection on its owner thread."""
     (_native_type, _native_len, _native_any, _native_zip, _native_error,
      _native_getattr, _native_str, _native_bool, _native_entries,
@@ -123,8 +123,16 @@ def native_finance_capture_session(host, *, connection, journal_capability,
             raise _native_error('actual credential caller scalar dispatch changed')
     if _ACTIVE.get() is not None:
         raise ValueError('nested native finance capture sessions are unavailable')
-    if (type(deadline) not in (int, float) or not math.isfinite(deadline)
-            or deadline <= time.monotonic()):
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise ValueError('finite future native finance capture deadline required')
+    now = time.monotonic()
+    setup_options = {}
+    if setup_deadline_monotonic is not None:
+        setup_deadline = min(setup_deadline_monotonic, deadline)
+        if setup_deadline <= now:
+            raise TimeoutError('original finance session setup deadline expired')
+        setup_options['deadline_monotonic'] = setup_deadline
+    elif deadline <= now:
         raise ValueError('finite future native finance capture deadline required')
     if type(expected_scope) is dict and 'scope_version' in expected_scope:
         (_native_type, _native_len, _native_any, _native_zip, _native_error,
@@ -160,7 +168,7 @@ def native_finance_capture_session(host, *, connection, journal_capability,
                     type(scope['account_scope']) is not str or not 0 < len(scope['account_scope']) <= 160)):
             raise ValueError('canonical native finance capture scope required')
     from trading.native_finance_journal import inspect_native_finance_journal
-    inspect_native_finance_journal(journal_capability, connection=connection)
+    inspect_native_finance_journal(journal_capability, connection=connection, **setup_options)
     if type(spot_owner_observations) is not tuple or len(spot_owner_observations)>128:
         raise ValueError('bounded explicit original spot owner observations required')
     if spot_owner_observations and (scope['bot'] not in ('SPOT','TREND')
@@ -212,7 +220,7 @@ def native_finance_capture_session(host, *, connection, journal_capability,
     if receipt_context is not None:
         from trading.native_finance_receipt_producer import bind_native_finance_receipts
         receipt_binding = bind_native_finance_receipts(receipt_context,
-            journal_capability=journal_capability, finance_connection=connection)
+            journal_capability=journal_capability, finance_connection=connection, **setup_options)
     session = NativeFinanceCaptureSession(_SEAL)
     state = dict(pid=os.getpid(), thread=threading.get_ident(), host=host,
                  connection=connection, capability=journal_capability, scope=scope,

@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from trading.original_persistence_receipts import (
     CLOCK_KIND, MAX_FACT_BYTES, ClockSample, OperationContext, ReceiptQueue,
-    canonical, digest, runtime_clock_sample,
+    canonical, digest, receipt_admission_lock, runtime_clock_sample,
 )
 
 _FACTS = 'original_persistence_facts_v1'
@@ -348,6 +348,94 @@ class ReceiptStore:
                     pass  # A diagnostic note must not replace the append failure.
             raise
 
+    def _batch_witness_payload(self, record_id, fingerprint, inserted, committed_mode, committed_sync):
+        try:
+            sample = self.clock()
+        except Exception:
+            sample = None
+        upper = sample.upper_ms if type(sample) is ClockSample else None
+        witness = {'schema_version': 1, 'record_id': record_id, 'record_sha256': fingerprint,
+            'witness_kind': 'fact_commit_ack' if inserted else 'recovery_read',
+            'writer_id': self.writer_id, 'available_by_ms': upper,
+            'clock_bound_kind': CLOCK_KIND if upper is not None else None,
+            'monotonic_ns': sample.monotonic_ns if type(sample) is ClockSample else None,
+            'sqlite_synchronous': committed_sync, 'journal_mode': committed_mode}
+        return canonical(witness)
+
+    def _append_new_batch(self, facts, *, reservations, segment_bytes, page_size):
+        # The original segment owner validated these wires. A refusal occurs
+        # before any insert so the caller may use the existing single append.
+        conn = self.connection
+        if conn.in_transaction:
+            raise ValueError('receipt append cannot join a financial transaction')
+        ids = tuple(fact[0] for fact in facts)
+        placeholders = ','.join('?' for _ in ids)
+        try:
+            self._check_commit_settings()
+            conn.execute('BEGIN IMMEDIATE')
+            self._check_schema()
+            present = conn.execute(f'SELECT 1 FROM main.{_FACTS} WHERE record_id IN ({placeholders}) LIMIT 1',
+                                   ids).fetchone()
+            used = conn.execute('PRAGMA main.page_count').fetchone()[0] * page_size
+            incoming = sum(fact[3] for fact in facts)
+            row_limit = min(self.max_records, 100000)
+            actual_page_size = conn.execute('PRAGMA main.page_size').fetchone()[0]
+            # BLOB and TEXT lengths are bounded by the space on database pages.
+            # Allow 32 extra characters per row for SQLite's numeric conversion
+            # in this non-STRICT table. Near the cap, apply the exact original sum.
+            if actual_page_size == page_size and used + incoming + 32 * row_limit <= self.max_bytes:
+                rows, = conn.execute(f'SELECT COUNT(*) FROM main.{_FACTS}').fetchone()
+                excess_bytes = False
+            else:
+                rows, size = conn.execute(
+                    f'SELECT COUNT(*),COALESCE(SUM(length(payload)),0) FROM main.{_FACTS}'
+                ).fetchone()
+                excess_bytes = size + incoming > self.max_bytes
+            if present is not None or rows + len(facts) > row_limit or excess_bytes:
+                conn.rollback()
+                return 0
+
+            # Physical capacity can admit a shorter FIFO prefix. Select it in
+            # the same write transaction using the original per-record reserve.
+            reserve = sum(reservations)
+            count = len(facts)
+            while count >= 2 and used + reserve > segment_bytes:
+                count -= 1
+                reserve -= reservations[count]
+            if count < 2:
+                conn.rollback()
+                return 0
+            facts = facts[:count]
+            conn.executemany(f'INSERT INTO main.{_FACTS} VALUES (?,?,?,?)', facts)
+            mode, sync = self._check_commit_settings()
+            conn.commit()
+
+            witnesses = []
+            for record_id, _, fingerprint, _ in facts:
+                payload = self._batch_witness_payload(record_id, fingerprint, True, mode, sync)
+                witnesses.append((record_id, payload, hashlib.sha256(payload).hexdigest(), fingerprint))
+            self._check_commit_settings()
+            conn.execute('BEGIN IMMEDIATE')
+            self._check_schema()
+            for record_id, payload, payload_sha, fingerprint in witnesses:
+                prior = self._prior_witness(record_id)
+                if prior is None:
+                    conn.execute(f'INSERT INTO main.{_WITNESSES} VALUES (?,?,?)', (record_id, payload, payload_sha))
+                else:
+                    _validate_witness(prior[0], prior[1], record_id, fingerprint)
+            self._check_commit_settings()
+            conn.commit()
+            return count
+        except BaseException as primary:
+            try:
+                conn.rollback()
+            except BaseException as cleanup:
+                try:
+                    BaseException.add_note(primary, 'Receipt batch rollback: ' + type(cleanup).__name__)
+                except BaseException:
+                    pass
+            raise
+
     def _prior_witness(self, record_id):
         row = self.connection.execute(f'''SELECT CASE WHEN length(payload)<=? THEN payload END,
             payload_sha256 FROM main.{_WITNESSES} WHERE record_id=?''',
@@ -454,9 +542,9 @@ def read_receipt(connection, record_id, *, expected_context, cutoff_ms=None):
 class ReceiptWriter:
     """One owner thread; bounded queue; explicit drain/close acknowledgement."""
     def __init__(self, queue, connection_factory=None, *, backend=None,
-                 clock=runtime_clock_sample, autostart=True):
+                 clock=runtime_clock_sample, autostart=True, _batch_segments=False):
         if (type(queue) is not ReceiptQueue or not callable(clock)
-                or type(autostart) is not bool):
+                or type(autostart) is not bool or type(_batch_segments) is not bool):
             raise ValueError('receipt writer needs the bounded queue and an owned connection factory')
         if (connection_factory is None) == (backend is None):
             raise ValueError('receipt writer needs exactly one owned storage mode')
@@ -474,6 +562,7 @@ class ReceiptWriter:
                     raise ValueError('receipt backend needs initialize, append and close methods')
         self.queue, self.connection_factory, self.clock = queue, connection_factory, clock
         self.backend = backend
+        self._batch_segments = _batch_segments
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._close_condition = threading.Condition(self._lock)
@@ -548,6 +637,13 @@ class ReceiptWriter:
                 with self._lock:
                     self._launch_in_progress = False
 
+    def started(self, *, deadline_monotonic):
+        """Confirm a previous launch without starting or waiting for the store."""
+        with receipt_admission_lock(self._lock, deadline_monotonic) as acquired:
+            if not acquired:
+                raise TimeoutError('original receipt writer start confirmation deadline expired')
+            return self._start_succeeded and not self._close_requested
+
     def _run(self):
         connection = None
         failure_phase = 'initialize'
@@ -570,6 +666,12 @@ class ReceiptWriter:
                         or writer_run.__globals__ is not globals()):
                     raise ValueError('original native receipt writer caller required')
                 native_append, _ = _origin(native_module.__name__, 'NativeFinanceReceiptBackend.append')
+            batch_append = None
+            if self._batch_segments:
+                from core.original_receipt_segments import SegmentedReceiptBackend
+                if type(store) is not SegmentedReceiptBackend:
+                    raise ValueError('receipt batching requires the original segment backend')
+                batch_append = store._try_append_batch
             with self._lock:
                 self._ready = True
             failure_phase = 'queue'
@@ -581,9 +683,21 @@ class ReceiptWriter:
                 failure_phase = 'append'
                 try:
                     if native_append is None:
-                        store.append(raw)
-                        with self._lock:
-                            self._stored += 1
+                        following = () if batch_append is None else self.queue._peek(7)
+                        confirmed = batch_append((raw, *following)) if following else 0
+                        if confirmed:
+                            with self._lock:
+                                self._stored += confirmed
+                            failure_phase = 'queue_done'
+                            for expected in following[:confirmed - 1]:
+                                taken = self.queue.take(timeout=0.)
+                                if taken is not expected:
+                                    raise ValueError('receipt queue lost its original single consumer')
+                                self.queue.task_done()
+                        else:
+                            store.append(raw)
+                            with self._lock:
+                                self._stored += 1
                     else:
                         bound_append = store.append
                         if (getattr(bound_append, '__self__', None) is not store
@@ -597,7 +711,7 @@ class ReceiptWriter:
                     # Preserve the first append failure before task_done can
                     # itself fail. The outer supervisor still counts once.
                     with self._lock:
-                        self._remember_failure(error, 'append')
+                        self._remember_failure(error, failure_phase)
                     raise
                 finally:
                     failure_phase = 'queue_done'

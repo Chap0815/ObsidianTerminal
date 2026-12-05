@@ -96,7 +96,7 @@ def _context(context):
         scope=dict(context.scope),generation=context.generation,producer_id=context.producer_id))
 
 
-def _binding(binding,*,actor=True,deadline_monotonic=None):
+def _binding(binding,*,actor=True,deadline_monotonic=None,for_seal=False):
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         raise TimeoutError('original receipt binding deadline expired')
     if type(binding) is not NativeFinanceReceiptBinding or binding not in _BINDINGS:
@@ -104,7 +104,7 @@ def _binding(binding,*,actor=True,deadline_monotonic=None):
     state=_BINDINGS[binding]
     if state['pid']!=os.getpid() or (actor and state['thread']!=threading.get_ident()):
         raise ValueError('native finance producer belongs to another process or thread')
-    if actor and not state['active']:
+    if actor and (not state['active'] or (state['admission_closed'] and not for_seal)):
         raise ValueError('native receipt binding is sealed')
     if _context(state['context'])!=state['context_bytes'] or state['context'].sink is not state['queue']:
         raise ValueError('native operation context changed')
@@ -117,16 +117,21 @@ def _binding(binding,*,actor=True,deadline_monotonic=None):
     return state
 
 
-def bind_native_finance_receipts(context,*,journal_capability,finance_connection):
+def bind_native_finance_receipts(context,*,journal_capability,finance_connection,deadline_monotonic=None):
     context_bytes=_context(context)
     if finance_connection.in_transaction:
         raise ValueError('receipt binding must precede the original financial transaction')
-    facts=_origin('inspect_native_finance_journal')(journal_capability,connection=finance_connection).to_native()
+    options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+    facts = _origin('inspect_native_finance_journal')(
+        journal_capability, connection=finance_connection, **options).to_native()
+    registration_bytes = canonical(_registration(facts))
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise TimeoutError('original finance receipt binding deadline expired')
     if len(_BINDINGS)>=128:raise ValueError('native finance receipt binding registry bounded')
     binding=NativeFinanceReceiptBinding(_SEAL)
     _BINDINGS[binding]=dict(pid=os.getpid(),thread=threading.get_ident(),context=context,
         context_bytes=context_bytes,queue=context.sink,connection=finance_connection,capability=journal_capability,
-        registration_bytes=canonical(_registration(facts)),active=True,backend_ref=None,
+        registration_bytes=registration_bytes,active=True,admission_closed=False,backend_ref=None,
         prepared={},prepared_bytes=0,emitted={},emitted_bytes=0,accepted={},accepted_bytes=0)
     return binding
 
@@ -615,14 +620,20 @@ class NativeFinanceReceiptBackend:
             raise ValueError('native receipt backend is closed')
         self._namespace_current()
 
-    def register_binding(self,binding):
+    def register_binding(self,binding,*,deadline_monotonic=None):
         """Admit another genuine producer; sharing a queue grants no admission.
 
         Only the financial connection's issuer may register, between original
         transactions. The worker consumes frozen admissions, never that handle.
         """
         self._issuer()
-        state=_binding(binding)
+        if deadline_monotonic is None:
+            state = _binding(binding)
+        else:
+            from trading.native_training_qualification import original_quote_source_deadline
+
+            with original_quote_source_deadline(deadline_monotonic):
+                state = _binding(binding, deadline_monotonic=deadline_monotonic)
         if state['connection'].in_transaction:
             raise ValueError('native receipt registration must precede the original transaction')
         if (state['connection'] is not self._source_connection
@@ -631,7 +642,9 @@ class NativeFinanceReceiptBackend:
                 or state['registration_bytes']!=self._registration_bytes
                 or canonical(dict(state['context'].scope))!=self._scope_bytes):
             raise ValueError('native receipt binding differs from the exact registered source')
-        with _LOCK:
+        with receipt_admission_lock(_LOCK, deadline_monotonic) as acquired:
+            if not acquired:
+                raise TimeoutError('original receipt registration deadline expired')
             if self._closed:raise ValueError('native receipt backend is closed')
             if not state['active']:raise ValueError('native receipt binding is sealed')
             if binding in self._bindings:return True
@@ -639,30 +652,52 @@ class NativeFinanceReceiptBackend:
                 raise ValueError('native receipt backend binding registry bounded')
             if state['backend_ref'] is not None:
                 raise ValueError('native receipt binding already belongs to a backend')
-            self._charge(1+len(state['prepared'])+len(state['accepted'])+len(state['emitted']),
-                len(state['context_bytes'])+state['prepared_bytes']+state['accepted_bytes']+
-                sum(len(canonical(value)) for value in state['emitted'].values()))
+            records = 1 + len(state['prepared']) + len(state['accepted']) + len(state['emitted'])
+            size = (len(state['context_bytes']) + state['prepared_bytes'] + state['accepted_bytes']
+                    + sum(len(canonical(value)) for value in state['emitted'].values()))
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError('original receipt registration deadline expired')
+            self._charge(records, size)
             self._bindings[binding]=state
             state['backend_ref']=ref(self)
         return True
 
-    def seal_binding(self,binding):
+    def seal_binding(self,binding,*,deadline_monotonic=None):
         """Stop new source admissions; the worker may finish already queued data."""
         self._issuer()
-        with _LOCK:
+        if deadline_monotonic is not None:
+            # The issuer alone can admit new records. Fence admission even if the
+            # worker owns the backend lock and final sealing must be retried.
+            state=self._bindings.get(binding)
+            if state is None:raise ValueError('native receipt binding was not registered here')
+            if state['connection'].in_transaction:
+                raise ValueError('native receipt sealing needs an idle original connection')
+            state['admission_closed']=True
+        with receipt_admission_lock(_LOCK, deadline_monotonic) as acquired:
+            if not acquired:raise TimeoutError('original receipt seal deadline expired')
             if self._closed:raise ValueError('native receipt backend is closed')
             state=self._bindings.get(binding)
             if state is None:raise ValueError('native receipt binding was not registered here')
-            if state['active']:_binding(binding)
+            if state['active']:
+                if state['admission_closed']:
+                    from trading.native_training_qualification import original_quote_source_deadline
+
+                    with original_quote_source_deadline(deadline_monotonic):
+                        _binding(binding, for_seal=True, deadline_monotonic=deadline_monotonic)
+                else:
+                    _binding(binding)
             if state['connection'].in_transaction:
                 raise ValueError('native receipt sealing needs an idle original connection')
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError('original receipt seal deadline expired')
             state['active']=False
         return True
 
-    def binding_status(self,binding):
+    def binding_status(self,binding,*,deadline_monotonic=None):
         """Bounded issuer metadata; not a persistence or authority grant."""
         self._issuer()
-        with _LOCK:
+        with receipt_admission_lock(_LOCK, deadline_monotonic) as acquired:
+            if not acquired:raise TimeoutError('original receipt binding status deadline expired')
             if self._closed:raise ValueError('native receipt backend is closed')
             state=self._bindings.get(binding)
             if state is None:raise ValueError('native receipt binding was not registered here')
@@ -670,14 +705,15 @@ class NativeFinanceReceiptBackend:
             pending=sum(record_id not in self._deliveries for record_id in state['accepted'])
             return _facts(dict(sealed=not state['active'],accepted=len(state['accepted']),pending=pending))
 
-    def release_binding(self,binding):
+    def release_binding(self,binding,*,deadline_monotonic=None):
         """Release a sealed producer, retaining original deliveries unchanged.
 
         Unacknowledged prepared frames may be abandoned; an accepted but not
         delivered record must remain registered for its actual worker outcome.
         """
         self._issuer()
-        with _LOCK:
+        with receipt_admission_lock(_LOCK, deadline_monotonic) as acquired:
+            if not acquired:raise TimeoutError('original receipt binding release deadline expired')
             if self._closed:raise ValueError('native receipt backend is closed')
             state=self._bindings.get(binding)
             if state is None:raise ValueError('native receipt binding was not registered here')
@@ -688,6 +724,8 @@ class NativeFinanceReceiptBackend:
                 raise ValueError('native receipt release needs an idle original connection')
             if any(record_id not in self._deliveries for record_id in state['accepted']):
                 raise ValueError('native receipt delivery is still pending')
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError('original receipt binding release deadline expired')
             del self._bindings[binding]
             _BINDINGS.pop(binding,None)
         return True
@@ -845,8 +883,9 @@ class NativeFinanceReceiptBackend:
             except BaseException as cleanup:
                 if own_primary is None:raise
                 BaseException.add_note(own_primary,'Native receipt mutation cleanup: '+type(cleanup).__name__)
-        with _LOCK:
-            if _writer is not None and time.monotonic()>=self._deadline:
+        delivery_deadline = self._deadline if _writer is not None else None
+        with receipt_admission_lock(_LOCK, delivery_deadline) as acquired:
+            if not acquired:
                 raise TimeoutError('native receipt completion deadline elapsed')
             prior=self._deliveries.get(record_id)
             if prior is not None:
@@ -870,8 +909,8 @@ class NativeFinanceReceiptBackend:
                     return 'stored'
             # The writer never acquires the native lock while holding its lock.
             # Readers of either side see only a fully confirmed completion.
-            with _writer._lock:
-                if time.monotonic()>=self._deadline:
+            with receipt_admission_lock(_writer._lock, delivery_deadline) as acquired_writer:
+                if not acquired_writer:
                     raise TimeoutError('native receipt completion deadline elapsed')
                 previous_stored=_writer._stored
                 previous_records=self._budget_records
@@ -897,9 +936,12 @@ class NativeFinanceReceiptBackend:
                     raise
         return 'existing' if prior is not None else 'stored'
 
-    def delivery_for(self,record_id):
+    def delivery_for(self,record_id,*,deadline_monotonic=None):
         if self._pid!=os.getpid():raise ValueError('native receipt backend belongs to another process')
-        with _LOCK:return self._deliveries.get(record_id)
+        with receipt_admission_lock(_LOCK, deadline_monotonic) as acquired:
+            if not acquired:
+                raise TimeoutError('native receipt delivery readback deadline expired')
+            return self._deliveries.get(record_id)
 
     def _seal_all(self):
         with _LOCK:

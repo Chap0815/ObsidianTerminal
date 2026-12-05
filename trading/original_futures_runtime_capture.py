@@ -181,13 +181,24 @@ class OriginalFuturesRuntimeCapture:
             and getattr(self.state,'_bot_name',None)==(None if self.host.simulation else 'FUTURES'))
     def health(self):return dict(self.counts,**_FLAGS)
     def invoke_entry(self,function,args=(),kwargs=None):
+        from trading.native_training_qualification import OriginalQuoteSourceDeadlineExpired, original_quote_source_deadline
+
         options={} if kwargs is None else kwargs;invocation=None
+        deadline = options.get('deadline_monotonic') if type(options) is dict else None
+        if type(deadline) not in (int, float) or not deadline < math.inf:
+            deadline = None
+        source_expired = False
         try:
-            native,manifest=_loaded(*_ROLE)
+            # Bind the entry source check before the original function runs its own deadline gate.
+            with original_quote_source_deadline(deadline):
+                native,manifest=_loaded(*_ROLE)
             if (_CURRENT.get() is not None or not self._matches() or getattr(function,'__func__',None) is not native
                     or getattr(function,'__self__',None) is not self.host):raise ValueError('exact original FUTURES caller required')
             invocation=dict(capture=self,identity=uuid4().hex,function=native,manifest=manifest,
                 funding=None,public_funding=None,public_source_observation=None,features={},decisions={},entries={})
+        except OriginalQuoteSourceDeadlineExpired:
+            self.counts['failures']+=1
+            source_expired = deadline is not None
         except Exception:self.counts['failures']+=1
         token=_CURRENT.set(invocation);self.counts['started']+=1
         admin_marker=vars(_ADMIN_ACTIVE)
@@ -195,7 +206,10 @@ class OriginalFuturesRuntimeCapture:
         admin_armed=invocation is not None and self.entry_admin_enabled is True and admin_previous is None
         if admin_armed:admin_marker['capture']=self
         primary=None;interruption=None
-        try:return function(*args,**options)
+        try:
+            if source_expired:
+                return None
+            return function(*args,**options)
         except BaseException as error:primary=error;raise
         finally:
             try:
@@ -2200,6 +2214,7 @@ def _retain_original_futures_catalog_clones(token,owner):
     # DATA references remain in the already sealed catalogue row. They cannot
     # be imported as a new capture or a caller-supplied catalogue observation.
     row[3]['startup_clones']=tuple(dict(item)for item in owner['clone_uses'])
+    return row[3]
 
 
 def validate_original_futures_market_source(facts):

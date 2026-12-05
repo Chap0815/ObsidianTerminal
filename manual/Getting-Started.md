@@ -63,7 +63,11 @@ A healthy strategy may remain idle. No candidates, insufficient candle history, 
 
 ### Prepare a new CROSS simulation
 
-Before the first CROSS start on a new, empty SIM database, create a risk epoch for the configured exchange. Open the launcher once to initialize the database, then close the launcher, dashboard, bots and TradingBot tools. Open PowerShell in the project directory and run the diagnostic.
+CROSS creates a risk epoch for the configured exchange on its first SIM start with a newly created database. This also applies after a full reset that recreates the database.
+
+If CROSS finds a verified, unused SIM epoch from an older build with an initial marker in the current slot, it corrects the marker before the first rebalance.
+
+If CROSS reports missing risk history on an older database, close the launcher, dashboard, bots and TradingBot tools. Open PowerShell in the project directory and run the manual initialization diagnostic.
 
 Use the Python interpreter from your installation. The commands below select the bundled interpreter on a Windows installer installation and the project virtual environment on a source installation.
 

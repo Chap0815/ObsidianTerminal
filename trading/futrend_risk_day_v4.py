@@ -1,4 +1,5 @@
 """Read qualified FUTREND economic DAY and operator pause on one SQL snapshot."""
+from datetime import datetime, timezone
 import math
 import sqlite3
 import hashlib
@@ -86,19 +87,29 @@ def read_actual_futrend_risk_day(host, *, _no_send_admission=None):
         ('core.futrend_cash_day_v4','read_actual_futrend_day_v4'),
         ('core.clock','availability_time_interval_ms'),
         (__name__,'read_actual_coverage_lag_policy_db'),(__name__,'qualify_coverage_lag_data'),
+        ('core.database','local_day_utc_bounds'),
         ('core.database','_retire_failed_native_publication_connection_db'),
         ('core.database','_close_failed_connection_init')))
-    if bindings[0][0] is not read_actual_futrend_day_v4 or bindings[1][0] is not availability_time_interval_ms:
-        raise ValueError('actual risk DAY/clock source differs')
+    bounds_reader = bindings[4][0]
+    if (bindings[0][0] is not read_actual_futrend_day_v4 or bindings[1][0] is not availability_time_interval_ms
+            or bounds_reader is not database.local_day_utc_bounds):
+        raise ValueError('actual risk DAY/clock/calendar source differs')
     for function,proof in bindings:
         if not proof.matches(function):raise ValueError('actual risk source PRE changed')
     policy_reader=bindings[2][0];policy_decider=bindings[3][0]
-    retirement=tuple((function,function.__code__,function.__globals__,function.__name__) for function,proof in bindings[4:])
+    retirement=tuple((function,function.__code__,function.__globals__,function.__name__) for function,proof in bindings[5:])
     temporary=publication._verify_temporary_sql_profile_db(conn)
     clock=availability_time_interval_ms()
-    if clock is not None and (type(clock) not in (tuple,list) or len(clock)!=2
-            or any(type(v) is not int for v in clock) or not 0<clock[0]<=clock[1]<2**63):
-        raise ValueError('actual risk clock interval differs')
+    if clock is not None:
+        if (type(clock) not in (tuple,list) or len(clock)!=2
+                or any(type(v) is not int for v in clock) or not 0<clock[0]<=clock[1]<2**63):
+            raise ValueError('actual risk clock interval differs')
+        start_ms, end_ms = (
+            int(datetime.fromisoformat(bound).replace(tzinfo=timezone.utc).timestamp()) * 1000
+            for bound in bounds_reader(day)
+        )
+        if not start_ms <= clock[0] <= clock[1] < end_ms:
+            raise ValueError('risk clock outside selected local economic day')
     primary=None;cleanup_clear=True
     try:
         conn.execute('BEGIN')

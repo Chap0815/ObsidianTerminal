@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import json
+from itertools import islice
 import re
 import sys
 from queue import Queue, Full, Empty
@@ -137,6 +138,11 @@ class ReceiptQueue:
         with self._lock:
             self._bytes -= len(raw)
         return raw
+
+    def _peek(self, limit):
+        # Only the writer consumes. A peek leaves the FIFO and byte charge intact.
+        with self._queue.mutex:
+            return tuple(islice(self._queue.queue, limit))
 
     def task_done(self):
         self._queue.task_done()

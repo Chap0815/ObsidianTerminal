@@ -256,13 +256,18 @@ def safe_geometry(
 
 
 class TrainingStatusPanel(ctk.CTkFrame):
-    """Compact evidence overview; all text remains visible at narrow widths."""
+    """Compact evidence overview with a bounded detail area in bot cards."""
 
-    def __init__(self, parent, *, on_research_start=None,
+    DETAIL_HEIGHT = 220
+
+    def __init__(self, parent, *, compact=False, on_research_start=None,
                  on_research_evaluate=None, on_research_finish=None,
                  on_research_cancel=None):
-        super().__init__(parent, fg_color=COLORS["panel_alt"], corner_radius=12,
+        super().__init__(parent, fg_color=COLORS["panel" if compact else "panel_alt"],
+                         corner_radius=14 if compact else 12,
                          border_width=1, border_color=COLORS["border"])
+        self._compact = compact
+        self._cards = ()
         self._on_research_start = on_research_start
         self._on_research_evaluate = on_research_evaluate
         self._on_research_finish = on_research_finish
@@ -273,7 +278,8 @@ class TrainingStatusPanel(ctk.CTkFrame):
         self.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(self, text="Training & model readiness",
                     font=ctk.CTkFont(FONT_BODY, 13, "bold"),
-                    text_color=COLORS["text"], anchor="w").grid(
+                    text_color=COLORS["text"], anchor="w", justify="left",
+                    wraplength=220 if compact else 0).grid(
                         row=0, column=0, sticky="ew", padx=14, pady=(8, 0))
         self.details_visible = False
         action_style = dict(
@@ -285,12 +291,24 @@ class TrainingStatusPanel(ctk.CTkFrame):
         self.details_button = keyboard_button(
             self, text="Details", width=90, command=self._toggle_details, **action_style)
         self.details_button.grid(row=0, column=1, sticky="e", padx=12, pady=(8, 0))
-        ctk.CTkLabel(self, text="Research evidence · Bot SIM/LIVE modes are shown on each bot card",
-                    font=ctk.CTkFont(FONT_BODY, 11), text_color=COLORS["text_muted"],
-                    anchor="w", justify="left", wraplength=480).grid(
-                        row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 2))
-        self.body = ctk.CTkFrame(self, fg_color="transparent", height=1)
-        self.body.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
+        if compact:
+            self.body = ctk.CTkScrollableFrame(
+                self, width=1, height=1, corner_radius=0, fg_color="transparent",
+                scrollbar_button_color=COLORS["border"],
+                scrollbar_button_hover_color=COLORS["text_muted"],
+            )
+            self.body._scrollbar.grid_remove()
+            canvas = self.body._parent_canvas
+            canvas.configure(takefocus=False)
+            for key, direction, unit in (("Up", -20, "units"), ("Down", 20, "units"),
+                                         ("Prior", -1, "pages"), ("Next", 1, "pages")):
+                canvas.bind(f"<{key}>", lambda _, step=direction, kind=unit:
+                            canvas.yview_scroll(step, kind), add="+")
+            canvas.bind("<Home>", lambda _: canvas.yview_moveto(0), add="+")
+            canvas.bind("<End>", lambda _: canvas.yview_moveto(1), add="+")
+        else:
+            self.body = ctk.CTkFrame(self, fg_color="transparent", height=1)
+        self.body.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 6))
         self.cells = []
         self.section_labels = {}
         self._sections = ()
@@ -301,23 +319,25 @@ class TrainingStatusPanel(ctk.CTkFrame):
         if any(callback is not None for callback in (
                 on_research_start, on_research_evaluate, on_research_cancel)):
             self.research_actions = ctk.CTkFrame(self, fg_color="transparent")
-            self.research_actions.grid(row=3, column=0, columnspan=2,
+            self.research_actions.grid(row=2, column=0, columnspan=2,
                                        sticky="ew", padx=12, pady=(0, 8))
+            action_layout = ({"fill": "x", "pady": (0, 4)} if compact
+                             else {"side": "left", "padx": (0, 6)})
             if on_research_start is not None:
                 self.research_start_button = keyboard_button(
                     self.research_actions, text="Start SIM Research",
                     command=on_research_start, **action_style)
-                self.research_start_button.pack(side="left", padx=(0, 6))
+                self.research_start_button.pack(**action_layout)
             if on_research_evaluate is not None:
                 self.research_evaluate_button = keyboard_button(
                     self.research_actions, text="Finish Capture & Evaluate",
                     command=on_research_evaluate, **action_style)
-                self.research_evaluate_button.pack(side="left", padx=(0, 6))
+                self.research_evaluate_button.pack(**action_layout)
             if on_research_cancel is not None:
                 self.research_cancel_button = keyboard_button(
                     self.research_actions, text="Cancel",
                     command=on_research_cancel, **action_style)
-                self.research_cancel_button.pack(side="left")
+                self.research_cancel_button.pack(**action_layout)
             self.set_research_state({})
 
     def set_research_state(self, snapshot):
@@ -353,7 +373,11 @@ class TrainingStatusPanel(ctk.CTkFrame):
                 self._on_research_finish(dict(self._research_state))
 
     def set_cards(self, cards):
-        cards = tuple(cards)
+        self._cards = tuple(cards)
+        cards = self._cards
+        if self._compact and not self.details_visible:
+            cards = tuple(card for card in cards
+                          if not card.get("section") or card["section"] == "SIM research process")
         changed = len(cards) != len(self.cells)
         wide_cards = tuple(i for i, card in enumerate(cards) if card.get("layout") == "wide")
         if wide_cards != self._wide_cards:
@@ -363,7 +387,9 @@ class TrainingStatusPanel(ctk.CTkFrame):
             frame, _labels = self.cells.pop()
             frame.destroy()
         while len(self.cells) < len(cards):
-            frame = ctk.CTkFrame(self.body, fg_color=COLORS["panel"], corner_radius=8)
+            frame = ctk.CTkFrame(self.body,
+                                 fg_color=COLORS["panel_alt" if self._compact else "panel"],
+                                 corner_radius=8)
             labels = []
             for size, weight, color in ((10, "bold", "text_muted"),
                                         (12, "bold", "text"), (10, "normal", "text_dim")):
@@ -398,17 +424,37 @@ class TrainingStatusPanel(ctk.CTkFrame):
             self._layout_cards(self.body.winfo_width() / self._get_widget_scaling())
 
     def _toggle_details(self):
-        """Only explanatory text folds; every status and section stays visible."""
+        """Keep the full evidence within the card when opening details."""
         self.details_visible = not self.details_visible
+        if self._compact:
+            scrollbar = self.body._scrollbar
+            if self.details_visible:
+                scrollbar.grid()
+            else:
+                scrollbar.grid_remove()
+            canvas = self.body._parent_canvas
+            canvas.configure(takefocus=self.details_visible)
+            canvas.yview_moveto(0)
+            self.set_cards(self._cards)
         for _frame, labels in self.cells:
             if self.details_visible:
                 labels[-1].pack(fill="x", padx=10, pady=(2, 8))
             else:
                 labels[-1].pack_forget()
+        if self._compact:
+            self.after_idle(self._fit_body_height)
         self.details_button.configure(text="Hide details" if self.details_visible else "Details")
 
     def _resize(self, event):
         self._layout_cards(event.width / self._get_widget_scaling())
+        if self._compact:
+            self._fit_body_height()
+
+    def _fit_body_height(self):
+        content_height = 1 + int(self.body.winfo_reqheight() / self._get_widget_scaling())
+        height = min(content_height, self.DETAIL_HEIGHT) if self.details_visible else content_height
+        if self.body.cget("height") != height:
+            self.body.configure(height=height)
 
     def _layout_cards(self, width):
         columns = 4 if width >= 800 else 2 if width >= 400 else 1

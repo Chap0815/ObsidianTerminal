@@ -48,7 +48,11 @@ CROSS strebt ausgewogene Long-/Short-Exponierung an; Marktneutralität oder Verl
 
 Prüfe vor dem Start alle Modusanzeigen: Sie müssen für den ersten Test **SIM** zeigen. Eine vorhandene private Konfiguration kann von den öffentlichen Defaults abweichen.
 
-Lege vor dem ersten Start von **CROSS** auf einer neuen, leeren SIM-Datenbank eine Risikoepoche für die konfigurierte Börse an. Starte den Launcher zunächst zur Initialisierung der Datenbank und schließe danach Launcher, Dashboard, Bots und TradingBot-Werkzeuge. Führe im Projektordner in PowerShell die Diagnose aus.
+Beim ersten **CROSS**-Start im SIM-Modus legt TradingBot auf einer frisch erstellten Datenbank automatisch eine Risikoepoche für die konfigurierte Börse an. Das gilt auch nach einem vollständigen Reset mit Neuerstellung der Datenbank.
+
+Erkennt CROSS eine ältere, nachweislich unbenutzte SIM-Epoche mit einer falschen Startmarke im aktuellen Slot, korrigiert es die Startmarke vor der ersten Rebalance.
+
+Meldet CROSS für eine ältere Datenbank einen fehlenden Risikostand, schließe Launcher, Dashboard, Bots und TradingBot-Werkzeuge. Führe im Projektordner in PowerShell die Diagnose für eine manuelle Initialisierung aus.
 
 Die folgenden Befehle wählen bei einer Installation per Windows-Installer das mitgelieferte Python und bei einer Installation aus dem Quellrepo die virtuelle Umgebung des Projekts.
 

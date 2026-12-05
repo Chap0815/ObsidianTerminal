@@ -751,6 +751,10 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
             if type(current) not in (int, float) or not math.isfinite(current) or current < 0:
                 raise ResetVeto("invalid_epoch_clock")
             slot = int(current // (1000 * CrossBot._rebalance_interval_sec(host)))
+            if simulation:
+                # A fresh SIM book has no committed return basis in this slot.
+                # Let its first rebalance establish that basis immediately.
+                slot = max(0, slot - 1)
             payload = _encode_rebalance_state(slot, [], False, risk_schema=3, risk_evidence={
                 "scope": scope, "cursor": final["hwm"], "reentry_slot": None, "pending": None,
             })

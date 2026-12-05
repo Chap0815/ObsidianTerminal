@@ -200,9 +200,13 @@ def original_quote_source_deadline(deadline_monotonic):
         _ORIGINAL_QUOTE_SOURCE_DEADLINE.reset(token)
 
 
+class OriginalQuoteSourceDeadlineExpired(TimeoutError):
+    """The bound market-source proof ran out of time."""
+
+
 def _require_quote_source_time(deadline):
     if time.monotonic() >= deadline:
-        raise TimeoutError('original quote source proof deadline expired')
+        raise OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
 
 
 def _origin(module_name, path, compiled=None):
@@ -295,7 +299,7 @@ def _origin(module_name, path, compiled=None):
     from trading.original_persistence_receipts import receipt_admission_lock
     with receipt_admission_lock(_ORIGIN_SOURCE_COMPILES_LOCK, deadline) as acquired:
         if not acquired:
-            raise TimeoutError('original quote source proof deadline expired')
+            raise OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
         result = _origin_source_check(module_name, path, module, function, source_path, raw, cache, freeze_function)
     _require_quote_source_time(deadline)
     return result

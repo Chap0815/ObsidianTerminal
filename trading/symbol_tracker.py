@@ -19,6 +19,7 @@ import portalocker
 from bot_utils.state_persist import atomic_save_json
 from bot_utils.runtime_threads import thread_definitely_never_started
 from core.paths import SYMBOL_FIRST_SEEN_STR as _TRACKER_FILE
+from trading.original_persistence_receipts import receipt_admission_lock
 _GRACE_PERIOD_SEC     = 24 * 3600    # 24 Stunden Stille nach erster Sichtung
 _PERSIST_INTERVAL_SEC = 60.0          # max. einmal pro Minute auf Disk schreiben
 _MAX_TRACKED          = 5000          # absolute Obergrenze (LRU prune)
@@ -39,6 +40,10 @@ _persist_retiring_workers: set[threading.Thread] = set()
 _persist_shutdown_generation: dict | None = None
 
 
+class SymbolTrackerDeadlineExpired(TimeoutError):
+    """A bounded scan could not obtain the symbol-tracker state in time."""
+
+
 def _flush_deferred(owner: threading.Timer | None = None) -> None:
     global _persist_timer
     current = threading.current_thread()
@@ -55,13 +60,13 @@ def _flush_deferred(owner: threading.Timer | None = None) -> None:
             _persist_active_workers.discard(current)
 
 
-def _schedule_persist_locked(delay: float) -> None:
+def _schedule_persist_locked(delay: float, *, deadline_monotonic: float | None = None) -> None:
     """Schedule one daemon flush; caller holds ``_lock``."""
     global _persist_timer
     if _persist_timer is not None and _persist_timer.is_alive():
         return
-    with _persist_admission_lock:
-        if _persist_shutdown:
+    with receipt_admission_lock(_persist_admission_lock, deadline_monotonic) as admitted:
+        if not admitted or _persist_shutdown:
             return
         timer = None
 
@@ -215,12 +220,14 @@ def _persist_locked() -> bool:
         return False
 
 
-def record_seen(symbol: str) -> None:
+def record_seen(symbol: str, *, deadline_monotonic: float | None = None) -> None:
     """Markiert ein Symbol als 'erstmals gesehen' (no-op wenn bereits da)."""
     global _dirty
     if not symbol:
         return
-    with _lock:
+    with receipt_admission_lock(_lock, deadline_monotonic) as acquired:
+        if not acquired:
+            raise SymbolTrackerDeadlineExpired
         if _persist_shutdown:
             return
         now = time.time()
@@ -228,15 +235,21 @@ def record_seen(symbol: str) -> None:
         if symbol not in _data:
             _data[symbol] = now
             _dirty = True
-            _persist_locked()
+            if deadline_monotonic is None:
+                _persist_locked()
+        if deadline_monotonic is not None and _dirty:
+            remaining = _PERSIST_INTERVAL_SEC - (time.monotonic() - _last_persist)
+            _schedule_persist_locked(remaining, deadline_monotonic=deadline_monotonic)
 
 
-def is_in_grace_period(symbol: str) -> bool:
+def is_in_grace_period(symbol: str, *, deadline_monotonic: float | None = None) -> bool:
     """True wenn das Symbol in den letzten _GRACE_PERIOD_SEC Sekunden
     erstmals gesichtet wurde."""
     if not symbol:
         return False
-    with _lock:
+    with receipt_admission_lock(_lock, deadline_monotonic) as acquired:
+        if not acquired:
+            raise SymbolTrackerDeadlineExpired
         ts = _data.get(symbol)
     if ts is None:
         # Unbekanntes Symbol  noch nie gesehen  Grace gewhren

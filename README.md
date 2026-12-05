@@ -28,7 +28,7 @@ No account credentials, live positions or trading results are shown.*
 ## Start your first SIM run
 
 1. Follow the [Windows setup guide](manual/Getting-Started.md) or the [German guide](manual/Getting-Started-DE.md).
-2. Check the selected bot's SIM badge before starting. For CROSS, [prepare the simulation risk history](manual/Getting-Started.md#prepare-a-new-cross-simulation) on a fresh database.
+2. Check the selected bot's SIM badge before starting. CROSS [initializes its simulation risk history](manual/Getting-Started.md#prepare-a-new-cross-simulation) on a fresh database.
 3. Check market data, entry settings and strategy logs before judging an idle run. FUTURES has a separate **New Entries** switch. [Troubleshoot an idle strategy](manual/Troubleshooting.md).
 
 Already installed? Use the [update instructions](UPDATE_SETUP.md). Updates preserve local configuration, including SIM/LIVE mode and entry switches.

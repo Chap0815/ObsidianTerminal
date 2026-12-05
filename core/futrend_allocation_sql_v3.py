@@ -5677,7 +5677,8 @@ def _selected_terminal_prefix_snapshot_proof_data(conn,source,snapshot,before,*,
             claim_preimage=claim_preimage,scope_sha256=scope_sha256,temporary_cookie=temporary_cookie)
         conn.commit();started=False
     except BaseException as error:
-        if started:db._rollback_transaction_preserving(conn,error)
+        if started:
+            db._rollback_transaction_preserving(conn, error, 'selected terminal prefix snapshot')
         raise
     if (reader is not terminal.read_retained_terminal_prefix_snapshot_binding_db
             or temporary is not publication._verify_temporary_sql_profile_db

@@ -58,7 +58,9 @@ def _positive_float_or_none(value) -> float | None:
     return parsed if parsed is not None and parsed > 0 else None
 
 
-def _unsubmitted_provisional_generation(row: dict, intent: dict) -> bool:
+def _unsubmitted_provisional_generation(
+    row: dict, intent: dict, *, retry_abort_reason: str | None = None,
+) -> bool:
     """Only a never-observed entry may be removed after zero-fill quorum."""
     if not isinstance(row, dict) or not isinstance(intent, dict):
         return False
@@ -85,7 +87,14 @@ def _unsubmitted_provisional_generation(row: dict, intent: dict) -> bool:
         and not row.get("unpriced_external_partials")
         and row.get("verified_flat_pending_accounting") is not True
         and row.get("accounting_already_booked") is not True
-        and row.get("claim_release_pending") is not True
+        and (
+            row.get("claim_release_pending") is not True
+            or (
+                retry_abort_reason is not None
+                and row.get("entry_aborted") is True
+                and row.get("entry_abort_reason") == retry_abort_reason
+            )
+        )
         and row.get("claim_conflict") is not True
     )
 
@@ -2190,6 +2199,9 @@ class FuturesReconcileMixin:
             )
             from trading.entry_executor import recover_nonterminal_order_intents
 
+            batch_limit = int(getattr(self, "ENTRY_RECOVERY_BATCH_MAX", 8))
+            if self.BOT_NAME == "FUTURES":
+                FuturesReconcileMixin._recover_futures_before_submission(self, batch_limit)
             claimed = claim_due_order_intent_recoveries(
                 self.BOT_NAME,
                 base_delay_seconds=int(getattr(
@@ -2198,7 +2210,7 @@ class FuturesReconcileMixin:
                 max_delay_seconds=int(getattr(
                     self, "ENTRY_RECOVERY_RETRY_MAX_SEC", 300
                 )),
-                limit=int(getattr(self, "ENTRY_RECOVERY_BATCH_MAX", 8)),
+                limit=batch_limit,
             )
             if claimed:
                 report: dict = {}
@@ -2301,6 +2313,81 @@ class FuturesReconcileMixin:
             self, log_event, health, context=context
         )
         return not blocked, recovery_generation
+
+    def _recover_futures_before_submission(self, limit: int) -> None:
+        from contextlib import nullcontext
+        from core.database import (
+            _base_symbol,
+            get_order_intent,
+            list_expired_futures_pre_submit_intents,
+            transition_order_intent,
+        )
+        from core.symbol_locks import close_lock
+
+        reason = "expired durable checkpoint before FUTURES submission"
+        lock = getattr(self, "_entry_recovery_lock", None)
+        with lock if lock is not None else nullcontext():
+            proofs = getattr(self, "_futures_dispatch_rejections", {})
+            rejected = tuple(proofs)[:limit]
+        for intent_id in rejected:
+            try:
+                # A typed veto confirmed in this process can survive restart
+                # only after its original SUBMITTING checkpoint accepts it.
+                transition_order_intent(
+                    intent_id, "RECOVERY_REQUIRED", error=reason, reject_before_dispatch=True,
+                )
+            except ValueError as exc:
+                self._log_error("persist FUTURES pre-dispatch veto", exc)
+            with lock if lock is not None else nullcontext():
+                proofs.pop(intent_id, None)
+
+        after = getattr(self, "_futures_pre_submit_recovery_cursor", ("", ""))
+        candidates = list_expired_futures_pre_submit_intents(limit, after=after)
+        for candidate in candidates:
+            intent_id = candidate["intent_id"]
+            self._futures_pre_submit_recovery_cursor = (candidate["created_at"], intent_id)
+            base = _base_symbol(candidate["symbol"])
+            if not base:
+                continue
+            with close_lock(base, bot_name=self.BOT_NAME) as acquired:
+                if not acquired:
+                    continue
+                try:
+                    intent = get_order_intent(intent_id)
+                    if intent is None or intent.get("pre_submit_deadline_epoch") is None:
+                        continue
+                    # Win against SUBMITTING and re-check venue evidence on every retry.
+                    transition_order_intent(
+                        intent_id, "RECOVERY_REQUIRED", error=reason, recover_before_submission=True,
+                    )
+                    intent = get_order_intent(intent_id)
+                    if intent is None or intent["status"] != "RECOVERY_REQUIRED":
+                        continue
+                    row = self.state.get(base)
+                    if row is not None:
+                        if (
+                            not _unsubmitted_provisional_generation(row, intent, retry_abort_reason=reason)
+                            or row.get("pending_close_order_id")
+                            or row.get("accounting_pending")
+                        ):
+                            continue
+                        if not self.state.remove(
+                            base, {
+                                "entry_aborted": True,
+                                "entry_abort_reason": reason,
+                                "futures_pre_submit_release_v1": intent_id,
+                            },
+                            expected_row=row, require_unchanged_row=True,
+                        ):
+                            continue
+                    transition_order_intent(
+                        intent_id, "FINALIZED", error=reason, release_terminal_zero_claim=True,
+                        recover_before_submission=True,
+                    )
+                except ValueError as exc:
+                    self._log_error("pre-submit FUTURES recovery", exc)
+        if len(candidates) < limit:
+            self._futures_pre_submit_recovery_cursor = ("", "")
 
     def _finalize_qualified_zero_fill_recoveries(
         self,

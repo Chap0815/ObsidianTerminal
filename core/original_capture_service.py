@@ -91,6 +91,7 @@ class OriginalCaptureService:
             roster_mode='actual_operands', private_ports=True, entry_ports=True, retry_ports=True,
             fetch_ports=True, close_ports=True, recovery_ports=True,
             receipt_queue=self.queue, clock=clock)
+        batch_segments = backend_factory is None and simulation and venue == 'mexc'
         if backend_factory is None:
             from core.original_receipt_segments import SegmentedReceiptBackend
             backend_factory = SegmentedReceiptBackend
@@ -98,7 +99,8 @@ class OriginalCaptureService:
         if 'scope_version' in self.scope:
             directory = directory / 'credential-v2' / self.scope['account_scope']
         self.backend = backend_factory(directory, scope=self.scope, clock=clock)
-        self.writer = ReceiptWriter(self.queue, backend=self.backend, clock=clock, autostart=False)
+        self.writer = ReceiptWriter(self.queue, backend=self.backend, clock=clock, autostart=False,
+            _batch_segments=batch_segments)
         self._lock = threading.Lock()
         self._start_requested = self._stop_requested = False
         self._loss = False

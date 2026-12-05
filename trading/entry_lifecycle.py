@@ -189,6 +189,7 @@ def emit_entry_lifecycle(
     stage: str,
     mode: str,
     reason: str = "",
+    persist_durable: bool = True,
     **fields: Any,
 ) -> None:
     """Write lifecycle telemetry without affecting the trading path."""
@@ -199,21 +200,22 @@ def emit_entry_lifecycle(
     normalized_mode = str(mode or "")[:8]
     normalized_reason = str(reason or "")[:256]
     durable = False
-    try:
-        from core.clock import utc_now_str
-        from core.database import save_entry_lifecycle_stage
+    if persist_durable:
+        try:
+            from core.clock import utc_now_str
+            from core.database import save_entry_lifecycle_stage
 
-        durable = save_entry_lifecycle_stage(
-            entry_id=normalized_entry_id,
-            bot_name=normalized_bot,
-            symbol=normalized_symbol,
-            stage=normalized_stage,
-            mode=normalized_mode,
-            reason=normalized_reason,
-            observed_at=utc_now_str(),
-        )
-    except Exception:
-        durable = False
+            durable = save_entry_lifecycle_stage(
+                entry_id=normalized_entry_id,
+                bot_name=normalized_bot,
+                symbol=normalized_symbol,
+                stage=normalized_stage,
+                mode=normalized_mode,
+                reason=normalized_reason,
+                observed_at=utc_now_str(),
+            )
+        except Exception:
+            durable = False
     try:
         _record_stage(normalized_entry_id, normalized_stage, {
             "bot": bot, "symbol": symbol, **fields,

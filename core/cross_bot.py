@@ -2125,9 +2125,21 @@ class CrossBot(FuturesBot):
             with owner_scope(self):
                 """Load the crash-filter and cadence state once, failing closed."""
                 try:
-                    from core.database import get_connection
-                    from trading.cross_rebalance_journal import _raw_risk
-                    raw = _raw_risk(get_connection())
+                    from core.database import bootstrap_cross_sim_epoch, get_connection
+                    from trading.cross_rebalance_journal import RecoveryConflict, _raw_risk
+                    connection = get_connection()
+                    try:
+                        raw = _raw_risk(connection)
+                    except RecoveryConflict:
+                        self._cross_risk_migration_state = "migration_required"
+                        if self.simulation is not True:
+                            raise
+                        current_slot = int(_rebalance_now_sec()) // self._rebalance_interval_sec()
+                        if not bootstrap_cross_sim_epoch(
+                            CrossBot._cross_risk_scope(self), current_slot
+                        ):
+                            raise
+                        raw = _raw_risk(connection)
                     if raw:
                         slot, recent, crash_flat = _decode_rebalance_state(raw)
                         payload = json.loads(raw)
@@ -2151,6 +2163,12 @@ class CrossBot(FuturesBot):
                 except Exception as exc:
                     self._rebalance_state_load_error = type(exc).__name__
                     return False
+                if self.simulation is True and slot == current_slot and not recent and not crash_flat:
+                    from core.database import repair_cross_sim_genesis_slot
+
+                    if repair_cross_sim_genesis_slot(self._cross_risk_evidence["scope"], current_slot):
+                        CrossBot._install_cross_risk_payload(self, _raw_risk(connection))
+                        slot = self._last_rebalance_slot
                 repair_future_slot = slot > current_slot
                 if repair_future_slot:
                     # A persisted marker can predate the exchange-anchored clock and
@@ -3984,6 +4002,10 @@ class CrossBot(FuturesBot):
         try:planned_identity=planned_entry(self,authority,base,full,side)
         except Exception:return
         entry_id=planned_identity['entry_id']
+        emit_entry_lifecycle(
+            entry_id, bot=self.BOT_NAME, symbol=base, stage="candidate",
+            mode=entry_mode, direction=side, persist_durable=False,
+        )
         from trading.original_cross_runtime_capture import begin_original_cross_feature_observation
         cross_feature_phase = begin_original_cross_feature_observation(self)
         quality = self._score_cross_entry_quality(
@@ -5988,6 +6010,10 @@ class CrossBot(FuturesBot):
         for base, d in list(raw_trades.items()):
             try:
                 if d.get("provisional") or d.get("entry_price_unverified") is True:
+                    if self.simulation:
+                        # An unresolved paper leg remains outside risk coverage.
+                        # Private position evidence cannot heal or close it.
+                        continue
                     if self._heal_provisional_leg(base, d):
                         healed = self.state.get(base)
                         if healed:
