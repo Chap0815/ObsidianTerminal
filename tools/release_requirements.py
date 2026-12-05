@@ -288,6 +288,11 @@ REQUIRED_RELEASE_DIRS = {
 }
 
 
+UPDATE_SMOKE_SOURCE_MAX_BYTES = 1024 * 1024
+# Retain compatibility with the installed updater's bounded compile check.
+UPDATE_SMOKE_SOURCE_MAX_BYTES_BY_PATH = {
+    "trading/original_reader_profiles.py": 1280 * 1024,
+}
 UPDATE_SMOKE_FILES = [
     *_CROSS_REPLAY_PAYLOAD,
     "shared_limits.py",
