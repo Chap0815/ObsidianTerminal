@@ -1,6 +1,6 @@
 {
-  "build_id": "7bfc894b04810065",
-  "created_at": "2026-12-05 20:32:09",
+  "build_id": "47f15e4471f7eb69",
+  "created_at": "2026-12-05 21:02:02",
   "source": "update_deploy_manifest.py",
   "file_count": 503,
   "files": [
@@ -1151,8 +1151,8 @@
     },
     {
       "path": "tools/dependency_projection.py",
-      "sha256": "1af2a0b75ab74282a7376f467edeba2a160ffd09c428dbe473e668f9c064100f",
-      "bytes": 36881
+      "sha256": "3196f3682b5fdf576a931f0afbe7bed2a2997672b1f75032a39fc4b578b8c155",
+      "bytes": 38138
     },
     {
       "path": "tools/ensure_git.py",
