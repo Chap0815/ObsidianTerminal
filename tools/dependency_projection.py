@@ -26,6 +26,11 @@ from urllib.request import HTTPRedirectHandler, build_opener
 io_path = runpy.run_path(str(Path(__file__).resolve().parents[1] / "trading" / "file_paths.py"))["io_path"]
 REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 VENDOR_TREE_SHA256 = "0b59dcad1f697a4a771b14ce529da00570a49634c15f6408461311c633ab0400"
+VENDOR_SITE_README = "Lib/site-packages/README.txt"
+VENDOR_SITE_README_BYTES = (
+    b"This directory exists so that 3rd party packages can be installed\r\n"
+    b"here.  Read the source for site.py for more details.\r\n"
+)
 # The runner and updater import bot_utils eagerly, including the CCXT cohort.
 UPDATE_RUNNER_LOCK = """\
 aiodns==4.0.4 --hash=sha256:c24dd605bac70a1676ce503f967a98483ff163507198557d8e9db16267e6cfd2
@@ -365,10 +370,20 @@ def _system_optional_component(name: str) -> bool:
 
 def _verified_vendor_files(runtime: Path, *, system_base: bool = False):
     files = file_tree(runtime, skip=lambda name: _volatile_path(name) or (
-        _dependency_path(name) and name not in {"lib/site-packages", "lib/site-packages/readme.txt"}
-    ) or (system_base and _system_optional_component(name)))
-    content = "".join(f"{sha.hex()}  {file.relative_to(runtime).as_posix()}\n"
-                      for _, (file, sha) in sorted(files.items()))
+        _dependency_path(name) and name not in {"lib/site-packages", VENDOR_SITE_README.lower()}
+    ) or (
+        _system_optional_component(name) if system_base else
+        name == "include" or name.startswith("include/") or name in {"libs/python3.lib", "libs/python312.lib"}
+    ))
+    records = {key: (file.relative_to(runtime).as_posix(), sha) for key, (file, sha) in files.items()}
+    if not system_base and VENDOR_SITE_README.lower() not in records:
+        try:
+            (runtime / VENDOR_SITE_README).lstat()
+        except FileNotFoundError:
+            records[VENDOR_SITE_README.lower()] = VENDOR_SITE_README, hashlib.sha256(VENDOR_SITE_README_BYTES).digest()
+        else:
+            raise ValueError("Installed Python base differs from the approved PSF runtime")
+    content = "".join(f"{sha.hex()}  {name}\n" for _, (name, sha) in sorted(records.items()))
     if hashlib.sha256(content.encode("utf-8")).hexdigest() != VENDOR_TREE_SHA256:
         raise ValueError("Installed Python base differs from the approved PSF runtime")
     return files
@@ -400,10 +415,17 @@ def assemble_update(source: Path, target: Path, lock: Path, pip_bootstrap_helper
         approved.update((key, (path.relative_to(target).as_posix(), sha))
                         for key, (path, sha) in file_tree(target).items())
     else:
+        # Pip writes this stable, installed path into Windows entry points.
         executable = source / "python.exe"
         base = _verified_vendor_files(source)
         target.mkdir()
         _copy_files(source, target, base, approved)
+        if VENDOR_SITE_README.lower() not in approved:
+            readme = target / VENDOR_SITE_README
+            readme.parent.mkdir(parents=True, exist_ok=True)
+            with readme.open("xb") as stream:
+                stream.write(VENDOR_SITE_README_BYTES)
+            approved[VENDOR_SITE_README.lower()] = VENDOR_SITE_README, hashlib.sha256(VENDOR_SITE_README_BYTES).digest()
     with _locked_projection(lock, pip_bootstrap_helper, executable) as (reference, dependencies):
         if not all(_dependency_path(key) for key in dependencies):
             raise ValueError("Locked wheel projects files outside the managed dependency locations")
