@@ -323,8 +323,10 @@ def collect_futures_snapshot(exchange) -> PortfolioSnapshot:
                     raise ValueError(
                         f"contract size unavailable for {symbol}"
                     )
-            if contracts > 0.0 and notional > 0.0:
-                direct_price = 0.0
+            if notional <= 0.0 and contract_size is None:
+                raise ValueError(f"contract size unavailable for {symbol}")
+            direct_price = 0.0
+            if contracts > 0.0:
                 for raw_price in (
                     raw.get("markPrice"),
                     raw.get("last"),
@@ -335,23 +337,15 @@ def collect_futures_snapshot(exchange) -> PortfolioSnapshot:
                     if candidate > 0.0:
                         direct_price = candidate
                         break
-                if contract_size is not None and direct_price > 0.0:
-                    physical_notional = (
-                        contracts * contract_size * direct_price
-                    )
-                    if not math.isfinite(physical_notional):
-                        raise ValueError(
-                            f"position notional conflicts for {symbol}"
-                        )
-                    smaller = min(notional, physical_notional)
-                    larger = max(notional, physical_notional)
-                    if smaller <= 0.0 or larger >= smaller * 2.0:
-                        raise ValueError(
-                            f"position notional conflicts for {symbol}"
-                        )
-            if notional <= 0.0:
-                if contract_size is None:
-                    raise ValueError(f"contract size unavailable for {symbol}")
+            if notional > 0.0 and contract_size is not None and direct_price > 0.0:
+                physical_notional = contracts * contract_size * direct_price
+                if not math.isfinite(physical_notional):
+                    raise ValueError(f"position notional conflicts for {symbol}")
+                smaller = min(notional, physical_notional)
+                larger = max(notional, physical_notional)
+                if smaller <= 0.0 or larger >= smaller * 2.0:
+                    raise ValueError(f"position notional conflicts for {symbol}")
+            if notional <= 0.0 and direct_price <= 0.0:
                 if tickers is None:
                     try:
                         fetched_tickers = _budgeted_api_call(
@@ -368,33 +362,19 @@ def collect_futures_snapshot(exchange) -> PortfolioSnapshot:
                 ticker_info = (
                     ticker.get("info") if isinstance(ticker.get("info"), dict) else {}
                 )
-                sources = (
-                    ("position_mark", raw.get("markPrice")),
-                    ("position_last", raw.get("last")),
-                    ("position_fair", info.get("fairPrice")),
-                    ("position_fair", info.get("fair_price")),
-                    ("ticker_mark", ticker.get("mark")),
-                    ("ticker_last", ticker.get("last")),
-                    ("ticker_close", ticker.get("close")),
-                    ("ticker_fair", ticker_info.get("fairPrice")),
-                    ("entry_fallback", raw.get("entryPrice")),
-                )
-                price_source = ""
-                price = 0.0
-                for candidate_source, raw_price in sources:
-                    candidate = _price_or_zero(raw_price, symbol)
-                    if candidate > 0.0:
-                        price_source = candidate_source
-                        price = candidate
+                for raw_price in (ticker.get("mark"), ticker.get("last"), ticker.get("close"),
+                                  ticker_info.get("fairPrice")):
+                    direct_price = _price_or_zero(raw_price, symbol)
+                    if direct_price > 0.0:
+                        if not explicit_trade_symbol_matches(ticker, symbol):
+                            raise ValueError(f"futures ticker snapshot symbol mismatch for {symbol}")
                         break
-                if price <= 0.0:
-                    raise ValueError(f"valuation unavailable for {symbol}")
-                if (price_source.startswith("ticker_")
-                        and not explicit_trade_symbol_matches(ticker, symbol)):
-                    raise ValueError(f"futures ticker snapshot symbol mismatch for {symbol}")
-                notional = contracts * contract_size * price
-                if price_source == "entry_fallback":
-                    valuation_notes.append(f"entry-price fallback for {symbol}")
+                else:
+                    direct_price = _price_or_zero(raw.get("entryPrice"), symbol)
+                    if direct_price > 0.0:
+                        valuation_notes.append(f"entry-price fallback for {symbol}")
+            if notional <= 0.0:
+                notional = contracts * contract_size * direct_price
             if not math.isfinite(notional) or notional <= 0.0:
                 raise ValueError(f"valuation unavailable for {symbol}")
             side = _position_side(raw)

@@ -1175,7 +1175,7 @@ def drain_closed_spot_publication(handoff):
     state=_actor(handoff);check,_=_origin(__name__,'_closed_check');check(state)
     closure=state['closed_spot'];roles=closure['roles']
     for handle in tuple(closure['finance_cleanup']):
-        roles[('trading.native_finance_private_read','retry_private_finance_read_cleanup')][0](handle)
+        roles[('trading.native_finance_account_read','retry_private_finance_read_cleanup')][0](handle)
         closure['finance_cleanup'].remove(handle)
     child=closure['namespace']
     if child is not None:

@@ -266,17 +266,6 @@ def _write_immutable_report(path: Path, encoded: bytes) -> Path:
     return result
 
 
-def _parse_xsec_days(args=None) -> int:
-    values = sys.argv[1:] if args is None else list(args)
-    if not values:
-        return DEFAULT_DAYS
-    try:
-        days = int(values[0])
-    except (TypeError, ValueError, OverflowError):
-        return DEFAULT_DAYS
-    return days if 1 <= days <= MAX_DAYS else DEFAULT_DAYS
-
-
 def _parse_online_days(args: list[str]) -> int | None:
     if len(args) > 1:
         return None

@@ -116,7 +116,7 @@ def _json(value: Any, default: Any) -> Any:
 
 
 def _ro(path: Path) -> sqlite3.Connection:
-    conn = harden_sqlite_connection(sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30))
+    conn = harden_sqlite_connection(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=30))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     return conn

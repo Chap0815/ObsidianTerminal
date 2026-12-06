@@ -3924,6 +3924,9 @@ class TradeState:
                         self._trades[sym] = staged
                         marker_expected = copy.deepcopy(staged)
                         marker_rev, marker_snapshot = self._snapshot_locked()
+                    else:
+                        removed = self._trades.pop(sym)
+                        rev, snapshot = self._snapshot_locked()
 
             if state_absent:
                 # Idempotent state removal must also heal a stale coordination
@@ -3991,20 +3994,6 @@ class TradeState:
                         return False
                     removed = self._trades.pop(sym)
                     rev, snapshot = self._snapshot_locked()
-            else:
-                with self._lock:
-                    if require_unchanged_row and self._trades.get(sym) != safe_expected_row:
-                        return False
-                    if sym in self._trades:
-                        if expected_fields is not None:
-                            current = self._trades[sym]
-                            if (not _same_position_generation(current, safe_expected_row)
-                                    or not _update_still_current(current, current, expected_fields)):
-                                return False
-                        removed = self._trades.pop(sym)
-                        rev, snapshot = self._snapshot_locked()
-                    else:
-                        return True
 
             status = self._persist_snapshot(rev, snapshot)
             if status in ("persisted", "stale"):

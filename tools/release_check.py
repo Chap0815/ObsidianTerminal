@@ -38,6 +38,7 @@ from tools.update_deploy_manifest import (  # noqa: E402
     _is_release_worktree_layout,
     _is_rotated_log_rel,
     _is_test_temp_name,
+    _secret_name,
     _sync_directory as _sync_policy_directory,
     build_manifest,
 )
@@ -818,14 +819,6 @@ def _is_backup_temp_artifact(path: Path) -> bool:
     )
 
 
-def _is_secret_artifact(path: Path) -> bool:
-    name_lower = path.name.lower()
-    stem_lower = path.stem.lower()
-    if name_lower.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")):
-        return True
-    return any(marker in stem_lower for marker in ("secret", "token", "private"))
-
-
 def _is_forbidden_release_artifact(path: Path, root: Path) -> str | None:
     rel = path.relative_to(root)
     parts_lower = {part.lower() for part in rel.parts}
@@ -853,7 +846,7 @@ def _is_forbidden_release_artifact(path: Path, root: Path) -> str | None:
         and not allowed_root_metadata
     ) or path.suffix.lower() in FORBIDDEN_SUFFIXES:
         return f"forbidden runtime/secret artifact in release: {rel}"
-    if _is_secret_artifact(path):
+    if _secret_name(path, root):
         return f"forbidden secret artifact in release: {rel}"
     if _is_backup_temp_artifact(path):
         return f"forbidden backup/temp artifact in release: {rel}"
@@ -1146,7 +1139,7 @@ def check_release(
         ) or path.suffix.lower() in FORBIDDEN_SUFFIXES:
             errors.append(f"forbidden runtime/secret artifact in release: {rel}")
             continue
-        if _is_secret_artifact(path):
+        if _secret_name(path, root):
             errors.append(f"forbidden secret artifact in release: {rel}")
             continue
         if _is_backup_temp_artifact(path):

@@ -6104,14 +6104,11 @@ def record_original_futures_screener_tickers(exchange,tickers):
             raise ValueError('actual original screener ticker consumer required')
         matches=[call for call in root['calls']if call[0]is tickers and call[1]['method']=='fetch_tickers']
         if len(matches)!=1:raise ValueError('actual native aggregate ticker identity required')
-        result,facts,pair=matches[0]
+        _,facts,pair=matches[0]
         node=_emit_native_node(root,'screener_tickers',facts,pairs=(pair,))
         if time.monotonic() >= root['deadline']:
             raise _MarketPostDeadlineExpired
-        snapshot=_public_data(tickers,_UNIFIED_KEYS)
-        if time.monotonic() >= root['deadline']:
-            raise _MarketPostDeadlineExpired
-        root['screener_tickers']=dict(result=tickers,snapshot=snapshot,node=node)
+        root['screener_tickers']=dict(result=tickers,node=node)
     except _MarketPostDeadlineExpired:
         _ordinary_loss(root, 'original_screener_ticker_scan_deadline_during_record')
     except Exception:_ordinary_loss(root,'screener_native_aggregate_source_unavailable')

@@ -1770,7 +1770,7 @@ def _load_carry_history_inputs(
     excluded_overview_events = 0
     scoped_excluded_market_observations = 0
     skipped_unusable_partitions = 0
-    for path in folder.glob("*.sqlite3"):
+    for path in sorted(folder.glob("*.sqlite3")):
         exclusions: tuple[tuple[datetime, datetime], ...] = ()
         window_day = None
         if capture_scope is None and require_verified_seals:
@@ -1786,7 +1786,7 @@ def _load_carry_history_inputs(
         conn = None
         try:
             conn = harden_sqlite_connection(sqlite3.connect(
-                f"file:{path.as_posix()}?mode=ro&immutable=1",
+                f"{path.absolute().as_uri()}?mode=ro&immutable=1",
                 uri=True,
             ))
             rows = conn.execute(
@@ -3966,8 +3966,8 @@ def _verify_immutable_experiment_bundle(
                     infos = archive_file.infolist()
                     if len(infos) > RESEARCH_ARCHIVE_MAX_BLOBS + 2:
                         raise ValueError("experiment bundle exceeds the entry limit")
-                    names = [info.filename for info in infos]
-                    if len(names) != len(set(names)):
+                    names = {info.filename for info in infos}
+                    if len(names) != len(infos):
                         raise ValueError("experiment bundle contains duplicate entries")
                     for info in infos:
                         if (
@@ -4032,7 +4032,7 @@ def _verify_immutable_experiment_bundle(
                         for artifact in references:
                             _verify_ohlcv_artifact_bytes(raw, artifact, source)
                         del raw
-                    if set(names) != expected_names:
+                    if names != expected_names:
                         raise ValueError("experiment bundle contains unbound entries")
                     if set(references_by_digest) != {
                         blob["sha256"] for blob in manifest["blobs"]

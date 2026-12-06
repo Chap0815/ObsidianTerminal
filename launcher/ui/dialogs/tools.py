@@ -92,7 +92,6 @@ TOOL_OUTPUT_MAX_PENDING_LINES = 1_000
 TOOL_OUTPUT_MAX_RAW_LINE_BYTES = 16 * 1024
 TOOL_OUTPUT_DRAIN_BATCH_LINES = 100
 OPTIMIZER_BEST_CONFIG_START = "<<<BEST_CONFIG>>>"
-OPTIMIZER_BEST_CONFIG_END = "<<<END_BEST_CONFIG>>>"
 PROMOTION_APPLY_PROVENANCE_FIELDS = {
     "artifact_schema",
     "artifact_kind",
@@ -417,19 +416,6 @@ def optimizer_promotion_reasons(cfg: dict) -> list[str]:
     return reasons
 
 
-def optimizer_config_from_complete_marker(
-    line: str, *, expected_strategy: str | None = None
-) -> dict | None:
-    """Keep the legacy stdout marker informational; file evidence is mandatory."""
-    if not isinstance(line, str) or OPTIMIZER_BEST_CONFIG_START not in line:
-        return None
-    payload_with_tail = line.split(OPTIMIZER_BEST_CONFIG_START, 1)[1]
-    if OPTIMIZER_BEST_CONFIG_END not in payload_with_tail:
-        return None
-    _ = expected_strategy
-    return None
-
-
 def optimizer_config_from_promotion_artifact(
     source, *, expected_strategy: str | None = None
 ) -> dict:
@@ -600,10 +586,7 @@ def reset_optimizer_apply_run_state(parse_state: dict, apply_btn_ref: dict) -> b
     apply_btn_ref["btn"] = None
     parse_state.clear()
     parse_state.update({
-        "in_marker": False,
-        "marker_buf": "",
         "best_config": None,
-        "trophy_lines_seen": 0,
         "run_generation": generation,
         "output_complete": False,
         "expected_strategy": None,
@@ -1209,12 +1192,8 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
             return "hdr"
         return "info"
 
-    # Parse-marker buffer + extracted best config
     parse_state: dict = {
-        "in_marker": False,
-        "marker_buf": "",
         "best_config": None,
-        "trophy_lines_seen": 0,
         "run_generation": 0,
         "output_complete": False,
         "expected_strategy": None,
@@ -1235,15 +1214,9 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
                 pass
             return
 
-        # Best-config marker  parse and stash; don't render
+        # Stdout cannot supply the promotion artifact required for Apply.
         if OPTIMIZER_BEST_CONFIG_START in line:
             parse_state["best_config"] = None
-            cfg = optimizer_config_from_complete_marker(
-                line,
-                expected_strategy=parse_state.get("expected_strategy"),
-            )
-            if cfg is not None:
-                parse_state["best_config"] = cfg
             return
 
         tag = _classify_line(line)

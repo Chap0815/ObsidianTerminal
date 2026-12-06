@@ -2,11 +2,10 @@
 Background polling thread that collects every piece of data the UI needs
 and stashes it in a thread-safe cache.
 
-The UI never blocks on a DB query or an HTTP call  it just reads
-``poller.get_all()`` every 500 ms from the Tk main thread. The poller
-itself runs at ~1.5 s with per-source throttling:
+The dashboard reads the cached snapshot on full renders. The poller waits
+1.5 seconds after each cycle and throttles the individual sources.
 
-* market regime + bot stats: every cycle
+* market data each cycle, trade metrics every five seconds
 * unrealized PnL: every 15 s (the spot version costs an HTTP batch)
 * LLM probe: every 5 s
 * balance: every 15 s
@@ -31,21 +30,17 @@ from launcher.core.metrics_service import (
     _metrics_day_bounds,
     MetricsDbReadError,
     MetricsMarketDataError,
-    get_exchange_status,  # noqa: F401 - legacy monkeypatch surface
-    get_futures_state_count,  # noqa: F401 - legacy monkeypatch surface
     get_futures_state_counts,
     get_llm_info,
     get_market_dashboard_snapshot,
-    get_market_info,  # noqa: F401 - legacy monkeypatch surface
     get_open_trades,
     get_pnl_sparklines,
     get_futrend_day_ui_snapshot,
     get_futrend_day_current_epoch,
     get_trade_metrics_signature,
     get_trade_metrics_snapshot,
-    get_unrealized_pnl_futures,  # noqa: F401 - legacy monkeypatch surface
+    get_unrealized_pnl_futures,
     get_unrealized_pnl_futures_batch,
-    get_unrealized_pnl_spot,  # noqa: F401 - legacy monkeypatch surface
     get_unrealized_pnl_spots,
 )
 from launcher.core.system_monitor import get_system_stats
@@ -87,14 +82,6 @@ def _close_exchange_quietly(exchange) -> None:
             close()
     except Exception:
         pass
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        from core.process_identity import pid_alive
-        return pid_alive(pid)
-    except Exception:
-        return False
 
 
 def _runtime_status_is_fresh(rs: dict, *, now: float | None = None) -> bool:
@@ -1059,8 +1046,6 @@ class DataPoller:
                             # Futures-type bots (FUTURES, CROSS) use
                             # futures_state as the authoritative source  SCOPED
                             # PER BOT so they don't sum each other's positions.
-                            # Compatibility contract formerly expressed as:
-                            # get_futures_state_count(bot, mode_is_sim=mode_is_sim[bot])
                             opens[bot] = futures_counts.get(bot, 0)
                         else:
                             opens[bot] = len(get_open_trades(
@@ -1703,7 +1688,6 @@ class DataPoller:
                         if identity is None:
                             preserve_sim = self.cache.get('futrend_mode_source') == 'historical_config'
                         elif identity is not False:
-                            from core.runtime_status import read_runtime_status
                             status = self._futrend_read_status(subject)
                             preserve_sim = (self._futrend_status_identity(status, subject) == identity
                                 and status.get('simulation') is True)
@@ -1756,8 +1740,7 @@ class DataPoller:
                     except BaseException:
                         pass
                 raise
-            # Cancellable sleep  react to .stop() within <100ms instead of
-            # blocking the full 1.5s.
+            # A stop signal interrupts the wait between polling cycles.
             if self._stop_event.wait(timeout=1.5):
                 return
 

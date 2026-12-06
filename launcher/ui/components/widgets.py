@@ -881,7 +881,6 @@ class ParamRow(ctk.CTkFrame):
         self.on_change = on_change
         self.mono_font = mono_font
         self.accent = accent
-        self._label_full = label
         self._label_display = _compact_param_label(label)
         self._label_font_family = FONT_BODY
         self._label_font_size = 12

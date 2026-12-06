@@ -16,9 +16,8 @@ Notable design points:
   ``CTRL_BREAK_EVENT`` is only a best-effort close-path wakeup on Windows;
   clean preserve-position shutdowns do not depend on console signals.
 
-* The reader thread uses a *drop-oldest* policy when the queue is full so
-  long-running bots cannot deadlock the launcher when the UI consumer falls
-  behind.
+* The reader thread writes to a bounded, nonblocking queue. The desktop
+  queue prioritizes important messages when it fills up.
 """
 
 from __future__ import annotations
@@ -447,7 +446,6 @@ class BoundedLogQueue:
         self._items: OrderedDict[int, tuple[str, int]] = OrderedDict()
         self._priority_items = [OrderedDict() for _level in range(4)]
         self._next_item_id = 0
-        self._priority_counts = [0, 0, 0, 0]
         self._lock = threading.Lock()
         self._dropped_routine = 0
         self._dropped_important = 0
@@ -480,12 +478,10 @@ class BoundedLogQueue:
         item_id = self._next_item_id
         self._items[item_id] = (item, priority)
         self._priority_items[priority][item_id] = None
-        self._priority_counts[priority] += 1
 
     def _remove_item(self, item_id: int) -> tuple[str, int]:
         item, priority = self._items.pop(item_id)
         self._priority_items[priority].pop(item_id, None)
-        self._priority_counts[priority] -= 1
         return item, priority
 
     def put_nowait(self, line: str) -> None:
@@ -1885,10 +1881,7 @@ class BotProcess:
                     if line_truncated:
                         line += _UI_LOG_LINE_TRUNCATED
                     line = _redact_ui_log_line(line)
-                    # Drop-oldest policy: if the queue is full, ditch the
-                    # oldest line and append the new one. Without this the
-                    # reader could block forever and new logs would stop
-                    # appearing in the UI.
+                    # Enqueue without waiting for the UI consumer.
                     for output_line in compactor.push(line):
                         self._enqueue_redacted_log_line(
                             output_line,

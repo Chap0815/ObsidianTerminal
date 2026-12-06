@@ -113,7 +113,7 @@ class FuturesExchangeBot(FuturesBot):
 
 
 def run_bot():
-    """Entry point  -  kept for backward compat with launcher scripts."""
+    """Run the bot with its instance guard."""
     with bot_instance_guard("FUTURES"):
         simulation = guard_pre_start("FUTURES")
         if simulation is None:

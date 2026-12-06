@@ -148,15 +148,15 @@ def read_native_finance_request_envelope(finance_connection, *, journal_capabili
         _validate_highlevel_envelope, _HIGHLEVEL_REQUEST_SQL, TRADE_COLUMNS)
     from sqlite_safety import remaining_sqlite_timeout
     from trading.native_finance_receipt_contract import _scope as validate_native_scope
-    from trading.native_finance_private_read import PrivateFinanceReadSnapshot
+    from trading.native_finance_account_read import PrivateFinanceReadSnapshot
     from trading.native_training_qualification import _origin
     private=type(finance_connection)is PrivateFinanceReadSnapshot
     if type(trade_id)is not int or not 0<trade_id<2**63:raise ValueError('native trade identity required')
     if private:
         if journal_capability is not None:raise ValueError('private read owns a separate read registration, not an original journal cap')
-        resolve,binding=_origin('trading.native_finance_private_read','_resolve_for_current_reader')
+        resolve,binding=_origin('trading.native_finance_account_read','_resolve_for_current_reader')
         read_capability,deadline=resolve(finance_connection,deadline=deadline)
-        current,current_binding=_origin('trading.native_finance_private_read','_resolve_for_current_reader')
+        current,current_binding=_origin('trading.native_finance_account_read','_resolve_for_current_reader')
         if current is not resolve or not binding.matches(current)or current_binding.sha256!=binding.sha256:
             raise ValueError('private read resolver changed')
         inspector,registration_binding=_origin('trading.native_finance_journal','inspect_native_finance_read_registration')
@@ -235,9 +235,9 @@ def read_native_finance_request_envelope(finance_connection, *, journal_capabili
             raise ValueError('current highlevel credential scope version differs')
         return envelope
     if private:
-        read_body,read_binding=_origin('trading.native_finance_private_read','_read_current_envelope_body')
+        read_body,read_binding=_origin('trading.native_finance_account_read','_read_current_envelope_body')
         envelope=read_body(finance_connection,deadline,body)
-        actual,actual_binding=_origin('trading.native_finance_private_read','_read_current_envelope_body')
+        actual,actual_binding=_origin('trading.native_finance_account_read','_read_current_envelope_body')
         if actual is not read_body or not read_binding.matches(actual)or actual_binding.sha256!=read_binding.sha256:
             raise ValueError('private envelope body loan changed')
     else:envelope = _snapshot(finance_connection, deadline, body)

@@ -596,7 +596,7 @@ def _registry_row(ctx, deadline, *, initialize=False, request_id=None, read_capa
         return {'namespace': digest, 'registration': row}
     if read_capability is not None:
         if initialize or request_id is not None:raise ValueError('read registration cannot initialize or repair')
-        from trading.native_finance_private_read import _resolve_read_registration
+        from trading.native_finance_account_read import _resolve_read_registration
         if _resolve_read_registration(read_capability,deadline=deadline)is not ctx:
             raise ValueError('private registration context differs')
         # The private factory owns this query-only snapshot; never adopt/finish it here.
@@ -607,7 +607,7 @@ def _registry_row(ctx, deadline, *, initialize=False, request_id=None, read_capa
 
 def inspect_native_finance_read_registration(read_capability, *, deadline):
     """Validate the SAME existing generation/registry rules in owned private RO snapshots."""
-    from trading.native_finance_private_read import _resolve_read_registration
+    from trading.native_finance_account_read import _resolve_read_registration
     ctx=_resolve_read_registration(read_capability,deadline=deadline)
     _check_context(ctx)
     main=_main_generation(ctx,deadline,borrow=True)

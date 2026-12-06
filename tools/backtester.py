@@ -206,8 +206,6 @@ def _exchange_now_ms_or_local(exchange) -> int:
         ):
             raise ValueError("invalid exchange clock")
         return int(numeric_now_ms)
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        return int(_time.time() * 1000)
     except Exception:
         return int(_time.time() * 1000)
 
@@ -924,10 +922,6 @@ def _finite_backtest_value(value, default: float) -> float:
     except (TypeError, ValueError, OverflowError):
         return float(default)
     return parsed if math.isfinite(parsed) else float(default)
-
-
-def _backtest_env_float(name: str, default: float) -> float:
-    return _finite_backtest_value(os.getenv(name, str(default)), default)
 
 
 def _bounded_backtest_int(value, default: int, low: int, high: int) -> int:
@@ -1750,7 +1744,6 @@ def simulate_fast(
                 daily_realized_by_day[day] = (
                     daily_realized_by_day.get(day, 0.0) + rec["net"]
                 )
-                d["realized_net"] = d.get("realized_net", 0.0) + rec["net"]
                 d["partial"] = True
                 d["inv"] -= sa
                 d["break_even"] = True
@@ -1938,7 +1931,6 @@ def simulate_fast(
                 "entry_now": entry_time,
                 "mfe_pct": 0.0,
                 "mae_pct": 0.0,
-                "realized_net": 0.0,
                 # precompute liquidation price at open
                 "liq_price": _liq_price(side, fill_price, leverage),
             }
@@ -2899,8 +2891,7 @@ if __name__ == "__main__":
 
         _days = str(_coerce_backtest_days(args[1] if len(args) > 1 else None))
         sys.argv = ["trend_check", _days] + (["--sweep"] if "--sweep" in args else [])
-        trend_check.main()
-        sys.exit(0)
+        sys.exit(trend_check.main())
     days = _coerce_backtest_days(args[1] if len(args) > 1 else None)
     maker = "--maker" in args
 

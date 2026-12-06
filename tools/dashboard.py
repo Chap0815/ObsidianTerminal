@@ -177,18 +177,6 @@ def _write_dashboard_status() -> None:
 
 
 _write_dashboard_status()
-try:
-    from core.database import get_local_today_str, utc_to_local_date_str
-except Exception:
-
-    def get_local_today_str():
-        return datetime.now().strftime("%Y-%m-%d")
-
-    def utc_to_local_date_str(value):
-        try:
-            return pd.to_datetime(value, errors="coerce").strftime("%Y-%m-%d")
-        except Exception:
-            return None
 
 
 _SIGNATURE = "#6a5cc0"  # Obsidian signature cyan (from the logo arrow)
@@ -618,13 +606,6 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 
 
 #  HTML-Helfer
-
-
-def _card(content: str, border_color: str = "rgba(255,255,255,0.07)") -> str:
-    return (
-        f'<div class="surface-card" style="border-top:2px solid {border_color};">'
-        f"{content}</div>"
-    )
 
 
 def _render_dark_table(
@@ -1368,22 +1349,6 @@ def load_learning_log() -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def load_market_regime() -> pd.DataFrame:
-    if not os.path.exists(DB_PATH):
-        return pd.DataFrame()
-    try:
-        with closing(_ro_connect()) as conn:
-            df = pd.read_sql_query(
-                "SELECT * FROM market_regime ORDER BY timestamp DESC LIMIT 500", conn
-            )
-        if not df.empty:
-            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-        return df
-    except Exception:
-        return pd.DataFrame()
-
-
 #  Risk-Metrics Berechnung
 
 
@@ -1773,7 +1738,7 @@ with st.sidebar:
     auto_refresh = st.checkbox("Auto-refresh (10s)", value=True)
     if st.button("  Refresh now", use_container_width=True):
         for loader in (load_all_trades, load_futures_live, load_open_spot_trades,
-                       get_live_prices, load_bot_params, load_learning_log, load_market_regime,
+                       get_live_prices, load_bot_params, load_learning_log,
                        load_training_status, load_capture_runtime_status):
             loader.clear()
         st.rerun()
@@ -1868,34 +1833,8 @@ if selected_view in {"Overview", "Bots"}:
 # paper gains are reported separately so they're never mistaken for profit.
 if not trades.empty and "mode" in trades.columns:
     live_trades = trades[trades["mode"] == "LIVE"]
-    sim_trades = trades[trades["mode"] == "SIM"]
-    legacy_trades = trades[trades["mode"] == "LEGACY"]
 else:
     live_trades = trades
-    sim_trades = trades.iloc[0:0] if not trades.empty else trades
-    legacy_trades = trades.iloc[0:0] if not trades.empty else trades
-live_total = (
-    float(live_trades["profit_usdt"].sum()) if not live_trades.empty else 0.0
-)
-sim_total = float(sim_trades["profit_usdt"].sum()) if not sim_trades.empty else 0.0
-metrics = compute_metrics(live_trades, trades_raw)
-total = metrics.get("total", 0)
-n_tr = metrics.get("trades", 0)
-wr = metrics.get("win_rate", 0)
-
-today_str = get_local_today_str()
-if not trades.empty:
-    today_mask = trades["sell_time"].apply(utc_to_local_date_str) == today_str
-    today_trades = trades[today_mask]
-else:
-    today_trades = trades
-# Today's P&L: LIVE only (real money), matching the exchange's "Today PNL"
-if not today_trades.empty and "mode" in today_trades.columns:
-    today_live = today_trades[today_trades["mode"] == "LIVE"]
-else:
-    today_live = today_trades
-today_pnl = today_live["profit_usdt"].sum() if not today_live.empty else 0.0
-today_positions = _positions_for_view(today_live, trades_raw)
 
 # Open positions count (spot + futures)
 open_spot_all = load_open_spot_trades() if needs_position_sources else []
@@ -1938,14 +1877,8 @@ if not open_fut_all.empty and "mode" in open_fut_all.columns:
     open_fut_live = open_fut_active_all[
         open_fut_active_all["mode"] == "LIVE"
     ].copy()
-    open_fut_sim = open_fut_active_all[open_fut_active_all["mode"] == "SIM"].copy()
 else:
     open_fut_live = open_fut_active_all
-    open_fut_sim = (
-        open_fut_active_all.iloc[0:0]
-        if not open_fut_active_all.empty
-        else open_fut_active_all
-    )
 spot_symbols = tuple(
     sorted(
         {
@@ -1979,9 +1912,6 @@ pnl_snapshot = build_pnl_snapshot(
 live_money = pnl_snapshot["modes"]["LIVE"]
 sim_money = pnl_snapshot["modes"]["SIM"]
 legacy_money = pnl_snapshot["modes"]["LEGACY"]
-stale_live_futures = 0
-if not open_fut_stale_all.empty and "mode" in open_fut_stale_all.columns:
-    stale_live_futures = int((open_fut_stale_all["mode"] == "LIVE").sum())
 live_total = live_money["realized"]
 sim_total = sim_money["realized"]
 total_unreal = live_money["unrealized"]
@@ -2223,7 +2153,7 @@ if selected_view == "Overview":
             )
             st.plotly_chart(fig_dd, use_container_width=True)
         with col_right:
-            max_dd = metrics.get("max_dd", 0)
+            max_dd = compute_metrics(live_trades, trades_raw).get("max_dd", 0)
             current_dd = eq_df["drawdown"].iloc[-1] if not eq_df.empty else 0
             st.markdown(
                 _kpi_card("MAX DRAWDOWN", -max_dd, "worst peak-to-trough", "#ef4444"),
@@ -2449,13 +2379,6 @@ if selected_view == "Positions":
         for row in open_spot
         if not (row.get("state_is_stale") or row.get("state_error"))
     ]
-    # fmt: off - keep the audited open-symbol-only contract plainly visible.
-    position_spot_symbols = tuple(sorted({
-        str(t.get("symbol", "")).upper().replace("/USDT", "").replace("USDT", "")
-        for t in open_spot_active
-        if isinstance(t, dict) and str(t.get("symbol", "")).strip()
-    }))
-    # fmt: on
     live_prices = live_prices_kpi
     open_fut = open_fut_all.copy()
     pending_spot = [row for row in open_spot if _confirmed_pending_flat(row)]

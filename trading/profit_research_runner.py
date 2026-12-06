@@ -174,7 +174,7 @@ def _read_connection(path: Path) -> sqlite3.Connection:
     if not requested.is_file():
         raise FileNotFoundError(requested)
     conn = harden_sqlite_connection(sqlite3.connect(
-        f"file:{requested.as_posix()}?mode=ro", uri=True, timeout=15
+        f"{requested.as_uri()}?mode=ro", uri=True, timeout=15
     ))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=15000")

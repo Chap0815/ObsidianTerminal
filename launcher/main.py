@@ -1,10 +1,8 @@
 """
-launcher.main  entry point for the Obsidian Trading Terminal.
+Entry point for the Obsidian Trading Terminal.
 
-This used to live at the bottom of ``launcher.pyw`` as the ``__main__``
-block. Pulling it into its own module makes it both invokable as
-``python -m launcher`` and importable from the thin ``launcher.pyw``
-bootstrap at the project root.
+The project bootstrap ``launcher.pyw`` imports this module. It can also be
+invoked with ``python -m launcher.main``.
 
 Responsibilities:
 

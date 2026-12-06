@@ -4,7 +4,7 @@ setup_wizard.pyw - Obsidian Trading Terminal - First-Time Setup
 Auto-launched by the launcher when no .env exists.
 
 4 steps:
-  1. Select exchange (9 supported)
+  1. Select exchange
   2. API credentials
   3. Proxy settings (optional)
   4. Telegram + CryptoPanic (optional) + connection test
@@ -47,7 +47,6 @@ import customtkinter as ctk  # noqa: E402 - update barrier precedes UI import
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("dark-blue")
 
-# FIX: FONT_BODY was missing - caused NameError crash preventing wizard from opening
 FONT_BODY = "Segoe UI"
 
 COLORS = {
@@ -473,7 +472,6 @@ class SetupWizard(ctk.CTk):
         self._heading(self.content, "Select Your Exchange",
                        "Which crypto exchange would you like to connect to?")
 
-        # Scrollable container - supports 9+ exchanges nicely
         scroll = ctk.CTkScrollableFrame(
             self.content, fg_color="transparent",
             scrollbar_button_color=COLORS["border"], height=320
@@ -1104,12 +1102,7 @@ class SetupWizard(ctk.CTk):
             lines += ["", "# -- CoinMarketCap API (Fear & Greed) ----------------"]
             lines.append(_env_line("CMC_API_KEY", self.data["cmc_api_key"]))
 
-        # Performance defaults - written unconditionally so the bot
-        # starts with a sane budget out-of-the-box without the user
-        # needing to know this env-var exists.
-        # 600 = Bitget's practical public-endpoint rate limit.
-        # The three bots share this pool; raise to 900 if you have
-        # Bitget VIP status and see "API budget exhausted" in logs.
+        # Seed the shared API budget and local display timezone.
         lines += [
             "",
             "# -- Performance -------------------------------------",

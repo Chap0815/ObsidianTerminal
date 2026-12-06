@@ -19,7 +19,7 @@ Start by identifying whether the problem is installation, data, execution, recov
 | Python version rejected | Interpreter selected by `install.bat` | Use Python 3.12, patch 10 or newer. The reference version is 3.12.10; Python 3.10, 3.11 and 3.13 are not accepted. |
 | Package/import installation failure | Exact failed package or import and installer output | Resolve that error and rerun the installer in the same installation. |
 | Ollama/model missing | Whether AI is actually enabled | Standard strategies run with AI disabled; finish the core setup independently of optional AI. |
-| Window closes during startup | Startup output and recent application logs | Use `start_launcher.bat` to expose useful output; preserve the actual error. |
+| Window closes during startup | `logs/launcher_supervisor.log` and `logs/launcher_stdio.log` in the active installation | Keep the exact error from the startup logs. |
 | Setup keeps appearing | Whether setup finished and `.env` exists in the active installation | Complete the wizard in that installation; do not copy an unrelated user's credentials. |
 | Process already running / incomplete process scan | Existing launcher or bot instances and the exact message | Resolve duplicate ownership or visibility before attempting another start. |
 

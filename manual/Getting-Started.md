@@ -27,7 +27,7 @@ This is a Windows product. Some Python components are portable, but that does no
 2. Run `install.bat` from the extracted or cloned folder. It prefers Python 3.12 and can attempt installation through Windows Package Manager when Python is missing. If the installer asks you to reopen it after installing Python, do so.
 3. Read the installation result. Failed dependency installation or import checks must be resolved before proceeding. The installer creates a project environment and installs the locked dependencies.
 4. Ollama and its model are optional. You may decline Ollama installation. The current installer also checks an existing Ollama installation and may download the configured model when that service is available; allow for a multi-gigabyte download. Missing Ollama alone is not a failure of the core terminal installation.
-5. Start `OBSIDIAN.vbs`. The launcher can also be started through `start_launcher.bat`, which is useful when diagnosing startup messages.
+5. Start `OBSIDIAN.vbs` or `start_launcher.bat`. For startup diagnostics, check `logs/launcher_supervisor.log` and `logs/launcher_stdio.log` in the active installation.
 
 The first launch opens the setup wizard when `.env` is missing. If dependencies have been installed but setup has not been completed, open `setup_wizard.pyw` using the installed project Python environment.
 

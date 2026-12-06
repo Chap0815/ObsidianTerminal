@@ -39,18 +39,6 @@ from bot_utils.order_utils import (
 )
 from bot_utils.balance import safe_fetch_balance_usdt
 
-# Spot
-from bot_utils.spot_exits import (
-    spot_market_sell_safe,
-    rollback_spot_entry_after_state_failure,
-    spot_entry_rollback_was_fully_filled,
-    emergency_close_all_spot,
-    InsufficientSellBalance,
-    SpotSellOutcomeUnknown,
-    normalize_spot_order_status,
-    spot_sell_requires_terminal_recovery,
-)
-
 # Futures
 from bot_utils.futures_math import (
     calc_liquidation_price,
@@ -64,31 +52,6 @@ from bot_utils.futures_math import (
     funding_oi_filter,
     fee_buffered_breakeven,
 )
-from bot_utils.futures_order import (
-    FuturesOrderNotSubmitted,
-    FuturesOrderOutcomeUnknown,
-    create_order_with_retry,
-    classify_order_state,
-    is_terminal_order_state,
-    convert_fee_to_usdt_futures,
-    extract_order_fee_futures,
-    extract_or_estimate_futures_fee,
-    futures_contract_size,
-    futures_contract_size_or_none,
-    filled_margin_usdt,
-    fetch_open_position,
-    is_no_position_error,
-    verify_position_closed,
-    get_maintenance_margin_rate,
-    get_exchange_liq_price,
-)
-from bot_utils.futures_funding import (
-    fetch_or_estimate_funding,
-    fetch_realized_funding,
-    estimate_funding_paid,
-    get_funding_info,
-)
-from bot_utils.futures_exits import emergency_close_all_futures
 from bot_utils.api_budget import record_api_call, budget_remaining, budget_exhausted
 from bot_utils.ticker_cache import TickerCache, TickerOverloaded
 from bot_utils.circuit_breaker import (
@@ -118,6 +81,68 @@ from bot_utils.fee_math import (
     safe_funding_scale,
     safe_remaining_funding,
 )
+
+# Delay exchange-specific dependencies until a bot requests an export.
+_DEFERRED_MODULES = {
+    "spot_exits": (
+        "spot_market_sell_safe",
+        "rollback_spot_entry_after_state_failure",
+        "spot_entry_rollback_was_fully_filled",
+        "emergency_close_all_spot",
+        "InsufficientSellBalance",
+        "SpotSellOutcomeUnknown",
+        "normalize_spot_order_status",
+        "spot_sell_requires_terminal_recovery",
+    ),
+    "futures_order": (
+        "FuturesOrderNotSubmitted",
+        "FuturesOrderOutcomeUnknown",
+        "create_order_with_retry",
+        "classify_order_state",
+        "is_terminal_order_state",
+        "convert_fee_to_usdt_futures",
+        "extract_order_fee_futures",
+        "extract_or_estimate_futures_fee",
+        "futures_contract_size",
+        "futures_contract_size_or_none",
+        "filled_margin_usdt",
+        "fetch_open_position",
+        "is_no_position_error",
+        "verify_position_closed",
+        "get_maintenance_margin_rate",
+        "get_exchange_liq_price",
+    ),
+    "futures_funding": (
+        "fetch_or_estimate_funding",
+        "fetch_realized_funding",
+        "estimate_funding_paid",
+        "get_funding_info",
+    ),
+    "futures_exits": (
+        "emergency_close_all_futures",
+    ),
+}
+_DEFERRED_EXPORTS = {
+    name: module for module, names in _DEFERRED_MODULES.items() for name in names
+}
+
+
+def __getattr__(name):
+    from importlib import import_module
+
+    if name in _DEFERRED_MODULES:
+        return import_module(f".{name}", __name__)
+    module = _DEFERRED_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{module}", __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | _DEFERRED_MODULES.keys() | _DEFERRED_EXPORTS.keys())
+
 
 __all__ = [
     # Common
