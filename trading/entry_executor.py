@@ -193,7 +193,7 @@ def _durable_finalized_order_matches(
         order_filled = _positive_finite_float(order.get("filled"), "order fill")
         order_notional = _recovered_fill_notional(order, order_filled, exchange=exchange, symbol=symbol)
         order_ids = _explicit_order_ids(order)
-        persisted_order_id = _external_text(intent.get("exchange_order_id"))
+        persisted_order_id = order_id_text_or_none(intent.get("exchange_order_id"))
     except Exception:
         return False
     amount_tolerance = max(1e-12, target_amount * 1e-9)

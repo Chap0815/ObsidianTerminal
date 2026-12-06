@@ -81,27 +81,21 @@ INSTALL_ENV_MAX_BYTES = 1024 * 1024
 INSTALL_IMPORT_TIMEOUT_SECONDS = 60.0
 
 
-#  Pflicht-Pakete (PyPI-Name, Import-Name)  -  Fallback, falls die
-#    requirements-Datei fehlt. Indikatoren laufen nativ (kein pandas-ta).
-REQUIRED = [
-    ("numpy==2.2.6", "numpy"),
-    ("pandas==2.2.3", "pandas"),
-    ("ccxt>=4.3.0,<5.0.0", "ccxt"),
-    ("requests>=2.31.0", "requests"),
-    ("python-dotenv>=1.0.1", "dotenv"),
-    ("portalocker>=2.8.2", "portalocker"),
-    ("ollama>=0.3.0", "ollama"),
-    ("customtkinter>=5.2.2", "customtkinter"),
-    ("streamlit>=1.36.0", "streamlit"),
-    ("plotly>=5.22.0", "plotly"),
-    ("psutil>=5.9.8", "psutil"),
-    ("tzdata>=2024.1", "tzdata"),
-]
-
-# Public CCXT-Pro WebSockets ship inside ``ccxt`` rather than as a separate
-# PyPI package. Verify both the submodule and its async transport explicitly so
-# an installation cannot report success while L2 collection is unusable.
-REQUIRED_IMPORTS = [import_name for _spec, import_name in REQUIRED] + [
+# Installation uses requirements.lock.txt. These imports verify the result,
+# including the WebSocket client and its async transport.
+REQUIRED_IMPORTS = [
+    "numpy",
+    "pandas",
+    "ccxt",
+    "requests",
+    "dotenv",
+    "portalocker",
+    "ollama",
+    "customtkinter",
+    "streamlit",
+    "plotly",
+    "psutil",
+    "tzdata",
     "ccxt.pro",
     "aiohttp",
 ]
@@ -238,11 +232,6 @@ def check_python() -> bool:
     ok(f"Python {cur}  -  OK (Zielreihe)")
 
     return True
-
-
-def _pip(*args, capture=True) -> subprocess.CompletedProcess:
-    cmd = [sys.executable, "-m", "pip", *args]
-    return subprocess.run(cmd, capture_output=capture, text=True)
 
 
 def _can_import(module_name: str) -> tuple[bool, str]:

@@ -503,7 +503,6 @@ def freeze_replay_dataset(
         series_manifest = []
         series_dir = staging / "series"
         io_path(series_dir).mkdir()
-        normalized_series = {}
         for key in sorted(ohlcv):
             if not isinstance(key, tuple) or len(key) != 2:
                 raise ValueError("OHLCV keys must be (symbol, timeframe)")
@@ -511,7 +510,6 @@ def freeze_replay_dataset(
             if not isinstance(symbol, str) or not symbol.strip():
                 raise ValueError("OHLCV symbol must be a non-empty string")
             rows = _normalized_bars(ohlcv[key], timeframe, gap_policy=gap_policy)
-            normalized_series[(symbol, timeframe)] = rows
             raw = _canonical_bytes(rows)
             identity = hashlib.sha256(f"{symbol}\0{timeframe}".encode()).hexdigest()
             relative = f"series/{identity}.json"

@@ -1015,7 +1015,7 @@ def _partition_rows(
     relative_path = f"{stream}/{path.name}"
     initial_manifest = _manifest_file(path, relative_path)
     connection = harden_sqlite_connection(sqlite3.connect(
-        f"file:{path.as_posix()}?mode=ro&immutable=1",
+        f"{path.absolute().as_uri()}?mode=ro&immutable=1",
         uri=True,
         timeout=30.0,
     ))

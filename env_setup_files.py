@@ -15,7 +15,7 @@ _WINDOWS_SID_RE = re.compile(r"\bS-\d+(?:-\d+)+\b")
 
 
 def harden_windows_private_file(path: str, *, runner=subprocess.run) -> None:
-    """Remove inherited ACLs and grant only the current Windows user R/W."""
+    """Remove inherited ACLs and set the current Windows user's read/write grant."""
     try:
         identity = runner(
             ["whoami", "/user", "/fo", "csv", "/nh"],
@@ -51,7 +51,7 @@ def harden_windows_private_file(path: str, *, runner=subprocess.run) -> None:
 
 
 def owned_env_temp_name(name: str) -> bool:
-    """Return true only for exact temp names emitted by this setup writer."""
+    """Recognize the current and legacy setup writer's temp file names."""
     for prefix in (ENV_SETUP_TEMP_PREFIX, ".env."):
         if not (name.startswith(prefix) and name.endswith(ENV_SETUP_TEMP_SUFFIX)):
             continue

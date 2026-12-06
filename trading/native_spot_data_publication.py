@@ -168,7 +168,7 @@ def publish_original_spot_data(state, service, *, deadline):
 
 
 def _verify_finance_fact(connection, capability, fact, item, generation, deadline):
-    from trading import native_finance_private_read as private
+    from trading import native_finance_account_read as private
     from core.native_finance_receipt_reader import read_native_finance_request_envelope
     trade_id = fact['observation']['commit_result']['data']['trade_id']
     handle = private.open_private_finance_read_snapshot(connection,

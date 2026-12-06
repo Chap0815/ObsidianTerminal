@@ -918,12 +918,6 @@ def _same_cooldown_temp_generation(
     )
 
 
-def _fsync_cooldown_parent_chain(path: Path) -> None:
-    from bot_utils.atomic_publish import sync_directory_chain
-
-    sync_directory_chain(path, sync_directory=_fsync_cooldown_directory)
-
-
 def _atomic_write_json(path: str, data: dict) -> None:
     """Crash-durable exact-generation JSON publish with Windows retries."""
     directory = Path(os.path.dirname(path) or ".").absolute()

@@ -1251,7 +1251,7 @@ class SQLitePartitionWriter:
                             )
                     self._assert_partition_writable(path)
                     connection.commit()
-                except Exception as primary_exc:
+                except BaseException as primary_exc:
                     try:
                         connection.rollback()
                     except BaseException as rollback_exc:
@@ -3453,6 +3453,16 @@ class VenueRecorder:
             "markets": markets,
         }
 
+    def _prioritize_rest_depth(self, rotation: deque[str]) -> deque[str]:
+        def last_valid_depth(symbol: str) -> tuple[bool, float]:
+            last_valid = self._rest_health.get((symbol, "depth"), {}).get("last_valid_monotonic")
+            if last_valid is None:
+                return False, 0.0
+            return True, last_valid
+
+        with self._rest_health_lock:
+            return deque(sorted(rotation, key=last_valid_depth))
+
     def _record_integrity_failure(self, exc: BaseException) -> None:
         error_type, detail = self._exception_summary(exc)
         incident_key = (
@@ -4477,14 +4487,15 @@ class VenueRecorder:
                             queued = set(rest_rotation)
                             selected = set(self._universe)
                             if queued != selected:
-                                # Keep each surviving market's turn when the
-                                # overview changes its ranking or membership.
+                                # A returning market can have an older book than a
+                                # retained market. Refresh the oldest evidence first.
                                 rest_rotation = deque(
                                     market for market in rest_rotation if market in selected
                                 )
                                 rest_rotation.extend(
                                     market for market in self._universe if market not in queued
                                 )
+                                rest_rotation = self._prioritize_rest_depth(rest_rotation)
                             symbol = rest_rotation[0]
                             rest_rotation.rotate(-1)
                             regular_depth_symbol = symbol
@@ -4500,6 +4511,8 @@ class VenueRecorder:
                         else:
                             microstructure_captures_total += 1
                             last_microstructure_error = ""
+                    else:
+                        rest_rotation.clear()
                     if overview_error is not None:
                         if micro_error is not None:
                             self._log_gap(

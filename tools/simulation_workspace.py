@@ -839,6 +839,10 @@ def freeze_history_dataset(
 
 
 def verify_history_dataset(dataset_root: str | os.PathLike) -> dict:
+    return _verify_history_dataset(dataset_root)
+
+
+def _verify_history_dataset(dataset_root: str | os.PathLike, *, accept_series=None) -> dict:
     try:
         root = _absolute_without_links(dataset_root, label="dataset root")
     except ValueError as exc:
@@ -882,9 +886,7 @@ def verify_history_dataset(dataset_root: str | os.PathLike) -> dict:
             raise ValueError("dataset series path escapes root") from exc
         if not io_path(path).is_file():
             raise ValueError(f"dataset series is missing or linked: {relative}")
-        if io_path(path).stat().st_size != item.get("bytes") or _sha256_file(path) != item.get("sha256"):
-            raise ValueError(f"dataset series fingerprint mismatch: {relative}")
-        rows = _read_series(path)
+        rows = _read_series(path, item)
         normalized = _validated_history_rows(rows, cutoff_ms)
         if (
             item.get("timeframe") != "1h"
@@ -894,6 +896,8 @@ def verify_history_dataset(dataset_root: str | os.PathLike) -> dict:
         ):
             raise ValueError(f"dataset series metadata mismatch: {relative}")
         expected.add(relative.replace("\\", "/"))
+        if accept_series is not None:
+            accept_series(item, rows)
     discovered = [logical_path(path, label="dataset entry")
                   for path in io_path(root).rglob("*")]
     if any(_is_linklike(path) for path in discovered):
@@ -909,26 +913,34 @@ def verify_history_dataset(dataset_root: str | os.PathLike) -> dict:
 
 
 def load_history_dataset(dataset_root: str | os.PathLike) -> tuple[dict, dict]:
-    manifest = verify_history_dataset(dataset_root)
-    root = _absolute_without_links(dataset_root, label="dataset root")
-    try:
-        import pandas as pd
-    except ImportError as exc:
-        raise RuntimeError("pandas is required to load optimizer datasets") from exc
     history = {}
-    for item in manifest["fingerprint_payload"]["series"]:
-        raw = _read_series(root / item["path"])
-        frame = pd.DataFrame(raw, columns=_HISTORY_COLUMNS)
+
+    def accept_series(item, rows):
+        try:
+            import pandas as pd
+        except ImportError as exc:
+            raise RuntimeError("pandas is required to load optimizer datasets") from exc
+        frame = pd.DataFrame(rows, columns=_HISTORY_COLUMNS)
         # Epoch milliseconds are UTC by contract; keep the timezone explicit so
         # every persisted train/validation/holdout boundary is unambiguous.
         frame["dt"] = pd.to_datetime(frame["ts"], unit="ms", utc=True)
         history[item["symbol"]] = frame
+    manifest = _verify_history_dataset(dataset_root, accept_series=accept_series)
     return history, manifest
 
 
-def _read_series(path: Path) -> list:
+def _read_series(path: Path, manifest_item: dict) -> list:
+    size = manifest_item.get("bytes")
+    mismatch = f"dataset series fingerprint mismatch: {manifest_item['path']}"
+    if type(size) is not int or size <= 0:
+        raise ValueError(mismatch)
     with io_path(path).open("rb") as handle:
-        raw = handle.read()
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or opened.st_size != size:
+            raise ValueError(mismatch)
+        raw = handle.read(size + 1)
+    if len(raw) != size or _sha256_bytes(raw) != manifest_item.get("sha256"):
+        raise ValueError(mismatch)
     try:
         rows = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

@@ -1986,6 +1986,13 @@ def _read_phase2_latest(output):
     return {"output": str(path), "latest": str(latest), "report_sha256": digest, "report": report}
 
 
+def _encode_phase2_report(report):
+    encoded = (json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    if len(encoded) > _PUBLICATION_MAX_REPORT_BYTES:
+        raise ValueError("phase-2 report publication byte budget exceeded")
+    return encoded
+
+
 def _publish_phase2_report(output, report, *, run, tasks, resume):
     """Preserve the first report and publish monotone, content-bound successors."""
     output, directory, latest = _publication_paths(output)
@@ -1996,13 +2003,14 @@ def _publish_phase2_report(output, report, *, run, tasks, resume):
         heads = _publication_heads(run, report, tasks, store=store)
         if heads != _publication_head_vector(report):
             raise ValueError("phase-2 report omits its current bound heads")
-        if io_path(output).exists():
+        original_exists = io_path(output).exists()
+        if original_exists:
             original, _raw = _publication_read(output, maximum_bytes=_PUBLICATION_MAX_REPORT_BYTES)
             if _publication_family(original) != family:
                 raise ValueError("phase-2 output belongs to another run or dataset")
-            if not resume:
-                _atomic_json(output, report)
-        else:
+        encoded = None
+        if not original_exists or not resume:
+            encoded = _encode_phase2_report(report)
             _atomic_json(output, report)
         _original, original_raw = _publication_read(output, maximum_bytes=_PUBLICATION_MAX_REPORT_BYTES)
         original_digest = hashlib.sha256(original_raw).hexdigest()
@@ -2027,9 +2035,8 @@ def _publish_phase2_report(output, report, *, run, tasks, resume):
                     raise ValueError("phase-2 workspace advanced during report publication")
                 run._revalidate_sources()
                 return previous
-        encoded = (json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-        if len(encoded) > _PUBLICATION_MAX_REPORT_BYTES:
-            raise ValueError("phase-2 report publication byte budget exceeded")
+        if encoded is None:
+            encoded = _encode_phase2_report(report)
         digest = hashlib.sha256(encoded).hexdigest()
         destination = directory / (digest + ".json")
         _atomic_json(destination, report)

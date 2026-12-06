@@ -24,6 +24,7 @@ RELEASE_ROOT_FILES = frozenset({
     "research_process_manager.py", "research_training.py", "research_worker.py",
 })
 RELEASE_ROOT_METADATA_FILES = frozenset({"DEPLOY_MANIFEST.json"})
+NATIVE_FINANCE_ACCOUNT_READER = "trading/native_finance_account_read.py"
 
 
 def is_release_root_file(name: str) -> bool:
@@ -169,7 +170,7 @@ REQUIRED_RELEASE_ITEMS = [
     "trading/native_finance_journal.py", "trading/native_finance_owner_checkpoint.py",
     "trading/native_finance_capture.py",
     "trading/native_finance_receipt_contract.py", "trading/native_finance_receipt_producer.py",
-    "core/native_finance_receipt_reader.py",
+    "core/native_finance_receipt_reader.py", NATIVE_FINANCE_ACCOUNT_READER,
     "trading/native_owner_write_journal.py", "trading/native_owner_write_capture.py",
     "trading/native_owner_write_receipt_contract.py", "core/native_owner_write_receipt_reader.py",
     "trading/original_spot_runtime_capture.py", "trading/original_spot_state_capture.py",
@@ -348,7 +349,7 @@ UPDATE_SMOKE_FILES = [
     "trading/native_finance_journal.py", "trading/native_finance_owner_checkpoint.py",
     "trading/native_finance_capture.py",
     "trading/native_finance_receipt_contract.py", "trading/native_finance_receipt_producer.py",
-    "core/native_finance_receipt_reader.py",
+    "core/native_finance_receipt_reader.py", NATIVE_FINANCE_ACCOUNT_READER,
     "trading/native_owner_write_journal.py", "trading/native_owner_write_capture.py",
     "trading/native_owner_write_receipt_contract.py", "core/native_owner_write_receipt_reader.py",
     "trading/original_spot_runtime_capture.py", "trading/original_spot_state_capture.py",

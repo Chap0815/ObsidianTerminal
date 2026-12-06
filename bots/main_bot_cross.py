@@ -56,15 +56,15 @@ class CrossMomentumBot(CrossBot):
         "XSEC_MAX_SPREAD_PCT":   0.5,    # skip a leg if its book spread is wider
         "BASE_CAPITAL_USDT":     150.0,
         # -- Risk / margin --
-        "LEVERAGE":              1.0,    # cross-margin -> keep low (max ~1.5)
+        "LEVERAGE":              1.0,
         "MARGIN_MODE":           "cross",
         "MAX_GROSS_EXPOSURE_PCT": 100.0, # cap deployed notional vs equity
         "MAX_DAILY_LOSS":        -50.0,  # account killswitch
         "MONITOR_INTERVAL":      30,
         # -- Keys required by validate_config_or_die / the shared banner --
         "POSITION_SIZE":         10.0,   # equity-based sizing is used; fallback
-        "MAX_OPEN_TRADES":       12,     # 2 x K
-        "INITIAL_STOP_LOSS":     -25.0,  # mirrors PER_LEG_DISASTER_STOP
+        "MAX_OPEN_TRADES":       12,
+        "INITIAL_STOP_LOSS":     -25.0,
         "ACTIVATION_PROFIT":     0.0,    # n/a (no per-trade TP)  -  banner only
         "TRAILING_DISTANCE":     0.0,    # n/a  -  banner only
         "LIQ_SAFETY_PCT":        20.0,

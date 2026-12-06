@@ -5176,6 +5176,5 @@ if __name__ == "__main__":
 
         _days = str(cli["days"])
         sys.argv = ["trend_check", _days, "--sweep"]
-        trend_check.main()
-        sys.exit(0)
+        sys.exit(trend_check.main())
     run_optimizer(**cli)

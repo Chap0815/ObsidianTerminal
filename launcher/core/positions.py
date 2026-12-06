@@ -1249,18 +1249,11 @@ def _refresh_spot_positions_with_exchange(positions: list, ex) -> list:
                 p2["invalid_state"] = True
                 if basis_unknown:
                     p2["state_error"] = "entry basis or flat accounting is unverified"
-            elif curr is not None and buy_price is not None and amount is not None:
+            else:
                 profit_pct  = (curr - buy_price) / buy_price * 100.0
                 profit_usdt = round(amount * (curr - buy_price), 4)
                 p2["unrealized_pct"] = profit_pct
                 p2["unrealized_pnl"] = profit_usdt
-            else:
-                import logging
-                logging.warning(
-                    "[StopDialog Spot] %s: cannot recompute "
-                    "(buy=%s, curr=%s, margin=%s); keeping stored.",
-                    sym, buy_price, curr, margin,
-                )
         except Exception as e:
             import logging
             logging.warning(
@@ -1314,18 +1307,10 @@ def refresh_positions_with_live_prices(positions: list) -> list:
     """Recompute ``unrealized_pnl`` + ``unrealized_pct`` from raw fields
     (``entry_price``, ``current_price``, ``margin_usdt``, ``leverage``).
 
-    Why: the DB-stored ``unrealized_pnl`` is only as fresh as the last
-    monitor tick (every 20 s) and may be 0 right after a position open,
-    before the first monitor cycle. Also, three different code paths used
-    to set ``unrealized_pct`` with three different conventions
-    (price_move vs. margin-leveraged vs. raw fraction)  recomputing here
-    gives ONE authoritative value.
+    Use a fresh quote from the configured exchange when available. A valid
+    stored price is the fallback, and rows with unverified inputs stay unknown.
 
-    Live ticker fetch is best-effort: if Bitget is unreachable, the
-    last DB-stored ``current_price`` is used as a fallback so we still
-    show a meaningful PnL, not zero.
-
-    PnL convention matches ``main_bot_futures._calc_unrealized_pnl``:
+    For valid inputs, the reported PnL is margin × leverage × price move.
       * ``pnl_usdt``       = ``margin * leverage * price_move_fraction``
       * ``unrealized_pct`` = ``pnl_usdt / margin * 100``   (margin-leveraged %)
     """

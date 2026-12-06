@@ -590,6 +590,9 @@ def _run_futrend_open_position(host, services, base: str, full: str, size_mult: 
         return
     if tracked is False:
         emit_entry_lifecycle(entry_id, bot=host.BOT_NAME, symbol=base, stage='state_failed', mode=entry_mode, reason='post_fill_state_write', direction='LONG')
+        if host.simulation is not False:
+            log_event(f'[{host.BOT_NAME}] {base}: simulated entry state write failed; entry aborted', 'ERROR')
+            return
         log_event(f'[{host.BOT_NAME}] {base}: state write failed after LIVE entry - attempting immediate rollback close', 'ERROR')
         host._rollback_untracked_live_entry(base, full, amount, eff_lev, margin_mode, 'state write failed after entry', entry_id=entry_id)
         return
@@ -975,6 +978,8 @@ def cleanup_futrend_untracked_entry_state(host, services, base: str, reason: str
 
 def rollback_futrend_untracked_live_entry(host, services, base: str, full: str, amount: float, leverage: float, margin_mode: str, reason: str, *, entry_id: str='') -> bool:
     """Close a live entry when durable state could not be written."""
+    if host.simulation is not False:
+        return False
     log_event = services.log_event
     create_order_with_retry = services.create_order_with_retry
     verify_position_closed = services.verify_position_closed

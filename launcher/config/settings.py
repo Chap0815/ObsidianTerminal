@@ -14,7 +14,7 @@ import math
 import os
 import subprocess
 import sys
-import threading  # tmp filename uses get_ident()
+import threading
 import time  # retry sleep between os.replace attempts
 from contextlib import contextmanager
 from functools import lru_cache
@@ -116,10 +116,8 @@ BOT_META = {
         "accent":  COLORS["balanced"],
         "accent_dim": COLORS["balanced_dim"],
         "icon":  "",
-        # Bots live in the bots/ subpackage and are started via
-        # ``python -m bots.main_bot_balanced`` so their relative imports
-        # (``from core.X import ``) resolve correctly. The ``script`` field
-        # is kept for human reference; ``module`` is what BotProcess uses.
+        # BotProcess uses the module for normal launches. The script path
+        # also identifies existing processes and provides the script fallback.
         "module":  "bots.main_bot_balanced",
         "script":  "bots/main_bot_balanced.py",
         "log_dir": "logs/Trend",
@@ -700,8 +698,8 @@ PARAM_DEFS_FUTREND = [
 def _get_python_exe() -> str:
     """Path to the python executable used to launch bot subprocesses.
 
-    Keep the same interpreter order as the launcher start scripts: install
-    venv first, then portable python, then the current interpreter.
+    Prefer the project virtual environment, then portable Python, then the
+    current interpreter.
     """
     venv_python = os.path.join(PROJECT_ROOT, ".venv", "Scripts", "python.exe")
     if os.path.exists(venv_python):
@@ -817,8 +815,10 @@ def effective_default_config() -> dict:
     return cfg
 
 def load_config() -> dict:
-    """Load ``bot_config.json``, filling in any missing keys from
-    :data:`DEFAULT_CONFIG`. Creates the file on first run."""
+    """Load ``bot_config.json`` and fill missing keys from the effective defaults.
+
+    Create the file on first run.
+    """
     defaults_cfg = effective_default_config()
     if not os.path.exists(CONFIG_FILE):
         cfg = json.loads(json.dumps(defaults_cfg))
@@ -1227,10 +1227,8 @@ def _config_process_lock(timeout_s: float = 10.0):
 def save_config(cfg: dict) -> None:
     """Atomically save ``cfg`` to ``bot_config.json``.
 
-    The tmp filename includes pid + thread-id so two concurrent
-    save_config() calls (UI double-click, racing restart paths) can't
-    clobber each other's tmp file before ``os.replace``. Failure is
-    logged (rate-limited) rather than silently dropped. A compact diff
+    The atomic writer gives concurrent saves distinct temporary paths.
+    Failures are logged with rate limiting. A compact diff
     vs the previous on-disk config is appended to logs/config_audit.jsonl
     after the atomic replace succeeds. The previous snapshot is captured
     before the overwrite so the diff remains accurate.

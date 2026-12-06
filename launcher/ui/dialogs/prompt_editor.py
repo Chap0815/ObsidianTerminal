@@ -361,12 +361,8 @@ class PromptEditor(ctk.CTkToplevel):
                       text_color=COLORS["warning"], anchor="w"
                       ).pack(fill="x", padx=10, pady=(8, 2))
 
-        if BOT_META[self.bot_name]["is_futures"]:
-            req_text = ("Last line MUST be exactly:\n"
-                        "RESULT: LONG\nRESULT: SHORT\nRESULT: WAIT")
-        else:
-            req_text = ("Last line MUST be exactly:\n"
-                        "RESULT: BUY\nRESULT: WAIT")
+        directions = "LONG / SHORT / WAIT" if BOT_META[self.bot_name]["is_futures"] else "BUY / WAIT"
+        req_text = f'JSON "direction" or legacy\nRESULT line\n{directions}'
 
         ctk.CTkLabel(warn, text=req_text,
                       font=ctk.CTkFont(self.mono_font, 10, "bold"),
@@ -418,7 +414,7 @@ class PromptEditor(ctk.CTkToplevel):
 
     def _get_placeholders(self) -> list:
         base = [
-            ("symbol",  "Coin ticker (BTC, ETH, )"),
+            ("symbol",  "Coin ticker"),
             ("change",   "24h change in % (numeric)"),
             ("rsi_15m",  "15-minute RSI value"),
             ("rsi_1h",   "1-hour RSI value"),
@@ -427,23 +423,19 @@ class PromptEditor(ctk.CTkToplevel):
             ("regime",   "Market regime: BULL / NEUTRAL / BEAR"),
             ("btc_24h",  "BTC 24h change in %"),
             ("btc_7d",   "BTC 7-day change in %"),
+            ("fg",       "Fear & Greed index (0-100)"),
+            ("fg_label", "Fear & Greed text label"),
         ]
-        if self.bot_name == "TREND":
-            base += [
-                ("fg",       "Fear & Greed index (0-100)"),
-                ("fg_label", "Fear & Greed text label"),
-            ]
         if BOT_META[self.bot_name]["is_futures"]:
             base += [
                 ("price",              "Current mark price"),
-                ("leverage",           "Configured leverage (1-10)"),
+                ("leverage",           "Configured leverage"),
                 ("funding_rate",       "Funding rate in % per 8h"),
                 ("open_interest_usdt", "Open Interest (Mio USDT)"),
                 ("oi_change",          "OI 24h change in %"),
                 ("liq_long_pct",       "Approx liq distance for LONG"),
                 ("liq_short_pct",      "Approx liq distance for SHORT"),
-                ("fg",                 "Fear & Greed index"),
-                ("fg_label",           "Fear & Greed label"),
+                ("screener_context",   "Directional context from the screener"),
             ]
         return base
 

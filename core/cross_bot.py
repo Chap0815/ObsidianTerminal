@@ -26,7 +26,6 @@ import math
 import struct
 import sys
 import time
-import hashlib
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -829,14 +828,13 @@ class CrossBot(FuturesBot):
             pass
         return quality
 
-    # Cross-margin safety ceiling in code (UI caps at 3; a hand-edited config
-    # must not push the shared cross-margin book to the global 25x clamp).
     def _get_contract_size(self, symbol_full: str) -> float:
         # Cross paper amounts are BASE quantities, including inherited partial
         # exits. Only LIVE amounts use the venue's contract multiplier.
         return 1.0 if self.simulation else super()._get_contract_size(symbol_full)
 
     def _leverage(self) -> float:
+        # Enforce the cross-margin ceiling even for hand-edited configuration.
         return max(1.0, min(3.0, self._f("LEVERAGE", 1.0)))
 
     def _notional_from_state(self, d: dict) -> float:

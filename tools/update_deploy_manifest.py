@@ -339,7 +339,7 @@ def _is_test_temp_name(name: str) -> bool:
     return normalized == ".test-tmp" or normalized.startswith(".test-tmp-")
 
 
-def _secret_name(path: Path) -> bool:
+def _secret_name(path: Path, root: Path) -> bool:
     name_lower = path.name.lower()
     stem_lower = path.stem.lower()
     if name_lower.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")):
@@ -372,7 +372,7 @@ def _skip(path: Path, root: Path) -> bool:
         or ".bak_" in path.name.lower()
         or path.name.lower().endswith((".tmp", ".old", "~"))
         or path.name.lower() in excluded_names_lower
-        or _secret_name(path)
+        or _secret_name(path, root)
         or path.suffix.lower() in EXCLUDED_SUFFIXES
     )
 

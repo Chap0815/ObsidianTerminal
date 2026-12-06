@@ -17,10 +17,9 @@ Both functions return a `dict` with the breakdown (so the dashboard can
 show all components, not just one magic number), and a `None` if the
 exchange is unreachable. They never throw.
 
-Truth source priority:
-  1. ALWAYS read live from the exchange  never from the bot's DB.
-  2. If a field is missing/None/unparseable, treat as 0 and continue.
-  3. If the call itself fails, return None  let the caller show "N/A".
+Use exchange balances, positions and prices. When the exchange omits futures
+uPnL, a fresh claim-bound row for the same symbol and side can supply it.
+Return None when the required balance or pricing evidence is unavailable.
 
 Why not use bal['USDT']['used']?
   MEXC's V1 futures balance endpoint returns used=0.00 even with open
@@ -622,10 +621,10 @@ def compute_spot_equity(ex) -> Optional[dict]:
     # Iterate top-level keys that are currency dicts (skip ccxt metadata
     # keys like 'info', 'free', 'used', 'total' which mirror everything).
     for raw_symbol, data in bal.items():
+        if raw_symbol in _BALANCE_METADATA_KEYS:
+            continue
         symbol = _safe_label(raw_symbol, "").upper()
         if not symbol:
-            continue
-        if symbol in _BALANCE_METADATA_KEYS:
             continue
         if not isinstance(data, dict):
             continue

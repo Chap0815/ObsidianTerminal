@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ DIAGNOSTIC_BASIS = "settled_fair_min1_diagnostic_v1"
 MAX_CAMPAIGNS = 10_000
 MAX_TRADE_ROWS = 50_000
 MAX_FRAGMENTS = 256
+_MAX_FEATURE_BYTES = 65_536
 _FACTORY = object()
 
 
@@ -139,11 +141,10 @@ def read_model_candidates(connection):
     """Only original SQLite candidates in the caller's consistent read snapshot."""
     if not connection.in_transaction:
         raise ValueError("model_requires_read_transaction")
-    rows = connection.execute("""SELECT entry_id,candidate_time,schema_version,
-        features_json,symbol FROM expectancy_candidates
-        WHERE bot_name='FUTURES' AND mode='SIM' ORDER BY candidate_time,entry_id LIMIT ?""",
-        (MAX_CAMPAIGNS + 1,)).fetchall()
-    if len(rows) > MAX_CAMPAIGNS:
+    count = connection.execute("""SELECT count(*) FROM (
+        SELECT 1 FROM expectancy_candidates WHERE bot_name='FUTURES' AND mode='SIM' LIMIT ?
+        )""", (MAX_CAMPAIGNS + 1,)).fetchone()[0]
+    if count > MAX_CAMPAIGNS:
         raise ValueError("model_candidate_budget_exceeded")
 
     def unique(pairs):
@@ -158,22 +159,29 @@ def read_model_candidates(connection):
         raise ValueError("invalid_model_feature")
 
     result = {}
-    for row in rows:
-        identity, raw = row["entry_id"], row["features_json"]
-        if (not isinstance(identity, str) or not 1 <= len(identity) <= 200
-                or identity != identity.strip() or identity in result
-                or not isinstance(raw, str) or len(raw.encode()) > 65536):
-            raise ValueError("invalid_model_candidate_identity")
-        features = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
-        if not isinstance(features, dict) or len(features) > 128:
-            raise ValueError("invalid_model_features")
-        for value in features.values():
-            _number(value)
-        if type(row["schema_version"]) is not int or row["schema_version"] <= 0:
-            raise ValueError("invalid_model_candidate_schema")
-        result[identity] = {"entry_id": identity, "candidate_time": _stamp(row["candidate_time"]),
-                            "schema_version": row["schema_version"], "features": features,
-                            "symbol": row["symbol"], "source": "sqlite"}
+    # A valid UTF-8 payload can occupy twice as many bytes in a UTF-16 DB.
+    # Reject larger fields inside SQLite and keep the exact UTF-8 check below.
+    with closing(connection.execute("""SELECT entry_id,candidate_time,schema_version,
+        CASE WHEN typeof(features_json)='text' AND length(CAST(features_json AS BLOB)) <= ?
+            THEN features_json END AS features_json,symbol FROM expectancy_candidates
+        WHERE bot_name='FUTURES' AND mode='SIM' ORDER BY candidate_time,entry_id""",
+        (2 * _MAX_FEATURE_BYTES,))) as rows:
+        for row in rows:
+            identity, raw = row["entry_id"], row["features_json"]
+            if (not isinstance(identity, str) or not 1 <= len(identity) <= 200
+                    or identity != identity.strip() or identity in result
+                    or not isinstance(raw, str) or len(raw.encode()) > _MAX_FEATURE_BYTES):
+                raise ValueError("invalid_model_candidate_identity")
+            features = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
+            if not isinstance(features, dict) or len(features) > 128:
+                raise ValueError("invalid_model_features")
+            for value in features.values():
+                _number(value)
+            if type(row["schema_version"]) is not int or row["schema_version"] <= 0:
+                raise ValueError("invalid_model_candidate_schema")
+            result[identity] = {"entry_id": identity, "candidate_time": _stamp(row["candidate_time"]),
+                                "schema_version": row["schema_version"], "features": features,
+                                "symbol": row["symbol"], "source": "sqlite"}
     return result
 
 

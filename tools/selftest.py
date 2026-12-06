@@ -7,8 +7,8 @@ Two entry points, identical behaviour:
 
 Exit code 0 = all passed, 1 = failures (so it can gate other scripts).
 It runs the full invariant suite when tests are installed. Packaged releases,
-which intentionally omit DEV tests, run an explicitly labelled package
-integrity and source-compile smoke instead. Neither mode touches live trading.
+which intentionally omit DEV tests, check required files and compile Python
+sources instead. Neither mode touches live trading.
 """
 
 from __future__ import annotations
@@ -154,10 +154,8 @@ def main() -> int:
 
     counter = _Counter()
     args = [TESTS_DIR, "-q", "-p", "no:cacheprovider", "--no-header"]
-    if os.name == "nt":
-        # pytest clears its basetemp. Reserve a fresh, owned directory rather
-        # than selecting a reusable name that could contain unrelated data.
-        args.append("--basetemp=" + tempfile.mkdtemp(prefix="t_selftest_", dir="C:\\"))
+    # pytest clears its basetemp. Reserve a fresh directory under the caller's temp root.
+    args.append("--basetemp=" + tempfile.mkdtemp(prefix="tb-selftest-"))
     rc = pytest.main(
         args,
         plugins=[counter],

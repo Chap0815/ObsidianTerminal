@@ -184,14 +184,18 @@ def commandline_has_tool_root_marker(
     if argv is None:
         return False
     marker = tool_root_xoption(root).lower()
-    for index, raw_token in enumerate(argv[1:], start=1):
+    options = iter(argv[1:])
+    for raw_token in options:
         argument = _strip_token_quotes(raw_token)
-        if argument == "-c" or argument == "-m":
+        if argument in {"-c", "-m", "-", "--"} or not argument.startswith("-"):
             return False
-        if argument == "-X" and index + 1 < len(argv):
-            if _strip_token_quotes(argv[index + 1]).lower() == marker:
+        if argument == "-X":
+            option_value = _strip_token_quotes(next(options, ""))
+            if option_value.lower() == marker:
                 return True
-        if argument.lower() == "-x" + marker:
+        elif argument in {"-W", "--check-hash-based-pycs"}:
+            next(options, None)
+        elif argument.startswith("-X") and argument[2:].lower() == marker:
             return True
     return False
 

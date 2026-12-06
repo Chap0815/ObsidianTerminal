@@ -312,8 +312,7 @@ def training_status_cards(status: dict | None) -> tuple[dict[str, str], ...]:
         value = status.get(key)
         if not isinstance(value, str) or not value.strip():
             return fallback
-        # Reports are bounded upstream; retain a second UI bound and remove
-        # control characters before handing text to either renderer.
+        # Normalize whitespace and cap the text passed to either renderer.
         return " ".join(value.split())[:400]
 
     return (

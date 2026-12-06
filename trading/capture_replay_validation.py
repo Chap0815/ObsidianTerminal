@@ -273,7 +273,7 @@ def _read_connection(path: Path) -> sqlite3.Connection:
     if not requested.is_file():
         raise FileNotFoundError(requested)
     resolved = requested.resolve(strict=True)
-    connection = harden_sqlite_connection(sqlite3.connect(f"file:{resolved.as_posix()}?mode=ro", uri=True))
+    connection = harden_sqlite_connection(sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True))
     try:
         connection.row_factory = sqlite3.Row
     except BaseException as setup_error:

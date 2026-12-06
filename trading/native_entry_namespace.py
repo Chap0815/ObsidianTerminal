@@ -379,7 +379,7 @@ def _read_closed_spot_current_data(state,*,deadline):
     if child.databases!=((path,identity),):raise NativeEntryNamespaceError('closed SPOT namespace inventory changed')
     finance=None;primary=None
     try:
-        finance=roles[('trading.native_finance_private_read','open_private_finance_read_snapshot')][0](
+        finance=roles[('trading.native_finance_account_read','open_private_finance_read_snapshot')][0](
             state['spot_service'].connection,parent_journal_capability=state['spot_service'].journal_capability,deadline=deadline)
         factory=roles[('contextlib','contextmanager')][0]
         body=roles[(__name__,'_open_dev_native_entry_snapshot_body')][0]
@@ -424,7 +424,7 @@ def _read_closed_spot_current_data(state,*,deadline):
         raise
     finally:
         if finance is not None:
-            try:roles[('trading.native_finance_private_read','PrivateFinanceReadSnapshot.__exit__')][0](finance,None,None,None)
+            try:roles[('trading.native_finance_account_read','PrivateFinanceReadSnapshot.__exit__')][0](finance,None,None,None)
             except BaseException as cleanup:
                 if finance not in closure['finance_cleanup']:closure['finance_cleanup'].append(finance)
                 closure['cleanup_owner']=closure['handoff']()
@@ -464,7 +464,7 @@ _CLOSED_SPOT_ROLES=(
         '_persistence','_span_upper','_clock_upper')),
     ('core.original_receipt_store','_validate_record'),('core.original_receipt_store','_validate_witness'),
     ('trading.native_finance_journal','_identity'),
-    *tuple(('trading.native_finance_private_read',name)for name in('open_private_finance_read_snapshot',
+    *tuple(('trading.native_finance_account_read',name)for name in('open_private_finance_read_snapshot',
         'PrivateFinanceReadSnapshot.__exit__','retry_private_finance_read_cleanup')),
     *tuple(('sqlite_safety',name)for name in('harden_sqlite_connection','remaining_sqlite_timeout',
         'execute_sqlite_before_deadline','rollback_sqlite_without_wait')),

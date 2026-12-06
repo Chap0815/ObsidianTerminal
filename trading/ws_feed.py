@@ -883,24 +883,20 @@ class WebSocketFeed:
                     asyncio.shield(close_task),
                     timeout=_WS_CLOSE_ATTEMPT_TIMEOUT_SEC,
                 )
-            except TimeoutError:
-                # Keep awaiting this exact accepted close task. Starting a
-                # second close while the first is still pending would lose
-                # ownership and can accumulate detached transport work.
-                if not failure_logged:
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    current = asyncio.current_task()
+                    if current is not None:
+                        current.uncancel()
+                elif not failure_logged:
                     silent_log(
                         "close WebSocket async exchange",
                         TimeoutError("async exchange close timed out"),
                     )
                     failure_logged = True
-                continue
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None:
-                    current.uncancel()
                 if close_task is None or not close_task.done():
-                    # Cancellation targeted this owner; the shielded close task
-                    # is still live and remains the sole accepted close owner.
+                    # A pending shielded close still owns the transport. A
+                    # finished close can itself have raised TimeoutError.
                     continue
                 try:
                     closed = close_task.result()

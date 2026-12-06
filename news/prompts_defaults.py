@@ -117,7 +117,7 @@ Allowed values: direction = LONG, SHORT, or WAIT. confidence = HIGH, MEDIUM, or 
 }"""
 
 
-#  Self-healing helper (called by launcher.pyw)
+# Default restoration used by the launcher and prompt editor.
 import os as _os  # noqa: E402 - kept beside the self-healing helper
 import stat as _stat  # noqa: E402
 import tempfile as _tempfile  # noqa: E402
@@ -279,8 +279,7 @@ def write_all_defaults(prompts_dir: str) -> list:
     Only the LLM bots (Spot, Futures) have prompts. The Trend bot is
     purely mechanical and has no prompt.
 
-    Called by launcher.pyw on first start (or after a user accidentally
-    deletes the prompts folder) to restore working baseline prompts.
+    The launcher and prompt editor restore missing prompts when needed.
 
     Only writes files that DO NOT already exist -- never overwrites user
     edits. Returns a list of the filenames that were actually written
