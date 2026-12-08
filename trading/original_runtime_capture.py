@@ -408,14 +408,14 @@ def invoke_original(host, kind, facts, function, args, kwargs=None):
                 handled, result = replay(host, function, args, options)
                 if handled:
                     return result
-    if kind == 'private_partial_recovery':
+    if kind in ('private_partial_tp', 'private_partial_recovery'):
         import sys
         from types import ModuleType
         module = sys.modules.get('tools.original_close_graph_replay')
         if type(module) is ModuleType:
-            replay = module.__dict__.get('_invoke_physical_partial_recovery_replay')
+            replay = module.__dict__.get('_invoke_physical_partial_replay')
             if replay is not None:
-                handled, result = replay(host, function, args, options, sys._getframe(1))
+                handled, result = replay(host, function, args, options, sys._getframe(1), kind)
                 if handled:
                     return result
     if kind == 'private_exit_recovery':
@@ -1946,7 +1946,7 @@ def _validate_monitor_heal_state_leaf(evidence,record,parent):
             or evidence['persistence_loaded']['callable_role']!={'module':'bot_utils.trade_state','qualname':'TradeState._persist_snapshot'}
             or canonical(record['generation'])!=canonical(parent['request']['state_generation'])):
         raise ValueError('monitor heal State acknowledgement loses its original root/CAS/writer')
-    nodes,args,_,_=document_parts(parent['document_before'])
+    nodes,args,kwargs,_=document_parts(parent['document_before'])
     operands=nodes[args['document']]['items']
     base=inv['caller_facts']['symbol'].split('/')[0];snapshot=record['facts']['snapshot']
     if parent['request']['service']=='service.remove_with_restore_fields':
@@ -1964,8 +1964,11 @@ def _validate_monitor_heal_state_leaf(evidence,record,parent):
         # The CAS validator above already binds the original State descriptor,
         # subject and expected row. Only its fields operand is plain DATA.
         fields=document_plain_value(parent['document_before'],operands[2])
+        exact_basis=document_plain_value(parent['document_before'],kwargs).get('require_unchanged_row') is True
         row=snapshot.get(base)
         if (type(row) is not dict or row.get('entry_id')!=before.get('entry_id')
+                or exact_basis and (row.get('buy_time')!=before.get('buy_time')
+                                    or not fields.keys() <= row.keys())
                 or any(canonical(row.get(key))!=canonical(value) for key,value in fields.items())):
             raise ValueError('heal acknowledgement differs from its exact State postimage')
 
@@ -2132,9 +2135,12 @@ def _monitor_row_callsite(session,service,args,kwargs):
                     or parent is None or parent.request_event()['request']['service'] != source):
                 raise ValueError('monitor close lost its actual Fair-Price operand')
         if service=='service.update_many_if_current':
-            expected=local.get('current') if source=='service.heal_entry_price_basis' else local.get('d')
+            basis=source=='service.heal_entry_price_basis'
+            expected=local.get('current') if basis else local.get('d')
+            exact_basis=set(kwargs)=={'require_unchanged_row'} and kwargs['require_unchanged_row'] is True
             if (type(args) is not tuple or len(args)!=4 or args[0] is not host.state
-                    or args[2] is not local.get('fields') or args[3] is not expected):
+                    or args[2] is not local.get('fields') or args[3] is not expected
+                    or (not exact_basis if basis else bool(kwargs))):
                 raise ValueError('monitor State CAS is not its actual computed fields/expected snapshot')
         if service=='service.remove_with_restore_fields' and kwargs.get('expected_row') is not local.get('d'):
             raise ValueError('monitor removal borrowed another expected row')

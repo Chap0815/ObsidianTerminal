@@ -172,6 +172,10 @@ def _codec_bindings(*, compiled):
 
 def _model_types(engine_module, *, include_topup):
     from dataclasses import fields
+    from fractions import Fraction
+
+    if engine_module.Fraction is not Fraction:
+        raise ValueError('CROSS quantity arithmetic changed')
     names=['_Attempt','_State','_Host','_CrossPorts','_Engine']
     if include_topup:names += ['_TopupPrepared','_TopupPorts']
     result={}
@@ -325,13 +329,15 @@ def build_event_report(path, *, registry_root=None, trial_id=None,
         replay_finance_bindings['_declared_funding'] = _origin(
             'tools.cross_event_replay', '_declared_funding', compiled=pre_compiled)
     # Basic traces use these same loaded model roles even without funding or topup events.
-    roles = ('_num','_exact','_base','_Attempt.__init__','_State.__init__','_State.has','_State.get',
+    roles = ('_num','_quantity','_exact','_base','_Attempt.__init__','_State.__init__','_State.has','_State.get','_State.get_all',
             '_Host.__init__','_Host._leverage','_Host._equity','_Host._f','_Host._log_error',
             '_Host._close_leg','_Host._enforce_neutrality','_Host._neutrality_guard',
             '_Engine.__init__','_Engine.apply','_Engine.accept_next','_Engine.order','_Engine.fill',
             '_Engine.receipt','_Engine._maybe_release','_Engine._wait_port','_Engine._checkpoint',
             '_Engine.request_open','_Engine.request_close','_Engine.claim_check','_Engine.balance',
-            '_CrossPorts._active_legs','_CrossPorts._entry_recovery_allows_live_open',
+            '_Engine.pending_projection',
+            '_Engine._active_generation_basis',
+            '_CrossPorts._active_legs','_CrossPorts._neutrality_book_legs','_CrossPorts._entry_recovery_allows_live_open',
             '_CrossPorts._quality_openable_candidates','_CrossPorts._cross_rebalance_state_proof',
             '_CrossPorts._cross_known_marked_book','_CrossPorts._prepare_cross_live_entries',
             '_CrossPorts._cross_projected_book_allows_entries','_CrossPorts._open_leg_with_quality')
@@ -340,6 +346,7 @@ def build_event_report(path, *, registry_root=None, trial_id=None,
             '_TopupPorts._load_rebalance_state','_TopupPorts._cross_pending_operation',
             '_TopupPorts._cross_refresh_owner_snapshot','_TopupPorts._entry_recovery_allows_live_open',
             '_TopupPorts._rebalance_interval_sec','_TopupPorts._completed_cross_flat_slot',
+            '_TopupPorts._cross_topup_generations_match','_TopupPorts._cross_opening_has_booked_identity',
             '_TopupPorts._cross_market_structure','_TopupPorts._safe_exchange_text',
             '_TopupPorts._prepare_cross_live_entries','_TopupPorts._cross_projected_book_allows_entries',
             '_TopupPorts._begin_cross_risk_apply','_TopupPorts._cross_prepare_open_phase',
@@ -351,7 +358,7 @@ def build_event_report(path, *, registry_root=None, trial_id=None,
     if (has_topup and (type(engine_module._TopupPorts) is not type
                 or engine_module._TopupPorts.__bases__ != (engine_module._CrossPorts,)
                 or any(getattr(engine_module._TopupPorts,name) is not getattr(engine_module._CrossPorts,name)
-                       for name in ('_active_legs','_cross_rebalance_state_proof',
+                       for name in ('_active_legs','_neutrality_book_legs','_cross_rebalance_state_proof',
                                     '_cross_known_marked_book','_quality_openable_candidates')))):
         raise ValueError('CROSS modeled topup port inheritance changed')
     initial = validated.canonical_bytes
@@ -421,7 +428,7 @@ def build_event_report(path, *, registry_root=None, trial_id=None,
         raise ValueError('CROSS modeled classes changed during evaluation')
     if has_topup and (engine_module._TopupPorts.__bases__ != (engine_module._CrossPorts,)
             or any(getattr(engine_module._TopupPorts,name) is not getattr(engine_module._CrossPorts,name)
-                   for name in ('_active_legs','_cross_rebalance_state_proof',
+                   for name in ('_active_legs','_neutrality_book_legs','_cross_rebalance_state_proof',
                                 '_cross_known_marked_book','_quality_openable_candidates'))):
         raise ValueError('CROSS modeled topup port inheritance changed during evaluation')
     current_projected,current_projected_binding=_origin('tools.cross_event_replay','_model_projected_book_allowed',compiled=post_compiled)

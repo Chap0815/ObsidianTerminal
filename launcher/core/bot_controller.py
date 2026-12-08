@@ -655,15 +655,18 @@ def start_bot(app, name: str, *, background: bool = False, owned_restart: bool =
     if background:
         _start_precheck_worker(app, name, bot, card, snapshot)
     else:
-        issues, failure = _read_start_issues(name)
+        issues, failure = _read_start_issues(name, app=app)
         _finish_validated_start(app, name, bot, card, snapshot, issues, failure)
 
 
-def _read_start_issues(name, **options):
+def _read_start_issues(name, *, app, cancelled=None, **options):
     # A real launcher start is the safe ownership boundary for retiring a
     # crashed predecessor's stale heartbeat. Standalone diagnostics remain
     # read-only because run_pre_start_checks() still defaults cleanup=False.
     try:
+        retry_database = getattr(app, "_retry_database_init", None)
+        if retry_database is not None:
+            retry_database(cancelled)
         return run_pre_start_checks(name, cleanup=True, **options), None
     except Exception as exc:
         return None, _bounded_exception_summary(exc)
@@ -684,7 +687,10 @@ def _start_precheck_worker(app, name, bot, card, snapshot) -> None:
 
     def check() -> None:
         try:
-            issues, failure = _read_start_issues(name, expected_simulation=expected_mode)
+            issues, failure = _read_start_issues(
+                name, app=app, cancelled=request.cancelled,
+                expected_simulation=expected_mode,
+            )
 
             def complete() -> None:
                 with handoff_lock:

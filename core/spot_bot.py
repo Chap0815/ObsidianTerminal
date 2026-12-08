@@ -1370,6 +1370,9 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
                 if getattr(self,'_dev_trend_worker_capture',None) is not None:
                     from trading.original_trend_worker_capture import original_trend_capture_resources_closed
                     resource_closers['native_trend_capture']=lambda:original_trend_capture_resources_closed(self)
+                if getattr(self, '_dev_spot_worker_capture', None) is not None:
+                    from trading.original_trend_worker_capture import original_spot_capture_resources_closed
+                    resource_closers['native_spot_capture'] = lambda: original_spot_capture_resources_closed(self)
                 ws_feed = getattr(self, "_ws_feed", None)
                 if ws_feed is not None:
                     resource_closers["price_feed_resources"] = (
@@ -1401,17 +1404,19 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
         instance is not thread-safe and caused sporadic ``invalid signature``
         errors under load.
         """
-        from config.exchange_config import is_authentication_error
+        from config.exchange_config import get_public_spot_exchange_connection, is_authentication_error
         from core.logger import log_event
 
         raw_ex = None
         wrapped_ex = None
         connected = False
+        self._failed_startup_exchange_closed = False
 
-        def _cleanup_failed_connection() -> None:
+        def _cleanup_failed_connection() -> bool:
             target = wrapped_ex if wrapped_ex is not None else raw_ex
             if target is None:
-                return
+                return False
+            closed = False
             method_name = "shutdown" if wrapped_ex is not None else "close"
             closer = getattr(target, method_name, None)
             if callable(closer):
@@ -1421,15 +1426,21 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
                         raise RuntimeError(
                             "failed startup exchange cleanup remained incomplete"
                         )
+                    closed = True
                 except Exception as close_err:
                     self._log_error(
                         "exchange cleanup after failed startup", close_err
                     )
             if getattr(self, "ex", None) is target:
                 self.ex = None
+            return closed
 
         try:
-            raw_ex = self.EXCHANGE_FACTORY()
+            factory = self.EXCHANGE_FACTORY
+            public_research = factory is get_public_spot_exchange_connection
+            if public_research and (self.BOT_NAME != "SPOT" or self.simulation is not True):
+                return False
+            raw_ex = factory()
             # HTTP timeout  prevent hanging socket
             raw_ex.timeout = 10_000
 
@@ -1494,20 +1505,20 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             # Auth smoke-test BEFORE wrapping in ThreadLocalExchange  an
             # expired key or wrong passphrase would otherwise only surface on the
             # first scan-thread fetch, after the other threads are running.
-            try:
-                auth_reservation = try_consume_api_call(
-                    "spot_startup_auth_fetch_balance",
-                    return_reservation=True,
-                )
-                auth_probe_allowed = bool(auth_reservation)
-            except Exception as budget_exc:
-                auth_reservation = None
-                auth_probe_allowed = False
-                log_event(
-                    f"Spot auth smoke-test skipped - API budget gate "
-                    f"unavailable ({type(budget_exc).__name__})",
-                    "WARN",
-                )
+            auth_probe_allowed = False
+            if not public_research:
+                try:
+                    auth_reservation = try_consume_api_call(
+                        "spot_startup_auth_fetch_balance",
+                        return_reservation=True,
+                    )
+                    auth_probe_allowed = bool(auth_reservation)
+                except Exception as budget_exc:
+                    log_event(
+                        f"Spot auth smoke-test skipped - API budget gate "
+                        f"unavailable ({type(budget_exc).__name__})",
+                        "WARN",
+                    )
             if not auth_probe_allowed and not bool(
                 getattr(self, "simulation", True)
             ):
@@ -1569,7 +1580,7 @@ class SpotBot(ExitsMixin, ScanMixin, ReconcileMixin, ABC):
             return False
         finally:
             if not connected:
-                _cleanup_failed_connection()
+                self._failed_startup_exchange_closed = _cleanup_failed_connection()
 
     #  Startup reconciliation 
 

@@ -24,6 +24,33 @@ def cross_topup_counts(held_l, held_s, k, n_cand_l, n_cand_s):
     return catch_l + pairs, catch_s + pairs
 
 
+def _marked_cross_book_is_neutral(host, cross_type):
+    legs = cross_type._neutrality_book_legs(host, host.state.get_all())
+    if legs is None:
+        return False
+    marked = cross_type._cross_known_marked_book(host, legs)
+    if marked is None:
+        return False
+    if not marked:
+        return True
+    gross = math.fsum(cost for _side, cost in marked.values())
+    net = math.fsum(cost if side == "LONG" else -cost for side, cost in marked.values())
+    tolerance = max(0.0, host._f("CROSS_NEUTRALITY_TOL_PCT", 15.0)) / 100.0
+    return abs(net) / gross <= tolerance
+
+
+def _finish_booked_sim_topup(host, cross_type, authority, log_event):
+    log_event(f"[{host.BOT_NAME}] frozen SIM top-up contains a booked generation", "WAIT")
+    try:
+        if not _marked_cross_book_is_neutral(host, cross_type):
+            host._neutrality_guard(force=True)
+            return False
+        return (cross_type._cross_ready_commit(host, authority)
+                and cross_type._finish_cross_risk_apply(host, authority))
+    finally:
+        authority.active = False
+
+
 def run_cross_apply(host, book, params, sym_map, prices, attempt, *, services) -> bool:
     """Apply one target-book attempt; return false while it remains incomplete."""
     self = host
@@ -91,13 +118,17 @@ def run_cross_apply(host, book, params, sym_map, prices, attempt, *, services) -
         return False
     # Gross-exposure CAP: never deploy more than MAX_GROSS_EXPOSURE_PCT% of
     # equity, regardless of leverage (hard backstop against a mis-set lever).
-    gross = equity * lev * max(0.0, min(1.0, book.exposure_mult))
     cap_pct = self._f("MAX_GROSS_EXPOSURE_PCT", 100.0)
-    gross = min(gross, equity * max(0.0, cap_pct) / 100.0)
+    exposure_mult = book.exposure_mult
+    budget_number = getattr(services, 'budget_number', None)
+    if budget_number is not None:
+        equity, lev, exposure_mult, cap_pct = map(budget_number, (equity, lev, exposure_mult, cap_pct))
+    gross = equity * lev * max(0, min(1, exposure_mult))
+    gross = min(gross, equity * max(0, cap_pct) / 100)
     gross_cap=getattr(CrossBot,'_cross_apply_gross_cap',None)
     if gross_cap is not None and type(attempt) is _CrossApplyAttempt:
         gross=gross_cap(self,attempt.authority,gross)
-    notional = (gross / 2.0) / params.k_per_side if params.k_per_side > 0 else 0.0
+    notional = (gross / 2) / params.k_per_side if params.k_per_side > 0 else 0.0
     if notional <= 0:
         log_event(f"[{self.BOT_NAME}] computed leg notional 0 - nothing opened", "WARN")
         return True
@@ -181,7 +212,8 @@ def run_cross_apply(host, book, params, sym_map, prices, attempt, *, services) -
                 "- no new legs opened", "WAIT",
             )
             return False
-        retained_gross = math.fsum(cost for _side, cost in marked_book.values())
+        sum_cost = getattr(services, 'sum_budget_cost', math.fsum)
+        retained_gross = sum_cost(cost for _side, cost in marked_book.values())
         remaining_gross = max(0.0, gross - retained_gross)
         notional = min(notional, remaining_gross / len(to_open))
         if notional <= 0:
@@ -224,6 +256,14 @@ def run_cross_apply(host, book, params, sym_map, prices, attempt, *, services) -
             and attempt.authority is not None):
         from trading.cross_rebalance_recovery import prune_consumed_rebalance_entries
         to_open = prune_consumed_rebalance_entries(self, attempt.authority, to_open, book)
+    if (type(attempt) is _CrossApplyAttempt and attempt.authority is not None
+            and CrossBot._cross_opening_has_booked_identity(self, attempt.authority, to_open)):
+        log_event(f"[{self.BOT_NAME}] frozen opening contains a booked generation", "WAIT")
+        if self.simulation:
+            self._enforce_neutrality(book)
+            return _marked_cross_book_is_neutral(self, CrossBot)
+        attempt.preflight_veto = True
+        return False
     prepared_entries = CrossBot._prepare_cross_live_entries(
         self, to_open, notional, book, prices, sym_map, final, params.lookback_hours,
     )
@@ -289,7 +329,9 @@ def run_cross_apply(host, book, params, sym_map, prices, attempt, *, services) -
     # Backstop: a leg can still fail mid-open (min-size / claim race) and
     # leave the book net-directional - trim the excess to stay neutral.
     self._enforce_neutrality(book)
-    settled = CrossBot._active_legs(self)
+    settled = CrossBot._neutrality_book_legs(self, self.state.get_all())
+    if settled is None or any(row.get("full_exit_client_order_id") for row in settled.values()):
+        return False
     settled_l = sum(
         1 for leg in settled.values()
         if leg.get("position_type") == "LONG"
@@ -320,11 +362,16 @@ def run_cross_neutrality(host, book, *, services) -> None:
     self = host
     CrossBot = services.cross_type
     log_event = services.log_event
-    cur = CrossBot._active_legs(self)
+    if not CrossBot._entry_recovery_allows_live_open(self):
+        return
+    rows = self.state.get_all()
+    cur = CrossBot._neutrality_book_legs(self, rows)
+    if cur is None or any(row.get("full_exit_client_order_id") for row in cur.values()):
+        return
     open_l = [b for b, d in cur.items() if d.get("position_type") == "LONG"]
     open_s = [b for b, d in cur.items() if d.get("position_type") == "SHORT"]
     nl, ns = len(open_l), len(open_s)
-    if nl == ns:
+    if nl == ns or nl + ns != len(cur):
         return
     if nl > ns:
         # book.longs ranked strongest-first -> weakest conviction at the end
@@ -337,8 +384,13 @@ def run_cross_neutrality(host, book, *, services) -> None:
                   f"({nl}L/{ns}S) - closing {len(excess)} excess leg(s) "
                   f"{excess}", "WARN")
         for b in excess:
+            if not self.state.has(b):
+                return
+            if self._close_leg(b, cur[b], reason="neutrality", neutrality_rows=rows) is False:
+                return
             if self.state.has(b):
-                self._close_leg(b, cur[b], reason="neutrality")
+                return
+            rows.pop(b)
 
 
 def run_cross_topup(host, *, services) -> bool:
@@ -387,6 +439,18 @@ def run_cross_topup(host, *, services) -> bool:
         if paused:
             log_event(f"[{self.BOT_NAME}] paused: {why}", "WAIT")
             return True
+        get_connection = services.connection()
+        if self.simulation and resume_row is not None:
+            from trading.cross_rebalance_recovery import entries_have_booked_identity
+
+            if self._shutdown_event.is_set():
+                return True
+            unopened = (leg for leg in resume_row['plan']['entries'] if not self.state.has(leg['base']))
+            if entries_have_booked_identity(get_connection(), unopened):
+                authority = CrossBot._cross_claim_operation(self, resume_row)
+                if authority is None:
+                    return False
+                return _finish_booked_sim_topup(self, CrossBot, authority, log_event)
         if resume_row is None:params=self._xsec_params()
         else:
             frozen_inputs = services.frozen_inputs()
@@ -401,16 +465,12 @@ def run_cross_topup(host, *, services) -> bool:
         current_slot = int(services.rebalance_now_sec()) // CrossBot._rebalance_interval_sec(self)
         if resume_row is None and current_slot != self._last_rebalance_slot:return False
         if resume_row is not None:current_slot=json.loads(resume_row['target_risk'])['slot']
-        get_connection = services.connection()
         journal = services.journal()
         owner=journal.current_owner(self)
-        if resume_row is None:
-            from trading.cross_slot_returns import matches_slot_generations
-
-            basis = journal.read_committed_slot_basis(get_connection(), owner.scope, self._cross_risk_raw)
-            if not matches_slot_generations(basis, CrossBot._active_legs(self)):
-                log_event(f"[{self.BOT_NAME}] top-up deferred - slot return basis unknown", "WAIT")
-                return False
+        if resume_row is None and not CrossBot._cross_topup_generations_match(
+                self, journal, get_connection(), owner.scope):
+            log_event(f"[{self.BOT_NAME}] top-up deferred - slot return basis unknown", "WAIT")
+            return False
         self._topup_attempts=journal.topup_attempts(get_connection(),owner.scope,current_slot)
         if resume_row is None and self._topup_attempts>=self._topup_max:return True
         if resume_row is None:
@@ -479,14 +539,24 @@ def run_cross_topup(host, *, services) -> bool:
                 if superseded is not None:
                     CrossBot._install_cross_risk_payload(self, resume_row['before_risk'])
                     return True
-            # Do not label a currently vetoed/unknown unexecuted leg done.
+            connection = get_connection()
+            mode = "SIM" if self.simulation else "LIVE"
+            # A missing state row needs the terminal intent for this frozen leg.
             for leg in resume_row['plan']['entries']:
-                current=self.state.get(leg['base'])
-                intent=get_connection().execute('SELECT status FROM order_intents WHERE intent_id=?',
-                    (leg['entry_id'],)).fetchone()
+                current = self.state.get(leg['base'])
                 if current is not None:
-                    if current.get('entry_id')!=leg['entry_id']:return False
-                elif intent is None or intent[0]!='FINALIZED':return False
+                    if current.get('entry_id') != leg['entry_id']:
+                        return False
+                    continue
+                finalized = connection.execute(
+                    """SELECT 1 FROM main.order_intents
+                       WHERE intent_id=? AND bot_name=? AND mode=? AND symbol=?
+                         AND direction=? AND client_order_id=? AND status='FINALIZED'""",
+                    (leg['entry_id'], self.BOT_NAME, mode, leg['symbol'], leg['side'],
+                     leg['client_order_id']),
+                ).fetchone()
+                if finalized is None:
+                    return False
             authority=CrossBot._cross_claim_operation(self,resume_row)
             try:
                 return (CrossBot._cross_ready_commit(self,authority)
@@ -501,12 +571,18 @@ def run_cross_topup(host, *, services) -> bool:
             return False
         lev = self._leverage()
         equity = self._equity()
-        gross = equity * lev * max(0.0, min(1.0, book.exposure_mult))
-        gross = min(gross, equity * max(0.0, self._f("MAX_GROSS_EXPOSURE_PCT", 100.0)) / 100.0)
-        notional = (gross / 2.0) / k if k > 0 else 0.0
+        cap_pct = self._f("MAX_GROSS_EXPOSURE_PCT", 100.0)
+        exposure_mult = book.exposure_mult
+        budget_number = getattr(services, 'budget_number', None)
+        if budget_number is not None:
+            equity, lev, exposure_mult, cap_pct = map(budget_number, (equity, lev, exposure_mult, cap_pct))
+        gross = equity * lev * max(0, min(1, exposure_mult))
+        gross = min(gross, equity * max(0, cap_pct) / 100)
+        notional = (gross / 2) / k if k > 0 else 0.0
         if notional <= 0:
             return False
-        retained_gross = math.fsum(cost for _side, cost in marked_book.values())
+        sum_cost = getattr(services, 'sum_budget_cost', math.fsum)
+        retained_gross = sum_cost(cost for _side, cost in marked_book.values())
         new_count = add_l + add_s
         if new_count > 0:
             remaining_gross = max(0.0, gross - retained_gross)
@@ -521,6 +597,15 @@ def run_cross_topup(host, *, services) -> bool:
             gross=min(gross,budget['gross_ceiling']);notional=min(notional,budget['notional_ceiling'])
         planned = ([(base, "LONG") for base in cand_l[:add_l]]
                    + [(base, "SHORT") for base in cand_s[:add_s]])
+        if not self.simulation and resume_row is not None:
+            from trading.cross_rebalance_recovery import entries_have_booked_identity
+
+            selected = set(planned)
+            entries = (leg for leg in resume_row['plan']['entries']
+                       if (leg['base'], leg['side']) in selected)
+            if entries_have_booked_identity(get_connection(), entries):
+                log_event(f"[{self.BOT_NAME}] frozen top-up contains a booked generation", "WAIT")
+                return False
         prepared_entries = CrossBot._prepare_cross_live_entries(
             self, planned, notional, book, prices, sym_map, k, params.lookback_hours,
         )
@@ -545,6 +630,12 @@ def run_cross_topup(host, *, services) -> bool:
         else:
             authority=CrossBot._cross_claim_operation(self,resume_row)
         if authority is None:
+            return False
+        if CrossBot._cross_opening_has_booked_identity(self, authority, planned):
+            if self.simulation:
+                return _finish_booked_sim_topup(self, CrossBot, authority, log_event)
+            log_event(f"[{self.BOT_NAME}] frozen top-up contains a booked generation", "WAIT")
+            authority.active = False
             return False
         if not CrossBot._cross_prepare_open_phase(self,authority,planned,notional,gross):return False
         topup_ticket = None

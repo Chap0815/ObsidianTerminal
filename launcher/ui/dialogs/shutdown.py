@@ -13,6 +13,7 @@ import threading
 import time
 import tkinter as tk
 from contextlib import ExitStack
+from types import MethodType
 
 import customtkinter as ctk
 
@@ -32,6 +33,22 @@ from launcher.ui.logging_panel import log_to_card
 from launcher.ui.theme import force_dark_titlebar
 
 
+class _ShutdownToplevel(ctk.CTkToplevel):
+    def after(self, ms, func=None, *args):
+        # CustomTkinter schedules focus restoration to the previously focused
+        # widget during Windows titlebar setup. A concurrent Preserve or Quit
+        # can destroy that widget before the scheduled restoration runs.
+        if type(func) is MethodType and func.__func__ is tk.Misc.focus_set and not args:
+            target = func.__self__
+
+            def restore_focus():
+                if target.winfo_exists():
+                    func()
+
+            return super().after(ms, restore_focus)
+        return super().after(ms, func, *args)
+
+
 def wait_for_data_poller_shutdown(app) -> bool:
     """Keep Quit responsive while the exact data reader finishes its request."""
     if app.poller.stop(timeout=0.0) is True:
@@ -43,7 +60,7 @@ def wait_for_data_poller_shutdown(app) -> bool:
     app._poller_shutdown_waiting = True
     dialog = None
     try:
-        dialog = ctk.CTkToplevel(app)
+        dialog = _ShutdownToplevel(app)
         dialog.title("Quitting")
         dialog.transient(app)
         dialog.protocol("WM_DELETE_WINDOW", lambda: None)
@@ -306,7 +323,7 @@ def _dialog_exception_text(exc: BaseException) -> str:
 
 def show_state_read_error_dialog(app, title: str, detail: str) -> None:
     """Fail-closed dialog when position state cannot be read."""
-    dlg = ctk.CTkToplevel(app)
+    dlg = _ShutdownToplevel(app)
     dlg.title(title)
     dlg.configure(fg_color=COLORS["panel"])
     dlg.grab_set()
@@ -364,7 +381,7 @@ def show_busy_dialog(
     disabled until the worker is done so the user can't accidentally
     dismiss a running operation.
     """
-    dlg = ctk.CTkToplevel(app)
+    dlg = _ShutdownToplevel(app)
     dlg.title(title)
     dlg.configure(fg_color=COLORS["panel"])
     # NOTE: NO grab_set()  that blocked the entire UI. The dialog is
@@ -470,7 +487,7 @@ def show_spot_stop_dialog(app, name: str, positions: list) -> None:
     calc_height = 340 + (len(positions) * 32)
     dlg_height = max(500, calc_height)
 
-    dlg = ctk.CTkToplevel(app)
+    dlg = _ShutdownToplevel(app)
     dlg.title(f"Stop {name} Bot")
     dlg.configure(fg_color=COLORS["panel"])
     dlg.grab_set()
@@ -803,7 +820,7 @@ def show_futures_stop_dialog(app, name: str, positions: list) -> None:
     dlg_height = max(540, calc_height)
 
     label = BOT_META.get(name, {}).get("label", name)
-    dlg = ctk.CTkToplevel(app)
+    dlg = _ShutdownToplevel(app)
     dlg.title(f"Stop {label} Bot")
     dlg.configure(fg_color=COLORS["panel"])
     dlg.grab_set()
@@ -893,6 +910,8 @@ def show_futures_stop_dialog(app, name: str, positions: list) -> None:
         current_text = "Invalid" if invalid else f"{curr:.4f}"
         pnl_pct_text = "stale" if invalid else f"{pnl_pct:+.2f}%"
         pnl_usdt_text = "stale" if invalid else f"{pnl_usdt:+.2f}"
+        if p.get("remaining_exposure_unknown") is True:
+            pnl_pct_text = pnl_usdt_text = "Unknown"
 
         ctk.CTkLabel(row, text=sym, font=ctk.CTkFont(app.mono_font, 11, "bold"),
                       text_color=COLORS["text"], width=70, anchor="w").pack(side="left")
@@ -981,7 +1000,16 @@ def show_futures_stop_dialog(app, name: str, positions: list) -> None:
 
         def _bg():
             try:
-                refreshed = refresh_positions_with_live_prices(list(positions))
+                current = list(positions)
+                if name == "CROSS":
+                    from launcher.core.bot_controller import open_positions_for_stop
+                    from launcher.core.positions import _cross_live_position_view
+                    try:
+                        current = open_positions_for_stop(name)
+                    except RuntimeError:
+                        current = [_cross_live_position_view(row, None)
+                                   if row.get("mode") == "LIVE" else row for row in current]
+                refreshed = refresh_positions_with_live_prices(current)
             except Exception:
                 def _fail():
                     if not refresh_gate.finish(generation):
@@ -1049,6 +1077,8 @@ def show_futures_stop_dialog(app, name: str, positions: list) -> None:
                         current_text = "Invalid" if invalid else f"{cu:.4f}"
                         pnl_pct_text = "stale" if invalid else f"{pp:+.2f}%"
                         pnl_usdt_text = "stale" if invalid else f"{pu:+.2f}"
+                        if p.get("remaining_exposure_unknown") is True:
+                            pnl_pct_text = pnl_usdt_text = "Unknown"
                         ctk.CTkLabel(r, text=p.get("symbol", "?"),
                                       font=ctk.CTkFont(app.mono_font, 11, "bold"),
                                       text_color=COLORS["text"], width=70,
@@ -1317,7 +1347,7 @@ def emergency_close_futures(app) -> None:
 
 def show_quit_no_positions_dialog(app) -> None:
     """Quit dialog when bots are running but no open positions exist."""
-    dlg = ctk.CTkToplevel(app)
+    dlg = _ShutdownToplevel(app)
     dlg.title("Quit")
     dlg.configure(fg_color=COLORS["panel"])
     dlg.grab_set()
@@ -1383,7 +1413,7 @@ def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) 
     calc_height = 300 + (len(open_summary) * 24)
     dlg_height = max(340, calc_height)
 
-    dlg = ctk.CTkToplevel(app)
+    dlg = _ShutdownToplevel(app)
     dlg.title("Quit Application")
     dlg.configure(fg_color=COLORS["panel"])
     dlg.grab_set()

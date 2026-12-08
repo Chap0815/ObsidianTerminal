@@ -40,7 +40,8 @@ _ORIGIN_ROLES = (
            ('append', '_check_schema', '_check_commit_settings', '_prior_witness')),
     *tuple(('core.original_receipt_segments', 'SegmentedReceiptBackend.' + name) for name in
            ('initialize', 'append', 'close', '_open', '_release_connection', '_validate_header',
-            '_inventory', '_new_segment', '_seal', '_retain', '_quota', '_owned_thread',
+            '_inventory', '_new_segment', '_seal', '_retain', '_age_retention_due',
+            '_receipt_retention_anchor', '_quota', '_owned_thread',
             '_probe_before_recovery', '_journal_header', '_check_ancestors', '_now')),
 )
 

@@ -223,7 +223,8 @@ def build_original_model_review(report, *, report_sha256, bound_result=None):
     if type(report) is not dict or _report_sha(report)!=report_sha256:raise ValueError('review report differs from actual export bytes')
     from trading.original_futrend_artifact import _clone_report, _validate_report
     report=_clone_report(report)
-    if report.get('kind')in('original_spot_sim_research_training_v1','original_spot_sim_closed_worker_research_training_v1'):
+    if report.get('kind') in ('original_spot_sim_research_training_v1',
+            'original_spot_sim_closed_worker_research_training_v1', 'original_spot_sim_worker_corpus_v1'):
         return _build_sim_model_review(report,report_sha256,bound_result)
     _validate_report(report)
     for key in ('research_only','promotion_eligible','runtime_model_changed','source_authority_verified','account_truth_verified'):
@@ -485,11 +486,14 @@ def _validate_sim_saved_summary(report, artifact):
     scope=report['scope'];target=_sim_target(dict(bot=scope['bot'],venue=scope['venue'],
         market_type='spot',mode='SIM',account_scope=None))
     summary=report['modeled_training']
-    worker=summary.get('training_domain')=='original_spot_sim_closed_worker_v1'
+    domain = summary.get('training_domain')
+    spot_worker = domain == 'original_spot_sim_worker_corpus_v1'
+    worker = spot_worker or domain == 'original_spot_sim_closed_worker_v1'
     _shape(summary,_SIM_SUMMARY_FIELDS|{'training_domain','source_ownership_policy','durable_cross_process_qualified'} if worker else _SIM_SUMMARY_FIELDS)
-    if worker and (scope['bot']!='TREND'
+    if worker and (scope['bot'] != ('SPOT' if spot_worker else 'TREND')
             or summary['source_ownership_policy']!='retained_worker_audit_metadata_v1'
-            or summary['durable_cross_process_qualified']is not False):
+            or summary['durable_cross_process_qualified']is not False
+            or (spot_worker and (report['state'] != 'corpus_only' or summary['fit_requested'] is not False))):
         raise ValueError('saved closed-worker ownership metadata differs')
     expected=dict(label_basis='original_sim_modeled_quote_over_acquisition_v1',
         output_unit=target['label_unit'],denominator_basis=target['denominator_basis'],
@@ -529,8 +533,11 @@ def _validate_sim_report(report):
     """Validate retained original SIM report semantics without reading a DB."""
     import math
     from trading.original_futrend_artifact import _source_graph
-    worker=report.get('kind')=='original_spot_sim_closed_worker_research_training_v1'
-    if report.get('kind')not in('original_spot_sim_research_training_v1','original_spot_sim_closed_worker_research_training_v1')or type(report.get('schema_version'))is not int or report['schema_version']!=3:
+    kind = report.get('kind')
+    spot_worker = kind == 'original_spot_sim_worker_corpus_v1'
+    worker = spot_worker or kind == 'original_spot_sim_closed_worker_research_training_v1'
+    if ((not worker and kind != 'original_spot_sim_research_training_v1')
+            or type(report.get('schema_version')) is not int or report['schema_version'] != 3):
         raise ValueError('unsupported original SIM report')
     common={'kind','schema_version','corpus','controls','sources','fit_requested','state','model',
         'trial_registration','same_actor_SIM_only','reader_compatibility','worker_closed_audit_qualified',
@@ -547,13 +554,15 @@ def _validate_sim_report(report):
     if(report['same_actor_SIM_only']is not (not worker)
             or type(report['worker_closed_audit_qualified'])is not bool
             or (not worker and report['worker_closed_audit_qualified']is not False)
-            or (worker and (report['training_domain']!='original_spot_sim_closed_worker_v1'
+            or (worker and (report['training_domain'] != (kind if spot_worker else 'original_spot_sim_closed_worker_v1')
                 or report['durable_cross_process_qualified']is not False))
+            or (spot_worker and (report['state'] != 'corpus_only' or report['fit_requested'] is not False))
             or any(report[key]is not False for key in('cash_label_qualified','account_truth_verified',
                 'source_authority_verified','serving_authorized','runtime_model_changed'))):
         raise ValueError('original SIM report cannot grant native authority')
     corpus=report['corpus'];scope=corpus['scope'];target=_sim_target(scope)
-    if worker and scope['bot']!='TREND':raise ValueError('closed worker report requires TREND SIM')
+    if worker and scope['bot'] != ('SPOT' if spot_worker else 'TREND'):
+        raise ValueError('closed worker report bot differs from its SIM domain')
     if (corpus.get('kind')!='original_spot_sim_campaign_basis_v1'or type(corpus.get('schema_version'))is not int
             or corpus['schema_version']!=1 or corpus.get('target_domain')!=target
             or corpus.get('mode')!='original_typed_required_v1'or corpus.get('grouping_policy')!='entry_utc_day_v1'
@@ -709,8 +718,8 @@ def _build_sim_model_review(report, report_sha256, bound_result):
         utc_day_groups=len({proof['cluster_id']for proof in corpus['campaign_projections']}),
         numeric_payload_sha256=None if report['model']is None else _hash(report['model']),
         trial_registration_sha256=None if report['trial_registration']is None else _hash(report['trial_registration']))
-    if report['kind']=='original_spot_sim_closed_worker_research_training_v1':
-        summary.update(training_domain='original_spot_sim_closed_worker_v1',
+    if report['kind'] in ('original_spot_sim_closed_worker_research_training_v1', 'original_spot_sim_worker_corpus_v1'):
+        summary.update(training_domain=report['training_domain'],
             source_ownership_policy='retained_worker_audit_metadata_v1',durable_cross_process_qualified=False)
     return _finalize(dict(schema_version=1,kind='original_model_saved_review_v1',
         saved_at_utc=datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),

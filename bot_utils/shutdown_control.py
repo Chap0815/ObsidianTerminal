@@ -54,6 +54,22 @@ def close_generation_token(symbol: str, generation: tuple) -> str:
     return sha256(encoded).hexdigest()
 
 
+def close_position_generation_key(row: dict) -> tuple | None:
+    """Bind a close approval to the recorded opening of a causal position."""
+    from bot_utils.state_persist import _valid_buy_time
+    from bot_utils.trade_state import _position_generation_key
+
+    generation = _position_generation_key(row)
+    if generation is None or generation[0] != "entry_id":
+        return generation
+    buy_time = row.get("buy_time")
+    if buy_time is None or buy_time == "":
+        return generation
+    if not _valid_buy_time(buy_time):
+        return None
+    return (*generation, buy_time)
+
+
 def _validated_close_scope(value) -> dict[str, frozenset[str]]:
     if not isinstance(value, dict) or set(value) != {"SIM", "LIVE"}:
         raise ValueError("shutdown close scope must contain both runtime modes")
@@ -88,9 +104,7 @@ def active_launcher_close_generations(owner) -> frozenset[str] | None:
 
 
 def is_approved_close_generation(symbol: str, row: dict, authorized: frozenset[str]) -> bool:
-    from bot_utils.trade_state import _position_generation_key
-
-    generation = _position_generation_key(row)
+    generation = close_position_generation_key(row)
     return generation is not None and close_generation_token(symbol, generation) in authorized
 
 

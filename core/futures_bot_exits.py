@@ -420,17 +420,20 @@ def _persist_futures_funding_schedule(
 
 ) -> bool:
 
-    if callable(getattr(state, "get", None)) and callable(
+    getter = getattr(state, "get", None)
+    if callable(getter) and callable(
 
         getattr(state, "update_many", None)
 
     ):
 
-        return _persist_full_exit_intent_generation(
+        from bot_utils.trade_state import update_many_if_current
 
-            state, sym, row, {"funding_next_check_at": next_check_at},
-
-        )
+        fields = {"funding_next_check_at": next_check_at}
+        if getter(sym) != row or not update_many_if_current(
+                state, sym, fields, row, require_unchanged_row=True):
+            return False
+        return getter(sym) == {**row, **fields}
 
     result = state.update(sym, "funding_next_check_at", next_check_at)
 
@@ -622,6 +625,7 @@ def _protect_unpriced_futures_position(bot, sym, row):
 
     """Use actual mark/liquidation evidence, not an estimated BUY, for risk exit."""
 
+    from bot_utils.close_fragments import UNPRICED_PROTECTION_REASON, matches_unpriced_protection_snapshot
     from trading.original_runtime_capture import observe_original_monitor_row_call as _monitor_row_call
     from bot_utils.futures_order import fetch_open_position
 
@@ -691,7 +695,7 @@ def _protect_unpriced_futures_position(bot, sym, row):
 
             return False
 
-        reason = "Liq protection (unverified entry basis)"
+        reason = UNPRICED_PROTECTION_REASON
 
         if bot.BOT_NAME == "CROSS":
 
@@ -721,7 +725,8 @@ def _protect_unpriced_futures_position(bot, sym, row):
 
                 current = bot.state.get(sym)
 
-                if not same_position_generation(current, row) or current.get("entry_price_unverified") is not True:
+                if (not same_position_generation(current, row)
+                        or not matches_unpriced_protection_snapshot(current, row)):
 
                     return False
 
@@ -776,6 +781,53 @@ def _has_complete_futures_close_fragment(bot, row, amount, fragment):
     )
 
 
+def _carry_mexc_terminal_partial_into_full_close(bot, sym, row, symbol_full, pos_type, reason):
+    from bot_utils.close_fragments import add_close_fragment_update, pending_close_values
+    from bot_utils.futures_order import fetch_open_position
+    from bot_utils.trade_state import update_many_if_current
+    from trading.original_position_identity import MEXC_OBSERVATION_FIELD, normalize_mexc_entry_position_observation
+    from trading.position_activity import MEXC_TERMINAL_PARTIAL_FILL, validate_mexc_terminal_partial_fill
+    from trading.position_funding import _integer
+
+    try:
+        if (getattr(bot.ex, 'id', None) != 'mexc' or bot.BOT_NAME != 'FUTURES' or row.get('accounting_pending')
+                or row.get('accounting_pending_partials') or row.get(_FULL_EXIT_CLIENT_ID)
+                or row.get('partial_exit_mode') != 'LIVE' or row.get('partial_exit_position_side') != pos_type
+                or pending_close_values(row)[0] != 0):
+            return False
+        fill = validate_mexc_terminal_partial_fill(row)
+        opening = normalize_mexc_entry_position_observation(row.get(MEXC_OBSERVATION_FIELD), row=row, symbol=symbol_full)
+        expected_remaining = row['amount'] - fill['contracts']
+        if expected_remaining <= 0:
+            return False
+        position, unavailable = fetch_open_position(bot.ex, symbol_full, expected_position_side=pos_type,
+                                                   _api_critical=True, _deadline_monotonic=time.monotonic() + 5.)
+        if unavailable or not isinstance(position, dict):
+            return False
+        raw = position.get('info')
+        if (type(raw) is not dict or str(_integer(raw.get('positionId'), positive=True)) != opening['position_id']
+                or raw.get('symbol') != opening['native_symbol']
+                or _integer(raw.get('positionType'), positive=True) != (1 if pos_type == 'LONG' else 2)
+                or raw.get('positionDrop') is True
+                or not math.isclose(float(raw.get('holdVol')), expected_remaining, rel_tol=1e-9)
+                or not math.isclose(float(position.get('contracts')), expected_remaining, rel_tol=1e-9)):
+            return False
+        fields = add_close_fragment_update(row, amount=fill['contracts'], price=fill['price'], fee=fill['fee'],
+                                           order_id=fill['order_id'])
+        fields.update({_PARTIAL_EXIT_CLIENT_ID: None, _PARTIAL_EXIT_AMOUNT: None, _PARTIAL_EXIT_SIDE: None,
+                       _PARTIAL_EXIT_MODE: None, _PARTIAL_EXIT_OBSERVED_FILLED: None, _PARTIAL_EXIT_CREATED_AT: None,
+                       MEXC_TERMINAL_PARTIAL_FILL: None, 'funding_partial_close_time': None,
+                       'pending_close_reason': reason})
+        persisted = update_many_if_current(bot.state, sym, fields, row, expected_fields={
+            'buy_time': row['buy_time'], _PARTIAL_EXIT_CLIENT_ID: fill['client_order_id'],
+            MEXC_TERMINAL_PARTIAL_FILL: fill})
+        if persisted:
+            row.update(fields)
+        return persisted is True
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 
 
 
@@ -811,7 +863,7 @@ def _futures_monitor_close_recovery_due(bot, row):
 
 def _futures_verified_flat_at(bot):
 
-    if getattr(bot, "BOT_NAME", None) == "FUTURES":
+    if getattr(bot, "BOT_NAME", None) in {"FUTURES", "CROSS"}:
 
         from core.clock import now_utc
 
@@ -823,6 +875,10 @@ def _futures_verified_flat_at(bot):
 
 
 
+
+
+class _FullExitObservationConflict(ValueError):
+    """An incoming order snapshot contradicts the durable close observation."""
 
 
 def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
@@ -865,7 +921,8 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
 
     fields = {}
 
-    exact_terminal = getattr(bot, "BOT_NAME", None) == "FUTURES"
+    bot_name = getattr(bot, "BOT_NAME", None)
+    exact_terminal = bot_name == "FUTURES"
 
     observed_oid = order_id_text_or_none(order.get("id") or order.get("orderId"))
 
@@ -883,7 +940,7 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
 
             raise ValueError("invalid full-exit fill")
 
-        if exact_terminal:
+        if bot_name in {"FUTURES", "CROSS"}:
 
             from bot_utils.futures_order import _explicit_order_ids
 
@@ -897,7 +954,7 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
 
             if len(order_ids) > 1:
 
-                raise ValueError("conflicting venue order identities")
+                raise _FullExitObservationConflict("conflicting venue order identities")
 
             observed_oid = next(iter(order_ids), None)
 
@@ -905,7 +962,7 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
 
             if filled > close_amount + tolerance:
 
-                raise ValueError("full-exit fill exceeds requested amount")
+                raise _FullExitObservationConflict("full-exit fill exceeds requested amount")
 
             if filled > 0 and observed_oid is None:
 
@@ -919,7 +976,7 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
 
             ):
 
-                raise ValueError("full-exit observation conflicts with durable fill")
+                raise _FullExitObservationConflict("full-exit observation conflicts with durable fill")
 
             if (price_known and prior > base + tolerance
 
@@ -931,15 +988,15 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
 
                                     rel_tol=1e-9, abs_tol=1e-12):
 
-                    raise ValueError("full-exit observation conflicts with durable notional")
+                    raise _FullExitObservationConflict("full-exit observation conflicts with durable notional")
 
         if price_known and filled > 0:
 
-            from bot_utils.futures_exits import _extract_fill_from_order
+            from bot_utils.futures_exits import _extract_fill_from_order, _mexc_close_catalog_size
 
             proved_price = _extract_fill_from_order(
 
-                order, contract_size=contract_size)
+                order, contract_size=contract_size, mexc_catalog_size=_mexc_close_catalog_size(bot.ex, symbol_full))
 
             price_known = (
 
@@ -970,6 +1027,7 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
                     bot.ex, order, symbol_full, close_price,
 
                     amount=filled, contract_size=contract_size,
+                    confirmed_filled=filled,
 
                 )
 
@@ -992,12 +1050,10 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
         evidence = pending_close_values(pending_view)
 
     except Exception as exc:
-
-        FuturesExitsMixin._block_close_fragment_recovery(
-
-            bot, sym, log_event, type(exc).__name__,
-
-        )
+        if bot_name == "CROSS" and isinstance(exc, _FullExitObservationConflict):
+            log_event(f"{sym}: full close observation rejected ({exc}); intent retained for retry", "WARN")
+        else:
+            FuturesExitsMixin._block_close_fragment_recovery(bot, sym, log_event, type(exc).__name__)
 
         bot._log_error(f"build causal full-close evidence {sym}", exc)
 
@@ -1031,9 +1087,48 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
 
     )
 
-    flat_without_coverage = closed and not complete
+    if (bot_name == "CROSS" and row.get("verified_flat_pending_accounting") is True
+            and not (closed and complete and order_terminal and price_known)):
+        # Recovery of an existing flat marker must retain its own CID until the
+        # terminal fill actually accounts for the entire opening.
+        return None
+
+    # Venue flatness cannot settle a CROSS order that is still reported open.
+    # Keep its CID eligible for monitor recovery before handing off to the
+    # unscoped offline-accounting path.
+    awaiting_cross_close_terminal = (
+        not order_terminal and getattr(bot, "BOT_NAME", None) == "CROSS"
+        and getattr(bot, "simulation", None) is False
+        and bool(row.get(_FULL_EXIT_CLIENT_ID))
+    )
+    flat_without_coverage = closed and not complete and not awaiting_cross_close_terminal
 
     retain_history_context = flat_without_coverage and exact_terminal
+
+    if order_terminal and observed_oid == evidence[3] and fields:
+        from trading.position_cash_runtime import MEXC_CLOSE_CID_FIELD, is_mexc_whole_position_cash
+        from trading.position_activity import MEXC_TERMINAL_REDUCTIONS, record_mexc_terminal_reduction
+
+        close_cid = order_id_text_or_none(row.get(_FULL_EXIT_CLIENT_ID))
+        if close_cid and is_mexc_whole_position_cash(bot.ex, row, bot_name=bot.BOT_NAME):
+            try:
+                fields[MEXC_TERMINAL_REDUCTIONS] = record_mexc_terminal_reduction(row,
+                    order_id=observed_oid, client_order_id=close_cid, filled_contracts=filled,
+                    cumulative_contracts=float(row['original_amount']) - amount + evidence[0])
+            except (ValueError, TypeError, OverflowError):
+                log_event(f"{sym}: incomplete MEXC terminal order inventory; position cash proof deferred", "WARN")
+            if complete:
+                fields[MEXC_CLOSE_CID_FIELD] = close_cid
+            if closed and complete:
+                fields.update({
+                    "verified_flat_pending_accounting": True,
+                    "verified_flat_reason": reason,
+                    "verified_flat_at": row.get("verified_flat_at") or (
+                        _utc_now_str() if bot.BOT_NAME == "CROSS" else _futures_verified_flat_at(bot)),
+                })
+            if (bot.BOT_NAME == "CROSS" and not row.get("entry_contract_size")
+                    and FuturesExitsMixin._safe_positive_float(row.get("contract_size"), 0.0) == contract_size):
+                fields["entry_contract_size"] = contract_size
 
     if not retain_history_context and ((order_terminal and fields) or flat_without_coverage):
 
@@ -1082,6 +1177,11 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
                 "verified_flat_reason": reason,
                 "verified_flat_at": _utc_now_str(),
             })
+    if bot_name == "CROSS" and row.get("verified_flat_pending_accounting") is True:
+        from trading.cross_close_evidence import FIELD
+
+        if FIELD not in fields:
+            return None
     if (closed and complete and order_terminal and getattr(bot, "BOT_NAME", None) == "FUTREND"
 
             and getattr(bot, "simulation", None) is False):
@@ -1114,7 +1214,8 @@ def _verify_full_exit_coverage(bot, sym, row, order, *, symbol_full,
 
         row.update(fields)
 
-    if not closed or not complete or (exact_terminal and not order_terminal):
+    if (not closed or not complete or awaiting_cross_close_terminal
+            or (exact_terminal and not order_terminal)):
 
         log_event(
 
@@ -1574,13 +1675,28 @@ def _recover_or_submit_futures_full_exit(
 
     submit_order=None,
 
+    new_submission_admitted=None,
+
+    shutdown_close=False,
+
 ):
 
     """Recover a durable full-close intent or submit it exactly once."""
 
+    from bot_utils.trade_state import same_position_generation
+
+    def matches_opening(candidate):
+        return (
+            isinstance(candidate, dict)
+            and candidate.get("buy_time") == row.get("buy_time")
+            and (same_position_generation(candidate, row) or candidate == row)
+        )
+
     getter = getattr(bot.state, "get", None)
 
     current = getter(sym) if callable(getter) else row
+    if not matches_opening(current):
+        return None, requested_amount, False
 
     if (
 
@@ -1614,7 +1730,7 @@ def _recover_or_submit_futures_full_exit(
 
         from bot_utils.trade_state import (
 
-            partial_accounting_allows_protection, same_position_generation,
+            partial_accounting_allows_protection,
 
         )
 
@@ -1675,6 +1791,7 @@ def _recover_or_submit_futures_full_exit(
                 or not same_position_generation(refreshed, current)
 
                 or not isinstance(refreshed, dict)
+                or refreshed.get("buy_time") != row.get("buy_time")
 
                 or physical_local_amount <= 0
 
@@ -1826,7 +1943,7 @@ def _recover_or_submit_futures_full_exit(
 
                 and not (
 
-                    getattr(bot, "BOT_NAME", None) == "FUTURES"
+                    getattr(bot, "BOT_NAME", None) in {"FUTURES", "CROSS"}
 
                     and (
 
@@ -1871,6 +1988,10 @@ def _recover_or_submit_futures_full_exit(
             return None, close_amount, False
 
         if _order_confirmed_terminal_zero_fill(order):
+
+            if (getattr(bot, "BOT_NAME", None) == "CROSS"
+                    and row.get("verified_flat_pending_accounting") is True):
+                return None, close_amount, False
 
             try:
 
@@ -1958,11 +2079,10 @@ def _recover_or_submit_futures_full_exit(
 
                 return None, close_amount, False
 
-            from bot_utils.trade_state import same_position_generation
 
 
 
-            if not same_position_generation(ownership_live, row) and ownership_live != row:
+            if not matches_opening(ownership_live):
 
                 return None, close_amount, False
 
@@ -2044,31 +2164,57 @@ def _recover_or_submit_futures_full_exit(
 
                 return None, close_amount, False
 
+            if new_submission_admitted is not None and not new_submission_admitted():
+                return None, close_amount, False
+
             submit = create_order_with_retry if submit_order is None else submit_order
+            submit_options = {}
+            if shutdown_close:
+                submit_options["abort_on_shutdown"] = False
+                submit_options["return_terminal_zero_fill"] = True
+            if new_submission_admitted is not None:
+                submit_options["admit_reduce_submission"] = new_submission_admitted
 
-            order = submit(
+            from bot_utils.futures_order import FuturesOrderNotSubmitted
 
-                bot.ex,
+            try:
+                order = submit(
 
-                symbol_full,
+                    bot.ex,
 
-                close_side,
+                    symbol_full,
 
-                close_amount,
+                    close_side,
 
-                params=order_params,
+                    close_amount,
 
-                shutdown_event=bot._shutdown_event,
+                    params=order_params,
 
-                max_attempts=1,
+                    shutdown_event=bot._shutdown_event,
 
-                action_label=action_label,
+                    max_attempts=1,
 
-                log_event=log_event,
+                    action_label=action_label,
 
-                log_struct=log_struct,
+                    log_event=log_event,
 
-            )
+                    log_struct=log_struct,
+
+                    **submit_options,
+
+                )
+            except FuturesOrderNotSubmitted:
+                if not shutdown_close:
+                    raise
+                if not _clear_futures_full_exit_intent(bot.state, sym, row):
+                    log_event(f"{action_label}: unsent shutdown intent could not be cleared", "ERROR")
+                return None, close_amount, False
+            if shutdown_close and _order_confirmed_terminal_zero_fill(order):
+                if not _clear_futures_full_exit_intent(bot.state, sym, row):
+                    log_event(f"{action_label}: zero-fill shutdown intent could not be cleared", "ERROR")
+                return None, close_amount, False
+            if new_submission_admitted is not None and order is None:
+                return None, close_amount, False
 
 
 
@@ -2206,7 +2352,7 @@ def _recover_or_submit_futures_full_exit(
 
     terminal = is_terminal_order_state(classify_order_state(order))
 
-    if getattr(bot, "BOT_NAME", None) == "FUTURES":
+    if getattr(bot, "BOT_NAME", None) in {"FUTURES", "CROSS"}:
 
         if isinstance(order, _TradeRecoveryOrder):
 
@@ -2772,7 +2918,9 @@ class FuturesExitsMixin:
 
             live = _recovery_call('state.get', _recovery_attr('resolve.host.state', self, 'state').get, (sym,), {})
 
-            if not isinstance(live, dict):
+            if (not isinstance(live, dict) or live.get("buy_time") != d.get("buy_time")
+                    or (not _recovery_call('service.same_position_generation', same_position_generation, (live, d), {})
+                        and live != d)):
 
                 return
 
@@ -2790,6 +2938,11 @@ class FuturesExitsMixin:
 
                 return
 
+            buy_time = live.get("buy_time")
+            entry_id = live.get("entry_id")
+            wal_guard = {"accounting_pending_partials": live["accounting_pending_partials"]}
+            if buy_time:
+                wal_guard["buy_time"] = buy_time
             try:
 
                 from trading.original_futures_state_capture import invoke_original_futures_state_update
@@ -2800,7 +2953,7 @@ class FuturesExitsMixin:
 
                     {"accounting_pending_partials": pending}, live,
 
-                    recovery_role='service.update_many_if_current')
+                    recovery_role='service.update_many_if_current', expected_fields=wal_guard)
 
                 current = _recovery_call('state.get', _recovery_attr('resolve.host.state', self, 'state').get, (sym,), {})
 
@@ -2810,6 +2963,7 @@ class FuturesExitsMixin:
 
                     and isinstance(current, dict)
 
+                    and current.get("buy_time") == buy_time
                     and (
 
                         _recovery_call('service.same_position_generation', same_position_generation, (current, live,), {})
@@ -2832,13 +2986,13 @@ class FuturesExitsMixin:
 
                 _recovery_leaf('host._log_error', self._log_error, (f"futures partial accounting write-ahead {sym}", exc,), {})
 
-                _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, live,), {})
+                _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, live,), {'expected_fields': wal_guard})
 
                 return
 
             if durable is not None and durable is not True:
 
-                retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, live,), {})
+                retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, live,), {'expected_fields': wal_guard})
 
                 _recovery_leaf('service.log_event', log_event, (f"{sym}: futures partial accounting state is not durable "
 
@@ -2853,6 +3007,11 @@ class FuturesExitsMixin:
                 try:
 
                     retry_item = _recovery_call('service.validated_pending_partial_accounting_item', validated_pending_partial_accounting_item, (item,), {'symbol': sym, 'bot_name': self.BOT_NAME, 'mode_is_sim': self.simulation, 'is_futures': True})
+
+                    if (buy_time and retry_item.get("buy_time") != buy_time
+                            or entry_id and retry_item.get("entry_id") not in (None, entry_id)):
+                        remaining.append(item)
+                        continue
                     if str(retry_item.get('reason') or '').startswith('External partial close ('):
                         from trading.futures_reduce_fill_ledger import has_allocation
                         if (any(current.get(key) is not None and current.get(key) is not False
@@ -2873,6 +3032,7 @@ class FuturesExitsMixin:
 
                     remaining.append(item)
 
+            clear_guard = {**wal_guard, "accounting_pending_partials": pending}
             try:
 
                 from trading.original_futures_state_capture import invoke_original_futures_state_update
@@ -2881,9 +3041,9 @@ class FuturesExitsMixin:
 
                     _recovery_attr('resolve.host.state', self, 'state'), sym,
 
-                    {"accounting_pending_partials": remaining}, live,
+                    {"accounting_pending_partials": remaining}, current,
 
-                    recovery_role='service.update_many_if_current')
+                    recovery_role='service.update_many_if_current', expected_fields=clear_guard)
 
             except Exception as exc:
 
@@ -2893,7 +3053,7 @@ class FuturesExitsMixin:
 
             if cleared is not None and cleared is not True:
 
-                retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, live,), {})
+                retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, current,), {'expected_fields': clear_guard})
 
                 _recovery_leaf('service.log_event', log_event, (f"{sym}: futures partial accounting was booked but its "
 
@@ -2903,9 +3063,10 @@ class FuturesExitsMixin:
 
                 return
 
+            remaining_guard = {**clear_guard, "accounting_pending_partials": remaining}
             if remaining:
 
-                retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, live,), {})
+                retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, current,), {'expected_fields': remaining_guard})
 
                 _recovery_leaf('service.log_event', log_event, (f"{sym}: {len(remaining)} futures partial accounting "
 
@@ -2929,7 +3090,7 @@ class FuturesExitsMixin:
 
                                 "accounting_retry_next_at": 0.0,
 
-                            }, live,), {})
+                            }, current,), {'expected_fields': remaining_guard})
 
                     except Exception as exc:
 
@@ -2986,6 +3147,12 @@ class FuturesExitsMixin:
             return False
 
 
+
+        buy_time = d.get("buy_time")
+        opening_guard = (
+            {"expected_fields": {"buy_time": buy_time}}
+            if self.BOT_NAME in {"CROSS", "FUTURES"} and buy_time else {}
+        )
 
         restore = {
 
@@ -3044,16 +3211,16 @@ class FuturesExitsMixin:
                 if getattr(self, "BOT_NAME", None) == "CROSS":
                     from trading.original_cross_state_capture import invoke_original_cross_offline_cleanup_update
                     invoke_original_cross_offline_cleanup_update(
-                        self, update_many_if_current, self.state, sym, keep, d,
+                        self, update_many_if_current, self.state, sym, keep, d, **opening_guard,
                     )
                 else:
-                    update_many_if_current(self.state, sym, keep, d)
+                    update_many_if_current(self.state, sym, keep, d, **opening_guard)
 
             except Exception as state_exc:
 
                 self._log_error(f"mark futures cleanup pending {sym}", state_exc)
 
-            retry_delay = _defer_offline_accounting_retry(self, sym, d)
+            retry_delay = _defer_offline_accounting_retry(self, sym, d, **opening_guard)
 
             log_event(
 
@@ -3077,7 +3244,8 @@ class FuturesExitsMixin:
 
                 ok = invoke_original_cross_offline_state_remove(
 
-                    self, remove_with_restore_fields, self.state, sym, restore, expected_row=d
+                    self, remove_with_restore_fields, self.state, sym, restore, expected_row=d,
+                    **opening_guard,
 
                 )
 
@@ -3087,7 +3255,8 @@ class FuturesExitsMixin:
 
                 ok = invoke_original_futures_state_remove(
 
-                    self, remove_with_restore_fields, self.state, sym, restore, expected_row=d
+                    self, remove_with_restore_fields, self.state, sym, restore, expected_row=d,
+                    **opening_guard,
 
                 )
 
@@ -3099,7 +3268,7 @@ class FuturesExitsMixin:
 
         if not ok:
 
-            retry_delay = _defer_offline_accounting_retry(self, sym, d)
+            retry_delay = _defer_offline_accounting_retry(self, sym, d, **opening_guard)
 
             log_event(
 
@@ -4031,7 +4200,9 @@ class FuturesExitsMixin:
 
                     continue
 
-                contract_size = FuturesExitsMixin._safe_positive_float(
+                from trading.futures_partial_exit_policy import sim_entry_contract_size
+
+                contract_size = sim_entry_contract_size(self, d) or FuturesExitsMixin._safe_positive_float(
 
                     self._get_contract_size(symbol_full), 0.0)
 
@@ -4123,7 +4294,8 @@ class FuturesExitsMixin:
 
                     update["funding_paid"] = 0.0
 
-                update_many_if_current(self.state, sym, update, d)
+                # An in-flight request may outlive this snapshot or a newer refresh.
+                update_many_if_current(self.state, sym, update, d, require_unchanged_row=True)
 
             except Exception as _fr_err:
 
@@ -4482,12 +4654,13 @@ class FuturesExitsMixin:
 
 
     def _retry_pending_full_accounting_locked(self, sym: str, live: dict) -> bool:
+        from bot_utils.trade_state import same_position_generation
         from core.logger import log_event
-        from bot_utils.trade_state import update_many_if_current
 
         from core.futures_bot_reconcile import (
             _defer_offline_accounting_retry,
             _offline_accounting_retry_due,
+            _persist_offline_accounting_replay,
         )
         if not _offline_accounting_retry_due(live):
             return False
@@ -4497,38 +4670,77 @@ class FuturesExitsMixin:
             if key == "accounting_pending"
             or key.startswith("accounting_pending_")
         }
-        durable = update_many_if_current(
-            self.state, sym, pending_fields, live
-        )
-        if durable is not None and durable is not True:
-            retry_delay = _defer_offline_accounting_retry(
-                self, sym, live
-            )
-            log_event(
-                f"{sym}: pending full accounting retry deferred; "
-                f"recovery marker is not durable; retry in "
-                f"{retry_delay:.0f}s",
-                "ERROR",
-            )
+        if live.get("accounting_pending") is True:
+            try:
+                durable = _persist_offline_accounting_replay(self.state, sym, live, pending_fields)
+            except Exception as exc:
+                self._log_error(f"futures pending accounting marker {sym}", exc)
+                durable = False
+            if not durable:
+                retry_delay = _defer_offline_accounting_retry(self, sym, live)
+                log_event(
+                    f"{sym}: pending full accounting retry deferred; "
+                    f"recovery marker is not durable; retry in {retry_delay:.0f}s",
+                    "ERROR",
+                )
+                return False
+        saved = self._record_offline_close(sym, live)
+        current = self.state.get(sym)
+        if (not same_position_generation(current, live)
+                or current.get("buy_time") != live.get("buy_time")):
             return False
-        if self._record_offline_close(sym, live):
-            booked = dict(live)
+        if saved:
+            booked = dict(current)
             booked.update({
                 "accounting_already_booked": True,
                 "accounting_booked_sell_time": (
-                    live.get("accounting_pending_sell_time")),
+                    current.get("accounting_pending_sell_time")),
                 "accounting_booked_exchange_order_id": (
-                    live.get("accounting_pending_exchange_order_id")),
+                    current.get("accounting_pending_exchange_order_id")),
                 "accounting_booked_reason": (
-                    live.get("accounting_pending_reason")
+                    current.get("accounting_pending_reason")
                     or "Offline close"),
             })
             return FuturesExitsMixin._cleanup_accounted_close_state(
                 self, sym, booked
             )
-        else:
-            _defer_offline_accounting_retry(self, sym, live)
+        if _offline_accounting_retry_due(current):
+            _defer_offline_accounting_retry(self, sym, current)
         return False
+
+    def _retry_futures_full_close_locked(self, sym: str, live: dict, *, scoped_order_id=None,
+                                         shutdown_reason: str | None = None) -> float | None:
+        from core.logger import log_event
+
+        side = str(live.get("position_type") or "").upper()
+        entry = FuturesExitsMixin._safe_positive_price(live.get("buy"))
+        margin = FuturesExitsMixin._safe_positive_float(live.get("invested_usdt"), 0.0)
+        leverage = FuturesExitsMixin._safe_positive_float(live.get("leverage"), 0.0)
+        amount = FuturesExitsMixin._safe_nonnegative_amount(live.get("amount"))
+        if side not in ("LONG", "SHORT") or min(entry, margin, leverage, amount) <= 0:
+            log_event(f"{sym}: pending close has invalid position accounting basis", "ERROR")
+            return
+        if shutdown_reason is not None:
+            reason = shutdown_reason
+        elif live.get("oversize_rollback_pending"):
+            reason = str(live.get("oversize_rollback_reason") or "Oversized Entry Rollback")
+        else:
+            reason = str(live.get("pending_close_reason") or live.get("verified_flat_reason")
+                         or "Pending Full Close Retry")
+        close_options = {}
+        if scoped_order_id is not None:
+            close_options["scoped_order_id"] = scoped_order_id
+        if shutdown_reason is not None:
+            close_options["shutdown_close"] = True
+        return self._execute_full_close(
+            sym, live, FuturesExitsMixin._safe_positive_price(live.get("last_price")) or entry,
+            0.0, 0.0, entry, FuturesExitsMixin._safe_positive_price(live.get("liquidation_price")),
+            margin, leverage, side, reason=reason,
+            **close_options,
+        )
+
+    def _close_shutdown_position_locked(self, sym: str, live: dict, reason: str) -> float | None:
+        return FuturesExitsMixin._retry_futures_full_close_locked(self, sym, live, shutdown_reason=reason)
 
     def _recover_shutdown_accounting(self) -> bool:
         """Keep the accounting resources available until pending closes settle."""
@@ -4540,6 +4752,7 @@ class FuturesExitsMixin:
         if not generation["done"].is_set():
             return False
 
+        from bot_utils.shutdown_control import is_approved_close_generation
         from bot_utils.trade_state import (
             same_position_generation, validated_close_accounting_mode_or_none,
         )
@@ -4553,10 +4766,12 @@ class FuturesExitsMixin:
             generation["accounting_recovered"] = False
         recovered = 0
         pending = False
+        authorized = generation.get("launcher_generations")
         for sym, row in rows.items():
             if not isinstance(row, dict) or not (
                 row.get("accounting_pending") is True
                 or row.get("accounting_already_booked") is True
+                or _futures_exit_intent_schema_status(row, "full")[0]
             ):
                 continue
             pending = True
@@ -4567,18 +4782,58 @@ class FuturesExitsMixin:
                     continue
                 live = self.state.get(sym)
                 if (not isinstance(live, dict) or not same_position_generation(live, row)
+                        or live.get("buy_time") != row.get("buy_time")
                         or not _offline_accounting_retry_due(live)):
                     continue
                 booked = live.get("accounting_already_booked") is True
-                if not booked and live.get("accounting_pending") is not True:
+                if authorized is not None and not is_approved_close_generation(sym, live, authorized):
                     continue
                 side = live.get("position_type")
                 if (side not in ("LONG", "SHORT")
-                        or validated_close_accounting_mode_or_none(live, self.simulation) is not False
+                        or validated_close_accounting_mode_or_none(
+                            {**live, "accounting_pending": True} if booked else live, self.simulation,
+                        ) is not False
                         or live.get("accounting_pending_partials")
                         or any(live.get(key) is not None and live.get(key) is not False
                                for key in ("claim_registry_pending", "claim_conflict"))):
                     continue
+                flat_context = live.get("verified_flat_full_exit_v1")
+                scoped_flat = (
+                    live.get("verified_flat_pending_accounting") is True
+                    and type(flat_context) is dict
+                    and bool(live.get(_FULL_EXIT_CLIENT_ID))
+                    and live.get(_FULL_EXIT_CLIENT_ID) == row.get(_FULL_EXIT_CLIENT_ID)
+                    and flat_context.get("entry_id") == live.get("entry_id")
+                    and flat_context.get("client_order_id") == live.get(_FULL_EXIT_CLIENT_ID)
+                )
+                if not (booked or live.get("accounting_pending") is True):
+                    cid = live.get(_FULL_EXIT_CLIENT_ID)
+                    if (not cid or cid != row.get(_FULL_EXIT_CLIENT_ID)
+                            or _futures_exit_intent_schema_status(live, "full") != (True, True)
+                            or _has_futures_partial_exit_intent(live)):
+                        continue
+                    scoped_order_id = order_id_text_or_none(flat_context.get("order_id")) if scoped_flat else None
+                    if scoped_order_id or _has_unresolved_futures_full_exit(self, live):
+                        FuturesExitsMixin._retry_futures_full_close_locked(
+                            self, sym, live, scoped_order_id=scoped_order_id,
+                        )
+                    current = self.state.get(sym)
+                    if current is None:
+                        recovered += 1
+                        continue
+                    if (not same_position_generation(current, live)
+                            or current.get("buy_time") != live.get("buy_time")
+                            or current.get(_FULL_EXIT_CLIENT_ID) != cid
+                            or current.get("accounting_pending") is True):
+                        continue
+                    if not scoped_flat:
+                        if not _offline_accounting_retry_due(current):
+                            continue
+                        _defer_offline_accounting_retry(self, sym, current, expected_fields={
+                            "buy_time": live.get("buy_time"), _FULL_EXIT_CLIENT_ID: cid,
+                        })
+                        continue
+                    live = current
                 if self._still_open_on_exchange(sym, side):
                     _defer_offline_accounting_retry(self, sym, live)
                     continue
@@ -4636,6 +4891,11 @@ class FuturesExitsMixin:
 
         )
 
+        opening_fields = (
+            "entry_id", "buy_time", "position_type",
+            "futures_entry_client_order_id", "futures_entry_order_id",
+        )
+
 
 
         if d.get("accounting_pending_partials") and (
@@ -4646,7 +4906,8 @@ class FuturesExitsMixin:
 
             live = self.state.get(sym)
 
-            if not isinstance(live, dict) or not same_position_generation(live, d):
+            if (not isinstance(live, dict) or not same_position_generation(live, d)
+                    or live.get("buy_time") != d.get("buy_time")):
 
                 return
 
@@ -4656,6 +4917,7 @@ class FuturesExitsMixin:
 
             from core.futures_bot_reconcile import _heal_futures_entry_price_basis
 
+            opening = tuple(d.get(key) for key in opening_fields)
             if not _heal_futures_entry_price_basis(self, sym, d):
 
                 _protect_unpriced_futures_position(self, sym, d)
@@ -4664,7 +4926,8 @@ class FuturesExitsMixin:
 
             d = self.state.get(sym)
 
-            if not isinstance(d, dict):
+            if (not isinstance(d, dict)
+                    or tuple(d.get(key) for key in opening_fields) != opening):
 
                 return
 
@@ -4702,7 +4965,8 @@ class FuturesExitsMixin:
 
                     live = self.state.get(sym)
 
-                    if not isinstance(live, dict):
+                    if (not isinstance(live, dict) or not same_position_generation(live, d)
+                            or live.get("buy_time") != d.get("buy_time")):
 
                         return
 
@@ -4746,11 +5010,9 @@ class FuturesExitsMixin:
 
                     live = self.state.get(sym)
 
-                    if not isinstance(live, dict) or not live.get(
-
-                        "accounting_pending"
-
-                    ):
+                    if (not isinstance(live, dict) or not same_position_generation(live, d)
+                            or live.get("buy_time") != d.get("buy_time")
+                            or not live.get("accounting_pending")):
 
                         return
 
@@ -4781,11 +5043,8 @@ class FuturesExitsMixin:
 
             live = d
 
-        if not isinstance(live, dict):
-
-            return
-
-        if not same_position_generation(live, d) and live != d:
+        if (not isinstance(live, dict) or live.get("buy_time") != d.get("buy_time")
+                or (not same_position_generation(live, d) and live != d)):
 
             return
 
@@ -4799,13 +5058,15 @@ class FuturesExitsMixin:
 
             from core.futures_bot_reconcile import _heal_futures_entry_price_basis
 
+            opening = tuple(d.get(key) for key in opening_fields)
             if not _heal_futures_entry_price_basis(self, sym, d):
 
                 return
 
             d = self.state.get(sym)
 
-            if not isinstance(d, dict):
+            if (not isinstance(d, dict)
+                    or tuple(d.get(key) for key in opening_fields) != opening):
 
                 return
 
@@ -4827,7 +5088,8 @@ class FuturesExitsMixin:
 
                     live = self.state.get(sym)
 
-                    if not isinstance(live, dict):
+                    if (not isinstance(live, dict) or live.get("buy_time") != d.get("buy_time")
+                            or (not same_position_generation(live, d) and live != d)):
 
                         return
 
@@ -4855,104 +5117,7 @@ class FuturesExitsMixin:
 
                         return
 
-                    pos_type = str(live.get("position_type") or "").upper()
-
-                    entry = FuturesExitsMixin._safe_positive_price(
-
-                        live.get("buy")
-
-                    )
-
-                    margin = FuturesExitsMixin._safe_positive_float(
-
-                        live.get("invested_usdt"), 0.0
-
-                    )
-
-                    leverage = FuturesExitsMixin._safe_positive_float(
-
-                        live.get("leverage"), 0.0
-
-                    )
-
-                    amount = FuturesExitsMixin._safe_nonnegative_amount(
-
-                        live.get("amount")
-
-                    )
-
-                    if (
-
-                        pos_type not in ("LONG", "SHORT")
-
-                        or entry <= 0
-
-                        or margin <= 0
-
-                        or leverage <= 0
-
-                        or amount <= 0
-
-                    ):
-
-                        log_event(
-
-                            f"{sym}: pending close has invalid position accounting basis",
-
-                            "ERROR",
-
-                        )
-
-                        return
-
-                    liq_price = FuturesExitsMixin._safe_positive_price(
-
-                        live.get("liquidation_price")
-
-                    )
-
-                    current = FuturesExitsMixin._safe_positive_price(
-
-                        live.get("last_price")
-
-                    ) or entry
-
-                    if live.get("oversize_rollback_pending"):
-
-                        reason = str(live.get("oversize_rollback_reason") or "Oversized Entry Rollback")
-
-                    else:
-
-                        reason = str(live.get("pending_close_reason") or live.get("verified_flat_reason")
-
-                                     or "Pending Full Close Retry")
-
-                    self._execute_full_close(
-
-                        sym,
-
-                        live,
-
-                        current,
-
-                        0.0,
-
-                        0.0,
-
-                        entry,
-
-                        liq_price,
-
-                        margin,
-
-                        leverage,
-
-                        pos_type,
-
-                        reason=reason,
-
-                    )
-
+                    FuturesExitsMixin._retry_futures_full_close_locked(self, sym, live)
             except Exception as exc:
 
                 self._log_error(f"retry pending full close {sym}", exc)
@@ -4967,11 +5132,8 @@ class FuturesExitsMixin:
 
             live = d
 
-        if not isinstance(live, dict):
-
-            return
-
-        if not same_position_generation(live, d) and live != d:
+        if (not isinstance(live, dict) or live.get("buy_time") != d.get("buy_time")
+                or (not same_position_generation(live, d) and live != d)):
 
             return
 
@@ -5096,6 +5258,7 @@ class FuturesExitsMixin:
             try:
 
                 from bot_utils import futures_contract_size_or_none
+                from trading.futures_partial_exit_policy import sim_entry_contract_size
 
 
 
@@ -5109,7 +5272,7 @@ class FuturesExitsMixin:
 
                     amount=d.get("amount"),
 
-                    contract_size=futures_contract_size_or_none(
+                    contract_size=sim_entry_contract_size(self, d) or futures_contract_size_or_none(
 
                         self.ex, f"{sym}/USDT:USDT"
 
@@ -5472,10 +5635,12 @@ class FuturesExitsMixin:
         partial_block_active = _partial_tp_block_active(self, sym, d)
 
         pending_partial_intent = _has_futures_partial_exit_intent(d)
+        from trading.position_activity import MEXC_TERMINAL_PARTIAL_FILL
+        terminal_partial_for_exit = sell_trigger and type(d.get(MEXC_TERMINAL_PARTIAL_FILL)) is dict
 
         if (
 
-            not protection_only and (pending_partial_intent
+            not protection_only and ((pending_partial_intent and not terminal_partial_for_exit)
 
             or (
 
@@ -5525,7 +5690,7 @@ class FuturesExitsMixin:
 
                 )
 
-                if live_pending_partial or (
+                if (live_pending_partial and not (sell_trigger and type(live.get(MEXC_TERMINAL_PARTIAL_FILL)) is dict)) or (
 
                     not sell_trigger
 
@@ -5601,7 +5766,8 @@ class FuturesExitsMixin:
 
                     return
 
-                if _has_futures_partial_exit_intent(live):
+                if (_has_futures_partial_exit_intent(live)
+                        and type(live.get(MEXC_TERMINAL_PARTIAL_FILL)) is not dict):
 
                     self._execute_partial_tp(
 
@@ -6486,93 +6652,86 @@ class FuturesExitsMixin:
 
     ) -> bool:
 
+        from bot_utils.state_persist import _valid_buy_time
+        from bot_utils.trade_state import _position_generation_key, update_many_if_current
+
+        getter = getattr(self.state, "get", None)
+        buy_time = expected_row.get("buy_time") if expected_row is not None else None
+        opening_guard = {"expected_fields": {"buy_time": buy_time}} if buy_time else {}
+
+        def read_opening():
+            # True is the observed opening, False is a proven replacement or
+            # absence, and None means the read cannot distinguish the opening.
+            if expected_row is None or not callable(getter):
+                return True, None
+            live = getter(sym)
+            if live is None:
+                return False, None
+            if not isinstance(live, dict):
+                return None, None
+            if live == expected_row or live == {**expected_row, **fields}:
+                return True, live
+            current_generation = _position_generation_key(live)
+            expected_generation = _position_generation_key(expected_row)
+            if current_generation is None or expected_generation is None:
+                return None, live
+            if current_generation != expected_generation:
+                return False, live
+            live_time = live.get("buy_time")
+            if live_time == buy_time:
+                return True, live
+            if _valid_buy_time(live_time) and _valid_buy_time(buy_time):
+                return False, live
+            return None, live
+
         try:
-
+            same_opening, _ = read_opening()
+            if same_opening is False:
+                return False
+            if same_opening is None:
+                raise ValueError("close fragment opening unavailable")
             if expected_row is None:
-
                 persisted = self.state.update_many(sym, fields)
+            elif getattr(self, "BOT_NAME", None) == "CROSS":
+                from trading.original_cross_state_capture import invoke_original_cross_full_exit_fragment_update
 
+                persisted = invoke_original_cross_full_exit_fragment_update(
+                    self, update_many_if_current, self.state, sym, fields, expected_row,
+                    **opening_guard,
+                )
             else:
-
-                from bot_utils.trade_state import (
-
-                    same_position_generation, update_many_if_current,
-
+                persisted = update_many_if_current(
+                    self.state, sym, fields, expected_row, **opening_guard,
                 )
 
-
-
-                getter = getattr(self.state, "get", None)
-
-                if callable(getter):
-
-                    live = getter(sym)
-
-                    if not same_position_generation(live, expected_row) and live != expected_row:
-
-                        return False
-
-                if getattr(self, "BOT_NAME", None) == "CROSS":
-
-                    from trading.original_cross_state_capture import invoke_original_cross_full_exit_fragment_update
-
-                    persisted = invoke_original_cross_full_exit_fragment_update(
-
-                        self, update_many_if_current, self.state, sym, fields, expected_row,
-
-                    )
-
-                else:
-
-                    persisted = update_many_if_current(
-
-                        self.state, sym, fields, expected_row,
-
-                    )
-
-                if callable(getter):
-
-                    live = getter(sym)
-
-                    if not same_position_generation(live, expected_row) and live != {
-
-                        **expected_row, **fields,
-
-                    }:
-
-                        return False
-
+            same_opening, live = read_opening()
+            if same_opening is False:
+                return False
+            if persisted is not None and persisted is not True:
+                failure = "state persistence returned non-success"
+            elif same_opening is None or (live is not None and any(
+                    key not in live or live[key] != value for key, value in fields.items())):
+                failure = "state readback differs"
+            else:
+                failure = None
         except Exception as exc:
-
-            FuturesExitsMixin._block_close_fragment_recovery(
-
-                self, sym, log_event, type(exc).__name__
-
-            )
-
+            failure = type(exc).__name__
             self._log_error(f"persist close fragment {sym}", exc)
+            try:
+                same_opening, _ = read_opening()
+            except Exception as read_error:
+                same_opening = None
+                self._log_error(f"read close fragment opening {sym}", read_error)
+            if same_opening is False:
+                return False
 
+        if failure is not None:
+            FuturesExitsMixin._block_close_fragment_recovery(self, sym, log_event, failure)
             return False
-
-        if persisted is not None and persisted is not True:
-
-            FuturesExitsMixin._block_close_fragment_recovery(
-
-                self, sym, log_event, "state persistence returned non-success"
-
-            )
-
-            return False
-
         blocked = getattr(self, "_close_fragment_recovery_blocked", None)
-
         if isinstance(blocked, set):
-
             blocked.discard(sym)
-
         return True
-
-
 
   #  Full close 
 
@@ -6582,7 +6741,7 @@ class FuturesExitsMixin:
 
                               entry, liq_price, margin, lev, pos_type,
 
-                              reason) -> None:
+                              reason, *, scoped_order_id=None, shutdown_close=False) -> float | None:
 
         """Close the remaining position via reduce-only market order.
 
@@ -6601,6 +6760,7 @@ class FuturesExitsMixin:
         from core.database import save_trade_db
 
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
+        from bot_utils.trade_state import same_position_generation
 
         from trading.risk_manager import analyze_and_adapt
 
@@ -6611,6 +6771,10 @@ class FuturesExitsMixin:
                                  verify_position_closed)
 
 
+
+        if self.simulation and (d.get("accounting_pending") or d.get("accounting_already_booked")
+                                or d.get("verified_flat_pending_accounting")):
+            return
 
         close_started_mono = time.monotonic()
 
@@ -6650,11 +6814,17 @@ class FuturesExitsMixin:
 
             ):
 
-                log_event(f"{sym}: pending partial exit must recover before full close", "WARN")
+                if (scoped_order_id is not None or not same_position_generation(current, d)
+                        or current.get('buy_time') != d.get('buy_time')
+                        or current.get('position_type') != pos_type or d.get('position_type') != pos_type
+                        or not _carry_mexc_terminal_partial_into_full_close(self, sym, current, symbol_full, pos_type, reason)):
+                    log_event(f"{sym}: pending partial exit must recover before full close", "WARN")
+                    return
+                d.update(current)
 
-                return
-
-        if (d.get("verified_flat_pending_accounting")
+        if scoped_order_id is not None and not d.get(_FULL_EXIT_CLIENT_ID):
+            return
+        if (d.get("verified_flat_pending_accounting") and scoped_order_id is None
 
                 and not _has_unresolved_futures_full_exit(self, d)):
 
@@ -6724,9 +6894,10 @@ class FuturesExitsMixin:
 
             return
 
-        contract_size = FuturesExitsMixin._safe_positive_float(
-
-            self._get_contract_size(symbol_full), 0.0)
+        contract_size = (FuturesExitsMixin._safe_positive_float(d.get("entry_contract_size"), 0.0)
+                         or FuturesExitsMixin._safe_positive_float(d.get("contract_size"), 0.0))
+        if not contract_size:
+            contract_size = FuturesExitsMixin._safe_positive_float(self._get_contract_size(symbol_full), 0.0)
 
         exch_oid = None  # real order id - unique trade-dedup key
 
@@ -6885,6 +7056,7 @@ class FuturesExitsMixin:
                         log_event=log_event,
 
                         log_struct=log_struct,
+                        **({"shutdown_close": True} if shutdown_close else {}),
 
                     )
 
@@ -6899,6 +7071,14 @@ class FuturesExitsMixin:
                         or order_id_text_or_none(order.get("orderId"))
 
                     )
+                    if scoped_order_id is not None:
+                        from bot_utils.futures_order import _explicit_client_order_ids, _explicit_order_ids
+                        from core.futures_bot_reconcile import _trade_reduce_only_evidence
+
+                        if (_explicit_order_ids(order) != {scoped_order_id}
+                                or _explicit_client_order_ids(order) != {d[_FULL_EXIT_CLIENT_ID]}
+                                or _trade_reduce_only_evidence(order) != (True, True)):
+                            return
 
                     try:
 
@@ -6924,7 +7104,7 @@ class FuturesExitsMixin:
 
                             expected_amount=close_amount,
 
-                            contract_size=d.get("entry_contract_size") or d.get("contract_size"),
+                            contract_size=contract_size or None,
 
                         )
 
@@ -7164,9 +7344,15 @@ class FuturesExitsMixin:
 
 
 
+        if self.simulation and d.get("funding_close_time") is not None:
+            # Match the cutoff to the newly valued SIM close before writing its WAL.
+            d = dict(d, funding_close_time=None)
+
         from bot_utils.futures_funding import freeze_funding_close_time
 
-        sell_time = freeze_funding_close_time(self.state, sym, d, _utc_now_str())
+        sell_time = freeze_funding_close_time(
+            self.state, sym, d, _utc_now_str(), require_current_opening=True,
+        )
 
         if sell_time is None:
 
@@ -7275,11 +7461,16 @@ class FuturesExitsMixin:
             d.get("funding_booked_on_partials"), 0.0)
 
         from trading.position_cash_runtime import (
-            is_position_cash_candidate, resolve_position_cash_fragment, frozen_position_cash_fragment)
+            MEXC_CLOSE_CID_FIELD, is_mexc_whole_position_cash, mexc_whole_close_client_id,
+            resolve_mexc_whole_position_cash, is_position_cash_candidate,
+            resolve_position_cash_fragment, frozen_position_cash_fragment)
+        from bot_utils.futures_funding import has_pending_funding_scope_conflict
         stored_position_cash = (type(d.get("accounting_pending_funding_evidence")) is dict
             and d["accounting_pending_funding_evidence"].get("schema_version") == 2)
-        position_cash_candidate = not self.simulation and (stored_position_cash or is_position_cash_candidate(
-            d, bot_name=self.BOT_NAME, symbol=sym, contract_size=contract_size))
+        mexc_whole_cash = not self.simulation and is_mexc_whole_position_cash(self.ex, d, bot_name=self.BOT_NAME)
+        position_cash_candidate = not self.simulation and not mexc_whole_cash and (
+            stored_position_cash or is_position_cash_candidate(d, bot_name=self.BOT_NAME, symbol=sym, contract_size=contract_size))
+        mexc_close_cid = mexc_whole_close_client_id(d) if mexc_whole_cash else None
         # Scale by ACTUAL remaining ratio via the safe helper so a corrupted
 
         # original_amount can't crash the math.
@@ -7315,6 +7506,18 @@ class FuturesExitsMixin:
             if cash_fragment is not None:
                 funding_pd, funding_evidence = cash_fragment
                 funding_history_resolved = True
+        elif mexc_whole_cash:
+            cash_fragment = resolve_mexc_whole_position_cash(self.ex, bot_name=self.BOT_NAME, symbol=sym,
+                row=d, sell_time=sell_time, closed_amount=current_amount, contract_size=contract_size,
+                exchange_order_id=exch_oid, close_client_order_id=mexc_close_cid)
+            funding_resolution_pending = cash_fragment is None
+            if cash_fragment is not None:
+                funding_pd, funding_evidence = cash_fragment
+                sell_time = funding_evidence['binding']['sell_time']
+                funding_history_resolved = True
+        elif not self.simulation and has_pending_funding_scope_conflict(d):
+            funding_evidence = d["accounting_pending_funding_evidence"]
+            funding_resolution_pending = True
         elif not self.simulation:
             try:
                 notional = margin * lev if margin > 0 else 0.0
@@ -7608,22 +7811,22 @@ class FuturesExitsMixin:
         if not self.simulation:
 
             pending_close.update(_futures_full_exit_clear_fields())
+            if mexc_whole_cash and mexc_close_cid is not None:
+                pending_close[MEXC_CLOSE_CID_FIELD] = mexc_close_cid
+                if funding_history_resolved:
+                    pending_close['funding_close_time'] = sell_time
 
-        from bot_utils.trade_state import (
-
-            same_position_generation,
-
-            update_many_if_current,
-
-        )
+        from bot_utils.trade_state import update_many_if_current
 
         try:
 
             from trading.original_futures_state_capture import invoke_original_futures_state_update
 
+            opening_fields = {"buy_time": d["buy_time"]}
             pending_persisted = invoke_original_futures_state_update(
 
-                self, 'terminal_wal', update_many_if_current, self.state, sym, pending_close, d
+                self, 'terminal_wal', update_many_if_current, self.state, sym, pending_close, d,
+                expected_fields=opening_fields,
 
             )
 
@@ -7644,6 +7847,7 @@ class FuturesExitsMixin:
                     )
 
                     and isinstance(current, dict)
+                    and current.get("buy_time") == opening_fields["buy_time"]
 
                     and all(
 
@@ -7885,7 +8089,7 @@ class FuturesExitsMixin:
 
         })
 
-        FuturesExitsMixin._cleanup_accounted_close_state(self, sym, cleanup_row)
+        cleaned = FuturesExitsMixin._cleanup_accounted_close_state(self, sym, cleanup_row)
 
         try:
 
@@ -7894,6 +8098,9 @@ class FuturesExitsMixin:
         except Exception as e:
 
             self._log_error("analyze_and_adapt", e)
+
+        if shutdown_close and cleaned:
+            return profit_usdt
 
 
 

@@ -51,7 +51,7 @@ OBSERVATION_SPECS = {
 _COMMON = {'schema_version', 'kind', 'observation_id', 'scope', 'operation_id',
     'invocation_id', 'basket_operation_id', 'caller_loaded', 'observed_interval',
     'verification_flags'}
-_CROSS_APPLY_POLICY_ROLES = (
+_CROSS_APPLY_LEGACY_POLICY_ROLES = (
     'trading.cross_execution_policy.run_cross_apply',
     'trading.cross_execution_policy.run_cross_neutrality',
     'core.cross_bot.CrossBot._enforce_neutrality',
@@ -59,6 +59,9 @@ _CROSS_APPLY_POLICY_ROLES = (
     'core.cross_bot._cross_apply_claim_check',
     'core.cross_bot._cross_apply_balance_reader',
     'trading.original_cross_runtime_capture.observe_original_cross_apply_policy',
+)
+_CROSS_APPLY_POLICY_ROLES = (
+    *_CROSS_APPLY_LEGACY_POLICY_ROLES, 'core.cross_bot.CrossBot._neutrality_book_legs',
 )
 _NUMERIC_RESULT = ('contracts', 'contract_size', 'fill_price', 'leverage', 'margin_usdt', 'fees_paid')
 _RESULT = (*_NUMERIC_RESULT, 'entry_verified', 'margin_from_fill', 'quantity_unit')
@@ -146,7 +149,11 @@ def validate_original_cross_basket_observation(value):
     if 'apply_policy_loaded' in value:
         if value['phase'] not in ('apply_started', 'apply_completed', 'apply_incomplete'):
             raise ValueError('shared apply source roles require an apply phase')
-        _shape(value['apply_policy_loaded'], _CROSS_APPLY_POLICY_ROLES)
+        pins = value['apply_policy_loaded']
+        roles = (_CROSS_APPLY_LEGACY_POLICY_ROLES
+                 if type(pins) is dict and set(pins) == set(_CROSS_APPLY_LEGACY_POLICY_ROLES)
+                 else _CROSS_APPLY_POLICY_ROLES)
+        _shape(pins, roles)
         for loaded_manifest_sha in value['apply_policy_loaded'].values():
             _hex(loaded_manifest_sha)
     if 'apply_universe_ref' in value:

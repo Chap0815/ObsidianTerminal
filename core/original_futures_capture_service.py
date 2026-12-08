@@ -305,7 +305,11 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         if getattr(self,'_market_sources_enabled',False)is not True:
             raise ValueError('explicit original FUTURES market capture required')
         from trading.original_futures_market_capture import _ScanScope
-        from trading.native_training_qualification import _origin, original_quote_source_deadline
+        from trading.native_training_qualification import (
+            OriginalQuoteSourceDeadlineExpired, _ORIGINAL_QUOTE_SOURCE_DEADLINE,
+            _origin, _require_quote_source_time,
+            original_quote_source_deadline,
+        )
         if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= time.monotonic():
             raise ValueError('live unchanged original scan deadline required')
         with original_quote_source_deadline(deadline):
@@ -318,19 +322,31 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             result=function(deadline_monotonic=deadline)
             operations=tuple(scope['operations'])
             child_nodes=tuple(body for _,body,_ in scope['nodes'] if body['entry_id'] is not None)
-        if not binding.matches(native):raise ValueError('original FUTURES scan POST changed')
-        scan_scope.retain_timed_out_ticker_clone()
+        post_verified = False
+        try:
+            with original_quote_source_deadline(deadline):
+                post_deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+                _require_quote_source_time(post_deadline)
+                if not binding.matches(native):
+                    raise ValueError('original FUTURES scan POST changed')
+                _require_quote_source_time(post_deadline)
+            post_verified = True
+        except OriginalQuoteSourceDeadlineExpired:
+            self._failures += 1
+        if post_verified:
+            scan_scope.retain_timed_out_ticker_clone()
         if operations:
             # Transfer bounded ownership before inspecting the DAG. A later
             # reader can retry selection even if this scan's handoff stops.
             roster = tuple(getattr(self, '_market_producer_emissions', {}).values())
             for operation in operations:
                 operation._futures_market_producer_emissions = roster
-        try:
-            self._handoff_scan_market_producers(operations, child_nodes, deadline_monotonic=deadline)
-        except Exception:
-            # A failed handoff must keep the service's evidence for retry.
-            self._failures += 1
+        if post_verified:
+            try:
+                self._handoff_scan_market_producers(operations, child_nodes, deadline_monotonic=deadline)
+            except Exception:
+                # A failed handoff must keep the service's evidence for retry.
+                self._failures += 1
         return result,operations
 
     def _sweep_market_producers(self, *, deadline_monotonic=None):

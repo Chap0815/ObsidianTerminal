@@ -210,7 +210,7 @@ def diagnose_campaign(connection, provider, campaign, event):
     )
     from trading.funding_evidence import decode_funding_evidence, serialize_funding_evidence
     from trading.historical_futures_evidence import HistoricalFundingTimeline
-    from trading.execution_cost_model import validate_execution_cost_arrival, validate_execution_cost_fill
+    from trading.execution_cost_model import validate_execution_cost_pair
     from trading.capture_replay_validation import _capture_contract_anchor
 
     identity = event["entry_id"]
@@ -237,8 +237,7 @@ def diagnose_campaign(connection, provider, campaign, event):
     anchor = _capture_contract_anchor(arrival, fill)
     if anchor is None or any(_stamp(row["measured_at"]) != anchor for row in facts["stages"]):
         raise ValueError("model_current_entry_capture_contract_required")
-    validate_execution_cost_arrival(arrival)
-    validate_execution_cost_fill(fill)
+    validate_execution_cost_pair(arrival, fill)
     entry_price = _number(fill.get("average_fill_price"), positive=True)
     entry_notional = _number(arrival.get("notional_usdt"), positive=True)
     _number(arrival.get("amount"), positive=True)

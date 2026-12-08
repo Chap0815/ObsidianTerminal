@@ -578,15 +578,21 @@ def export_original_physical_partial_recovery_graph(connection, request_event_id
     """Export a fully returned schema-8 partial recovery as historical DATA."""
     return _export_original_graph(connection, request_event_id, completion_event_id,
         expected_scope=expected_scope, expected_invocation_id=expected_invocation_id,
-        cutoff_ms=cutoff_ms, physical_partial_recovery=True)
+        cutoff_ms=cutoff_ms, physical_family='physical_partial_recovery')
+
+
+def export_original_physical_partial_graph(connection, request_event_id, completion_event_id, *,
+        expected_scope, expected_invocation_id, cutoff_ms):
+    """Export a fully recorded schema-7 initial partial close as historical DATA."""
+    return _export_original_graph(connection, request_event_id, completion_event_id,
+        expected_scope=expected_scope, expected_invocation_id=expected_invocation_id,
+        cutoff_ms=cutoff_ms, physical_family='physical_partial')
 
 
 def _export_original_graph(connection, request_event_id, completion_event_id, *,
         expected_scope, expected_invocation_id, cutoff_ms, family=None, monitor_row=False, fair_expiry=False,
-        physical_partial_recovery=False):
-    current_family = 'monitor_row' if monitor_row else None
-    if physical_partial_recovery:
-        current_family = 'physical_partial_recovery'
+        physical_family=None):
+    current_family = 'monitor_row' if monitor_row else physical_family
     connections=tuple(connection)if type(connection)in(list,tuple)else(connection,)
     budget=_Budget()
     graph=read_original_close_graph(connections,request_event_id,completion_event_id,
@@ -594,7 +600,7 @@ def _export_original_graph(connection, request_event_id, completion_event_id, *,
         cutoff_ms=cutoff_ms,_family=family,_budget=budget,_current_futrend_family_name=current_family)
     payload = _graph_export_payload(connections, graph, budget, family=family, monitor_row=monitor_row,
 
-                                    fair_expiry=fair_expiry, physical_partial_recovery=physical_partial_recovery)
+                                    fair_expiry=fair_expiry, physical_family=physical_family)
     raw = _graph_export_bytes(payload, deadline=budget.deadline)
     _graph_export_preflight(raw,budget.deadline)
     budget.check()
@@ -603,7 +609,7 @@ def _export_original_graph(connection, request_event_id, completion_event_id, *,
 
 def _graph_export_payload(connections, graph, budget, *, family=None, monitor_row=False, joined_close=False,
 
-                          fair_expiry=False, physical_partial_recovery=False):
+                          fair_expiry=False, physical_family=None):
     from trading.original_persistence_receipts import digest
     if(graph is None or graph['state']!='RECORDED'or graph['graph_complete']is not True
             or graph['linked_evidence_available_at_cutoff']is not True
@@ -611,8 +617,9 @@ def _graph_export_payload(connections, graph, budget, *, family=None, monitor_ro
         raise ValueError('complete historically available original graph required for export')
     if monitor_row:
         kind, domain = 'original_futrend_monitor_row_graph_event_v1', 'monitor_row'
-    elif physical_partial_recovery:
-        kind, domain = 'original_futrend_physical_partial_recovery_graph_event_v1', 'physical_partial_recovery'
+    elif physical_family is not None:
+        kind = _current_futrend_family(physical_family)[0]
+        domain = physical_family
     elif family is None:
         kind, domain = CLOSE_GRAPH_KIND, 'close'
     else:
@@ -637,10 +644,10 @@ def _graph_export_payload(connections, graph, budget, *, family=None, monitor_ro
         if any(event['phase'] == 'completion' and event['outcome']['status'] != 'returned'
                and event['request_event_id'] != expiry_id for event in events):
             raise ValueError('standalone monitor row wire export requires returned native pairs')
-    elif physical_partial_recovery and any(
+    elif physical_family is not None and any(
             event['phase'] == 'completion' and event['outcome']['status'] != 'returned'
             for event in events):
-        raise ValueError('physical partial recovery wire export requires returned native pairs')
+        raise ValueError('physical partial wire export requires returned native pairs')
     selected={event['record_id']:event for event in events}
     if len(selected)!=len(events):raise ValueError('original graph event identity repeats')
     for pair in graph['pairs']:

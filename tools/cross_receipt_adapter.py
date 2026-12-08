@@ -716,11 +716,11 @@ def read_cross_lifecycle_data(connection, *, entry_receipts, owner_receipts,
                 key: join[key] for key in ('symbol','entry_id','direction','filled_contracts','contract_size',
                     'filled_margin_usdt','sql_margin_usdt','trade_id','owner_record_id','finance_record_id',
                     'terminal_wal_observation_id','terminal_remove_observation_id',
-                    'full_exit_fragment_observation_ids','cumulative_close_state')},
+                    'full_exit_fragment_observation_ids','cumulative_close_state','booked_terminal_costs')},
             original_offline_accounting_join=None if offline is None else {
                 key: offline[key] for key in ('symbol','entry_id','direction','accounting_contracts',
                     'sql_margin_usdt','accounting_sell_time','trade_id','owner_record_id','finance_record_id',
-                    'terminal_wal_observation_id','terminal_remove_observation_id')},
+                    'terminal_wal_observation_id','terminal_remove_observation_id','booked_terminal_costs')},
             offline_accounting_available_by_ms=leg['offline_accounting_available_by_ms'],
         ))
     data = dict(kind='cross_original_lifecycle_reader_projection_v1', state=result['state'],

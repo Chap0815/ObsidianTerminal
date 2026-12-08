@@ -119,7 +119,7 @@ _EVENT_SOURCE_FILES = (
     'tools/futrend_caller_replay.py', 'trading/futrend_entry_policy.py',
     'tools/futrend_close_replay_ports.py', 'tools/futures_partial_replay_ports.py',
     'tools/futrend_flow_replay_ports.py', 'trading/futrend_flow_helpers.py',
-    'trading/futrend_close_policy.py', 'trading/futures_partial_exit_policy.py',
+    'trading/futrend_close_policy.py', 'trading/close_protection.py', 'trading/futures_partial_exit_policy.py',
     'trading/entry_quality.py',
     'tools/backtester.py', 'tools/simulation_workspace.py',
     'trading/file_paths.py',

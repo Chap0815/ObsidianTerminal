@@ -1401,7 +1401,7 @@ _SOURCES = (
     "core/original_recovery_graph_reader.py", "core/original_retry_reader.py",
     "trading/futrend_execution_policy.py", "trading/futrend_entry_policy.py",
     "trading/futures_partial_exit_policy.py",
-    "trading/futrend_close_policy.py", "trading/futrend_flow_helpers.py",
+    "trading/futrend_close_policy.py", "trading/close_protection.py", "trading/futrend_flow_helpers.py",
     "core/futures_bot_exits.py", "core/futures_bot_reconcile.py", "core/database.py",
     "trading/futures_math.py", "trading/fee_math.py", "trading/safe_numeric.py",
     "trading/experiment_registry.py", "trading/experiment_registry_contract.py",

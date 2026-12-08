@@ -130,7 +130,8 @@ def _persist_sim_tca_capture_failure(
 
 def prepare_simulated_entry_book(*, exchange, symbol: str, side: str,
                                  amount: float, contract_size: float,
-                                 depth_levels: int = 20):
+                                 depth_levels: int = 20,
+                                 deadline_monotonic: float | None = None):
     """Read one budgeted public arrival before the SIM fill, or return no book.
 
     The caller freezes its fill only afterwards. No order, candidate mutation or
@@ -138,8 +139,11 @@ def prepare_simulated_entry_book(*, exchange, symbol: str, side: str,
     """
     reservation = None
     endpoint = "candidate_microstructure_fetch_order_book"
+    def expired():
+        return deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+
     try:
-        if _sim_tca_rate_limit_active():
+        if expired() or _sim_tca_rate_limit_active():
             return None
         markets = getattr(exchange, "markets", None)
         market = markets.get(symbol) if isinstance(markets, dict) else None
@@ -156,10 +160,25 @@ def prepare_simulated_entry_book(*, exchange, symbol: str, side: str,
             return None
         from bot_utils.api_budget import try_consume_api_call
 
-        reservation = _consume_with_optional_reservation(try_consume_api_call, endpoint)
-        if not reservation:
+        if deadline_monotonic is None:
+            reservation = _consume_with_optional_reservation(try_consume_api_call, endpoint)
+        else:
+            reservation = try_consume_api_call(endpoint, return_reservation=True,
+                                               deadline_monotonic=deadline_monotonic)
+        if not reservation or expired():
             return None
-        raw = exchange.fetch_order_book(symbol, limit=levels)
+        if deadline_monotonic is None:
+            raw = exchange.fetch_order_book(symbol, limit=levels)
+        else:
+            from trading.screener import owned_public_transport_timeout
+
+            fetch = exchange.fetch_order_book
+            with owned_public_transport_timeout(exchange, fetch, deadline_monotonic) as within_deadline:
+                if not within_deadline or expired():
+                    return None
+                raw = fetch(symbol, limit=levels)
+        if expired():
+            return None
         received = float(exchange_clock.now_ms())
         if not math.isfinite(received) or received <= 0:
             raise ValueError("SIM arrival receipt time is invalid")
@@ -175,6 +194,8 @@ def prepare_simulated_entry_book(*, exchange, symbol: str, side: str,
         from trading.execution_quality import build_arrival_tca
 
         build_arrival_tca(book, side=side, amount=amount, local_time_ms=int(received))
+        if expired():
+            return None
         return book, received
     except Exception as exc:
         try:
@@ -182,7 +203,10 @@ def prepare_simulated_entry_book(*, exchange, symbol: str, side: str,
             from bot_utils.network_retry import is_rate_limited
 
             if isinstance(reservation, ApiCallReservation):
-                record_api_error(endpoint, reservation)
+                options = {} if deadline_monotonic is None else {
+                    "reservation_deadline_monotonic": deadline_monotonic,
+                }
+                record_api_error(endpoint, reservation, **options)
             if is_rate_limited(exc):
                 _open_sim_tca_rate_limit_cooldown()
         except Exception:

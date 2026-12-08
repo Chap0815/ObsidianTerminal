@@ -44,6 +44,10 @@ class LeverageNotSetError(Exception):
         self.cause = cause
 
 
+class _UnconfirmedMexcLeverage(RuntimeError):
+    """The native setter returned without confirming the requested setting."""
+
+
 def is_authentication_error(exc: BaseException) -> bool:
     """Classify private-API credential failures without venue-specific gaps."""
     non_authentication_types = tuple(
@@ -1030,6 +1034,13 @@ def _throttle_admin(*, shutdown_event=None, deadline=None) -> None:
         _ADMIN_LAST[0] = _t.monotonic()
 
 
+def _mexc_admin_acknowledged(response) -> bool:
+    if type(response) is not dict or response.get("success") is not True:
+        return False
+    code = response.get("code")
+    return (type(code) is int and code == 0) or (type(code) is str and code == "0")
+
+
 def try_set_leverage(ex, leverage, symbol=None, direction=None,
                      margin_mode="isolated", *, shutdown_event=None,
                      deadline_monotonic=None,
@@ -1118,6 +1129,7 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
     if deadline_monotonic is not None and (admin_deadline is None or deadline_monotonic < admin_deadline):
         admin_deadline = deadline_monotonic
     authentication_failed = False
+    is_mexc = getattr(ex, "id", None) == "mexc"
     for params in attempts:
         # MEXC code 510 rate-limits bursty set_leverage during a multi-leg
         # rebalance  wait out the limit and retry the SAME (correct) param
@@ -1139,10 +1151,12 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
                         "futures set_leverage API budget exhausted"
                     )
                 request_issued = True
-                if params:
-                    invoke_native_close_leaf('exchange.set_leverage', ex.set_leverage, (leverage, symbol), {'params': params})
-                else:
-                    invoke_native_close_leaf('exchange.set_leverage', ex.set_leverage, (leverage, symbol))
+                kwargs = {"params": params} if params else {}
+                response = invoke_native_close_leaf(
+                    'exchange.set_leverage', ex.set_leverage, (leverage, symbol), kwargs,
+                )
+                if is_mexc and not _mexc_admin_acknowledged(response):
+                    raise _UnconfirmedMexcLeverage("MEXC leverage was not acknowledged")
                 return True, None
             except Exception as e:
                 last_err = e
@@ -1162,6 +1176,8 @@ def try_set_leverage(ex, leverage, symbol=None, direction=None,
                         )
                     except Exception:
                         pass
+                if isinstance(e, _UnconfirmedMexcLeverage):
+                    return False, e
                 if is_authentication_error(e):
                     authentication_failed = True
                     break
@@ -1310,15 +1326,7 @@ def safe_set_margin_mode(ex, mode: str = "isolated", symbol=None,
         request_issued = True
         if native_request is not None:
             response = invoke_native_close_leaf('exchange.contractPrivatePostPositionChangeLeverage', native_setter, (native_request,))
-            code = response.get("code") if type(response) is dict else None
-            if (
-                type(response) is not dict
-                or response.get("success") is not True
-                or not (
-                    (type(code) is int and code == 0)
-                    or (type(code) is str and code == "0")
-                )
-            ):
+            if not _mexc_admin_acknowledged(response):
                 raise RuntimeError("MEXC margin setting not acknowledged")
         else:
             invoke_native_close_leaf('exchange.set_margin_mode', ex.set_margin_mode, (mode, symbol), {'params': params})
@@ -2372,6 +2380,40 @@ def get_spot_exchange_connection():
     """Spot connection to the user's configured exchange (reads EXCHANGE from
     .env  MEXC, Bitget, Binance, ). Exchange-agnostic."""
     return get_exchange_connection()
+
+
+def get_public_spot_exchange_connection():
+    """Build a credential-free SPOT exchange for isolated SIM research."""
+    name = get_active_exchange_name()
+    if name in _UNSUPPORTED_EXCHANGES:
+        raise ConfigError(f"Unsupported spot exchange '{name}'")
+    config = {
+        "enableRateLimit": True,
+        "timeout": 30000,
+        "requests_trust_env": False,
+        "has": {"fetchCurrencies": False},
+        "options": {
+            "defaultType": "spot",
+            "fetchCurrencies": False,
+            "fetchMarkets": {"types": ["spot"]},
+        },
+    }
+    if _get("USE_PROXY", default="false").lower() == "true":
+        host = _get("PROXY_HOST", default="127.0.0.1")
+        port = _get("PROXY_PORT", default="10808")
+        proxy = f"http://{host}:{port}"
+        config["proxies"] = {"http": proxy, "https": proxy}
+    exchange = _ccxt_exchange_class(name)(config)
+    try:
+        return _finalize_connection(exchange)
+    except BaseException as primary:
+        try:
+            result = exchange.close()
+            if result is not None and result is not True:
+                primary.add_note("Public spot exchange close remained unconfirmed")
+        except BaseException as close_error:
+            primary.add_note("Public spot exchange close failed: " + type(close_error).__name__)
+        raise
 
 
 # DEPRECATED alias: the name implies Bitget but returns the configured venue.

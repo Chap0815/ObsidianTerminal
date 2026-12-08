@@ -826,7 +826,12 @@ def _validate_state(trades: dict,
         if raw_invested is not None:
             invested = _finite_float_or_none(raw_invested)
             if invested is None or invested < 0:
-                reconstructed = buy * amt / leverage
+                contract_size = 1.0
+                if require_position_type:
+                    entry_size = _finite_float_or_none(d.get("entry_contract_size"))
+                    if entry_size is not None and entry_size > 0:
+                        contract_size = entry_size
+                reconstructed = buy * amt * contract_size / leverage
                 if not math.isfinite(reconstructed):
                     rejected.append(f"{sym}(invested-overflow)")
                     continue

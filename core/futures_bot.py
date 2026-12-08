@@ -85,6 +85,11 @@ def _record_reserved_api_error(endpoint, reservation) -> None:
 
 
 _STATE_ROWS_UNSET = object()
+_SIM_TCA_ARRIVAL_ERRORS = {
+    "capture_contract_size_unavailable": "ContractSizeUnavailable",
+    "entry_orderbook_unavailable": "EntryOrderBookUnavailable",
+    "entry_orderbook_depth_unqualified": "EntryOrderBookDepthUnqualified",
+}
 
 
 class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
@@ -309,13 +314,14 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 raise ValueError("SIM fill time must be finite and positive")
             pending["fill_time_ms"] = fill_time_ms
         if arrival_unavailable_reason is not None:
-            allowed_reasons = {
-                "capture_contract_size_unavailable",
-                "entry_orderbook_unavailable",
-            }
-            if arrival_unavailable_reason not in allowed_reasons:
+            if arrival_unavailable_reason not in _SIM_TCA_ARRIVAL_ERRORS:
                 raise ValueError("SIM TCA arrival-unavailable reason is invalid")
             pending["arrival_unavailable_reason"] = arrival_unavailable_reason
+            from trading.candidate_microstructure import _simulated_execution_scope
+
+            scope = _simulated_execution_scope(getattr(self, "ex", None), symbol)
+            if scope["market_type"] == "swap":
+                pending["markout_swap_venue"] = scope["venue"]
         if feature_capsule is not None:
             from trading.candidate_feature_evidence import feature_capsule_for_pending
             decoded = feature_capsule_for_pending({**pending, "feature_capsule_v1": feature_capsule})
@@ -371,14 +377,10 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                         unavailable_reason
                         or "restart_recovery_without_arrival_book"
                     ),
-                    error_type=(
-                        "ContractSizeUnavailable"
-                        if unavailable_reason
-                        == "capture_contract_size_unavailable"
-                        else "EntryOrderBookUnavailable"
-                        if unavailable_reason == "entry_orderbook_unavailable"
-                        else "ArrivalBookNotRecoverable"
+                    error_type=_SIM_TCA_ARRIVAL_ERRORS.get(
+                        unavailable_reason, "ArrivalBookNotRecoverable"
                     ),
+                    markout_swap_venue=pending.get("markout_swap_venue"),
                 )
             elif not evidence_durable:
                 from trading.candidate_microstructure import (
@@ -1434,10 +1436,9 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 if valid and float(pending["fee_rate"]) >= 1.0:
                     valid = False
                 unavailable = pending.get("arrival_unavailable_reason")
-                if unavailable is not None and unavailable not in {
-                    "capture_contract_size_unavailable",
-                    "entry_orderbook_unavailable",
-                }:
+                if unavailable is not None and (
+                    not isinstance(unavailable, str) or unavailable not in _SIM_TCA_ARRIVAL_ERRORS
+                ):
                     valid = False
             filled_epoch = 0.0
             if valid:
@@ -2306,6 +2307,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         log_event,
     ) -> None:
         """Remove only dashboard rows absent from or older than local state."""
+        from trading.runtime_observability import _canonical_trade_timestamp
 
         def _entry_id(value):
             if not isinstance(value, str):
@@ -2319,37 +2321,38 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 return None
             return entry_id
 
-        actual = set(self.state.keys())
         for entry in get_futures_state(
                 self.BOT_NAME, mode_is_sim=self.simulation):
             sym = entry.get("symbol")
             if not sym:
                 continue
-            current = self.state.get(sym) if sym in actual else None
-            current_entry_id = _entry_id(
-                current.get("entry_id") if isinstance(current, dict) else None
-            )
-            dashboard_entry_id = _entry_id(entry.get("entry_id"))
-            generation_stale = (
-                current_entry_id is not None
-                and dashboard_entry_id != current_entry_id
-            )
-            if current is not None and not generation_stale:
-                continue
-            if dashboard_entry_id is not None:
-                removed = remove_futures_state(
-                    sym,
-                    self.BOT_NAME,
-                    mode_is_sim=self.simulation,
-                    expected_opened_at=entry.get("opened_at"),
-                    expected_entry_id=dashboard_entry_id,
+            current = self.state.get(sym)
+            dashboard_entry_id = entry.get("entry_id")
+            dashboard_opened_at = entry.get("opened_at")
+            if current is not None:
+                if not isinstance(current, dict):
+                    continue
+                current_entry_id = _entry_id(current.get("entry_id"))
+                current_time = _canonical_trade_timestamp(current.get("buy_time"))
+                dashboard_time = _canonical_trade_timestamp(dashboard_opened_at)
+                known_times = dashboard_time is not None and current_time is not None
+                if known_times and dashboard_time > current_time:
+                    continue
+                generation_stale = current_entry_id is not None and (
+                    _entry_id(dashboard_entry_id) != current_entry_id
+                    or (known_times and dashboard_time < current_time)
                 )
-            else:
-                removed = remove_futures_state(
-                    sym, self.BOT_NAME, mode_is_sim=self.simulation
-                )
+                if not generation_stale:
+                    continue
+            removed = remove_futures_state(
+                sym, self.BOT_NAME, mode_is_sim=self.simulation,
+                expected_mirror=(
+                    dashboard_entry_id, dashboard_opened_at,
+                    entry.get("entry_price"), entry.get("position_type"),
+                ),
+            )
             if removed is True:
-                detail = " generation" if generation_stale else " entry"
+                detail = " generation" if current is not None else " entry"
                 log_event(
                     f"Stale futures_state{detail} cleaned: {sym}", "INFO"
                 )
@@ -2794,6 +2797,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 last_heartbeat = time.monotonic()
                 last_runtime_status = last_heartbeat if initial_status_published is True else float("-inf")
                 self._last_hourly_status = 0.0
+                self._shutdown_coordinator_active = True
                 while not self._shutdown_event.is_set():
                     try:
                         if self._consume_launcher_shutdown_request(log_event):
@@ -2835,6 +2839,8 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                     self._shutdown_event.wait(timeout=2)
             except KeyboardInterrupt:
                 self._shutdown_handler(signum="KeyboardInterrupt")
+            finally:
+                self._shutdown_coordinator_active = False
         except KeyboardInterrupt:
             # Startup, including the optional observer launch, is inside this
             # protected scope too. Honor the received interrupt before waiting
@@ -3196,15 +3202,19 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             return False
         native_close = getattr(self, "_advance_launcher_native_close", None)
         authorized = getattr(self, "_launcher_close_generations", None)
+        signal_close = getattr(self, "_native_signal_close_requested", False)
+        close_reason = "Launcher close request"
         if (callable(native_close) and getattr(self, "simulation", None) is False
-                and authorized is not None and mode in (None, CLOSE_POSITIONS)):
+                and (authorized is not None or signal_close) and mode in (None, CLOSE_POSITIONS)):
             if not native_close(authorized, new_request=mode == CLOSE_POSITIONS):
                 return False
+            if authorized is None and signal_close:
+                close_reason = "Native signal close completed"
             mode = CLOSE_POSITIONS
         if mode is None:
             return False
         if mode == CLOSE_POSITIONS:
-            self._shutdown_handler(signum="Launcher close request")
+            self._shutdown_handler(signum=close_reason)
             return True
         if mode != PRESERVE_POSITIONS:
             return False
@@ -3250,6 +3260,10 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             or getattr(self, "_shutdown_positions_preserved", False)
         ):
             return False
+        if (self._checks_live_shutdown_entry()
+                and not getattr(self, "_shutdown_positions_preserved", False)
+                and not getattr(self, "_shutdown_entry_flat_verified", False)):
+            return False
         cache = getattr(self, "ticker_cache", None)
         if cache is None:
             return True
@@ -3262,8 +3276,75 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             self._log_error("Ticker pool shutdown", exc)
             return False
 
+    def _checks_live_shutdown_entry(self) -> bool:
+        return getattr(self, "simulation", None) is False and self.BOT_NAME in {"FUTURES", "CROSS"}
+
+    def _shutdown_entry_recovery_pending(self) -> bool:
+        """Check the durable owners of an apparently empty LIVE book."""
+        if not self._checks_live_shutdown_entry():
+            return False
+        if not self._entry_recovery_allows_live_open():
+            return True
+        from core.database import get_open_positions_db, order_intent_recovery_health
+
+        try:
+            health = order_intent_recovery_health(self.BOT_NAME)
+            return health.get("ok") is not True or bool(get_open_positions_db(self.BOT_NAME))
+        except Exception:
+            return True
+
+    def _recover_shutdown_entry(self) -> bool:
+        """Resolve an empty-book discrepancy after the trading workers stop."""
+        if not self._checks_live_shutdown_entry():
+            return True
+        if getattr(self, "_shutdown_entry_flat_verified", False):
+            return True  # Resource-only retries may run after the DB closer.
+        requested = getattr(self, "_shutdown_close_request_generation", None) is not None
+        if not self._shutdown_entry_recovery_pending():
+            if requested or getattr(self, "_emergency_closed", False):
+                self._mark_shutdown_entry_flat()
+            return True
+        if not requested:
+            return False
+        self._shutdown_entry_flat_verified = False
+        if time.monotonic() < getattr(self, "_shutdown_entry_recovery_retry_at", 0.0):
+            return False
+        from core.logger import log_event
+
+        try:
+            recovery_ok, generation = self._refresh_entry_recovery_barrier(
+                log_event, context="shutdown",
+            )
+            reconciled = self._startup_reconciliation(
+                telemetry_phase="reconcile", during_shutdown=True,
+            )
+            if reconciled:
+                recovery_ok = self._finalize_qualified_zero_fill_recoveries(
+                    log_event, reconciliation_ok=True,
+                )
+            complete = self._complete_entry_recovery_barrier(
+                generation, recovery_ok=recovery_ok, reconciliation_ok=reconciled,
+            )
+            if not complete or self.state.count() != 0 or self._shutdown_entry_recovery_pending():
+                return False
+            self._mark_shutdown_entry_flat()
+            return True
+        finally:
+            self._shutdown_entry_recovery_retry_at = (
+                time.monotonic() + self._entry_recovery_retry_wait_seconds()
+            )
+
+    def _mark_shutdown_entry_flat(self) -> None:
+        with self._shutdown_lock:
+            self._shutdown_entry_flat_verified = True
+            self._emergency_closed = True
+
     def _shutdown_handler(self, signum=None, frame=None):
         """Publish one close request and drain it when this caller owns it."""
+        if getattr(self, "_shutdown_coordinator_active", False):
+            queue_native_signal = getattr(self, "_queue_native_signal_close", None)
+            if callable(queue_native_signal) and queue_native_signal(signum):
+                return
         requested = getattr(self, "_shutdown_close_requested", None)
         if requested is None:  # compatibility for lightweight test hosts
             requested = threading.Event()
@@ -3505,6 +3586,15 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             open_count = -1
 
         if open_count == 0:
+            if ((self._checks_live_shutdown_entry() and any(self._runtime_threads().values()))
+                    or self._shutdown_entry_recovery_pending()
+                    or (self.BOT_NAME == "FUTREND" and self.simulation is False
+                        and not self._entry_recovery_allows_live_open())):
+                with self._shutdown_lock:
+                    self._emergency_in_progress = False
+                return False
+            if self._checks_live_shutdown_entry():
+                self._mark_shutdown_entry_flat()
             log_event(
                 f" Shutdown signal {signum if signum else 'atexit'}  "
                 f"no open positions, clean exit",
@@ -3714,7 +3804,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         self._shutdown_ticker_cache_if_flat()
         return True
 
-    def _emergency_close_all(self, reason: str = "Shutdown") -> None:
+    def _emergency_close_all(self, reason: str = "Shutdown", *, close_block_reason=None) -> dict:
         from bot_utils.shutdown_control import active_launcher_close_generations
         from core.logger import log_event, log_sell, send_telegram, save_trade, log_struct
         from core.database import save_trade_db, remove_futures_state
@@ -3746,6 +3836,9 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             send_telegram=send_telegram,
             remove_futures_state=remove_futures_state,
             **({"authorized_close_generations": scope} if scope is not None else {}),
+            **({"owner_close": self._close_shutdown_position_locked}
+               if self.simulation is False and self.BOT_NAME in {"FUTURES", "CROSS"} else {}),
+            **({"close_block_reason": close_block_reason} if close_block_reason is not None else {}),
             reduce_only_params=reduce_only_params,
             error_logger=self._log_error,
         )

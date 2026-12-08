@@ -13,6 +13,7 @@ import re
 
 STATE_FIELD = 'entry_position_identity_v1'
 SUBMISSION_FIELD = 'entry_position_submission_v1'
+MEXC_OBSERVATION_FIELD = 'mexc_entry_position_observation_v1'
 _KIND = 'original_futrend_entry_position_identity_v1'
 _OBS_KIND = 'original_futrend_order_position_observation_v1'
 _BASIS = 'native_order_create_update_interval_v1'
@@ -88,12 +89,12 @@ def _validate_symbols(symbol, native_symbol):
         raise ValueError('invalid entry position market identity')
 
 
-def _observation(value):
+def _observation(value, *, kind=_OBS_KIND, position_side='LONG'):
     if (type(value) is not dict or any(type(key) is not str for key in value) or set(value) != _OBS
             or any(type(item) not in (str, int, float, bool) for item in value.values())):
         raise ValueError('invalid original entry observation shape')
     if (type(value['schema_version']) is not int or value['schema_version'] != 1
-            or value['kind'] != _OBS_KIND or value['position_side'] != 'LONG'
+            or value['kind'] != kind or value['position_side'] != position_side
             or value['observation_basis'] != _BASIS or value['observation_source'] not in _SOURCES):
         raise ValueError('invalid original entry observation version')
     _validate_symbols(value['symbol'], value['native_symbol'])
@@ -128,6 +129,14 @@ def normalize_entry_position_submission(value):
 
 def extract_entry_position_observation(order, *, symbol, native_symbol, expected_order_id,
         expected_client_id, filled_contracts, original_order=None, source='original_order'):
+    return _extract_entry_position_observation(order, symbol=symbol, native_symbol=native_symbol,
+        expected_order_id=expected_order_id, expected_client_id=expected_client_id,
+        filled_contracts=filled_contracts, original_order=original_order, source=source,
+        kind=_OBS_KIND, position_side='LONG')
+
+
+def _extract_entry_position_observation(order, *, symbol, native_symbol, expected_order_id,
+        expected_client_id, filled_contracts, source, kind, position_side, original_order=None):
     """Return only a complete native order projection; uncertain input stays None.
 
     Refresh callers must first perform their existing order-conflict check.
@@ -144,16 +153,21 @@ def extract_entry_position_observation(order, *, symbol, native_symbol, expected
             return None
         raw_cid_result = source == 'mexc_exact_cid_lookup'
         side = order.get('side')
-        opened_long = (_integer(side) == 1 if raw_cid_result else
-                       type(side) is str and side == 'buy')
+        action, native_action = ('buy', 1) if position_side == 'LONG' else ('sell', 3)
+        if raw_cid_result:
+            opened = _integer(side) == native_action
+        else:
+            # Pinned MEXC CCXT passes the short-open code through as text.
+            opened = type(side) is str and (side == action or (
+                kind == MEXC_OBSERVATION_FIELD and side == str(native_action)))
         info = order['info']
         oid, cid = _text(expected_order_id), _text(expected_client_id)
         actual = _positive(filled_contracts)
         pid = str(_integer(info.get('positionId')))
         if (type(order.get('symbol')) is not str or order['symbol'] != symbol
                 or type(info.get('symbol')) is not str or info['symbol'] != native_symbol
-                or not opened_long
-                or type(order.get('status')) is not str or _integer(info.get('side')) != 1
+                or not opened
+                or type(order.get('status')) is not str or _integer(info.get('side')) != native_action
                 or _text(order.get('id', order.get('orderId'))) != oid
                 or _text(info.get('orderId')) != oid or _text(info.get('externalOid')) != cid
                 or ('clientOrderId' in order and order['clientOrderId'] is not None
@@ -162,7 +176,10 @@ def extract_entry_position_observation(order, *, symbol, native_symbol, expected
         if (order.get('reduceOnly') is not None and order['reduceOnly'] is not False
                 or order.get('positionSide') is not None
                    and (type(order['positionSide']) is not str
-                        or order['positionSide'] not in ('LONG', 'long', 'BOTH', 'both'))):
+                        or order['positionSide'] not in (position_side, position_side.lower(), 'BOTH', 'both'))):
+            return None
+        if (kind == MEXC_OBSERVATION_FIELD and info.get('positionType') is not None
+                and _integer(info['positionType']) != (1 if position_side == 'LONG' else 2)):
             return None
         native_filled, native_requested = _native_number(info.get('dealVol')), _native_number(info.get('vol'))
         if (not _same(_native_number(order.get('filled')), actual) or not _same(native_filled, actual)
@@ -187,7 +204,7 @@ def extract_entry_position_observation(order, *, symbol, native_symbol, expected
             if type(original_order) is not dict or type(original_order.get('info')) is not dict:
                 return None
             previous = original_order['info']
-            if previous.get('side') is not None and _integer(previous['side']) != 1:
+            if previous.get('side') is not None and _integer(previous['side']) != native_action:
                 return None
             for key, expected in (('orderId', oid), ('externalOid', cid), ('symbol', native_symbol)):
                 if key in previous and previous[key] is not None and _text(previous[key]) != expected:
@@ -198,14 +215,85 @@ def extract_entry_position_observation(order, *, symbol, native_symbol, expected
             if not absent:
                 if str(_integer(previous_pid)) != pid:
                     return None
-        result = dict(schema_version=1, kind=_OBS_KIND, symbol=symbol, native_symbol=native_symbol,
-            position_side='LONG', position_id=pid, order_id=oid, client_order_id=cid,
+        result = dict(schema_version=1, kind=kind, symbol=symbol, native_symbol=native_symbol,
+            position_side=position_side, position_id=pid, order_id=oid, client_order_id=cid,
             filled_contracts=actual, execution_lower_ms=lower, execution_upper_ms=upper,
             observation_basis=_BASIS, observation_source=source)
         result['observation_sha256'] = _digest(result)
-        return _observation(result)
+        return _observation(result, kind=kind, position_side=position_side)
     except (ValueError, TypeError, OverflowError, UnicodeError):
         return None
+
+
+def record_mexc_entry_position_observation(exchange, symbol, order, row, *, original_order=None, lookup_status=None):
+    """Attach a native order observation only to an identified filled opening."""
+    side = row.get('position_type')
+    if (getattr(exchange, 'id', None) != 'mexc' or side not in ('LONG', 'SHORT')
+            or type(order) is not dict or order.get('_bot_recovery_conflict') is True):
+        return
+    if lookup_status is None and '_bot_mexc_exact_entry_envelope' in order:
+        lookup_status = {'mexc_exact_entry_envelope': order['_bot_mexc_exact_entry_envelope']}
+    if lookup_status is not None and lookup_status.get('mexc_exact_entry_envelope') is not True:
+        return
+    try:
+        market = exchange.market(symbol)
+    except Exception:
+        return
+    if (type(market) is not dict or market.get('symbol') != symbol or market.get('swap') is not True
+            or market.get('linear') is not True or market.get('settle') != 'USDT'):
+        return
+    source = 'original_order'
+    if lookup_status is not None:
+        source = 'mexc_exact_cid_lookup'
+    elif type(original_order) is dict and type(original_order.get('info')) is dict:
+        source = 'validated_order_refresh'
+    else:
+        original_order = None
+    observation = _extract_entry_position_observation(order, symbol=symbol, native_symbol=market.get('id'),
+        expected_order_id=row.get('futures_entry_order_id'), expected_client_id=row.get('futures_entry_client_order_id'),
+        filled_contracts=row.get('original_amount'), kind=MEXC_OBSERVATION_FIELD, position_side=side,
+        source=source, original_order=original_order)
+    if observation is not None:
+        row[MEXC_OBSERVATION_FIELD] = observation
+
+
+def normalize_mexc_entry_position_observation(value, *, row, symbol):
+    side = row.get('position_type')
+    if side not in ('LONG', 'SHORT'):
+        raise ValueError('invalid MEXC opening side')
+    observation = _observation(value, kind=MEXC_OBSERVATION_FIELD, position_side=side)
+    if (observation['symbol'] != symbol
+            or observation['order_id'] != _text(row.get('futures_entry_order_id'))
+            or observation['client_order_id'] != _text(row.get('futures_entry_client_order_id'))
+            or not _same(observation['filled_contracts'], _positive(row.get('original_amount')))):
+        raise ValueError('MEXC opening observation conflicts with its position row')
+    return observation
+
+
+def build_mexc_position_cash_identity(row, *, bot_name, symbol, contract_size):
+    """Bind the observed opening to the local generation and its contract unit."""
+    observation = normalize_mexc_entry_position_observation(row.get(MEXC_OBSERVATION_FIELD), row=row, symbol=symbol)
+    if bot_name not in ('FUTURES', 'CROSS'):
+        raise ValueError('MEXC cash identity requires its original bot')
+    identity = dict(bot_name=bot_name, entry_id=_text(row.get('entry_id')),
+                    contract_size=_positive(contract_size), observation=observation)
+    return {**identity, 'identity_sha256': _digest(identity)}
+
+
+def normalize_mexc_position_cash_identity(value, *, entry_id, symbol):
+    if type(value) is not dict or set(value) != {'bot_name', 'entry_id', 'contract_size', 'observation', 'identity_sha256'}:
+        raise ValueError('invalid MEXC position cash identity shape')
+    observation = value['observation']
+    if type(observation) is not dict or value['entry_id'] != entry_id:
+        raise ValueError('invalid MEXC position cash entry')
+    canonical = build_mexc_position_cash_identity(dict(entry_id=entry_id,
+        position_type=observation.get('position_side'), original_amount=observation.get('filled_contracts'),
+        futures_entry_order_id=observation.get('order_id'), futures_entry_client_order_id=observation.get('client_order_id'),
+        **{MEXC_OBSERVATION_FIELD: observation}), bot_name=value['bot_name'], symbol=symbol,
+        contract_size=value['contract_size'])
+    if canonical != value:
+        raise ValueError('MEXC position cash identity digest mismatch')
+    return canonical
 
 
 def build_entry_position_identity(observation, *, entry_id, venue='mexc', contract_size,

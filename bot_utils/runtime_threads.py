@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from collections.abc import Iterable, Mapping
 
 _SHUTDOWN_RETRY_INTERVAL_SEC = 0.25
@@ -574,6 +574,15 @@ def finalize_runtime_shutdown(
                 except Exception as exc:
                     position_count_error = exc
         position_action_reason = None
+
+        def reopen_close_latch() -> None:
+            shutdown_lock = getattr(owner, "_shutdown_lock", None)
+            with shutdown_lock if shutdown_lock is not None else nullcontext():
+                if not getattr(owner, "_shutdown_positions_preserved", False) and not getattr(
+                    owner, "_emergency_in_progress", False
+                ):
+                    owner._emergency_closed = False
+
         if teardown_allowed and emergency_closed and not positions_preserved:
             if callable(count_positions):
                 if position_count_error is not None:
@@ -597,24 +606,7 @@ def finalize_runtime_shutdown(
                     # snapshot. Re-open the latch after all workers quiesce so
                     # a repeat signal can close that late generation. Keep the
                     # same owner lock used by the signal handler when present.
-                    shutdown_lock = getattr(owner, "_shutdown_lock", None)
-                    if shutdown_lock is None:
-                        owner._emergency_closed = False
-                    else:
-                        def _reopen_close_latch() -> None:
-                            with shutdown_lock:
-                                if not getattr(
-                                    owner,
-                                    "_shutdown_positions_preserved",
-                                    False,
-                                ) and not getattr(
-                                    owner,
-                                    "_emergency_in_progress",
-                                    False,
-                                ):
-                                    owner._emergency_closed = False
-
-                        _reopen_close_latch()
+                    reopen_close_latch()
 
         accounting_recovery_pending = False
         recover_accounting = getattr(owner, "_recover_shutdown_accounting", None)
@@ -630,6 +622,21 @@ def finalize_runtime_shutdown(
                 accounting_recovery_pending = True
                 if not _quiet:
                     _report_shutdown_error(owner, "Shutdown accounting recovery", exc)
+        recover_entry = getattr(owner, "_recover_shutdown_entry", None)
+        if (teardown_allowed and observed_open_positions == 0
+                and not positions_preserved and callable(recover_entry)):
+            try:
+                entry_recovery_pending = recover_entry() is not True
+            except Exception as exc:
+                entry_recovery_pending = True
+                if not _quiet:
+                    _report_shutdown_error(owner, "Shutdown entry recovery", exc)
+            emergency_closed = getattr(owner, "_emergency_closed", False) is True
+            if entry_recovery_pending:
+                emergency_closed = False
+                reopen_close_latch()
+                position_action_reason = "entry_recovery_pending"
+                accounting_recovery_pending = True
         state.position_action_terminal = (
             teardown_allowed and not accounting_recovery_pending
             and emergency_closed != positions_preserved

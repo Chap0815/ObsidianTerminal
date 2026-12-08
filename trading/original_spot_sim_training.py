@@ -19,6 +19,7 @@ REPORT_DIGEST_BASIS='original_spot_sim_report_without_experiment_sha256_canonica
 DOMAIN='original_spot_sim_same_actor_v1'
 CLOSED_WORKER_DOMAIN='original_spot_sim_closed_worker_v1'
 CLOSED_WORKER_REPORT_KIND='original_spot_sim_closed_worker_research_training_v1'
+SPOT_WORKER_CORPUS='original_spot_sim_worker_corpus_v1'
 MAX_REPORT_BYTES=16*1024*1024
 
 
@@ -45,7 +46,8 @@ def _policy_constants():
         LABEL_BASIS='original_sim_modeled_quote_over_acquisition_v1',
         REPORT_DIGEST_BASIS='original_spot_sim_report_without_experiment_sha256_canonical_v1',
         DOMAIN='original_spot_sim_same_actor_v1',CLOSED_WORKER_DOMAIN='original_spot_sim_closed_worker_v1',
-        CLOSED_WORKER_REPORT_KIND='original_spot_sim_closed_worker_research_training_v1',MAX_REPORT_BYTES=16777216)
+        CLOSED_WORKER_REPORT_KIND='original_spot_sim_closed_worker_research_training_v1',
+        SPOT_WORKER_CORPUS='original_spot_sim_worker_corpus_v1',MAX_REPORT_BYTES=16777216)
     if any(type(globals().get(key))is not type(value)or globals().get(key)!=value for key,value in expected.items()):
         raise ValueError('original SIM training constants changed')
     from trading import original_reader_profiles as catalog
@@ -252,9 +254,14 @@ def train_original_spot_sim(connections,*,subjects,scope,as_of_ms,deadline,close
     from trading.original_spot_cash_contract import original_spot_sim_training_target_domain
     from trading.original_raw_training import read_original_spot_sim_campaigns,sample_native_fit_clock
     target=original_spot_sim_training_target_domain(scope);training_domain=_training_domain()
+    spot_worker = _spot_worker_corpus_active()
     if threading.current_thread()is not threading.main_thread():
         raise ValueError('native SIM training requires actual Main/SameOwner')
     if type(fit)is not bool:raise ValueError('explicit SIM fit mode required')
+    if spot_worker and (fit or scope['bot'] != 'SPOT' or training_domain != DOMAIN):
+        raise ValueError('original SPOT worker scope supports corpus only')
+    if spot_worker and (registry_root is not None or trial_id is not None):
+        raise ValueError('original SPOT worker corpus has no trial registration')
     if fit and(not callable(native_training_qualification_callback)or registry_root is None):
         raise ValueError('native SIM fit requires its actual opaque callback and PLANNED registry')
     if not fit and native_training_qualification_callback is not None:raise ValueError('corpus-only reads issue no training handle')
@@ -276,19 +283,27 @@ def train_original_spot_sim(connections,*,subjects,scope,as_of_ms,deadline,close
     else:
         labels,corpus=read_original_spot_sim_campaigns(connections,subjects=subjects,scope=scope,
             as_of_ms=as_of_ms,raw_policy_sha256=raw_policy_sha256,deadline=deadline)
+        if spot_worker and labels:
+            selected = {label.entry_id for label in labels}
+            _closed_spot_worker_corpus_owner_basis(closed_owner_services,
+                tuple(subject for subject in subjects if subject['entry_id'] in selected), scope)
     controls=dict(feature_order=target['feature_order'],min_train=min_train,test_size=test_size,purge_seconds=float(purge_seconds),
         ridge=ridge,calibration_fraction=calibration_fraction,min_calibration=min_calibration,
         grouping_policy=GROUPED_UTC_DAY_POLICY,skip_unready_folds=True,raw_feature_mode='original_typed_required_v1',
         raw_policy_sha256=corpus['raw_policy_sha256'],final_as_of=_utc_ms(as_of_ms).isoformat())
     worker_closed=bool(fit and training_domain==CLOSED_WORKER_DOMAIN and run is not None and labels)
-    report=dict(kind=CLOSED_WORKER_REPORT_KIND if training_domain==CLOSED_WORKER_DOMAIN else REPORT_KIND,
+    kind = SPOT_WORKER_CORPUS if spot_worker else (
+        CLOSED_WORKER_REPORT_KIND if training_domain == CLOSED_WORKER_DOMAIN else REPORT_KIND)
+    report=dict(kind=kind,
         schema_version=REPORT_SCHEMA,corpus=corpus,controls=controls,sources=sources,
         fit_requested=fit,state='corpus_only',model=None,trial_registration=None,
-        same_actor_SIM_only=training_domain==DOMAIN,reader_compatibility=reader_compatibility,
+        same_actor_SIM_only=training_domain==DOMAIN and not spot_worker,reader_compatibility=reader_compatibility,
         worker_closed_audit_qualified=worker_closed,cash_label_qualified=False,
         account_truth_verified=False,source_authority_verified=False,serving_authorized=False,runtime_model_changed=False)
     if training_domain==CLOSED_WORKER_DOMAIN:
         report.update(training_domain=CLOSED_WORKER_DOMAIN,durable_cross_process_qualified=False)
+    if spot_worker:
+        report.update(training_domain=SPOT_WORKER_CORPUS, durable_cross_process_qualified=False)
     result=None
     if fit:
         groups=len({row.cluster_id for row in labels})
@@ -457,14 +472,56 @@ def _training_domain():
 def _closed_worker_owner_basis(services,subjects,scope):
     """Selected effects must retain their exact own-worker completed audit."""
     from trading.native_training_qualification import _origin
+
+    select, binding = _origin(__name__, '_selected_worker_owner_basis')
+    result = select(services, subjects, scope, bot='TREND')
+    current, _ = _origin(__name__, '_selected_worker_owner_basis')
+    if current is not select or not binding.matches(current):
+        raise ValueError('original TREND SIM worker owner selection changed')
+    return result
+
+
+def _closed_spot_worker_corpus_owner_basis(services, subjects, scope):
+    from trading.native_training_qualification import _origin
+
+    select, binding = _origin(__name__, '_selected_worker_owner_basis')
+    result = select(services, subjects, scope, bot='SPOT')
+    current, _ = _origin(__name__, '_selected_worker_owner_basis')
+    if current is not select or not binding.matches(current):
+        raise ValueError('original SPOT SIM worker owner selection changed')
+    return result
+
+
+def _spot_worker_corpus_active():
+    from trading.native_training_qualification import _origin
+    module = 'trading.original_trend_worker_capture'
+    name = '_current_original_spot_sim_closed_read'
+    function, binding = _origin(module, name)
+    current = function()
+    actual, _ = _origin(module, name)
+    if actual is not function or not binding.matches(actual):
+        raise ValueError('original SPOT worker corpus scope changed')
+    return current is not None
+
+
+def _selected_worker_owner_basis(services, subjects, scope, *, bot):
+    from trading.native_training_qualification import _origin
     from trading.original_persistence_receipts import canonical as original_canonical
+    from trading.original_trend_worker_capture import SpotSimSourceClosedAudit
     canonical_fn,canonical_binding=_origin('trading.original_persistence_receipts','canonical')
     if original_canonical is not canonical_fn:raise ValueError('original closed-worker canonical alias changed')
-    function,binding=_origin('trading.original_trend_worker_capture','_current_original_trend_sim_closed_read')
-    facts_fn,facts_binding=_origin('trading.original_trend_worker_capture','_closed_audit_facts')
+    module = 'trading.original_trend_worker_capture'
+    spot = bot == 'SPOT'
+    accessor = '_current_original_spot_sim_closed_read' if spot else '_current_original_trend_sim_closed_read'
+    facts_name = 'TrendSimSourceClosedAudit.to_native' if spot else '_closed_audit_facts'
+    function,binding=_origin(module, accessor)
+    facts_fn,facts_binding=_origin(module, facts_name)
     current=function(refresh=True)
-    if current is None or scope.get('bot')!='TREND'or scope.get('mode')!='SIM'or scope.get('market_type')!='spot':
-        raise ValueError('actual original TREND SIM closed-worker source required')
+    if current is None or scope.get('bot')!=bot or scope.get('mode')!='SIM'or scope.get('market_type')!='spot':
+        raise ValueError('actual original SIM closed-worker source required')
+    if spot and any(type(audit) is not SpotSimSourceClosedAudit
+                    or getattr(type(audit), 'to_native') is not facts_fn for _, audit in current.sources):
+        raise ValueError('original SPOT worker audit accessor changed')
     expected=tuple(service for service,_ in current.sources)
     if(type(services)is not tuple or len(services)!=len(expected)
             or any(a is not b for a,b in zip(services,expected,strict=True))):
@@ -504,17 +561,18 @@ def _closed_worker_owner_basis(services,subjects,scope):
             selected_operations.add(id(operation))
             if capture is not None:capture_audits.append(facts['entry_capture_health'][index])
     function(refresh=True)
-    actual,_=_origin('trading.original_trend_worker_capture','_current_original_trend_sim_closed_read')
+    actual,_=_origin(module, accessor)
     if actual is not function or not binding.matches(actual):raise ValueError('closed-worker owner reader source changed')
-    actual_facts,_=_origin('trading.original_trend_worker_capture','_closed_audit_facts')
+    actual_facts,_=_origin(module, facts_name)
     if actual_facts is not facts_fn or not facts_binding.matches(actual_facts):raise ValueError('closed audit accessor changed')
     from trading.original_persistence_receipts import canonical as current_canonical
     actual_canonical,_=_origin('trading.original_persistence_receipts','canonical')
     if(current_canonical is not canonical_fn or actual_canonical is not canonical_fn
             or not canonical_binding.matches(actual_canonical)):
         raise ValueError('original closed-worker canonical source changed')
-    return dict(kind='original_spot_sim_closed_worker_owner_basis_v1',
-        actor_policy=CLOSED_WORKER_DOMAIN,worker_closed_audit_qualified=True,
+    return dict(kind=('original_spot_sim_worker_corpus_owner_basis_v1' if spot
+                      else 'original_spot_sim_closed_worker_owner_basis_v1'),
+        actor_policy=SPOT_WORKER_CORPUS if spot else CLOSED_WORKER_DOMAIN,worker_closed_audit_qualified=True,
         same_actor_SIM_only=False,durable_cross_process_qualified=False,
         services=[dict(facts_fn(audit)['writer'],capture_failures=facts_fn(audit)['service_capture_failures'])
             for _,audit in current.sources],

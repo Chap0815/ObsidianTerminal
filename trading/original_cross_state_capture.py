@@ -597,7 +597,25 @@ def validate_original_cross_state_observation(value):
                 or type(kw['finalize_entry']) is not bool or type(kw['create_if_absent']) is not bool):
             raise ValueError('original CROSS promotion operands differ')
     elif value['call_kwargs']:
-        raise ValueError('unexpected original CROSS state keywords')
+        expected = value['expected_row']
+        guards = {'expected_fields': {'buy_time': expected.get('buy_time')}} if type(expected) is dict else {}
+        if 'expected_book_sha256' in value['call_kwargs']:
+            if (stage != 'terminal_wal' or value['scope']['mode'] != 'SIM'
+                    or value['updates'].get('accounting_pending_reason') not in (
+                        'Cross neutrality', 'Cross neutrality-guard',
+                    )):
+                raise ValueError('original CROSS book guard requires a SIM neutrality close')
+            guards['expected_book_sha256'] = value['call_kwargs']['expected_book_sha256']
+            _hex(guards['expected_book_sha256'], 64)
+        if (stage not in ('terminal_wal', 'terminal_recovery_wal', 'cleanup_pending', 'terminal_remove',
+                'full_exit_fragment', 'offline_terminal_wal', 'offline_cleanup_pending', 'offline_terminal_remove')
+                or type(expected) is not dict
+                or value['call_kwargs'] != guards):
+            raise ValueError('unexpected original CROSS state keywords')
+        if stage in ('full_exit_fragment', 'offline_terminal_wal', 'offline_cleanup_pending', 'offline_terminal_remove') and (
+                expected.get('entry_id') != value['entry_id']
+                or type(expected.get('buy_time')) is not str or not expected['buy_time']):
+            raise ValueError('original CROSS guard lacks its expected opening')
     finalized = (stage in _PROMOTIONS and value['call_kwargs']['finalize_entry'] is True
         and type(value['before']) is dict)
     policy = value['finalization_policy']
@@ -696,6 +714,31 @@ def validate_original_cross_state_observation(value):
         if not (type(before) is dict and before.get('entry_id') == value['entry_id']
                 or stage in _PROMOTIONS and before is None):
             raise ValueError('original CROSS write replaced its entry generation')
+        guard = value['call_kwargs'].get('expected_fields')
+        book_hash = value['call_kwargs'].get('expected_book_sha256')
+        if book_hash is not None:
+            records = [record for record in records if digest({
+                **record['facts']['snapshot'], value['symbol']: before,
+            }) == book_hash]
+        if guard is not None:
+            buy_time = guard['buy_time']
+            if before.get('buy_time') != buy_time or (target != 'remove_with_restore_fields' and (
+                    type(value['after']) is not dict or value['after'].get('buy_time') != buy_time)):
+                raise ValueError('original CROSS cleanup ACK has a different opening time')
+            if target != 'remove_with_restore_fields':
+                records = [record for record in records
+                    if (record['facts']['snapshot'].get(value['symbol']) or {}).get('buy_time') == buy_time]
+            elif stage == 'offline_terminal_remove':
+                for record in records:
+                    snapshot = record['facts']['snapshot']
+                    record_id = record['record_id']
+                    if record_id in removal['absence_record_ids'] and value['symbol'] in snapshot:
+                        raise ValueError('original CROSS offline absence ACK still contains the position')
+                    if record_id in removal['marker_record_ids']:
+                        row = snapshot.get(value['symbol'])
+                        if (type(row) is not dict or row.get('entry_id') != value['entry_id']
+                                or row.get('buy_time') != buy_time or row.get('claim_release_pending') is not True):
+                            raise ValueError('original CROSS offline marker ACK differs')
         if target == 'remove_with_restore_fields' and (value['after'] is not None
                 or not removal['absence_record_ids'] or removal['restoration_record_ids']):
             raise ValueError('original CROSS removal lacks non-restored absence')
@@ -714,7 +757,7 @@ def _invoke(host, stage, function, state, symbol, updates, expected_row, *, targ
         call_kwargs, margin_verified=None, recovery_role=None):
     def call():
         if target_service == 'remove_with_restore_fields':
-            return function(state, symbol, updates, expected_row=expected_row)
+            return function(state, symbol, updates, expected_row=expected_row, **call_kwargs)
         args = (state, symbol, updates, expected_row)
         if recovery_role is not None:
             if recovery_role != 'service.update_many_if_current':
@@ -813,12 +856,14 @@ def _invoke(host, stage, function, state, symbol, updates, expected_row, *, targ
                     and prepared['revision'] < r['facts']['revision'] <= revision
                     and r['facts'].get('snapshot_sha256') == digest(r['facts'].get('snapshot'))]
                 removal = dict(marker_record_ids=[], absence_record_ids=[], restoration_record_ids=[])
+                guard = prepared['kwargs'].get('expected_fields')
                 if target_service == 'remove_with_restore_fields':
                     for record in linked:
                         snapshot = record['facts']['snapshot']; row = snapshot.get(symbol)
                         if symbol not in snapshot:
                             removal['absence_record_ids'].append(record['record_id'])
-                        elif type(row) is dict and row.get('entry_id') == entry:
+                        elif (type(row) is dict and row.get('entry_id') == entry
+                                and (guard is None or row.get('buy_time') == guard['buy_time'])):
                             if removal['absence_record_ids']:
                                 removal['restoration_record_ids'].append(record['record_id'])
                             elif row.get('claim_release_pending') is True:
@@ -835,6 +880,17 @@ def _invoke(host, stage, function, state, symbol, updates, expected_row, *, targ
                         'no_proven_promotion' if target_service == 'promote_position_generation' else 'no_proven_update')
                 same = (type(prepared['before']) is dict and prepared['before'].get('entry_id') == entry
                     or stage in _PROMOTIONS and prepared['before'] is None)
+                if guard is not None:
+                    buy_time = guard['buy_time']
+                    same = same and prepared['before'].get('buy_time') == buy_time
+                    if target_service != 'remove_with_restore_fields':
+                        match = match and after.get('buy_time') == buy_time
+                        linked = [r for r in linked if r['facts']['snapshot'][symbol].get('buy_time') == buy_time]
+                book_hash = prepared['kwargs'].get('expected_book_sha256')
+                if book_hash is not None:
+                    linked = [r for r in linked if digest({
+                        **r['facts']['snapshot'], symbol: prepared['before'],
+                    }) == book_hash]
                 recorded = (primary is None and result is True and type(entry) is str and bool(entry)
                     and prepared['caller'] is not None and prepared['direction'] in ('LONG', 'SHORT')
                     and value['context'].generation in (None, entry)
@@ -916,15 +972,21 @@ def _invoke(host, stage, function, state, symbol, updates, expected_row, *, targ
     return result, observation
 
 
-def invoke_original_cross_state_update(host, stage, function, state, symbol, updates, expected_row, *, recovery_role=None):
+def invoke_original_cross_state_update(host, stage, function, state, symbol, updates, expected_row, *,
+        recovery_role=None, expected_fields=None, expected_book_sha256=None):
+    guards = {} if expected_fields is None else {'expected_fields': expected_fields}
+    if expected_book_sha256 is not None:
+        guards['expected_book_sha256'] = expected_book_sha256
     result, _ = _invoke(host, stage, function, state, symbol, updates, expected_row,
-        target_service='update_many_if_current', call_kwargs={}, recovery_role=recovery_role)
+        target_service='update_many_if_current', call_kwargs=guards, recovery_role=recovery_role)
     return result
 
 
-def invoke_original_cross_state_remove(host, function, state, symbol, restore_fields, *, expected_row=None):
+def invoke_original_cross_state_remove(host, function, state, symbol, restore_fields, *,
+        expected_row=None, expected_fields=None):
+    guards = {} if expected_fields is None else {'expected_fields': expected_fields}
     result, _ = _invoke(host, 'terminal_remove', function, state, symbol, restore_fields, expected_row,
-        target_service='remove_with_restore_fields', call_kwargs={})
+        target_service='remove_with_restore_fields', call_kwargs=guards)
     return result
 
 
@@ -968,33 +1030,37 @@ def inspect_original_cross_state_capture(session):
         verification_flags=dict(_FLAGS))))
 
 
-def invoke_original_cross_full_exit_fragment_update(host, function, state, symbol, updates, expected_row):
+def invoke_original_cross_full_exit_fragment_update(host, function, state, symbol, updates, expected_row, *, expected_fields=None):
     """Original _persist_close_fragment guarded branch; no call duplication."""
     return invoke_original_cross_state_update(host, 'full_exit_fragment', function,
-        state, symbol, updates, expected_row)
+        state, symbol, updates, expected_row, expected_fields=expected_fields)
 
 
-def invoke_original_cross_state_replay_update(function, state, symbol, updates, expected_row):
+def invoke_original_cross_state_replay_update(function, state, symbol, updates, expected_row, *, expected_fields=None):
     """Only a genuine inherited offline caller can mint this CROSS WAL stage."""
     session = _ACTIVE.get()
     if session is not None and type(updates) is dict and updates.get('accounting_pending') is True:
         host = _state(session)['host']
         if _caller(host, 'offline_terminal_wal')[0] is not None:
             return invoke_original_cross_state_update(host, 'offline_terminal_wal', function,
-                state, symbol, updates, expected_row, recovery_role='service.update_many_if_current')
+                state, symbol, updates, expected_row, recovery_role='service.update_many_if_current',
+                expected_fields=expected_fields)
     from trading.original_recovery_capture import observe_native_recovery_call
+    guards = {} if expected_fields is None else {'expected_fields': expected_fields}
     return observe_native_recovery_call('service.update_many_if_current', function,
-        (state, symbol, updates, expected_row), {})
+        (state, symbol, updates, expected_row), guards)
 
 
-def invoke_original_cross_offline_cleanup_update(host, function, state, symbol, updates, expected_row):
+def invoke_original_cross_offline_cleanup_update(host, function, state, symbol, updates, expected_row, *, expected_fields=None):
     return invoke_original_cross_state_update(host, 'offline_cleanup_pending', function,
-        state, symbol, updates, expected_row)
+        state, symbol, updates, expected_row, expected_fields=expected_fields)
 
 
-def invoke_original_cross_offline_state_remove(host, function, state, symbol, restore_fields, *, expected_row=None):
+def invoke_original_cross_offline_state_remove(host, function, state, symbol, restore_fields, *, expected_row=None,
+        expected_fields=None):
+    guards = {} if expected_fields is None else {'expected_fields': expected_fields}
     result, observation = _invoke(host, 'offline_terminal_remove', function, state,
-        symbol, restore_fields, expected_row, target_service='remove_with_restore_fields', call_kwargs={})
+        symbol, restore_fields, expected_row, target_service='remove_with_restore_fields', call_kwargs=guards)
     return result
 
 
@@ -1149,8 +1215,11 @@ def _partial_trade_matches(trade, item, scope):
 
 def _partial_wal_item(row, before, key):
     previous, pending = before.get(key, []), row.get(key, [])
-    if (type(previous) is list and type(pending) is list and len(pending) == len(previous)+1
-            and canonical(pending[:-1]) == canonical(previous) and type(pending[-1]) is dict):
+    buy_time = before.get('buy_time')
+    if (type(buy_time) is str and buy_time and row.get('buy_time') == buy_time
+            and type(previous) is list and type(pending) is list and len(pending) == len(previous)+1
+            and canonical(pending[:-1]) == canonical(previous) and type(pending[-1]) is dict
+            and pending[-1].get('buy_time') == buy_time):
         return pending[-1]
     return None
 
@@ -1186,6 +1255,9 @@ def validate_original_cross_external_partial_observation(event):
     before, after = event['before'], event['after']
     if type(before) is not dict or type(after) is not dict:
         raise ValueError('external partial before/after rows required')
+    same_opening = (before.get('entry_id') == after.get('entry_id') == event['entry_id']
+        and isinstance(before.get('buy_time'), str) and bool(before['buy_time'])
+        and after.get('buy_time') == before['buy_time'])
     quantities = (before.get('amount'), after.get('amount'), event['remaining_contracts_operand'])
     import math
     if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in quantities):
@@ -1241,7 +1313,9 @@ def validate_original_cross_external_partial_observation(event):
             raise ValueError('external partial trade ACK lacks its preceding original WAL item')
     for record in cleared:
         facts = record['facts']
-        if (record.get('kind') != 'state_file_write_ack' or record.get('writer_id') != event['writer_id']
+        if (not same_opening or type(event['original_return']) is not list
+                or len(event['original_return']) != 2 or event['original_return'][0] is not True
+                or record.get('kind') != 'state_file_write_ack' or record.get('writer_id') != event['writer_id']
                 or facts.get('revision') != event['revision_after']
                 or facts.get('snapshot_sha256') != digest(facts.get('snapshot'))
                 or canonical(facts.get('snapshot', {}).get(event['symbol'])) != canonical(after)
@@ -1260,7 +1334,7 @@ def validate_original_cross_external_partial_observation(event):
     for fingerprint in event['loaded_origin_sha256s'].values():
         _hex(fingerprint)
     delta = before['amount'] - after['amount']
-    observed = (event['original_caller_verified'] and before.get('entry_id') == after.get('entry_id') == event['entry_id']
+    observed = (event['original_caller_verified'] and same_opening
         and after['amount'] == event['remaining_contracts_operand'] and delta > 0
         and event['revision_after'] > event['revision_before'] and bool(records))
     if event['state_delta_observed'] != observed:
@@ -1370,11 +1444,14 @@ def invoke_original_cross_external_partial(host, function, symbol, expected_row,
                     and any(_partial_trade_matches(r['facts'].get('trade'), item, dict(value['context'].scope)) for item in items)]
                 if len(commits) > 1 or health['dropped']:
                     raise ValueError('external partial receipt chain is ambiguous or incomplete')
-                before = prepared['before']; same = type(after) is dict and after.get('entry_id') == before['entry_id']
+                before = prepared['before']
+                same = (type(after) is dict and after.get('entry_id') == before['entry_id']
+                    and after.get('buy_time') == before.get('buy_time'))
                 cleared = [r for r in linked if r.get('kind') == 'state_file_write_ack' and r.get('writer_id') == writer
                     and r['facts'].get('snapshot_sha256') == digest(r['facts'].get('snapshot'))
                     and r['facts'].get('snapshot', {}).get(symbol) == after and r['facts'].get('revision') == revision
-                    and same and canonical(after.get('accounting_pending_partials', [])) == canonical(before.get('accounting_pending_partials', []))
+                    and same and type(result) is tuple and len(result) == 2 and result[0] is True
+                    and canonical(after.get('accounting_pending_partials', [])) == canonical(before.get('accounting_pending_partials', []))
                     and any(item is not None for item in items)
                     and any(w['facts']['revision'] < revision for w in wal)]
                 observed = (same and type(before.get('amount')) in (int, float)

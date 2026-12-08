@@ -10,6 +10,7 @@ import math
 import time
 from typing import Optional, Tuple
 
+from trading.close_protection import UNPRICED_PROTECTION_REASON, matches_unpriced_protection_snapshot
 from trading.original_close_capture import (
     observe_native_close_call as _close_call, invoke_native_close_leaf as _close_leaf,
     resolve_native_close_attribute as _close_attr, observe_native_close_context as _close_context,
@@ -28,6 +29,7 @@ def run_futrend_close_position(host, services, base: str, d: dict, reason: str, 
     TELEGRAM_TOKEN = _close_attr('resolve.service.TELEGRAM_TOKEN', services, 'TELEGRAM_TOKEN')
     TELEGRAM_CHAT_ID = _close_attr('resolve.service.TELEGRAM_CHAT_ID', services, 'TELEGRAM_CHAT_ID')
     timeout = 5.0
+    unpriced_protection = reason == UNPRICED_PROTECTION_REASON or protective_mark_deadline is not None
 
     if protective_mark_deadline is not None:
 
@@ -49,27 +51,29 @@ def run_futrend_close_position(host, services, base: str, d: dict, reason: str, 
         same_generation = _close_call('service.same_position_generation', same_position_generation, (d_live, d,), {})
         if not same_generation and (protective_mark_deadline is not None or d_live != d):
             return
-        if (protective_mark_deadline is not None
-                and (_close_call('clock.protective_close_monotonic', time.monotonic, ()) >= protective_mark_deadline
-                     or d_live.get('entry_price_unverified') is not True
-                     or d_live.get('verified_flat_pending_accounting'))):
+        physical_scope = is_futrend_physical_scope(host)
+        if physical_scope and d_live.get('buy_time') != d.get('buy_time'):
+            return
+        if ((protective_mark_deadline is not None
+                and _close_call('clock.protective_close_monotonic', time.monotonic, ()) >= protective_mark_deadline)
+                or (unpriced_protection and not matches_unpriced_protection_snapshot(d_live, d))):
             return
         if _close_call('service._has_futures_partial_exit_intent', _has_futures_partial_exit_intent, (d_live,), {}):
-            if is_futrend_physical_scope(host):
+            if physical_scope:
                 recover_futrend_physical_partial_under_lock(host, base, d_live, log_event)
                 refreshed = _close_call('state.get', host.state.get, (base,), {})
                 if (type(refreshed) is not dict
                         or not _close_call('service.same_position_generation', same_position_generation, (refreshed, d_live), {})
+                        or refreshed.get('buy_time') != d_live.get('buy_time')
                         or _close_call('service._has_futures_partial_exit_intent', _has_futures_partial_exit_intent, (refreshed,), {})):
                     return
                 d_live = refreshed
             else:
                 _close_leaf('service.log_event', log_event, (f'[{host.BOT_NAME}] {base}: full close deferred while partial-exit recovery is pending', 'WARN',), {})
                 return
-        if (protective_mark_deadline is not None
-                and (_close_call('clock.protective_close_monotonic', time.monotonic, ()) >= protective_mark_deadline
-                     or d_live.get('entry_price_unverified') is not True
-                     or d_live.get('verified_flat_pending_accounting'))):
+        if ((protective_mark_deadline is not None
+                and _close_call('clock.protective_close_monotonic', time.monotonic, ()) >= protective_mark_deadline)
+                or (unpriced_protection and not matches_unpriced_protection_snapshot(d_live, d))):
             return
         d = d_live
         options = {} if protective_mark_deadline is None else {
@@ -86,6 +90,9 @@ def run_futrend_close_inner(host, services, base, d, reason, calc_unrealized_pnl
         )
         return
     if protective_mark_deadline is not None:
+        return
+    if host.simulation and (d.get('accounting_pending') or d.get('accounting_already_booked')
+                            or d.get('verified_flat_pending_accounting')):
         return
     save_trade_db = _close_attr('resolve.service.save_trade_db', services, 'save_trade_db')
     _futures_full_exit_clear_fields = _close_attr('resolve.service._futures_full_exit_clear_fields', services, '_futures_full_exit_clear_fields')
@@ -270,6 +277,9 @@ def run_futrend_close_inner(host, services, base, d, reason, calc_unrealized_pnl
         _defer_verified_flat_close = _close_attr('resolve.service._defer_verified_flat_close', services, '_defer_verified_flat_close')
         _close_call('service._defer_verified_flat_close', _defer_verified_flat_close, (host, base, d, reason, log_event,), {})
         return
+    if host.simulation and d.get('funding_close_time') is not None:
+        # Match the cutoff to the newly valued SIM close before writing its WAL.
+        d = dict(d, funding_close_time=None)
     freeze_funding_close_time = _close_attr('resolve.service.freeze_funding_close_time', services, 'freeze_funding_close_time')
     sell_time = _close_call('service.freeze_funding_close_time', freeze_funding_close_time, (_close_attr('resolve.host.state', host, 'state'), base, d, _close_leaf('service.utc_time_str', _utc, (), {}),), {})
     if sell_time is None:
@@ -1471,6 +1481,8 @@ def run_futrend_physical_full_exit(host, services, base, row, reason, log_event,
                                   protective_mark_deadline=None):
     """Original full-submit ABI, with physical checkpoint instead of funding tail."""
     from bot_utils.futures_order import FuturesOrderDeadlineExpired
+    from trading.futures_physical_close_pending import FIELD, validate_physical_pending
+    from trading.futures_reduce_fill_ledger import runtime_scope
 
     unsent_row = None
     try:
@@ -1482,6 +1494,14 @@ def run_futrend_physical_full_exit(host, services, base, row, reason, log_event,
                     or fresh.get('partial_exit_client_order_id')):
                 return
             row = fresh
+        carrier = row.get(FIELD)
+        if type(carrier) is dict and carrier.get('remaining_contracts') == 0:
+            current = _physical_live_row(host, base, row)
+            validate_physical_pending(current[FIELD], row=current, bot_name=host.BOT_NAME,
+                mode_is_sim=False, symbol=base, runtime_scope=runtime_scope(host))
+            _physical_claim_mirror(host, base, current)
+            wake_futrend_cash_maintenance(host)
+            return
         contract_size = row.get('entry_contract_size', row.get('contract_size'))
         current = prepare_futrend_physical_reduce(host, base, row, contract_size)
         if current.get('full_exit_client_order_id'):

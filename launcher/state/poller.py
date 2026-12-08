@@ -1201,16 +1201,15 @@ class DataPoller:
                     }
                     if spot_requests:
                         try:
-                            from config.exchange_config import get_spot_exchange_connection  # type: ignore
-                            spot_exchange = self._get_cached_exchange(
-                                "_spot_exchange",
-                                get_spot_exchange_connection,
-                            )
+                            from config.exchange_config import get_public_spot_exchange_connection
+
                             spot_errors = {}
                             unr.update(
                                 get_unrealized_pnl_spots(
                                     spot_requests,
-                                    spot_exchange,
+                                    exchange_factory=lambda: self._get_cached_exchange(
+                                        "_spot_exchange", get_public_spot_exchange_connection,
+                                    ),
                                     per_bot_errors=spot_errors,
                                 )
                             )

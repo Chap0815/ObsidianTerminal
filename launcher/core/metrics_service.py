@@ -788,12 +788,29 @@ def get_market_info():
     return _get_market_info_with_query(query_db)
 
 
+def _read_active_cross_live_claims() -> list:
+    return query_db_dict(
+        "SELECT symbol, buy_time, position_type, buy_price, amount, extra_json "
+        "FROM bot_open_positions WHERE bot_name='CROSS' "
+        "AND UPPER(TRIM(COALESCE(state, ''))) NOT IN ('CLOSED', 'FLAT')"
+    )
+
+
+def _cross_claim_only_count(rows) -> int:
+    from core.database import _base_symbol
+
+    mirrored = {_base_symbol(row.get("symbol")) for row in rows if row.get("bot_name") == "CROSS"}
+    claimed = {_base_symbol(row["symbol"]) for row in _read_active_cross_live_claims()}
+    return len(claimed - mirrored - {""})
+
+
 def get_futures_state_count(bot_name: str = None,
                             mode_is_sim: bool | None = None) -> int:
     """Number of rows in ``futures_state``. Pass ``bot_name`` to count only ONE
     bot's positions  required now that multiple futures-type bots (FUTURES +
     CROSS) share this table; without the filter the Futures counter summed both.
     """
+    keys = ()
     if bot_name:
         keys = _metrics_bot_keys(bot_name, mode_is_sim)
         placeholders = ",".join("?" for _ in keys)
@@ -805,7 +822,7 @@ def get_futures_state_count(bot_name: str = None,
         rows = query_db_dict("SELECT * FROM futures_state")
     # Counting persisted rows does not require an execution price. A separate
     # provisional claim must not hide the counts of the other bot cards.
-    return len(rows)
+    return len(rows) + (_cross_claim_only_count(rows) if not keys or "CROSS" in keys else 0)
 
 
 def get_futures_state_counts(
@@ -835,6 +852,10 @@ def get_futures_state_counts(
             continue
         for bot in owners.get(bot_key, ()):
             result[bot] += 1
+    if "CROSS" in owners:
+        extra_count = _cross_claim_only_count(rows)
+        for bot in owners["CROSS"]:
+            result[bot] += extra_count
     return result
 
 
@@ -1166,6 +1187,36 @@ def _require_verified_entry_basis(bot_keys, *, check_price=True) -> None:
                 if check_price or observed is None or observed <= 0:
                     raise MetricsMarketDataError("entry execution basis is unverified")
 
+def _require_cross_live_exposure(rows, keys) -> None:
+    if "CROSS" not in keys:
+        return
+    from core.database import _base_symbol
+    from launcher.core.positions import (
+        _cross_live_position_view, _read_close_json_positions, _state_path_for_mode,
+        _unrepresented_cross_live_claims,
+    )
+
+    cross_rows = [row for row in rows if row.get("bot_name") == "CROSS"]
+    try:
+        local = _read_close_json_positions(_state_path_for_mode("CROSS", False))
+        unresolved = _unrepresented_cross_live_claims(
+            local, cross_rows, claims=_read_active_cross_live_claims(),
+        )
+    except (OSError, ValueError) as exc:
+        raise MetricsMarketDataError("CROSS remaining exposure is unconfirmed") from exc
+    if unresolved:
+        raise MetricsMarketDataError("CROSS remaining exposure is unconfirmed")
+    by_symbol = {_base_symbol(symbol): row for symbol, row in local.items()}
+    mirrored = set()
+    for row in cross_rows:
+        base = _base_symbol(row.get("symbol"))
+        mirrored.add(base)
+        if _cross_live_position_view(row, by_symbol.get(base)).get("remaining_exposure_unknown"):
+            raise MetricsMarketDataError("CROSS remaining exposure is unconfirmed")
+    if by_symbol.keys() - mirrored:
+        raise MetricsMarketDataError("CROSS remaining exposure is unconfirmed")
+
+
 def get_unrealized_pnl_futures(bot_name: str = None,
                                mode_is_sim: bool | None = None) -> float:
     """Sum of unrealized PnL from ``futures_state``. Pass ``bot_name`` to scope
@@ -1186,7 +1237,9 @@ def get_unrealized_pnl_futures(bot_name: str = None,
         params = _metrics_bot_keys(bot_name, mode_is_sim)
         where = "WHERE bot_name IN ({})".format(",".join("?" for _ in params))
     rows = query_db_dict(f"SELECT * FROM futures_state {where}", params)
-    _require_verified_entry_basis(params or [row.get("bot_name") for row in rows if row.get("bot_name")])
+    keys = params or ("CROSS", *(row["bot_name"] for row in rows if row.get("bot_name")))
+    _require_verified_entry_basis(keys)
+    _require_cross_live_exposure(rows, keys)
     total = 0.0
     for row in rows:
         if not is_futures_state_fresh(row):
@@ -1217,6 +1270,7 @@ def get_unrealized_pnl_futures_batch(
         f"SELECT * FROM futures_state WHERE bot_name IN ({placeholders})",
         all_keys,
     )
+    _require_cross_live_exposure(rows, all_keys)
     result = {bot: 0.0 for bot in bot_modes}
     for row in rows:
         if not is_futures_state_fresh(row):
@@ -1234,6 +1288,7 @@ def get_unrealized_pnl_spots(
     requests: Mapping[str | None, tuple[str, bool | None]],
     exchange=None,
     *,
+    exchange_factory=None,
     per_bot_errors: dict[str | None, str] | None = None,
 ) -> dict[str | None, float]:
     """Price several spot states with one union ticker batch.
@@ -1290,6 +1345,8 @@ def get_unrealized_pnl_spots(
     symbols = sorted({symbol for holdings in trades_by_bot.values() for symbol in holdings})
     if not symbols:
         return result
+    if exchange is None and exchange_factory is not None:
+        exchange = exchange_factory()
     if exchange is None:
         for bot_name, holdings in trades_by_bot.items():
             if holdings:

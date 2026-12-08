@@ -25,6 +25,7 @@ from queue import SimpleQueue
 from weakref import WeakValueDictionary
 
 from bot_utils.order_utils import explicit_trade_symbol_matches
+from bot_utils.deadline_executor import NOT_ENQUEUED, submit_before_deadline
 from bot_utils.runtime_threads import thread_definitely_never_started
 from bot_utils.safe_numeric import safe_positive_float
 from core.constants import API_RATE_DB_TIMEOUT_SEC
@@ -98,6 +99,10 @@ def _ticker_symbol_lock_until(lock, deadline: float, symbol: str, *, optional: b
     finally:
         if acquired:
             lock.release()
+
+
+def _submit_ticker(pool, fetch, deadline: float | None, queue_handoff):
+    return submit_before_deadline(pool, deadline, time.monotonic, fetch, queue_handoff=queue_handoff)
 
 
 @contextmanager
@@ -1228,9 +1233,10 @@ class TickerCache:
                 from trading.original_futures_market_capture import (original_futures_ticker_data,original_futures_ticker_worker,observe_original_futures_public_call)
                 futures_ticker_task=original_futures_ticker_data()
                 worker_progress = [None]  # Private to this original submission/closure.
+                worker_failure_phase = None
                 received_at = None
                 def _owned_fetch():
-                    nonlocal venue_failed, received_at
+                    nonlocal venue_failed, received_at, worker_failure_phase
                     entered_ns = None
                     fetch_returned = False
                     try:
@@ -1310,6 +1316,14 @@ class TickerCache:
                             except Exception:
                                 worker_progress[0] = None
                             return worker_result
+                    except _FutTimeout as worker_error:
+                        # Cleanup still publishes live progress. Preserve the
+                        # failing phase without retaining the traceback.
+                        progress = worker_progress[0]
+                        if progress is not None:
+                            progress = (*progress[:3], fetch_returned)
+                        worker_failure_phase = (id(worker_error), progress)
+                        raise
                     finally:
                         try:
                             try:
@@ -1330,21 +1344,33 @@ class TickerCache:
                     ownership_scope = _ticker_symbol_lock_until(
                         self._futures_lock, deadline_monotonic, symbol_full,
                     )
-                with ownership_scope:
-                    if deadline_monotonic is not None:
-                        _ticker_deadline_remaining(deadline_monotonic, symbol_full)
-                    self._ownership_tokens.update((submission_token, execution_token))
-                submission_owned_by_caller = True
-                permit_owned_by_caller = False
+                registration_attempted = False
+                queue_handoff = [False]
                 try:
-                    future = self._pool.submit(_owned_fetch)
+                    with ownership_scope:
+                        if deadline_monotonic is not None:
+                            _ticker_deadline_remaining(deadline_monotonic, symbol_full)
+                        registration_attempted = True
+                        self._ownership_tokens.update((submission_token, execution_token))
+                    submission_owned_by_caller = True
+                    permit_owned_by_caller = False
+                    future = _submit_ticker(self._pool, _owned_fetch, deadline_monotonic, queue_handoff)
                 except BaseException:
-                    with self._futures_lock:
-                        if execution_token in self._ownership_tokens:
-                            self._ambiguous_execution_tokens.add(
-                                execution_token
-                            )
+                    if registration_attempted:
+                        with self._futures_lock:
+                            if queue_handoff[0]:
+                                if execution_token in self._ownership_tokens:
+                                    self._ambiguous_execution_tokens.add(execution_token)
+                            else:
+                                self._ownership_tokens.difference_update((submission_token, execution_token))
+                        if not queue_handoff[0]:
+                            submission_owned_by_caller = False
+                            permit_owned_by_caller = True
                     raise
+                if future is NOT_ENQUEUED:
+                    future = None
+                    _finalize_execution()
+                    raise TimeoutError(f"ticker submit deadline expired at shutdown lock for {symbol_full}")
                 completion_lock = threading.Lock()
                 completion_state = {
                     "decision": None,
@@ -1642,6 +1668,9 @@ class TickerCache:
                         origin = _classify_timeout_origin(future, caught_timeout, result_returned)
                         if type(origin) is str and origin in ('wait_budget', 'worker_timeout', 'unknown'):
                             te.ticker_timeout_origin = origin
+                        if (origin == 'worker_timeout' and worker_failure_phase is not None
+                                and worker_failure_phase[0] == id(caught_timeout)):
+                            worker_at_timeout = worker_failure_phase[1]
                         te.ticker_timeout_worker = _timeout_worker_snapshot(
                             future, worker_at_timeout, wait_before_ns,
                             caught_before_ns, caught_after_ns, wait_timeout, origin,
@@ -1764,7 +1793,13 @@ class TickerCache:
                 elif ledger_lease is not None and ledger_admitted[0]:
                     accepted = [False]
                     try:
-                        if callback_registered and submission_owned_by_caller:
+                        if permit_owned_by_caller and not submission_owned_by_caller:
+                            accepted[0] = _settle_ledger(ledger_error, blocking=False)
+                            if not accepted[0]:
+                                # No Future owns this lease. The ErrorWriter can
+                                # release it without delaying the caller's permit.
+                                self._error_writer.defer(lambda: _settle_ledger(ledger_error), accepted)
+                        elif callback_registered and submission_owned_by_caller:
                             if self._futures_lock.acquire(blocking=False):
                                 try:
                                     if _settle_ledger(ledger_error, blocking=False):

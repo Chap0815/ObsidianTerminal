@@ -14,7 +14,7 @@ import math
 import time
 
 from core.original_cross_receipt_reader import (
-    _unique, read_original_cross_receipt, read_original_cross_basket,
+    _unique, read_original_cross_receipt, _read_original_cross_basket, _project_original_cross_basket,
 )
 from core.native_owner_write_receipt_reader import read_native_owner_write_receipt
 from core.native_finance_receipt_reader import _same, read_native_finance_receipt
@@ -365,16 +365,23 @@ def _join_terminal_leg(opened, symbol, identity, owners, terminal, finance, entr
     _ordered(anchor, wal, missing)
     _ordered(wal, observed, missing)
     _ordered(observed, removed, missing)
+    # SQL profit already includes the booked costs. Preserve the signed
+    # scalars for reconciliation without inferring private cash settlement.
+    booked_terminal_costs = dict(policy='original_cross_terminal_sql_booked_net_v1',
+        net_profit_usdt=params['profit_usdt'], fees_scalar_usdt=params['fees_usdt'],
+        funding_scalar_usdt=params['funding_paid'], sell_time=params['sell_time'])
     if offline:
         return dict(symbol=symbol, entry_id=identity, direction=opened['direction'],
             accounting_contracts=checkpoint['close_basis']['closed_contracts'],
             sql_margin_usdt=params['invested_usdt'], accounting_sell_time=params['sell_time'],
+            booked_terminal_costs=booked_terminal_costs,
             trade_id=observed['commit_result']['data']['trade_id'],
             owner_record_id=owner['record']['record_id'], finance_record_id=sql_result['record']['record_id'],
             terminal_wal_observation_id=wal['observation_id'], terminal_remove_observation_id=removed['observation_id'])
     return dict(symbol=symbol, entry_id=identity, direction=opened['direction'],
         filled_contracts=opened['native_result']['contracts'], contract_size=basis['contract_size'],
         filled_margin_usdt=opened['native_result']['margin_usdt'], sql_margin_usdt=params['invested_usdt'],
+        booked_terminal_costs=booked_terminal_costs,
         trade_id=observed['commit_result']['data']['trade_id'],
         owner_record_id=owner['record']['record_id'], finance_record_id=sql_result['record']['record_id'],
         terminal_wal_observation_id=wal['observation_id'], terminal_remove_observation_id=removed['observation_id'],
@@ -410,7 +417,7 @@ def read_original_cross_lifecycle(connection, *, entry_receipts, owner_receipts,
             if reference.record_id in roles:
                 raise ValueError('CROSS receipt reused across lifecycle roles')
             roles[reference.record_id] = index
-    entry = read_original_cross_basket(connection, observation_receipts=rosters[0],
+    entry = _read_original_cross_basket(connection, observation_receipts=rosters[0],
         expected_scope=expected_scope, basket_operation_id=basket_operation_id,
         cutoff_ms=cutoff_ms, deadline=deadline)
     missing = set(entry['unavailable_reason_codes'])
@@ -501,11 +508,14 @@ def read_original_cross_lifecycle(connection, *, entry_receipts, owner_receipts,
     ready = not missing
     bounds = [entry['available_by_ms']] + [r['available_by_ms'] for r in (*owners, *states, *finance)]
     available = max(bounds) if ready and all(v is not None for v in bounds) else None
+    projected_entry = _project_original_cross_basket(entry, cutoff_ms)
+    if projected_entry is not entry:
+        owners, states, finance, joins, leg_results = [], [], [], [], []
     if time.monotonic() >= deadline:
         raise TimeoutError('original CROSS lifecycle deadline elapsed')
     value = dict(kind='original_cross_direct_terminal_read_v2', schema_version=2,
         state='RECORDED' if ready else 'UNREADY', scope=expected_scope, basket_operation_id=basket_operation_id,
-        entry=entry, owners=owners, terminal_states=states, financial=finance, joins=joins, legs=leg_results,
+        entry=projected_entry, owners=owners, terminal_states=states, financial=finance, joins=joins, legs=leg_results,
         unavailable_reason_codes=sorted(missing), technical_direct_terminal_chain_verified=ready,
         quantity_conservation_verified=ready, margin_conservation_verified=ready,
         unique_accounting_subjects=len(finance), available_by_ms=available,

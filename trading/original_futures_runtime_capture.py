@@ -55,42 +55,43 @@ def inspect_original_futures_observation(value):
     row=_OBSERVATIONS[value]
     if len(row) not in (3,4):raise ValueError('closed original FUTURES opaque registry row required')
     pid,thread,raw=row[:3]
-    if json.loads(raw)['kind'] in ('original_futures_public_source_observation_v1','original_futures_public_source_link_observation_v1') and len(row)!=4:
-        raise ValueError('genuine original public source origin required')
     if (pid,thread)!=(os.getpid(),threading.get_ident()):raise ValueError('foreign original futures actor')
-    if json.loads(raw)['kind']=='original_futures_entry_admin_observation_v1':
+    facts=json.loads(raw)
+    kind=facts['kind']
+    if kind in ('original_futures_public_source_observation_v1','original_futures_public_source_link_observation_v1') and len(row)!=4:
+        raise ValueError('genuine original public source origin required')
+    if kind=='original_futures_entry_admin_observation_v1':
         if len(row)!=4 or row[3].get('token') is None or row[3]['token']() is not value:
             raise ValueError('genuine retained original admin issuer required')
         from trading.native_training_qualification import _origin
         inspector,binding=_origin(__name__,'_admin_inspect')
         if not row[3]['bindings']['_match'](binding,inspector):raise ValueError('current admin inspector required')
-        result=inspector(row[3],json.loads(raw))
+        result=inspector(row[3],facts)
         if not row[3]['bindings']['_match'](binding,inspector):raise ValueError('admin inspector changed')
         return result
     if len(row)==4:
         from trading.native_training_qualification import _origin
-        facts=json.loads(raw)
-        if facts['kind']=='original_futures_public_source_observation_v1':
+        if kind=='original_futures_public_source_observation_v1':
             inspector,_=_origin(__name__,'_inspect_original_futures_public_origin')
             inspector(row[3],facts)
             return OriginalFuturesFacts(raw)
-        if facts['kind']=='original_futures_public_source_link_observation_v1':
+        if kind=='original_futures_public_source_link_observation_v1':
             inspector,_=_origin(__name__,'_inspect_original_futures_public_link_origin')
             inspector(row[3],facts)
             return OriginalFuturesFacts(raw)
-        if facts['kind']=='original_futures_market_source_observation_v1':
+        if kind=='original_futures_market_source_observation_v1':
             inspector,_=_origin(__name__,'_inspect_original_futures_market_origin')
             inspector(row[3],facts)
             return OriginalFuturesFacts(raw)
-        if facts['kind']==_KINDS[2]:
+        if kind==_KINDS[2]:
             inspector,_=_origin(__name__,'_inspect_futures_entry_private_origin')
             inspector(row[3],facts)
             return OriginalFuturesFacts(raw)
-        if facts['kind']=='original_futures_private_cost_read_observation_v1':
+        if kind=='original_futures_private_cost_read_observation_v1':
             inspector,_=_origin(__name__,'_inspect_original_futures_private_cost_origin')
             return inspector(row[3],facts)
         group,_=_origin(__name__,'_cost_group');functions,manifests=group()
-        facts=functions['validate_original_futures_fragment_cost'](json.loads(raw))
+        facts=functions['validate_original_futures_fragment_cost'](facts)
         functions['_cost_inspect_origin'](row[3],facts,functions)
         after,post=group()
         if post!=manifests or any(after[key] is not functions[key] for key in functions):

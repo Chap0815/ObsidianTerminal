@@ -105,6 +105,12 @@ def validate_original_cross_market_observation(value):
     elif stage=='guard':
         if data['name']not in ('_is_crypto_base','is_blacklisted','is_claimed_by_other','market_active_cache','funding_ok','explicit_trade_symbol_matches'):raise ValueError('closed consumed guard role')
         if type(data['args'])is not list or type(data['kwargs'])is not dict:raise ValueError('actual guard argument hull')
+        if data['name']=='_is_crypto_base':
+            if len(data['args'])!=1:raise ValueError('exact crypto base guard argument')
+            _text(data['args'][0],80)
+            if data['kwargs']:
+                _shape(data['kwargs'],('market_noncrypto',))
+                if type(data['kwargs']['market_noncrypto'])is not bool:raise ValueError('actual market classification must be boolean')
         if data['name']=='market_active_cache':
             if data['result']is not None and type(data['result'])is not bool:raise ValueError('native cached active operand')
         elif type(data['result'])is not bool:raise ValueError('actual boolean control operand required')

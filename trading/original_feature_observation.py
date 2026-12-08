@@ -115,8 +115,13 @@ def _function(role):
 
 def _sample():
     try:
+        from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+
+        deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
         function=_function(('core.clock','availability_time_interval_ms'));binding=freeze_function(function)
-        before=time.monotonic_ns();value=function();after=time.monotonic_ns()
+        before = time.monotonic_ns()
+        value = function() if deadline is None else function(deadline_monotonic=deadline)
+        after = time.monotonic_ns()
         if (not binding.matches(function) or _function(('core.clock','availability_time_interval_ms')) is not function
                 or type(value) is not tuple or len(value)!=2
                 or any(type(v) is not int for v in value) or not 0<value[0]<=value[1]<2**63

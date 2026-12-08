@@ -1,6 +1,7 @@
 """Working fragment: native FUTURES public frame/identity tracer, no RPC."""
 from contextvars import ContextVar
 from collections import deque,OrderedDict
+from hashlib import sha256
 from _thread import RLock as _DEBUG_RLOCK_TYPE
 from _weakref import ReferenceType as _RAW_REFERENCE_TYPE
 from types import FrameType,MethodType,BuiltinFunctionType,FunctionType,CodeType,ModuleType,MemberDescriptorType,GetSetDescriptorType,GeneratorType,SimpleNamespace
@@ -3772,6 +3773,7 @@ class _NativeTrace:
         self.state=None;self.facts=None;self.result=None;self.diagnostic=None;self.phase_pair=None
         self.scan_dispatch_veto = None
         self.pre_dispatch_aborted = False
+        self.entry_ticker_pre_deadline = None
         self.regime_pre_deadline = None
         self.regime_post_deadline = None
         self.screener_scan_deadline = None
@@ -3795,6 +3797,8 @@ class _NativeTrace:
             deadline = self.regime_pre_deadline
         if deadline is None:
             deadline = self.screener_scan_deadline
+        if deadline is None:
+            deadline = self.entry_ticker_pre_deadline
         try:
             if deadline is not None and time.monotonic() >= deadline:
                 self.pre_dispatch_aborted = True
@@ -4089,13 +4093,17 @@ class _NativeTrace:
         dispatch_veto = self.scan_dispatch_veto
         ohlcv_deadline = self.ohlcv_scan_deadline
         screener_deadline = self.screener_scan_deadline
+        ticker_deadline = self.entry_ticker_pre_deadline
         book_deadline = self.spread_book_pre_deadline
         if book_deadline is not None and self.spread_book_post_deadline is not None:
             book_deadline = min(book_deadline, self.spread_book_post_deadline)
         deadline = screener_deadline if screener_deadline is not None else book_deadline
+        if deadline is None:
+            deadline = ticker_deadline
         if deadline is None and primary is None:
             deadline = ohlcv_deadline if ohlcv_deadline is not None else self.regime_post_deadline
         self.ohlcv_scan_deadline = None
+        self.entry_ticker_pre_deadline = None
         self.scan_dispatch_veto = None
         self.regime_post_deadline = None
         self.screener_scan_deadline = None
@@ -4200,12 +4208,15 @@ class _NativeTrace:
                         _ordinary_loss(state['owner'], 'original_screener_ticker_scan_deadline_during_post')
                     elif book_deadline is not None:
                         state['owner']['losses'].add('original_spread_book_scan_deadline_during_post')
+                    elif ticker_deadline is not None:
+                        # The cache worker owns the raw SDK result or exception.
+                        state['owner']['losses'].add('original_entry_ticker_deadline_during_post')
                     elif ohlcv_deadline is not None and deadline is ohlcv_deadline:
                         self.ohlcv_post_aborted = True
                         state['owner']['losses'].add('original_ohlcv_scan_deadline_during_post')
                     else:
                         state['owner']['losses'].add('original_market_regime_scan_deadline_during_post')
-                    if (screener_deadline is None and not self.ohlcv_post_aborted
+                    if (screener_deadline is None and ticker_deadline is None and not self.ohlcv_post_aborted
                             and interruption is None and primary is None):
                         if book_deadline is not None:
                             interruption = OriginalFuturesSpreadBookDeadlineExpired(
@@ -4312,6 +4323,8 @@ def _scope_source_roles():
         ('startup','core.futures_bot','FuturesBot._connect_with_retry'),
         ('ticker_get','bot_utils.ticker_cache','TickerCache.get'),
         ('ticker_get_body','bot_utils.ticker_cache','TickerCache._get'),
+        ('ticker_submit','bot_utils.ticker_cache','_submit_ticker'),
+        ('executor_submit','bot_utils.deadline_executor','submit_before_deadline'),
         ('entry_ticker','core.futures_bot_scan','FuturesScanMixin._entry_ticker'),
         ('ticker_normalize','bot_utils.ticker_cache','_normalize_ticker_price'),
         ('ticker_store','bot_utils.ticker_cache','TickerCache._store'),
@@ -4398,6 +4411,10 @@ def _ordinary_loss(root,code):
 
 def _emit_market_node(root,phase,payload,*,entry=None,symbol=None,direction=None,interval=None,pairs=(),carrier=None,
                       deadline_monotonic=None):
+    if deadline_monotonic is None:
+        from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+
+        deadline_monotonic = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         raise _MarketPostDeadlineExpired
     service,host=_scope_actor(root)
@@ -4538,8 +4555,9 @@ def _node_reference(node, *, deadline_monotonic=None):
             if time.monotonic() >= deadline_monotonic:
                 raise _MarketPostDeadlineExpired from None
             raise
-    if canonical(actual)!=canonical(body):raise ValueError('retained original market source DATA changed')
-    return dict(observation_id=actual['observation_id'],sha256=digest(actual),phase=actual['phase'])
+    actual_bytes=canonical(actual)
+    if actual_bytes!=canonical(body):raise ValueError('retained original market source DATA changed')
+    return dict(observation_id=actual['observation_id'],sha256=sha256(actual_bytes).hexdigest(),phase=actual['phase'])
 
 
 class OriginalFuturesOhlcvDeadlineExpired(TimeoutError):
@@ -4563,6 +4581,8 @@ class _OptionalNativeTrace:
             deadline = self.inner.screener_scan_deadline
         if deadline is None:
             deadline = self.inner.spread_book_pre_deadline
+        if deadline is None:
+            deadline = self.inner.entry_ticker_pre_deadline
         try:
             if deadline is None:
                 self.inner.__enter__()
@@ -4646,7 +4666,20 @@ class _PublicCallScope:
                         and local.get('symbol') == task['symbol']
                         and local.get('timeframe') == task['timeframe']):
                     self.manager.inner.ohlcv_scan_deadline = deadline
+            if (task is not None and task is _TICKER_TASK.get() and self.method == 'fetch_ticker'
+                    and frame is caller and task['active'] is True and task['thread'] == threading.get_ident()
+                    and task['worker_deadline_bound'] is True):
+                local = frame.f_locals
+                deadline = task['deadline']
+                if (type(deadline) in (float, int) and local.get('deadline_monotonic') is deadline
+                        and local.get('futures_ticker_task') is task
+                        and local.get('ex') is self.exchange is task['exchange']
+                        and local.get('symbol_full') == task['symbol']
+                        and self.bound is not None and local.get('original_fetch') is self.bound):
+                    self.manager.inner.entry_ticker_pre_deadline = deadline
             self.trace=self.manager.__enter__()
+            if self.trace.entry_ticker_pre_deadline is not None and self.trace.pre_dispatch_aborted:
+                task['pre_dispatch_aborted'] = True
             if self.bound is not None and self.trace.state is not None:
                 native=self.trace.state['native'];actual=native['functions'][self.method][0]
                 if(type(self.bound)is not MethodType or self.bound.__self__ is not native['receiver']
@@ -5195,6 +5228,10 @@ def finish_original_futures_startup_market(host,*,primary=None):
 
 
 def _seal_original_market_clones(root, *, deadline_monotonic=None):
+    if deadline_monotonic is None:
+        from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+
+        deadline_monotonic = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         raise _MarketPostDeadlineExpired
     service,_=_scope_actor(root);catalogue=root.get('catalog')
@@ -5286,13 +5323,20 @@ def original_futures_screener_gather_limit(exchange, deadline, ordinary_limit):
     return 600.0
 
 
-def original_futures_pool_submit(pool,function,symbol,timeframe):
+def original_futures_pool_submit(pool,function,symbol,timeframe,deadline_monotonic=None,clock=None):
+    from bot_utils.deadline_executor import NOT_ENQUEUED, submit_before_deadline
+
     root=_SCAN.get()
-    if root is None:return pool.submit(function,symbol,timeframe)
+    if clock is None:clock=time.monotonic
+    if root is None:
+        if deadline_monotonic is None:return pool.submit(function,symbol,timeframe)
+        future=submit_before_deadline(pool,deadline_monotonic,clock,function,symbol,timeframe)
+        return None if future is NOT_ENQUEUED else future
     frame=inspect.currentframe().f_back
-    if not _actual_head(frame,root['roles']['screener_body']):
+    head=root['roles']['screener_body']
+    if not _frame_is(frame,head):
         raise ValueError('actual original FUTURES screener submit required')
-    parent=root['roles']['screener_body'][0]
+    parent=head[0]
     code=_nested_code(parent,'_fetch_with_clone')
     if (function.__code__ is not code or function.__globals__ is not parent.__globals__
             or frame.f_locals.get('_fetch_with_clone')is not function
@@ -5300,61 +5344,104 @@ def original_futures_pool_submit(pool,function,symbol,timeframe):
         raise ValueError('actual original screener task/arguments required')
     from concurrent.futures import ThreadPoolExecutor
     from concurrent.futures._base import Future
-    compiled={};submit=_original_head('concurrent.futures.thread','ThreadPoolExecutor.submit',compiled)
-    result=_original_head('concurrent.futures._base','Future.result',compiled)
-    work=_original_head('concurrent.futures.thread','_WorkItem.run',compiled)
+    from trading.native_training_qualification import (
+        OriginalQuoteSourceDeadlineExpired, original_quote_source_deadline,
+    )
+    deadline=root['deadline']
+    if deadline_monotonic is not None:
+        deadline=deadline_monotonic if deadline is None else min(deadline,deadline_monotonic)
+    compiled={}
+    try:
+        with original_quote_source_deadline(deadline):
+            if not _actual_head(frame,head):
+                raise ValueError('actual original FUTURES screener submit required')
+            submit=_original_head('concurrent.futures.thread','ThreadPoolExecutor.submit',compiled)
+            result=_original_head('concurrent.futures._base','Future.result',compiled)
+            work=_original_head('concurrent.futures.thread','_WorkItem.run',compiled)
+    except OriginalQuoteSourceDeadlineExpired:
+        _ordinary_loss(root,'original_ohlcv_scan_deadline_before_submit')
+        return None
     actual_submit=pool.submit
     if type(pool)is not ThreadPoolExecutor or type(actual_submit)is not MethodType or actual_submit.__func__ is not submit[0]:
         raise ValueError('existing original bounded screener executor required')
+    gate=root['roles'].get('executor_submit')
+    if gate is not None and (submit_before_deadline is not gate[0] or submit_before_deadline.__code__ is not gate[1]):
+        raise ValueError('actual original executor submit gate required')
+    tasks=root.setdefault('pool_tasks',{})
+    if len(tasks)>=256:raise ValueError('bounded original pool DATA index')
     task=dict(root=root,active=True,pid=os.getpid(),thread=None,caller=root['roles']['indicators'],
         actor_local='exchange',actor=None,function=function,function_code=code,
-        namespace=function.__globals__,symbol=symbol,timeframe=timeframe,scan_deadline=root['deadline'],
+        namespace=function.__globals__,symbol=symbol,timeframe=timeframe,scan_deadline=deadline,
         submit=submit,future_result=result,work=work,future=None,calls=[],losses=set(),local_losses=set(),
         started=False,finished=False,consumed=False,result=None,math=None,clone=None)
-    deadline=task['scan_deadline']
     if deadline is not None and time.monotonic()>=deadline:
+        _ordinary_loss(root,'original_ohlcv_scan_deadline_before_submit')
         return None
-    future=actual_submit(_invoke_original_futures_pool_task,task,function,symbol,timeframe)
+    future=submit_before_deadline(pool,deadline,clock,_invoke_original_futures_pool_task,task,function,symbol,timeframe)
+    if future is NOT_ENQUEUED:
+        _ordinary_loss(root,'original_ohlcv_scan_deadline_before_submit')
+        return None
     if type(future)is not Future:raise ValueError('actual original Future required')
     task['future']=future
-    if len(root.setdefault('pool_tasks',{}))>=256:raise ValueError('bounded original pool DATA index')
-    root['pool_tasks'][future]=task
+    tasks[future]=task
     return future
 
 
 def _invoke_original_futures_pool_task(task,function,symbol,timeframe):
+    from trading.native_training_qualification import (
+        OriginalQuoteSourceDeadlineExpired, _require_quote_source_time, original_quote_source_deadline,
+    )
+
     frame=inspect.currentframe().f_back;work=task['work']
     item=None if frame is None else frame.f_locals.get('self')
-    if (not _actual_head(frame,work)or getattr(item,'fn',None)is not _invoke_original_futures_pool_task
+    if (not _frame_is(frame,work)or getattr(item,'fn',None)is not _invoke_original_futures_pool_task
             or getattr(item,'args',None)!=(task,function,symbol,timeframe)
             or getattr(item,'kwargs',None)!={}or task['started']
             or function is not task['function']or function.__code__ is not task['function_code']
             or function.__globals__ is not task['namespace']
             or symbol!=task['symbol']or timeframe!=task['timeframe']):
         raise ValueError('actual own original WorkItem task required')
-    task['started']=True;task['thread']=threading.get_ident()
     if task['pid']!=os.getpid():raise ValueError('same original native pool process required')
-    task.setdefault('scan_deadline', task['root'].get('deadline'))
-    context=_TASK;token=context.set(task);observer=None;own_primary=None
+    task['work_future']=item.future
+    deadline=task.setdefault('scan_deadline', task['root'].get('deadline'))
+    context=_TASK;token=None;observer=None;own_primary=None;dispatched=False
     try:
-        if task['scan_deadline'] is not None and time.monotonic() >= task['scan_deadline']:
-            task['losses'].add('original_ohlcv_scan_deadline_before_dispatch')
-            task['result'] = {}
-            task['finished'] = True
-            return task['result']
-        try:observer=_install_worker_clone_observer(task)
-        except Exception:task['losses'].add('original_worker_observer_setup_unavailable')
-        value=function(symbol,timeframe)
-        task['result']=value;task['finished']=True
-        return value
+        with original_quote_source_deadline(deadline):
+            if not _actual_head(frame,work):
+                raise ValueError('actual own original WorkItem task required')
+            task['started']=True;task['thread']=threading.get_ident()
+            token=context.set(task)
+            if deadline is not None:_require_quote_source_time(deadline)
+            try:
+                observer=_install_worker_clone_observer(task)
+            except OriginalQuoteSourceDeadlineExpired:
+                raise
+            except Exception:
+                task['losses'].add('original_worker_observer_setup_unavailable')
+            try:
+                if deadline is not None:_require_quote_source_time(deadline)
+                dispatched=True
+                value=function(symbol,timeframe)
+                task['result']=value;task['finished']=True
+                return value
+            finally:
+                if observer is not None:observer['active']=False
+    except OriginalQuoteSourceDeadlineExpired:
+        task['losses'].add('original_ohlcv_scan_deadline_during_worker' if dispatched
+                           else 'original_ohlcv_scan_deadline_before_dispatch')
+        task.update(started=True,thread=threading.get_ident(),result={},finished=True)
+        return task['result']
     except BaseException as error:own_primary=error;raise
     finally:
         task['active']=False
         try:
             if observer is not None:_close_scan_policy_observer(observer,own_primary)
-        finally:context.reset(token)
-        task.pop('actor',None)
-        task.pop('mechanical',None)
+        finally:
+            try:
+                if token is not None:context.reset(token)
+            finally:
+                task.pop('actor',None)
+                task.pop('mechanical',None)
 
 
 def original_futures_indicator_scan_deadline():
@@ -5380,7 +5467,8 @@ def consume_original_futures_pool_result(future,result,symbol,timeframe):
         if time.monotonic() >= deadline:
             raise _MarketPostDeadlineExpired
         from concurrent.futures._base import FINISHED
-        if (task is None or task['future']is not future or not task['started']or not task['finished']
+        if (task is None or task['future']is not future or task.get('work_future')is not future
+                or not task['started']or not task['finished']
                 or task['consumed']or task['active']or future._state!=FINISHED
                 or future._exception is not None or future._result is not result or result is not task['result']
                 or (symbol,timeframe)!=(task['symbol'],task['timeframe'])
@@ -5427,6 +5515,7 @@ def consume_original_futures_pool_result(future,result,symbol,timeframe):
         if 'task'in locals()and task is not None:
             task['calls'].clear();task['result']=None;task['math']=None
             task['future']=None;task['root']=None;task.pop('function',None)
+            task.pop('work_future',None)
         root.get('pool_tasks',{}).pop(future,None)
 
 
@@ -6272,11 +6361,28 @@ def original_futures_ticker_data():
     task=_TICKER_TASK.get()
     if task is None:return None
     frame=inspect.currentframe().f_back
-    if(not _actual_head(frame,task['root']['roles']['ticker_get_body'])
-            or frame.f_locals.get('self')is not task['cache']
-            or frame.f_locals.get('ex')is not task['exchange']
-            or frame.f_locals.get('symbol_full')!=task['symbol']):
+    root = task['root']
+    role = root['roles']['ticker_get_body']
+    local = frame.f_locals
+    deadline = task['deadline']
+    if (not _frame_is(frame, role) or local.get('self') is not task['cache']
+            or local.get('ex') is not task['exchange'] or local.get('symbol_full') != task['symbol']
+            or local.get('deadline_monotonic') is not deadline):
         raise ValueError('actual own original TickerCache submission required')
+    from trading.native_training_qualification import (
+        OriginalQuoteSourceDeadlineExpired, _ORIGINAL_QUOTE_SOURCE_DEADLINE,
+        _require_quote_source_time, original_quote_source_deadline,
+    )
+    try:
+        with original_quote_source_deadline(deadline):
+            if not _actual_head(frame, role):
+                raise ValueError('actual own original TickerCache submission required')
+            source_deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+            if source_deadline is not None:
+                _require_quote_source_time(source_deadline)
+    except OriginalQuoteSourceDeadlineExpired:
+        _ordinary_loss(root, 'original_entry_ticker_deadline_before_dispatch')
+        raise
     return task
 
 
@@ -6290,39 +6396,57 @@ class _TickerWorkerScope:
     def __enter__(self):
         task=self.task
         if task is None:return None
+        from trading.native_training_qualification import (
+            OriginalQuoteSourceDeadlineExpired, _require_quote_source_time, original_quote_source_deadline,
+        )
         frame=inspect.currentframe().f_back;root=task['root'];get_role=root['roles']['ticker_get_body']
         code=_nested_code(get_role[0],'_owned_fetch');work=task['work']
         parent=frame.f_back;item=parent.f_locals.get('self');function=getattr(item,'fn',None)
+        local=frame.f_locals
         if(frame.f_code is not code or frame.f_globals is not get_role[2]
-                or not _actual_head(parent,work)or function is None
+                or not _frame_is(parent,work)or function is None
                 or function.__code__ is not code or function.__globals__ is not get_role[2]
                 or getattr(item,'args',None)!=()or getattr(item,'kwargs',None)!={}
-                or frame.f_locals.get('ex')is not self.exchange or frame.f_locals.get('symbol_full')!=self.symbol
+                or local.get('ex')is not self.exchange or local.get('symbol_full')!=self.symbol
                 or task['exchange']is not self.exchange or task['symbol']!=self.symbol or task['started']):
             raise ValueError('original own existing ticker WorkItem required')
-        task['started']=True;task['thread']=threading.get_ident();task['active']=True
-        task['work_future']=item.future
-        local=frame.f_locals
-        task['worker_deadline_bound']=(local.get('futures_ticker_task') is task
+        deadline_bound=(local.get('futures_ticker_task') is task
             and local.get('deadline_monotonic') is task['deadline'])
-        task['caller']=(function,code,get_role[2],get_role[3]);task['actor_local']='ex';task['actor']=self.exchange
-        self.context=_TICKER_TASK;self.token=self.context.set(task)
+        deadline=task['deadline'] if deadline_bound else None
         try:
-            try:self.observer=_install_worker_clone_observer(task)
-            except Exception:task['losses'].add('original_ticker_worker_observer_setup_unavailable')
+            with original_quote_source_deadline(deadline):
+                if not _actual_head(parent,work):
+                    raise ValueError('original own existing ticker WorkItem required')
+                if deadline is not None:_require_quote_source_time(deadline)
+                task['started']=True;task['thread']=threading.get_ident();task['active']=True
+                task['work_future']=item.future
+                task['worker_deadline_bound']=deadline_bound
+                task['caller']=(function,code,get_role[2],get_role[3]);task['actor_local']='ex';task['actor']=self.exchange
+                self.context=_TICKER_TASK;self.token=self.context.set(task)
+                try:
+                    self.observer=_install_worker_clone_observer(task)
+                except Exception as error:
+                    if deadline is not None and type(error) is OriginalQuoteSourceDeadlineExpired:
+                        raise
+                    task['losses'].add('original_ticker_worker_observer_setup_unavailable')
+                if deadline is not None:_require_quote_source_time(deadline)
         except BaseException as primary:
-            task['active']=False
-            try:
-                if self.observer is not None:_close_scan_policy_observer(self.observer,primary)
-            except BaseException as cleanup:
-                try:BaseException.add_note(primary,'original ticker enter profiler cleanup: '+type(cleanup).__name__)
-                except BaseException:pass
-            finally:
-                try:self.context.reset(self.token)
+            if self.token is not None:
+                task['active']=False
+                try:
+                    if self.observer is not None:_close_scan_policy_observer(self.observer,primary)
                 except BaseException as cleanup:
-                    try:BaseException.add_note(primary,'original ticker enter context cleanup: '+type(cleanup).__name__)
+                    try:BaseException.add_note(primary,'original ticker enter profiler cleanup: '+type(cleanup).__name__)
                     except BaseException:pass
-                task.pop('actor',None)
+                finally:
+                    try:self.context.reset(self.token)
+                    except BaseException as cleanup:
+                        try:BaseException.add_note(primary,'original ticker enter context cleanup: '+type(cleanup).__name__)
+                        except BaseException:pass
+                    task.pop('actor',None)
+            if deadline is not None and type(primary) is OriginalQuoteSourceDeadlineExpired:
+                task['losses'].add('original_entry_ticker_deadline_before_dispatch')
+                raise TimeoutError(f'entry ticker deadline expired for {self.symbol}') from primary
             raise
         return task
     def __exit__(self,kind,primary,tb):
@@ -6339,7 +6463,17 @@ def _ticker_cache_policy_event(root,frame,event,arg):
     task=_TICKER_TASK.get()
     if task is None or task.get('root')is not root or threading.get_ident()!=root['thread']:return
     roles=root['roles']
-    if _frame_is(frame,roles['ticker_store'])and event=='return':
+    submit_role=roles.get('ticker_submit')
+    if event=='return' and submit_role is not None and _frame_is(frame,submit_role):
+        parent=frame.f_back
+        if (_frame_is(parent,roles['ticker_get_body'])
+                and parent.f_locals.get('self')is task['cache']
+                and frame.f_locals.get('pool')is task['cache']._pool
+                and frame.f_locals.get('fetch')is parent.f_locals.get('_owned_fetch')
+                and frame.f_locals.get('deadline')is task['deadline']
+                and parent.f_locals.get('symbol_full')==task['symbol']):
+            task['submitted_future']=arg
+    elif _frame_is(frame,roles['ticker_store'])and event=='return':
         cache=frame.f_locals.get('self');symbol=frame.f_locals.get('symbol_full')
         if cache is not task['cache']or symbol!=task['symbol']or arg is not True:return
         generation=cache._cache.get(symbol)
@@ -6379,21 +6513,34 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
     if root is None:
         return host.ticker_cache.get(host.ex,symbol,**kwargs)
     frame=inspect.currentframe().f_back
-    if(not _actual_head(frame,root['roles']['entry_ticker'])or frame.f_locals.get('self')is not host
-            or frame.f_locals.get('symbol_full')!=symbol or frame.f_locals.get('timeout')!=timeout
-            or frame.f_locals.get('quote_timing')is not quote_timing):
-        raise ValueError('original entry ticker-cache caller required')
-    _scope_actor(root)
+    from trading.native_training_qualification import (
+        OriginalQuoteSourceDeadlineExpired, _ORIGINAL_QUOTE_SOURCE_DEADLINE, original_quote_source_deadline,
+    )
+    try:
+        with original_quote_source_deadline(deadline_monotonic):
+            if(not _actual_head(frame,root['roles']['entry_ticker'])or frame.f_locals.get('self')is not host
+                    or frame.f_locals.get('symbol_full')!=symbol or frame.f_locals.get('timeout')!=timeout
+                    or frame.f_locals.get('quote_timing')is not quote_timing):
+                raise ValueError('original entry ticker-cache caller required')
+            _scope_actor(root)
+            work = _original_head('concurrent.futures.thread', '_WorkItem.run')
+            future_result = _original_head('concurrent.futures._base', 'Future.result')
+            use_start = _MONOTONIC_NS()
+            use_clock = root['functions']['runtime.sample'][0]()
+            source_deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+            if source_deadline is not None and time.monotonic() >= source_deadline:
+                raise OriginalQuoteSourceDeadlineExpired('original ticker clock sample deadline expired')
+    except OriginalQuoteSourceDeadlineExpired:
+        _ordinary_loss(root, 'original_entry_ticker_deadline_before_dispatch')
+        raise
     task=dict(root=root,pid=root['pid'],thread=root['thread'],active=False,
         cache=host.ticker_cache,exchange=host.ex,symbol=symbol,started=False,finished=False,
         deadline=deadline_monotonic,dispatch_expired=False,pre_dispatch_aborted=False,
         calls=[],losses=set(),local_losses=set(),clone_uses=[],future=None,get_return_observed=False,
         stored_generation=None,cached_generation=None,stale_generation=None,normalization=None,
-        work=_original_head('concurrent.futures.thread','_WorkItem.run'),
-        future_result=_original_head('concurrent.futures._base','Future.result'))
+        work=work,future_result=future_result)
     context=_TICKER_TASK;token=context.set(task);own_primary=None
     try:
-        use_start=_MONOTONIC_NS();use_clock=root['functions']['runtime.sample'][0]()
         result=host.ticker_cache.get(host.ex,symbol,**kwargs)
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise _MarketPostDeadlineExpired
@@ -6411,6 +6558,7 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
             normalization=task['normalization']
             if(len(task['calls'])!=1 or not task['started']or not task['finished']or task['active']
                     or future is None or future._state!=FINISHED or future._exception is not None
+                    or task.get('submitted_future')is not future or task['work_future']is not future
                     or future._result is not native_result or normalization is None
                     or normalization[0]is not native_result or normalization[1]is not result
                     or generation is None or generation[2]is not host.ex
@@ -6741,6 +6889,8 @@ def original_futures_market_profiles_current(profiles):
         ('urllib.parse','quote_plus'),('urllib.parse','quote'),('urllib.parse','quote_from_bytes'),
         ('bot_utils.ticker_cache','TickerCache.get'),('bot_utils.ticker_cache','TickerCache._get'),
         ('bot_utils.ticker_cache','TickerCache._store'),('bot_utils.ticker_cache','TickerCache._stale'),
+        ('bot_utils.ticker_cache','_submit_ticker'),
+        ('bot_utils.deadline_executor','submit_before_deadline'),
         ('bot_utils.ticker_cache','_normalize_ticker_price'),
         ('bot_utils.thread_exchange','_build_clone'),('bot_utils.thread_exchange','ThreadLocalExchange._get_clone'),
         ('bot_utils.thread_exchange','ThreadLocalExchange.__getattr__'),
