@@ -23,6 +23,7 @@ from trading.position_cash_batch_evidence import (
 STATUS = 'observed_position_cash_allocation'
 SOURCE = 'private_position_payments'
 BASIS = 'position_cumulative_cash_delta_at_observation_v2'
+MEXC_DELTA_BASIS = 'mexc_position_cumulative_cash_delta_at_observation_v2'
 COST_POLICY = 'private_position_payments_v2'
 MAX_BYTES = 8192
 MAX_BOOKINGS = 16
@@ -162,21 +163,21 @@ def _bookings(values):
     return result
 
 
-def build_position_bookings_read(*, symbol, entry_id, identity_sha256, bookings):
+def build_position_bookings_read(*, symbol, entry_id, identity_sha256, bookings, bot_name='FUTREND'):
     body = dict(schema_version=1, kind='native_position_cash_bookings_read_v1',
-        bot_name='FUTREND', mode='LIVE', symbol=symbol, entry_id=entry_id,
+        bot_name=bot_name, mode='LIVE', symbol=symbol, entry_id=entry_id,
         identity_sha256=identity_sha256, bookings=_bookings(bookings),
         database_generation_verified=False)
     body['facts_sha256'] = hashlib.sha256(_canonical(body)).hexdigest()
     return validate_position_bookings_read(body, symbol=symbol, entry_id=entry_id,
-                                          identity_sha256=identity_sha256)
+                                          identity_sha256=identity_sha256, bot_name=bot_name)
 
 
-def validate_position_bookings_read(value, *, symbol, entry_id, identity_sha256):
+def validate_position_bookings_read(value, *, symbol, entry_id, identity_sha256, bot_name='FUTREND'):
     _shape(value, _BOOKINGS_READ, 'native bookings read')
     if (type(value['schema_version']) is not int or value['schema_version'] != 1
             or value['kind'] != 'native_position_cash_bookings_read_v1'
-            or value['bot_name'] != 'FUTREND' or value['mode'] != 'LIVE'
+            or bot_name not in ('FUTREND', 'FUTURES', 'CROSS') or value['bot_name'] != bot_name or value['mode'] != 'LIVE'
             or value['symbol'] != symbol or value['entry_id'] != entry_id
             or value['identity_sha256'] != identity_sha256
             or value['database_generation_verified'] is not False):
@@ -195,11 +196,13 @@ def validate_position_cash_evidence(value):
     _canonical(value)
     _shape(value, _ROOT, 'evidence')
     if (type(value['schema_version']) is not int or value['schema_version'] != SCHEMA
-            or value['status'] != STATUS or value['source'] != SOURCE or value['model_basis'] != BASIS):
+            or value['status'] != STATUS or value['source'] != SOURCE):
         raise ValueError('unsupported position cash evidence policy')
     binding = value['binding']
     _shape(binding, _BINDING, 'trade binding')
-    if (binding['bot_name'] != 'FUTREND' or binding['mode'] != 'LIVE'
+    if ((binding['bot_name'], value['model_basis']) not in (
+            ('FUTREND', BASIS), ('FUTURES', MEXC_DELTA_BASIS), ('CROSS', MEXC_DELTA_BASIS))
+            or binding['mode'] != 'LIVE'
             or binding['is_futures'] is not True or type(binding['is_partial']) is not bool):
         raise ValueError('position cash requires an explicit native FUTREND LIVE fragment')
     _token(binding['symbol'], 64)
@@ -288,10 +291,19 @@ def validate_position_cash_evidence(value):
 
 def build_position_cash_evidence(*, symbol, entry_id, buy_time, sell_time, exchange_order_id,
         is_partial, identity, funding_facts, activity_facts, prior_bookings, bookings_read_sha256,
-        fragment_base_quantity, original_base_quantity, observation_lower_ms, observation_upper_ms):
-    from trading.original_position_identity import normalize_entry_position_identity
+        fragment_base_quantity, original_base_quantity, observation_lower_ms, observation_upper_ms,
+        bot_name='FUTREND'):
+    from trading.original_position_identity import normalize_entry_position_identity, normalize_mexc_position_cash_identity
     from trading.position_funding import _raw
-    identity = normalize_entry_position_identity(identity)
+    if bot_name == 'FUTREND':
+        identity = normalize_entry_position_identity(identity)
+        activity_identity_hash = identity['identity_sha256']
+    else:
+        scoped = normalize_mexc_position_cash_identity(identity, entry_id=entry_id, symbol=symbol + '/USDT:USDT')
+        if scoped['bot_name'] != bot_name:
+            raise ValueError('position cash identity has a different bot')
+        identity = {**scoped['observation'], **scoped}
+        activity_identity_hash = identity['observation_sha256']
     if identity['entry_id'] != entry_id or identity['symbol'] != symbol + '/USDT:USDT':
         raise ValueError('position cash identity differs from its original trade')
     for facts, kind in ((funding_facts, 'position_filtered_private_funding_v1'),
@@ -303,7 +315,9 @@ def build_position_cash_evidence(*, symbol, entry_id, buy_time, sell_time, excha
             raise ValueError('position cash source facts changed')
         if facts.get('position_id') != identity['position_id'] or facts.get('symbol') != identity['symbol']:
             raise ValueError('position cash source facts belong to another position')
-    if (activity_facts.get('identity_sha256') != identity['identity_sha256']
+        if bot_name != 'FUTREND' and facts.get('position_type') != identity['position_side']:
+            raise ValueError('MEXC position cash source facts have a different position side')
+    if (activity_facts.get('identity_sha256') != activity_identity_hash
             or activity_facts.get('verdict') != 'own_entry_and_known_reductions_only'
             or activity_facts.get('entry_order_id') != identity['order_id']
             or not math.isclose(_number(activity_facts['entry_filled_contracts']),
@@ -334,10 +348,10 @@ def build_position_cash_evidence(*, symbol, entry_id, buy_time, sell_time, excha
         'observation_lower_ms', 'observation_upper_ms')}
     source_sha = hashlib.sha256(json.dumps(components, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return validate_position_cash_evidence(dict(schema_version=SCHEMA, status=STATUS,
-        binding=dict(bot_name='FUTREND', mode='LIVE', symbol=symbol, entry_id=entry_id,
+        binding=dict(bot_name=bot_name, mode='LIVE', symbol=symbol, entry_id=entry_id,
             buy_time=buy_time, sell_time=sell_time, is_futures=True, is_partial=is_partial,
             exchange_order_id=exchange_order_id), cost_usdt=float(delta), booked_cost_usdt=float(delta),
-        source=SOURCE, model_basis=BASIS,
+        source=SOURCE, model_basis=BASIS if bot_name == 'FUTREND' else MEXC_DELTA_BASIS,
         coverage=dict(complete=True, observed_settlements=funding_facts['observed_settlements'],
             source_sha256=source_sha, basis='fresh_forward_pid_api_resultset_v1',
             historical_retention_verified=False, server_snapshot_atomicity_verified=False),

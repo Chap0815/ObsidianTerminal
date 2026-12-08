@@ -794,18 +794,27 @@ def _section(text: str):
     )
 
 
-def _futures_row_unrealized(row) -> float:
+def _futures_row_unrealized(row) -> float | None:
     """Use stored futures unrealized PnL, with raw-field fallback.
 
     Fresh state rows can have current_price updated before unrealized_pnl is
     populated. The launcher already uses this fallback; dashboard/reporting
     must match it to avoid showing a false zero MTM.
     """
+    if _remaining_exposure_unknown(row):
+        return None
     return futures_unrealized_from_row(row)[0]
 
 
-def _futures_row_unrealized_pct(row) -> float:
+def _futures_row_unrealized_pct(row) -> float | None:
+    if _remaining_exposure_unknown(row):
+        return None
     return futures_unrealized_from_row(row)[1]
+
+
+def _remaining_exposure_unknown(row) -> bool:
+    value = row.get("remaining_exposure_unknown", False)
+    return isinstance(value, (bool, np.bool_)) and bool(value)
 
 
 def _finite_float_or_none(value) -> float | None:
@@ -986,6 +995,9 @@ def load_all_trades() -> pd.DataFrame:
 
 @st.cache_data(ttl=5, show_spinner=False)
 def load_futures_live() -> pd.DataFrame:
+    from bot_utils.close_fragments import cross_remaining_exposure_fraction
+    from core import database as position_database
+
     state_errors = []
     def _json_futures_rows(existing: set[tuple[str, str, str]]) -> list[dict]:
         from bot_utils.sim_flag import sim_state_path
@@ -1030,13 +1042,23 @@ def load_futures_live() -> pd.DataFrame:
                         liq = 0.0
 
                     bot_name = bot if mode == "LIVE" else f"{bot} (SIM)"
+                    is_cross_live = bot == "CROSS" and mode == "LIVE"
+                    remaining = cross_remaining_exposure_fraction(d) if is_cross_live else 1.0
+                    known_margin = (
+                        margin * remaining
+                        if remaining is not None and margin is not None and margin > 0.0
+                        else None
+                    )
                     rows.append(
                         {
                             "bot_name": bot_name,
                             "base_bot": bot,
                             "mode": mode,
-                            "symbol": str(sym).upper(),
+                            "symbol": (position_database._base_symbol(sym)
+                                       if is_cross_live else str(sym).upper()),
                             "entry_id": d.get("entry_id"),
+                            "remaining_exposure_unknown": is_cross_live and known_margin is None,
+                            "_cross_remaining_margin": known_margin if is_cross_live else None,
                             "provenance_error": False,
                             "entry_price_unverified": d.get("entry_price_unverified", False),
                             "verified_flat_pending_accounting": d.get("verified_flat_pending_accounting", False),
@@ -1046,7 +1068,7 @@ def load_futures_live() -> pd.DataFrame:
                             "position_type": d.get("position_type", "LONG"),
                             "entry_price": entry,
                             "current_price": current,
-                            "margin_usdt": margin,
+                            "margin_usdt": known_margin if is_cross_live else margin,
                             "leverage": leverage,
                             "unrealized_pnl": None,
                             "unrealized_pct": None,
@@ -1068,11 +1090,14 @@ def load_futures_live() -> pd.DataFrame:
     else:
         try:
             with closing(_ro_connect()) as conn:
+                conn.execute("BEGIN")
                 df = pd.read_sql_query("SELECT * FROM futures_state", conn)
                 try:
                     claim_rows = pd.read_sql_query(
-                        "SELECT bot_name, symbol, extra_json FROM bot_open_positions "
-                        "WHERE bot_name IN ('FUTURES', 'CROSS', 'FUTREND')", conn,
+                        "SELECT bot_name, symbol, buy_time, amount, extra_json FROM bot_open_positions "
+                        "WHERE bot_name IN ('FUTURES', 'CROSS', 'FUTREND') "
+                        "AND (bot_name <> 'CROSS' OR UPPER(TRIM(COALESCE(state, ''))) "
+                        "NOT IN ('CLOSED', 'FLAT'))", conn,
                     ).to_dict("records")
                     claim_error = False
                 except Exception:
@@ -1081,6 +1106,10 @@ def load_futures_live() -> pd.DataFrame:
             if not df.empty and "bot_name" in df.columns:
                 df["base_bot"] = df["bot_name"].map(_base_bot_name)
                 df["mode"] = df["bot_name"].map(_mode_for_current_row)
+                cross_live = df["base_bot"].eq("CROSS") & df["mode"].eq("LIVE")
+                df.loc[cross_live, "symbol"] = df.loc[cross_live, "symbol"].map(
+                    position_database._base_symbol,
+                )
                 df["unrealized_pnl"] = df.apply(_futures_row_unrealized, axis=1)
                 df["unrealized_pct"] = df.apply(_futures_row_unrealized_pct, axis=1)
                 df["state_is_stale"] = df.apply(
@@ -1112,41 +1141,101 @@ def load_futures_live() -> pd.DataFrame:
     # DB economics remain primary, but BUY finality comes only from the
     # same explicit generation in durable state/claim metadata.
     evidence = list(json_rows)
+    cross_claims = []
     for claim in claim_rows:
+        is_cross = claim.get("bot_name") == "CROSS"
+        symbol = (position_database._base_symbol(claim.get("symbol")) if is_cross
+                  else str(claim.get("symbol") or "").upper())
         try:
-            extra = json.loads(claim.get("extra_json") or "{}")
+            extra = (position_database._strict_claim_extra_object(claim.get("extra_json"))
+                     if is_cross else json.loads(claim.get("extra_json") or "{}"))
             if type(extra) is not dict:
-                db_error = ValueError("invalid claim provenance")
-                continue
+                raise ValueError("invalid claim provenance")
+        except (TypeError, ValueError):
+            db_error = ValueError("invalid claim provenance")
+            extra = {}
+        else:
             evidence.append({
                 "base_bot": _base_bot_name(claim.get("bot_name", "")), "mode": "LIVE",
-                "symbol": str(claim.get("symbol", "")).upper(),
+                "symbol": symbol,
                 "entry_id": extra.get("entry_id"),
+                "opened_at": claim.get("buy_time"),
+                "remaining_exposure_unknown": (
+                    is_cross
+                    and cross_remaining_exposure_fraction(dict(extra, amount=claim.get("amount"))) is None
+                ),
                 "entry_price_unverified": extra.get("entry_price_unverified", False),
                 "verified_flat_pending_accounting": extra.get("verified_flat_pending_accounting", False),
                 "claim_recovery_invalid": extra.get("claim_recovery_invalid", False),
                 "partial_claim_recovery_invalid": extra.get("partial_claim_recovery_invalid", False),
                 "claim_release_pending": extra.get("claim_release_pending", False),
             })
-        except (TypeError, ValueError):
-            db_error = ValueError("invalid claim provenance")
+        if is_cross:
+            cross_claims.append({
+                "bot_name": "CROSS", "base_bot": "CROSS", "mode": "LIVE",
+                "symbol": symbol,
+                "entry_id": extra.get("entry_id"), "opened_at": claim.get("buy_time"),
+                "remaining_exposure_unknown": True, "state_is_stale": True,
+                "margin_usdt": None, "position_size_usdt": None,
+                "unrealized_pnl": None, "unrealized_pct": None,
+                "_state_source": "claim_registry",
+            })
+    recorded_openings = {
+        (row.get("symbol"), row.get("entry_id"), row.get("opened_at"))
+        for row in json_rows + [row for frame in frames for row in frame.to_dict("records")]
+        if row.get("base_bot") == "CROSS" and row.get("mode") == "LIVE"
+        and isinstance(row.get("entry_id"), str) and row["entry_id"]
+        and isinstance(row.get("opened_at"), str) and row["opened_at"]
+    }
+    claim_only = {
+        row["symbol"]: row for row in cross_claims
+        if not isinstance(row["entry_id"], str)
+        or (row["symbol"], row["entry_id"], row["opened_at"]) not in recorded_openings
+    }
+    if claim_only:
+        frames = [frame.loc[~(
+            frame["base_bot"].eq("CROSS") & frame["mode"].eq("LIVE")
+            & frame["symbol"].isin(claim_only)
+        )].copy() if not frame.empty else frame for frame in frames]
+        json_rows = [
+            row for row in json_rows
+            if (row["base_bot"], row["mode"]) != ("CROSS", "LIVE") or row["symbol"] not in claim_only
+        ]
     for frame in frames:
         if "provenance_error" not in frame:
             frame["provenance_error"] = False
+        frame["remaining_exposure_unknown"] = False
         for flag in ("claim_recovery_invalid", "partial_claim_recovery_invalid", "claim_release_pending"):
             frame[flag] = False
         for index, row in frame.iterrows():
             generation = row.get("entry_id")
             if not isinstance(generation, str) or not generation.strip():
                 frame.at[index, "provenance_error"] = True
+                if row.get("base_bot") == "CROSS" and row.get("mode") == "LIVE":
+                    frame.at[index, "remaining_exposure_unknown"] = True
                 continue
             identity = (row.get("base_bot"), row.get("mode"), str(row.get("symbol", "")).upper())
             same_identity = [item for item in evidence
                              if (item.get("base_bot"), item.get("mode"), item.get("symbol")) == identity]
             matches = [item for item in same_identity if item.get("entry_id") == generation]
+            if identity[:2] == ("CROSS", "LIVE"):
+                opening = row.get("opened_at")
+                matches = [item for item in matches if isinstance(opening, str) and opening
+                           and item.get("opened_at") == opening]
+                local = next((item for item in matches
+                              if item.get("_state_source") == "json_state"), None)
+                unknown = local is None or any(
+                    _remaining_exposure_unknown(item) for item in matches
+                )
+                if local is not None and local["_cross_remaining_margin"] is not None:
+                    shown = _finite_float_or_none(row.get("margin_usdt"))
+                    unknown = unknown or shown is None or not math.isclose(
+                        shown, local["_cross_remaining_margin"], rel_tol=1e-9,
+                    )
+                frame.at[index, "remaining_exposure_unknown"] = unknown
             if not matches:
                 frame.at[index, "provenance_error"] = True
-            if any(item.get("entry_id") != generation for item in same_identity):
+            if len(matches) != len(same_identity):
                 frame.at[index, "provenance_error"] = True
             if any(_invalid_recovery_provenance(item) for item in matches):
                 frame.at[index, "provenance_error"] = True
@@ -1158,8 +1247,16 @@ def load_futures_live() -> pd.DataFrame:
                  if (row["base_bot"], row["mode"], row["symbol"]) not in existing]
     if json_rows:
         frames.append(pd.DataFrame(json_rows))
+    if claim_only:
+        frames.append(pd.DataFrame(claim_only.values()))
     if frames:
-        result = pd.concat(frames, ignore_index=True, sort=False)
+        result = pd.concat([frame for frame in frames if not frame.empty] or frames,
+                           ignore_index=True, sort=False)
+        unknown = result["remaining_exposure_unknown"].fillna(False)
+        for field in ("margin_usdt", "position_size_usdt", "unrealized_pnl", "unrealized_pct"):
+            if field in result.columns:
+                result.loc[unknown, field] = None
+        result.drop(columns="_cross_remaining_margin", errors="ignore", inplace=True)
         result.attrs["snapshot_status"] = "error" if db_error is not None else "ok"
         result.attrs["state_errors"] = state_errors
         return result
@@ -1544,6 +1641,9 @@ def build_pnl_snapshot(
         for group in groups:
             group["open_count"] += 1
             group["open_" + kind] += 1
+        if _remaining_exposure_unknown(row):
+            unknown(groups, "remaining exposure unconfirmed")
+            continue
         stale = _invalid_recovery_provenance(row)
         for key in ("state_is_stale", "state_age_warning", "provenance_error", "entry_price_unverified", "verified_flat_pending_accounting"):
             value = row.get(key, False)
@@ -2491,6 +2591,11 @@ if selected_view == "Positions":
         for idx, row in enumerate(_df.itertuples()):
             with cols[idx % len(cols)]:
                 _bn = getattr(row, "bot_name", "FUTURES")
+                if _remaining_exposure_unknown(row._asdict()):
+                    st.markdown(_kpi_card(str(getattr(row, "symbol", "")), None,
+                        f"{_bn} · {getattr(row, 'mode', '')} · remaining exposure unconfirmed"),
+                        unsafe_allow_html=True)
+                    continue
                 invalid = (_unverified_entry_basis(row._asdict())
                            or getattr(row, "provenance_error", False) is True
                            or any(_finite_float_or_none(getattr(row, key, None)) is None

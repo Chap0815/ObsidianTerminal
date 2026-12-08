@@ -223,6 +223,10 @@ def fetch_or_estimate_funding(ex,
         _expected_position_type=normalized_position_type,
         _open_worker_binding=_open_worker_binding,
     )
+    if history_evidence.get("position_scope_conflict") is True:
+        if isinstance(_resolution_evidence, dict):
+            _resolution_evidence.update(history_evidence)
+        return None
     if realized is not None:
         if realized != 0.0 or history_evidence.get("has_matching_events") is True:
             if isinstance(_resolution_evidence, dict):
@@ -277,6 +281,40 @@ def fetch_or_estimate_funding(ex,
 
 #  Real fetch (preferred) 
 
+def _read_bitget_funding_page(read, request, previous_cursor, seen_ids):
+    if previous_cursor is not None:
+        request = {**request, "idLessThan": previous_cursor}
+    reply = invoke_native_close_leaf('exchange.privateMixGetV2MixAccountBill', read, (request,))
+    data = reply.get("data") if isinstance(reply, dict) and reply.get("code") == "00000" else None
+    bills = data.get("bills") if isinstance(data, dict) else None
+    if not isinstance(bills, list) or len(bills) > request["limit"]:
+        raise ValueError("invalid Bitget funding bill page")
+    rows = []
+    for bill in bills:
+        bill_id = order_id_text_or_none(bill.get("billId")) if isinstance(bill, dict) else None
+        if (bill_id is None or len(bill_id) > 32 or not bill_id.isascii() or not bill_id.isdecimal()
+                or bill_id.startswith("0") or bill_id in seen_ids
+                or (previous_cursor is not None and int(bill_id) >= int(previous_cursor))
+                or type(bill.get("symbol")) is not str or not bill["symbol"]
+                or type(bill.get("coin")) is not str or not bill["coin"]
+                or bill.get("businessType") != "contract_settle_fee"):
+            raise ValueError("invalid or repeated Bitget funding bill")
+        raw_time = bill.get("cTime")
+        if type(raw_time) is not int and (type(raw_time) is not str or not raw_time.isascii()
+                                         or not raw_time.isdecimal() or len(raw_time) > 16):
+            raise ValueError("invalid Bitget funding bill time")
+        timestamp = int(raw_time)
+        if not request["startTime"] <= timestamp <= request["endTime"]:
+            raise ValueError("Bitget funding bill outside the requested window")
+        seen_ids.add(bill_id)
+        rows.append(dict(info=bill, timestamp=timestamp, amount=bill.get("amount"), id=bill_id))
+    cursor = order_id_text_or_none(data.get("endId"))
+    if len(rows) == request["limit"] and (cursor != rows[-1]["id"]
+            or any(int(item["id"]) < int(cursor) for item in rows)):
+        raise ValueError("missing or conflicting Bitget funding cursor")
+    return rows, cursor
+
+
 def fetch_realized_funding(ex,
                              symbol_full: str,
                              since_time_str: str,
@@ -323,7 +361,8 @@ def fetch_realized_funding(ex,
     # Pinned MEXC fetch_funding_history ignores ``since`` and only forwards
     # native params. Freeze one query window and page explicitly; never infer
     # an oldest/newest ordering from the adapter's unchanged resultList.
-    native_mexc = getattr(ex, "id", None) == "mexc"
+    exchange_id = getattr(ex, "id", None)
+    native_mexc = exchange_id == "mexc"
     if (native_mexc and _expected_position_type is not None
             and (type(_expected_position_type) is not str
                  or _expected_position_type not in {"LONG", "SHORT"})):
@@ -341,6 +380,40 @@ def fetch_realized_funding(ex,
     if native_mexc:
         until_ms = native_until
 
+    bitget_read = None
+    bitget_request = None
+    bitget_symbol = None
+    bitget_window_ms = 30 * 86_400_000
+    if exchange_id == "bitget" and _open_worker_binding is None:
+        try:
+            from trading.original_close_capture import _active
+
+            bitget_read = getattr(ex, "privateMixGetV2MixAccountBill", None)
+            # The existing close-graph ABI describes the unified SDK leaf.
+            if callable(bitget_read) and _active() is None:
+                from core.clock import now_ms
+
+                uta, _params = ex.handle_option_and_params({}, "fetchFundingHistory", "uta", False)
+                market = {} if uta else ex.market(symbol_full)
+                if market.get("swap") is True and market.get("settleId") == "USDT":
+                    bitget_symbol = market["id"]
+                    observed = int(now_ms())
+                    cutoff = observed if until_ms is None else until_ms
+                    if cutoff < since_ms or observed - since_ms >= 3 * bitget_window_ms:
+                        return None
+                    bitget_request = dict(productType="USDT-FUTURES", businessType="contract_settle_fee", startTime=since_ms,
+                        endTime=min(cutoff, since_ms + bitget_window_ms),
+                        limit=_FUNDING_HISTORY_PAGE_LIMIT)
+                    until_ms = cutoff
+        except Exception:
+            return None
+    if exchange_id == "bitget" and bitget_request is None:
+        # The unified SDK filters rows and discards the native cursor, so even
+        # a short result cannot establish completeness for the funding window.
+        return None
+    bitget_cursor = None
+    bitget_seen = set()
+
     try:
         max_pages = int(os.getenv("FUNDING_HISTORY_MAX_PAGES", "10"))
         max_pages = min(max(max_pages, 1), 50)
@@ -354,6 +427,7 @@ def fetch_realized_funding(ex,
     unverifiable_row = False
     pagination_complete = False
     position_side_verified = _expected_position_type in {"LONG", "SHORT"}
+    observed_position_id = None
 
     def _record_page_error(reservation) -> None:
         if not isinstance(reservation, ApiCallReservation):
@@ -399,7 +473,10 @@ def fetch_realized_funding(ex,
             if _open_worker_binding is not None:
                 from trading.futrend_open_funding_native_origin import before_native_open_funding, after_native_open_funding
                 native = before_native_open_funding(_open_worker_binding[0], _open_worker_binding[1], 'fetch_funding_history', fn)
-            page = invoke_native_close_leaf(fn_role, fn, (symbol_full, ), {'since': next_since, 'limit': _FUNDING_HISTORY_PAGE_LIMIT, **options})
+            if bitget_request is None:
+                page = invoke_native_close_leaf(fn_role, fn, (symbol_full, ), {'since': next_since, 'limit': _FUNDING_HISTORY_PAGE_LIMIT, **options})
+            else:
+                page, bitget_cursor = _read_bitget_funding_page(bitget_read, bitget_request, bitget_cursor, bitget_seen)
             if _open_worker_binding is not None:
                 after_native_open_funding(_open_worker_binding[0], _open_worker_binding[1], 'fetch_funding_history', fn, native)
             _guard_open_funding_worker(_open_worker_binding)
@@ -412,27 +489,24 @@ def fetch_realized_funding(ex,
         if len(page) > _FUNDING_HISTORY_PAGE_LIMIT:
             _record_page_error(reservation)
             return None
-        if not page:
-            pagination_complete = True
-            break
-
         added = 0
         max_ts = next_since
         for h in page:
             if not isinstance(h, dict):
                 unverifiable_row = True
                 continue
+            if bitget_request is not None and (h["info"]["symbol"] != bitget_symbol or h["info"]["coin"] != "USDT"):
+                continue
             if not _funding_row_matches_symbol(ex, symbol_full, h):
                 unverifiable_row = True
                 continue
-            amt = _finite_float_or_none(h.get("amount"))
             ts = h.get("timestamp")
             try:
                 parsed_ts = _finite_float_or_none(ts)
                 ts_i = int(parsed_ts) if parsed_ts is not None and parsed_ts > 0 and parsed_ts.is_integer() else None
             except Exception:
                 ts_i = None
-            if amt is None or ts_i is None:
+            if ts_i is None:
                 unverifiable_row = True
                 continue
             max_ts = max(max_ts, ts_i)
@@ -456,6 +530,19 @@ def fetch_realized_funding(ex,
                         continue
                 elif side != _expected_position_type:
                     continue
+            if native_mexc and _expected_position_type is not None and "positionId" in info:
+                pid = order_id_text_or_none(info["positionId"])
+                if (pid is None or not pid.isascii() or not pid.isdecimal()
+                        or pid.startswith("0")
+                        or (observed_position_id is not None and pid != observed_position_id)):
+                    if isinstance(_history_evidence, dict):
+                        _history_evidence["position_scope_conflict"] = True
+                    return None
+                observed_position_id = pid
+            amt = _finite_float_or_none(h.get("amount"))
+            if amt is None:
+                unverifiable_row = True
+                continue
             # MEXC's pinned adapter parses the numeric id as a float, which can
             # lose 64-bit identifiers. Keep the native raw integer/string.
             raw_event_id = info.get("id") if native_mexc else h.get("id")
@@ -492,8 +579,15 @@ def fetch_realized_funding(ex,
             _record_page_error(reservation)
             return None
         if len(page) < _FUNDING_HISTORY_PAGE_LIMIT:
+            if bitget_request is not None and bitget_request["endTime"] < until_ms:
+                start = bitget_request["endTime"] + 1
+                bitget_request.update(startTime=start, endTime=min(until_ms, start + bitget_window_ms))
+                bitget_cursor = None
+                continue
             pagination_complete = True
             break
+        if bitget_request is not None:
+            continue
         if native_mexc:
             # A full page of opposite-side/out-of-window rows is still a full
             # native page. Only a real short/empty page establishes completion;
@@ -716,15 +810,13 @@ def estimate_funding_paid(ex,
     return -raw
 
 
-def freeze_funding_close_time(state, symbol: str, row: dict,
-                              close_time: str, *, is_partial: bool = False) -> str | None:
-    """Persist the observed execution cutoff before any funding I/O or retry."""
-    from bot_utils.trade_state import same_position_generation, update_many_if_current
-
+def select_funding_close_time(row: dict, close_time: str, *, is_partial: bool = False) -> str | None:
+    """Validate the cutoff, preserving a value already attached to the position."""
     field = "funding_partial_close_time" if is_partial else "funding_close_time"
     frozen = row.get(field)
     selected_time = frozen if frozen is not None else close_time
-    for value in (row.get("buy_time"), selected_time):
+    opened_at = row.get("buy_time")
+    for value in (opened_at, selected_time):
         if type(value) is not str or len(value) != 19:
             return None
         try:
@@ -732,14 +824,29 @@ def freeze_funding_close_time(state, symbol: str, row: dict,
                 return None
         except ValueError:
             return None
-    opened = _utc_ms_or_none(row.get("buy_time"))
+    opened = _utc_ms_or_none(opened_at)
     cutoff = _utc_ms_or_none(selected_time)
     if opened is None or cutoff is None or cutoff < opened:
         return None
+    return selected_time
+
+
+def freeze_funding_close_time(state, symbol: str, row: dict,
+                              close_time: str, *, is_partial: bool = False,
+                              require_current_opening: bool = False) -> str | None:
+    """Persist the observed execution cutoff before any funding I/O or retry."""
+    from bot_utils.trade_state import same_position_generation, update_many_if_current
+
+    selected_time = select_funding_close_time(row, close_time, is_partial=is_partial)
+    if selected_time is None:
+        return None
+    field = "funding_partial_close_time" if is_partial else "funding_close_time"
+    opened_at = row.get("buy_time")
     try:
         # A failed state save may already have changed RAM. Re-ACK the exact
         # cutoff even when present; mere memory presence is not durability.
-        if not update_many_if_current(state, symbol, {field: selected_time}, row):
+        guard = {"expected_fields": {"buy_time": opened_at}} if require_current_opening else {}
+        if not update_many_if_current(state, symbol, {field: selected_time}, row, **guard):
             return None
         getter = getattr(state, "get", None)
         if callable(getter):
@@ -747,6 +854,7 @@ def freeze_funding_close_time(state, symbol: str, row: dict,
             if (
                 not isinstance(current, dict)
                 or not same_position_generation(current, row)
+                or (require_current_opening and current.get("buy_time") != opened_at)
                 or current.get(field) != selected_time
             ):
                 return None
@@ -848,6 +956,8 @@ def live_close_funding_evidence(*, bot_name: str, symbol: str, row: dict,
     previous = _finite_float_or_none(row.get("funding_booked_on_partials")) if row.get("funding_booked_on_partials_known") is True else None
     whole = not is_partial and not row.get("partial_sold") and fragment is not None and fragment == position
     source = resolution.get("source", "unavailable")
+    if resolution.get("position_scope_conflict") is True:
+        source = "position_scope_conflict"
     verified = (
         whole and source == "private_account_payments"
         and resolution.get("position_side_verified") is True
@@ -873,6 +983,12 @@ def live_close_funding_evidence(*, bot_name: str, symbol: str, row: dict,
         fragment_base_quantity=fragment, pos_base_quantity=position,
         previously_booked_cost_usdt=previous,
     )
+
+
+def has_pending_funding_scope_conflict(row: dict) -> bool:
+    evidence = row.get("accounting_pending_funding_evidence")
+    return (type(evidence) is dict and evidence.get("source") == "position_scope_conflict"
+            and evidence.get("status") == "unknown")
 
 
 def allocate_private_funding_remaining(total: float, row: dict) -> float | None:

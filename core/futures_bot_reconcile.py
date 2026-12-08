@@ -200,10 +200,13 @@ def _restore_futrend_owned_claim(bot, sym, claim, position, *, snapshot_complete
 
 
 def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, foreign_bases, *, snapshot_complete=True):
-    """Restore only an existing owned generation, never adopt an unpriced orphan."""
+    """Restore an owned entry-basis or verified flat close claim."""
     from bot_utils.trade_state import add_position_if_absent
     from core.database import _base_symbol, get_open_positions_db
     from core.symbol_locks import close_lock
+    from trading.original_position_identity import MEXC_OBSERVATION_FIELD
+    from trading.position_activity import MEXC_TERMINAL_REDUCTIONS
+    from trading.position_cash_runtime import MEXC_CLOSE_CID_FIELD
     grouped = {}
     for claim in claim_rows:
         if isinstance(claim, dict):
@@ -218,13 +221,36 @@ def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, fore
                     pass  # The same owned generation stays deferred; no orphan fallback.
             continue
         info = metadata.get(sym, {})
-        if (len(records) != 1 or sym in foreign_bases or not isinstance(info, dict)
-                or info.get("entry_price_unverified") is not True
+        if not isinstance(info, dict):
+            continue
+        unpriced = info.get("entry_price_unverified") is True
+        scoped_flat = (
+            bot.BOT_NAME == "FUTURES" and info.get("verified_flat_pending_accounting") is True
+            and isinstance(info.get("verified_flat_full_exit_v1"), dict)
+        )
+        scoped_mexc_flat = (bot.BOT_NAME in ("FUTURES", "CROSS")
+            and snapshot_complete is True and exchange_open.get(sym) is None
+            and getattr(getattr(bot, 'ex', None), 'id', None) == 'mexc'
+            and MEXC_OBSERVATION_FIELD in info and order_id_text_or_none(info.get(MEXC_CLOSE_CID_FIELD))
+            and order_id_text_or_none(info.get('pending_close_order_id'))
+            and (not info.get('accounting_pending')
+                 or info.get('pending_close_order_id') == info.get('accounting_pending_exchange_order_id')))
+        scoped_mexc_remainder = (bot.BOT_NAME in ('FUTURES', 'CROSS') and snapshot_complete is True
+            and getattr(getattr(bot, 'ex', None), 'id', None) == 'mexc'
+            and MEXC_TERMINAL_REDUCTIONS in info and MEXC_OBSERVATION_FIELD in info
+            and not info.get('accounting_pending') and not info.get('verified_flat_pending_accounting')
+            and exchange_open.get(sym) is not None)
+        carries_mexc_close = MEXC_TERMINAL_REDUCTIONS in info or MEXC_CLOSE_CID_FIELD in info
+        if carries_mexc_close:
+            restore_allowed = scoped_mexc_flat or scoped_mexc_remainder
+        else:
+            restore_allowed = unpriced or scoped_flat
+        if (len(records) != 1 or sym in foreign_bases or not restore_allowed
                 or any(info.get(key) is True for key in (
                     "claim_release_pending", "claim_recovery_invalid", "partial_claim_recovery_invalid",
                 ))
                 or not _safe_identifier(info.get("entry_id"), max_length=64)
-                or not order_id_text_or_none(info.get("futures_entry_client_order_id"))):
+                or (unpriced and not order_id_text_or_none(info.get("futures_entry_client_order_id")))):
             continue
         claim = records[0]
         raw_side = claim.get("position_type")
@@ -240,6 +266,18 @@ def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, fore
         if (None in (buy, amount, margin, lev, cs) or opened is None
                 or _utc_datetime_or_none(opened) is None):
             continue
+        if scoped_mexc_flat:
+            from bot_utils.close_fragments import pending_close_values
+
+            try:
+                filled, price, _, order_id = pending_close_values(info)
+            except ValueError:
+                continue
+            if not order_id or not math.isclose(filled, amount, rel_tol=1e-9, abs_tol=1e-12) or price <= 0:
+                continue
+            if info.get('verified_flat_pending_accounting') is not True:
+                info = {**info, 'verified_flat_pending_accounting': True,
+                        'verified_flat_at': now_utc().strftime('%Y-%m-%d %H:%M:%S')}
         position = exchange_open.get(sym)
         flat = info.get("verified_flat_pending_accounting") is True
         if flat:
@@ -252,12 +290,32 @@ def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, fore
             remaining = _position_contracts_abs(position)
             if remaining is None or remaining <= 0:
                 continue
+            if scoped_mexc_remainder:
+                from trading.position_funding import _integer
+
+                native = position.get('info')
+                entry_observation = info[MEXC_OBSERVATION_FIELD]
+                try:
+                    native_side = _integer(native['positionType'], positive=True)
+                    native_state = _integer(native['state'], positive=True)
+                    pid = str(_integer(native['positionId'], positive=True))
+                    native_remaining = _positive_float_or_none(native.get('holdVol'))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if (native_side != (1 if side == 'LONG' else 2) or native_state not in (1, 2)
+                        or pid != entry_observation['position_id'] or native.get('positionDrop') is True
+                        or native.get('symbol') != entry_observation['native_symbol']
+                        or native_remaining != remaining):
+                    continue
             # Raw/WAL quantities are accounting bases; do not overwrite them
             # with a residual position or erase their sold slices on restart.
             has_raw = bool(info.get("entry_basis_pending_closes") or info.get("accounting_pending_partials")
-                           or info.get("pending_close_filled_amount"))
+                           or info.get("pending_close_filled_amount")
+                           or scoped_mexc_remainder and info.get('partial_exit_observed_filled'))
             if has_raw:
                 full_sold = _finite_float_or_none(info.get("pending_close_filled_amount", 0.0))
+                if full_sold is not None and scoped_mexc_remainder:
+                    full_sold += _nonnegative_float_or_none(info.get('partial_exit_observed_filled')) or 0.0
                 if full_sold is None or not math.isclose(amount - full_sold, remaining, rel_tol=1e-9, abs_tol=1e-12):
                     continue
             else:
@@ -266,7 +324,7 @@ def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, fore
             "buy": buy, "highest": buy, "buy_time": opened,
             "amount": amount, "original_amount": info.get("original_amount", amount),
             "invested_usdt": margin, "leverage": lev, "position_type": side,
-            "entry_contract_size": cs, "provisional": True,
+            "entry_contract_size": cs, "provisional": unpriced,
             **info, "entry_basis_remaining_amount": remaining,
         }
         try:
@@ -496,7 +554,11 @@ def _heal_futures_entry_price_basis(bot, sym: str, row: dict, *, already_locked:
             current = _recovery_call('state.get', _recovery_attr('resolve.host.state', bot, 'state').get, (sym,), {})
             if not _recovery_call('service.strict_order_snapshot_equal', strict_order_snapshot_equal, (current, row,), {}):
                 return False
-            return _recovery_call('service.update_many_if_current', update_many_if_current, (_recovery_attr('resolve.host.state', bot, 'state'), sym, fields, current,), {}) is True
+            return _recovery_call(
+                'service.update_many_if_current', update_many_if_current,
+                (_recovery_attr('resolve.host.state', bot, 'state'), sym, fields, current),
+                {'require_unchanged_row': True},
+            ) is True
     except Exception:
         return False
 
@@ -637,7 +699,9 @@ def _offline_accounting_retry_due(
     return current >= retry_at
 
 
-def _defer_offline_accounting_retry(bot, sym: str, row: dict) -> float:
+def _defer_offline_accounting_retry(
+    bot, sym: str, row: dict, *, expected_fields=None, funding_scope_conflict=None,
+) -> float:
     from bot_utils.trade_state import update_many_if_current
 
     attempts_raw = row.get("accounting_retry_attempts", 0)
@@ -651,10 +715,23 @@ def _defer_offline_accounting_retry(bot, sym: str, row: dict) -> float:
     )
     retry_at = _recovery_leaf('source.time_time', time.time, (), {}) + delay
     try:
-        _recovery_call('service.update_many_if_current', update_many_if_current, (_recovery_attr('resolve.host.state', bot, 'state'), sym, {
-                "accounting_retry_attempts": attempts,
-                "accounting_retry_next_at": retry_at,
-            }, row,), {})
+        if expected_fields is None and row.get("buy_time"):
+            expected_fields = {"buy_time": row["buy_time"]}
+        guarded = {} if expected_fields is None else {"expected_fields": expected_fields}
+        fields = {"accounting_retry_attempts": attempts, "accounting_retry_next_at": retry_at}
+        if funding_scope_conflict is not None:
+            binding = funding_scope_conflict['binding']
+            fields.update(
+                accounting_pending_funding_unverified=True,
+                accounting_pending_funding_evidence=funding_scope_conflict,
+                accounting_pending_sell_time=binding['sell_time'],
+                accounting_pending_funding_paid=funding_scope_conflict['booked_cost_usdt'],
+                accounting_pending_mode_is_sim=False,
+            )
+            if binding['exchange_order_id'] is not None:
+                fields['accounting_pending_exchange_order_id'] = binding['exchange_order_id']
+        _recovery_call('service.update_many_if_current', update_many_if_current,
+            (_recovery_attr('resolve.host.state', bot, 'state'), sym, fields, row,), guarded)
     except Exception:
         pass
     return delay
@@ -664,6 +741,8 @@ def _persist_offline_accounting_replay(
     state, sym: str, row: dict, fields: dict,
 ) -> bool:
     getter = _recovery_attr('resolve.state.get', state, "get", None)
+    buy_time = row.get("buy_time")
+    guarded = {"expected_fields": {"buy_time": buy_time}} if buy_time else {}
     if callable(getter):
         from bot_utils.trade_state import (
             same_position_generation,
@@ -671,6 +750,8 @@ def _persist_offline_accounting_replay(
         )
 
         current = _recovery_call('state.get', getter, (sym,), {})
+        if not isinstance(current, dict) or current.get("buy_time") != buy_time:
+            return False
         if not _recovery_call('service.same_position_generation', same_position_generation, (current, row,), {}) and current != row:
             return False
         import sys
@@ -680,15 +761,17 @@ def _persist_offline_accounting_replay(
         else:
             from trading.original_futures_state_capture import invoke_original_futures_state_replay_update
             replay = invoke_original_futures_state_replay_update
-        if not replay(update_many_if_current, state, sym, fields, row):
+        if not replay(update_many_if_current, state, sym, fields, row, **guarded):
             return False
         current = _recovery_call('state.get', getter, (sym,), {})
+        if not isinstance(current, dict) or current.get("buy_time") != buy_time:
+            return False
         if not _recovery_call('service.same_position_generation', same_position_generation, (current, row,), {}) and current != {
             **row,
             **fields,
         }:
             return False
-        return isinstance(current, dict) and all(
+        return all(
             key in current and current[key] == value
             for key, value in fields.items()
         )
@@ -1245,12 +1328,47 @@ def _bound_close_trade_order(trade, order_id, client_id):
     return next(iter(order_ids))
 
 
+def _matches_cross_frozen_fragment(trades, target, position_side, hedge_mode, fragment):
+    """Prove the durable partial and the entire close from one bounded history."""
+    from fractions import Fraction
+
+    anchor_id, anchor_amount, anchor_price, anchor_fee = fragment
+    total = anchored = Fraction(0)
+    anchor_notional = 0.0
+    matched_fee = 0.0
+    for _timestamp, trade in trades:
+        info = trade.get("info")
+        if (not isinstance(info, dict) or info.get("tradeSide") != "close"
+                or _trade_reduce_only_evidence(trade)[0] is False
+                or not _is_close_trade_for_position(
+                    trade, position_side, hedge_mode=hedge_mode, exchange_id="bitget")):
+            return False
+        venue_id = order_id_text_or_none(trade.get("order"))
+        if venue_id is None or _bound_close_trade_order(trade, venue_id, None) != venue_id:
+            return False
+        amount, price = _trade_amount(trade), _trade_price(trade)
+        fee, fee_known = _trade_fee_usdt_known(trade)
+        if amount <= 0 or price <= 0 or not fee_known:
+            return False
+        quantity = Fraction(str(amount))
+        total += quantity
+        if venue_id == anchor_id:
+            anchored += quantity
+            anchor_notional += amount * price
+            matched_fee += fee
+    return (total == Fraction(str(target))
+            and anchored == Fraction(str(anchor_amount))
+            and math.isclose(anchor_notional, anchor_amount * anchor_price, rel_tol=1e-9, abs_tol=1e-12)
+            and math.isclose(matched_fee, anchor_fee, rel_tol=1e-9, abs_tol=1e-12))
+
+
 def _aggregate_futures_reduce_trades(bot, symbol_full: str,
                                      target_contracts: float,
                                      pos_type: str | None,
                                      buy_time: str, *, state_row=None,
                                      allocation_id=None, with_allocations=False,
-                                     history_through_ms=None, frozen_order=None):
+                                     history_through_ms=None, frozen_order=None,
+                                     cross_frozen_fragment=None):
     # Legacy callers retain their three-tuple. Writers explicitly request the
     # original selector's actual allocation ledger, never a recomputation.
     ledger = None
@@ -1295,6 +1413,14 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
     if hedge_mode is None:
         return finish(0.0, 0.0, "unavailable")
     exchange_id = str(getattr(_recovery_attr('resolve.host.ex', bot, 'ex'), "id", "") or "").strip().lower()
+    history_limit = 50
+    history_request = {"limit": history_limit}
+    if cross_frozen_fragment is not None:
+        if (exchange_id != "bitget" or type(history_through_ms) is not int
+                or not boundary_ms <= history_through_ms <= future_ceiling_ms
+                or frozen_order is not None or ledger is None):
+            return finish(0.0, 0.0, "unavailable")
+        history_request.update(since=boundary_ms, params={"until": history_through_ms})
     try:
         api_reservation = _recovery_call('service.try_consume_api_call', try_consume_api_call, ("futures_reconcile_fetch_my_trades",), {'return_reservation': True})
         if not api_reservation:
@@ -1311,7 +1437,7 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
             pass
 
     try:
-        trades = _recovery_leaf('exchange.fetch_my_trades', _recovery_attr('resolve.host.ex', bot, 'ex').fetch_my_trades, (symbol_full,), {'limit': 50})
+        trades = _recovery_leaf('exchange.fetch_my_trades', _recovery_attr('resolve.host.ex', bot, 'ex').fetch_my_trades, (symbol_full,), history_request)
     except Exception:
         _record_fetch_error()
         return finish(0.0, 0.0, "unavailable")
@@ -1351,12 +1477,12 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
                 return finish(0.0, 0.0, "unavailable")
             unidentified_trades.append(trade)
         timestamp_ms = _trade_timestamp_ms_or_none(trade)
-        if timestamp_ms is None and _is_close_trade_for_position(
+        if timestamp_ms is None and (cross_frozen_fragment is not None or _is_close_trade_for_position(
             trade,
             pos_type,
             hedge_mode=hedge_mode,
             exchange_id=exchange_id,
-        ):
+        )):
             _record_fetch_error()
             return finish(0.0, 0.0, "unavailable")
         if timestamp_ms is not None and timestamp_ms > future_ceiling_ms:
@@ -1385,6 +1511,14 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
                 "raw_side": info.get("side"),
             }
         eligible_trades.append((timestamp_ms, trade))
+    if cross_frozen_fragment is not None:
+        try:
+            if (len(trades) >= history_limit
+                    or not _matches_cross_frozen_fragment(
+                        eligible_trades, target, pos_type, hedge_mode, cross_frozen_fragment)):
+                return finish(0.0, 0.0, "unavailable")
+        except (TypeError, ValueError, OverflowError):
+            return finish(0.0, 0.0, "unavailable")
     # Frozen reconstruction uses an exact prefix for its priced observation.
     eligible_trades.sort(key=lambda item: item[0], reverse=frozen_order is None)
 
@@ -1408,7 +1542,7 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
     priced_prefix_seen = frozen_order is None or frozen_order[2] == 0
     tolerance = max(1e-12, target * 1e-9)
     for _timestamp_ms, t in eligible_trades:
-        is_reduce = _is_reduce_only_trade(t)
+        is_reduce = cross_frozen_fragment is not None or _is_reduce_only_trade(t)
         if frozen_order is not None:
             order_id, client_id, _, _, start_ms = frozen_order
             try:
@@ -1457,7 +1591,9 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
             except (TypeError, ValueError, OverflowError):
                 return finish(0.0, 0.0, "unavailable")
         take = min(available, max(0.0, target - qty))
-        if frozen_order is not None:
+        if cross_frozen_fragment is not None and (selected_row is None or selected_row["allocations"]):
+            return finish(0.0, 0.0, "unavailable")
+        if frozen_order is not None or cross_frozen_fragment is not None:
             if (not math.isclose(available, amt, rel_tol=1e-9, abs_tol=1e-12)
                     or qty + amt > target + tolerance):
                 return finish(0.0, 0.0, "unavailable")
@@ -1492,9 +1628,11 @@ def _aggregate_futures_reduce_trades(bot, symbol_full: str,
                 priced_prefix_seen = True
             elif qty > known_amount + tolerance:
                 return finish(0.0, 0.0, "unavailable")
-        if frozen_order is None and qty + 1e-12 >= target:
+        if frozen_order is None and cross_frozen_fragment is None and qty + 1e-12 >= target:
             break
-    if not priced_prefix_seen or qty + (tolerance if frozen_order else 1e-12) < target or qty <= 0:
+    if (not priced_prefix_seen
+            or qty + (tolerance if frozen_order or cross_frozen_fragment else 1e-12) < target
+            or qty <= 0):
         if rejected_side_evidence is not None:
             try:
                 from core.logger import log_struct
@@ -1525,7 +1663,8 @@ def _find_futures_external_close_price(bot, symbol_full: str,
                                        pos_type: str | None = None,
                                        buy_time: str = "", *, state_row=None,
                                         allocation_id=None, with_allocations=False,
-                                        history_through_ms=None, frozen_order=None):
+                                        history_through_ms=None, frozen_order=None,
+                                        cross_frozen_fragment=None):
     def finish(price, fee, source, ledger=None):
         return (price, fee, source, ledger) if with_allocations else (price, fee, source)
     ledger = None
@@ -1538,7 +1677,9 @@ def _find_futures_external_close_price(bot, symbol_full: str,
             (bot, symbol_full, contracts, pos_type, buy_time,),
             dict(state_row=state_row, allocation_id=allocation_id, with_allocations=True,
                  **({"history_through_ms": history_through_ms, "frozen_order": frozen_order}
-                    if history_through_ms is not None else {})))
+                    if history_through_ms is not None else {}),
+                 **({"cross_frozen_fragment": cross_frozen_fragment}
+                    if cross_frozen_fragment is not None else {})))
     if price > 0:
         return finish(price, fee, source, ledger)
     if state_row is not None:
@@ -1951,6 +2092,8 @@ def _record_futures_external_partial(bot, sym: str, state_row: dict,
         return False, fields
     current = bot.state.get(sym)
     if (not isinstance(current, dict) or current.get('entry_id') != state_row.get('entry_id')
+            or current.get('buy_time') != state_row.get('buy_time')
+            or current.get('accounting_pending_partials') != pending
             or any(current.get(key) is not None and current.get(key) is not False
                 for key in ('claim_registry_pending', 'claim_conflict'))):
         return False, fields
@@ -2395,7 +2538,7 @@ class FuturesReconcileMixin:
         *,
         reconciliation_ok: bool,
     ) -> bool:
-        """Resolve qualified absence only against this reconcile cycle's snapshot."""
+        """Resolve qualified absence after batch and fresh symbol checks."""
         if bool(getattr(self, "simulation", True)) or not reconciliation_ok:
             return False
         snapshot = getattr(self, "_entry_recovery_position_snapshot", None)
@@ -2420,23 +2563,20 @@ class FuturesReconcileMixin:
             from core.symbol_locks import close_lock
             from bot_utils.trade_state import remove_with_restore_fields
 
-            local_bases = {
-                _base_symbol(symbol)
-                for symbol in self.state.get_all()
-                if _base_symbol(symbol)
-            }
             finalized = 0
             for item in list_qualified_zero_fill_order_intents(self.BOT_NAME):
                 base = _base_symbol(item.get("symbol"))
                 if not base or base in open_bases or base in ambiguous_bases:
                     continue
-                released_claim = False
-                if base in local_bases:
-                    with close_lock(base, bot_name=self.BOT_NAME) as acquired:
-                        if not acquired:
+                with close_lock(base, bot_name=self.BOT_NAME) as acquired:
+                    if not acquired:
+                        continue
+                    row = self.state.get(base)
+                    if row is None:
+                        if self._still_open_on_exchange(base):
                             continue
+                    else:
                         intent = get_order_intent(item["intent_id"])
-                        row = self.state.get(base)
                         if not _unsubmitted_provisional_generation(row, intent):
                             continue
                         claims = [
@@ -2470,14 +2610,13 @@ class FuturesReconcileMixin:
                             expected_row=row,
                         ) or self.state.has(base):
                             continue
-                        released_claim = True
-                if finalize_qualified_zero_fill_order_intent(
-                    item["intent_id"],
-                    bot_name=self.BOT_NAME,
-                    expected_attempt_count=item["recovery_attempt_count"],
-                    allow_released_claim=released_claim or base not in local_bases,
-                ):
-                    finalized += 1
+                    if finalize_qualified_zero_fill_order_intent(
+                        item["intent_id"],
+                        bot_name=self.BOT_NAME,
+                        expected_attempt_count=item["recovery_attempt_count"],
+                        allow_released_claim=True,
+                    ):
+                        finalized += 1
             health = order_intent_recovery_health(
                 self.BOT_NAME,
                 max_retry_seconds=int(getattr(
@@ -2678,6 +2817,7 @@ class FuturesReconcileMixin:
         self,
         *,
         telemetry_phase: str = "startup",
+        during_shutdown: bool = False,
     ) -> bool:
         'Full reconciliation compares local, claim and exchange state.\n\n        Defensive against ``safe_fetch_positions`` returning an EMPTY list\n        (could be a real exchange state, or an auth/network glitch). Local-only\n        state is removed only after an authoritative per-symbol scoped+global\n        re-fetch also proves the target leg absent. A structurally complete\n        startup snapshot can use that proof immediately; periodic and\n        incomplete snapshots retain the time-separated two-cycle gate.\n        '
         from trading.original_startup_capture import (
@@ -2698,6 +2838,9 @@ class FuturesReconcileMixin:
 
             self._entry_recovery_position_snapshot = None
             try:
+                shutdown_event = getattr(self, '_shutdown_event', None)
+                if during_shutdown and (shutdown_event is None or not shutdown_event.is_set()):
+                    raise ValueError('shutdown reconciliation requires stopped trading')
                 local_state = (
                     ((_startup_operands_0 := (
                             self.state.get_all,
@@ -2718,7 +2861,7 @@ class FuturesReconcileMixin:
                         ((_startup_operands_1 := (
                                 safe_fetch_positions,
                                 (self.ex,),
-                                {'endpoint': 'futures_reconcile_fetch_positions', 'critical': True, 'transient_retry': True, 'raise_on_error': True, 'raise_on_budget_denied': True, 'shutdown_event': getattr(self, '_shutdown_event', None)},
+                                {'endpoint': 'futures_reconcile_fetch_positions', 'critical': True, 'transient_retry': not during_shutdown, 'raise_on_error': True, 'raise_on_budget_denied': True, 'shutdown_event': None if during_shutdown else shutdown_event},
                             )), None)[1],
                         (_startup_ticket_1 := _startup_prepare('service.safe_fetch_positions', *_startup_operands_1)),
                         _startup_finish(
@@ -3251,12 +3394,6 @@ class FuturesReconcileMixin:
                                 "WARN"
                             )
                             continue
-                        log_event(
-                            f" Reconciliation: {sym} in local state but NOT "
-                            f"on exchange  removing (likely manually closed "
-                            f"or liquidated while bot was offline)",
-                            "WARN"
-                        )
                         from bot_utils.trade_state import same_position_generation
                         latest_row = (
                             ((_startup_operands_13 := (
@@ -3276,13 +3413,20 @@ class FuturesReconcileMixin:
                         if latest_row is None:
                             strikes.pop(sym, None)
                             continue
-                        if not same_position_generation(latest_row, close_row):
+                        if (not same_position_generation(latest_row, close_row)
+                                or latest_row.get("buy_time") != close_row.get("buy_time")):
                             log_event(
                                 f" Reconciliation: {sym} generation changed after "
                                 "close accounting; replacement state kept",
                                 "ERROR",
                             )
                             continue
+                        log_event(
+                            f" Reconciliation: {sym} in local state but NOT "
+                            f"on exchange  removing (likely manually closed "
+                            f"or liquidated while bot was offline)",
+                            "WARN"
+                        )
                         booked_row = dict(latest_row)
                         booked_row.update({
                             "accounting_already_booked": True,
@@ -3416,7 +3560,7 @@ class FuturesReconcileMixin:
                         claim_registry_verified = False
                         orphan_syms = set()
 
-                if claim_registry_verified:
+                if claim_registry_verified and not during_shutdown:
                     (
                         ((_startup_operands_4 := (
                                 _restore_futures_basis_claims,
@@ -3493,6 +3637,11 @@ class FuturesReconcileMixin:
                         )
 
                 for base in sorted(orphan_syms):
+                    if during_shutdown:
+                        # A position without local state needs its own entry
+                        # and ownership verification before any close.
+                        unadoptable.append(base)
+                        continue
                     if any(_base_symbol(claim.get('symbol')) == base
                             and _futrend_owned_claim_requires_restore(self, claim) for claim in own_claim_rows):
                         # The actual owned-claim controller already attempted this
@@ -3573,6 +3722,43 @@ class FuturesReconcileMixin:
                         # existing own claim whose recovery evidence must survive.
                         unadoptable.append(base)
                         continue
+                    recovered_metadata = dict(own_claim_metadata.get(base, {}))
+                    if recovered_metadata.get("claim_release_pending") is True:
+                        log_event(
+                            f" Reconciliation: {base} claim release is pending; "
+                            "adoption deferred",
+                            "ERROR",
+                        )
+                        unadoptable.append(base)
+                        continue
+                    if recovered_metadata.get("claim_recovery_invalid") is True:
+                        log_event(
+                            f" Reconciliation: {base} claim recovery metadata "
+                            "is invalid; adoption deferred",
+                            "ERROR",
+                        )
+                        unadoptable.append(base)
+                        continue
+                    if recovered_metadata.get("verified_flat_full_exit_v1") is not None:
+                        log_event(
+                            f" Reconciliation: {base} has a flat close claim "
+                            "and an open venue position; adoption deferred",
+                            "ERROR",
+                        )
+                        unadoptable.append(base)
+                        continue
+                    if 'mexc_terminal_close_orders_v1' in recovered_metadata:
+                        log_event(f" Reconciliation: {base} scoped MEXC close claim could not be restored", "ERROR")
+                        unadoptable.append(base)
+                        continue
+                    if recovered_metadata.get("partial_claim_recovery_invalid") is True:
+                        log_event(
+                            f" Reconciliation: {base} claim-only partial "
+                            "accounting evidence is invalid; adoption deferred",
+                            "ERROR",
+                        )
+                        unadoptable.append(base)
+                        continue
                     # SQLite serializes competing adoptions. A losing bot must
                     # not manage the position owned by the winner.
                     if (
@@ -3612,33 +3798,6 @@ class FuturesReconcileMixin:
                         _startup_caught(_startup_scope)
                         cs = 1.0
                     pos_type = side
-                    recovered_metadata = dict(own_claim_metadata.get(base, {}))
-                    if recovered_metadata.get("claim_release_pending") is True:
-                        log_event(
-                            f" Reconciliation: {base} claim release is pending; "
-                            "adoption deferred",
-                            "ERROR",
-                        )
-                        unadoptable.append(base)
-                        continue
-                    if recovered_metadata.get("claim_recovery_invalid") is True:
-                        log_event(
-                            f" Reconciliation: {base} claim recovery metadata "
-                            "is invalid; adoption deferred",
-                            "ERROR",
-                        )
-                        unadoptable.append(base)
-                        continue
-                    if recovered_metadata.get(
-                        "partial_claim_recovery_invalid"
-                    ) is True:
-                        log_event(
-                            f" Reconciliation: {base} claim-only partial "
-                            "accounting evidence is invalid; adoption deferred",
-                            "ERROR",
-                        )
-                        unadoptable.append(base)
-                        continue
                     if recovered_metadata.get(
                         "funding_booked_on_partials_known"
                     ) is True:
@@ -4509,12 +4668,15 @@ class FuturesReconcileMixin:
                 for key in ('claim_registry_pending', 'claim_conflict')):
             return False
         if state_row.get("entry_price_unverified") is True:
+            opening_fields = ('entry_id', 'buy_time', 'position_type')
+            expected_opening = tuple(state_row.get(key) for key in opening_fields)
             # All production offline-close callers already own close_lock:
             # reconcile, monitor recovery, FUTREND recovery, and launcher.
             if not _recovery_call('service._heal_futures_entry_price_basis', _heal_futures_entry_price_basis, (self, sym, state_row,), {'already_locked': True}):
                 return False
             state_row = _recovery_call('state.get', _recovery_attr('resolve.host.state', self, 'state').get, (sym,), {})
-            if not isinstance(state_row, dict):
+            if (not isinstance(state_row, dict)
+                    or tuple(state_row.get(key) for key in opening_fields) != expected_opening):
                 return False
             if state_row.get("accounting_pending_partials"):
                 return False
@@ -4547,6 +4709,7 @@ class FuturesReconcileMixin:
             receipt_order_id = None
             history_through_ms = None
             frozen_order = None
+            cross_frozen_fragment = None
             raw_amount = 0.0
             frozen_flat = state_row.get("verified_flat_pending_accounting") is True
             live_futures = self.BOT_NAME == "FUTURES" and not accounting_mode_is_sim
@@ -4610,6 +4773,11 @@ class FuturesReconcileMixin:
                             return False
                         history_through_ms = round(parsed_time.timestamp() * 1000)
                         frozen_order = (oid, cid, raw_amount, raw_amount * raw_price, started_ms)
+                        raw_amount = 0.0
+                    elif (self.BOT_NAME == "CROSS" and not accounting_mode_is_sim
+                          and 0 < raw_amount < amount):
+                        history_through_ms = round(parsed_time.timestamp() * 1000)
+                        cross_frozen_fragment = (raw_oid, raw_amount, raw_price, raw_fee)
                         raw_amount = 0.0
                     else:
                         return False
@@ -4686,8 +4854,18 @@ class FuturesReconcileMixin:
                     order_coverage_complete = False
             # An explicitly SIM-bound pending close has modelled fills and
             # no exchange reduce ledger. Any present ledger still needs proof.
+            from trading.position_cash_runtime import (
+                MEXC_CLOSE_CID_FIELD, is_mexc_whole_position_cash, mexc_whole_close_client_id,
+                resolve_mexc_whole_position_cash, is_position_cash_candidate,
+            )
+            mexc_whole_cash = not accounting_mode_is_sim and is_mexc_whole_position_cash(
+                self.ex, state_row, bot_name=self.BOT_NAME)
+            mexc_close_cid = mexc_whole_close_client_id(state_row) if mexc_whole_cash else None
+            mexc_priced_receipt = (mexc_close_cid and frozen_flat and receipt_order_id is not None
+                and receipt_order_id == state_row.get('accounting_pending_exchange_order_id')
+                and raw_price == pending_price and math.isclose(raw_amount, amount, rel_tol=1e-9))
             explicit_sim_wal = accounting_mode_is_sim and state_row.get("accounting_pending_mode_is_sim") is True
-            if pending_accounting and not order_coverage_complete and (
+            if pending_accounting and not order_coverage_complete and not mexc_priced_receipt and (
                     (partial_sold and not explicit_sim_wal)
                     or 'futures_reduce_fill_ledger_v1' in state_row):
                 # Partial history consumption cannot qualify a final pending
@@ -4715,12 +4893,22 @@ class FuturesReconcileMixin:
                 close_price, close_fee_actual = raw_price, raw_fee
                 close_source = "durable_full_receipt"
             if close_price <= 0:
+                if self.BOT_NAME == "CROSS" and not accounting_mode_is_sim:
+                    from core.futures_bot_exits import _futures_exit_intent_schema_status
+
+                    present, _valid = _futures_exit_intent_schema_status(state_row, "full")
+                    if present:
+                        # General fills cannot resolve a pending owner intent.
+                        # The original CROSS close path looks up its CID.
+                        return False
                 history = _recovery_call('service._find_futures_external_close_price', _find_futures_external_close_price,
                     (self, symbol_full, amount,), dict(allow_ticker=False, pos_type=pos_type, buy_time=buy_time,
                         state_row=state_row, allocation_id=f"offline-final:{state_row.get('entry_id')}:{amount:.12g}",
                          with_allocations=True,
                          **({"history_through_ms": history_through_ms, "frozen_order": frozen_order}
-                            if history_through_ms is not None else {})))
+                            if history_through_ms is not None else {}),
+                         **({"cross_frozen_fragment": cross_frozen_fragment}
+                            if cross_frozen_fragment is not None else {})))
                 if type(history) is tuple and len(history) == 4:
                     close_price, close_fee_actual, close_source, history_ledger = history
                     if close_price > 0:
@@ -4740,22 +4928,38 @@ class FuturesReconcileMixin:
 
             from bot_utils.futures_funding import freeze_funding_close_time
             sell_time = _recovery_call('service.freeze_funding_close_time', freeze_funding_close_time, (_recovery_attr('resolve.host.state', self, 'state'), sym, state_row, state_row.get("accounting_pending_sell_time") or receipt_sell_time
-                or _recovery_leaf('source.now_utc', now_utc, (), {}).strftime("%Y-%m-%d %H:%M:%S"),), {})
+                or _recovery_leaf('source.now_utc', now_utc, (), {}).strftime("%Y-%m-%d %H:%M:%S"),), {'require_current_opening': True})
             if sell_time is None:
                 return False
-            from trading.position_cash_runtime import is_position_cash_candidate
             private_cash_size = _positive_float_or_none(state_row.get("entry_contract_size"))
             private_cash_candidate = (not accounting_mode_is_sim and is_position_cash_candidate(
                 state_row, bot_name=self.BOT_NAME, symbol=sym, contract_size=private_cash_size))
             retained_cash = state_row.get("accounting_pending_funding_evidence")
-            private_cash_policy = private_cash_candidate or (
-                type(retained_cash) is dict and retained_cash.get("schema_version") == 2)
-            if funding_requires_history and not private_cash_policy:
-                from bot_utils.futures_funding import fetch_realized_funding
+            private_cash_policy = not mexc_whole_cash and (private_cash_candidate or (
+                type(retained_cash) is dict and retained_cash.get("schema_version") == 2))
+            from bot_utils.futures_funding import has_pending_funding_scope_conflict
+            if (not accounting_mode_is_sim and not private_cash_policy and not mexc_whole_cash
+                    and has_pending_funding_scope_conflict(state_row)):
+                _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry,
+                    (self, sym, state_row), {})
+                return False
+            if funding_requires_history and not private_cash_policy and not mexc_whole_cash:
+                from bot_utils.futures_funding import fetch_realized_funding, live_close_funding_evidence
 
                 exact_funding = _recovery_call('service.fetch_realized_funding', fetch_realized_funding, (_recovery_attr('resolve.host.ex', self, 'ex'), symbol_full, buy_time,), {'until_time_str': sell_time, 'notional_usdt': funding_notional, '_history_evidence': funding_resolution, '_expected_position_type': pos_type})
                 if exact_funding is None:
-                    retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, state_row,), {})
+                    retry_options = {}
+                    if funding_resolution.get("position_scope_conflict") is True:
+                        pending_funding = _finite_float_or_none(state_row.get('accounting_pending_funding_paid'))
+                        close_order_id = state_row.get('accounting_pending_exchange_order_id') or receipt_order_id
+                        evidence = _recovery_call('service.live_close_funding_evidence', live_close_funding_evidence,
+                            (), {'bot_name': self.BOT_NAME, 'symbol': sym, 'row': state_row,
+                                 'sell_time': sell_time, 'closed_amount': amount, 'contract_size': private_cash_size,
+                                 'booked_cost': funding_total if pending_funding is None else pending_funding,
+                                 'resolution': funding_resolution, 'exchange_order_id': close_order_id})
+                        retry_options['funding_scope_conflict'] = evidence
+                    retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry,
+                        (self, sym, state_row,), retry_options)
                     _recovery_leaf('service.log_event', log_event, (f" {sym}: offline-close accounting deferred; exact "
                         f"funding history unavailable; retry in {retry_delay:.0f}s", "ERROR",), {})
                     return False
@@ -4914,6 +5118,20 @@ class FuturesReconcileMixin:
                         return False
                     funding_pd, funding_evidence = resolved
                     net_pnl = round(gross_pnl - entry_fee - close_fee - funding_pd, 4)
+            elif mexc_whole_cash:
+                cash_size = private_cash_size or _positive_float_or_none(state_row.get('contract_size'))
+                resolved = _recovery_call('service.resolve_mexc_whole_position_cash', resolve_mexc_whole_position_cash,
+                    (_recovery_attr('resolve.host.ex', self, 'ex'),),
+                    {'bot_name': self.BOT_NAME, 'symbol': sym, 'row': state_row, 'sell_time': sell_time,
+                     'closed_amount': amount, 'contract_size': cash_size, 'exchange_order_id': accounting_exchange_order_id,
+                     'close_client_order_id': mexc_close_cid})
+                if resolved is None:
+                    _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry,
+                        (self, sym, state_row,), {})
+                    return False
+                funding_pd, funding_evidence = resolved
+                sell_time = funding_evidence['binding']['sell_time']
+                net_pnl = round(gross_pnl - entry_fee - close_fee - funding_pd, 4)
             elif not accounting_mode_is_sim and (funding_requires_history or not pending_accounting):
                 from bot_utils.futures_funding import live_close_funding_evidence
                 funding_cs = _positive_float_or_none(state_row.get("entry_contract_size"))
@@ -4968,6 +5186,9 @@ class FuturesReconcileMixin:
             }
             if close_evidence is not None:
                 replay_fields[cross_close_field] = close_evidence
+            if mexc_whole_cash and mexc_close_cid is not None:
+                replay_fields[MEXC_CLOSE_CID_FIELD] = mexc_close_cid
+                replay_fields['funding_close_time'] = sell_time
             if history_ledger is not None:
                 from trading.futures_reduce_fill_ledger import validate_ledger
                 replay_fields['futures_reduce_fill_ledger_v1'] = validate_ledger(
@@ -4987,9 +5208,17 @@ class FuturesReconcileMixin:
 
             current = _recovery_call('state.get', _recovery_attr('resolve.host.state', self, 'state').get, (sym,), {})
             if (not isinstance(current, dict) or current.get('entry_id') != state_row.get('entry_id')
+                    or current.get('buy_time') != buy_time
                     or any(current.get(key) is not None and current.get(key) is not False
                         for key in ('claim_registry_pending', 'claim_conflict'))):
                 return False
+            if current.get('entry_id') is None:
+                from bot_utils.trade_state import same_position_generation
+
+                matches = _recovery_call('service.same_position_generation',
+                    same_position_generation, (current, state_row,), {})
+                if not matches and current != {**state_row, **replay_fields}:
+                    return False
 
             # The regular FUTREND SIM close omits liquidation_price from its
             # SQL payload. Older pending journals identify that producer by reason.
@@ -5217,7 +5446,8 @@ class FuturesReconcileMixin:
                         from trading.futrend_cash_maintenance import advance_futrend_cash_maintenance
                         cash_result = advance_futrend_cash_maintenance(self, max_entries=1)
                         if (type(cash_result) is dict and cash_result.get('status') in
-                                ('economic_record_booked', 'completed_batch_retired')):
+                                ('native_publication_page_retained', 'native_publication_complete',
+                                 'economic_record_booked', 'completed_batch_retired')):
                             cash_wakeup.set()  # Continue durable work at the next bounded poll.
                     except Exception as cash_error:
                         try:

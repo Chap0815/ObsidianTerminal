@@ -1,5 +1,5 @@
 """CROSS recovery input and generation fences; no simulated fills or ACKs."""
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import asdict
 from threading import get_ident
 from datetime import datetime
@@ -44,20 +44,19 @@ def make_plan(host, *, operation_id, kind, target_payload, book, params, sym_map
                   [(base,side) for base,side in target.items()
                    if base not in rows or rows[base].get('position_type','LONG') != side])
     reserved_ids = {row.get('entry_id') for row in state_rows.values() if isinstance(row, dict)}
+    mode = 'SIM' if host.simulation else 'LIVE'
     entries = []
     for base, side in candidates:
         for _ in range(4):
             # Reserve an identity without starting an entry watchdog.
             entry_id = new_entry_id()
-            if not host.simulation:
-                break
             if entry_id not in reserved_ids and not _has_booked_entry_id(connection, entry_id):
                 if connection.execute(
                     'SELECT 1 FROM main.order_intents WHERE intent_id=? LIMIT 1', (entry_id,),
                 ).fetchone() is None:
                     break
         else:
-            raise journal.RecoveryConflict('unused CROSS SIM entry generation unavailable')
+            raise journal.RecoveryConflict(f'unused CROSS {mode} entry generation unavailable')
         reserved_ids.add(entry_id)
         entries.append(dict(base=base, symbol=sym_map.get(base), side=side,
             entry_id=entry_id, client_order_id=make_client_order_id(entry_id,'entry',host.BUY_PREFIX)))
@@ -99,9 +98,33 @@ def planned_entry(host, authority, base, full, side):
     current = host.state.get(base)
     if intent is not None or current is not None:
         raise journal.RecoveryConflict('planned CROSS generation requires original entry recovery')
-    if host.simulation and _has_booked_entry_id(connection, leg['entry_id']):
-        raise journal.RecoveryConflict('planned CROSS SIM generation already has trade history')
+    if _has_booked_entry_id(connection, leg['entry_id']):
+        mode = 'SIM' if host.simulation else 'LIVE'
+        raise journal.RecoveryConflict(f'planned CROSS {mode} generation already has trade history')
     return dict(leg)
+
+
+def opening_has_booked_identity(host, authority, planned):
+    """Check the selected legs together before starting sequential opens."""
+    from core.database import get_connection
+
+    owner = journal.current_owner(host)
+    connection = get_connection()
+    row = journal._row(connection, owner, authority.operation_id, authority.revision)
+    candidates = set(planned)
+    return entries_have_booked_identity(
+        connection, (leg for leg in row['plan']['entries'] if (leg['base'], leg['side']) in candidates),
+    )
+
+
+def entries_have_booked_identity(connection, entries):
+    identities = tuple(leg['entry_id'] for leg in entries)
+    if not identities:
+        return False
+    placeholders = ','.join('?' for _ in identities)
+    return connection.execute(
+        f'SELECT 1 FROM main.trades WHERE entry_id IN ({placeholders}) LIMIT 1', identities,
+    ).fetchone() is not None
 
 
 def _terminal_plan_entry(connection, host, leg, intent):
@@ -481,14 +504,72 @@ def close_generations_complete(host, row):
                                        row['plan']['closes'])
 
 
+def _close_bookings_complete(connection, metric_bot, mode_is_sim, leg, reason):
+    from core.database import _base_symbol, _trade_timestamp_db
+
+    opened = leg['buy_time']
+    try:
+        opened_at, _ = _trade_timestamp_db(opened, 'buy_time')
+    except ValueError:
+        return False
+    if opened_at != opened:
+        return False
+    # Prior partials can share the entry ID with the eventual terminal booking.
+    # Inspect every booking with that ID without materializing its history.
+    rows = connection.execute(
+        "SELECT CASE WHEN typeof(is_partial)='integer' THEN is_partial END,"
+        "CASE WHEN typeof(invested_usdt) IN ('integer','real') THEN invested_usdt END,"
+        "CASE WHEN typeof(symbol)='text' AND length(CAST(symbol AS BLOB))<=64 THEN symbol END,"
+        "CASE WHEN typeof(is_futures)='integer' THEN is_futures END,"
+        "CASE WHEN typeof(is_sim)='integer' THEN is_sim END,"
+        "CASE WHEN typeof(position_type)='text' AND length(CAST(position_type AS BLOB))<=16 THEN position_type END,"
+        "CASE WHEN typeof(buy_time)='text' AND length(CAST(buy_time AS BLOB))<=32 THEN buy_time END,"
+        "CASE WHEN typeof(sell_time)='text' AND length(CAST(sell_time AS BLOB))<=32 THEN sell_time END,"
+        "CASE WHEN typeof(reason)='text' AND length(CAST(reason AS BLOB))<=64 THEN reason END "
+        'FROM main.trades WHERE bot_name=? AND entry_id=? ORDER BY id', (metric_bot, leg['entry_id']),
+    )
+    terminal_time = latest_partial_time = None
+    with closing(rows):
+        for partial, margin, symbol, futures, sim, side, bought, sold, booked_reason in rows:
+            # AUTOINCREMENT order distinguishes an earlier partial from a
+            # late booking even when both rows share a wall-clock second.
+            if (terminal_time is not None or partial not in (0, 1) or futures != 1 or sim != int(mode_is_sim)
+                    or not isinstance(symbol, str) or _base_symbol(symbol) != leg['base']
+                    or side != leg['side'] or bought != opened
+                    or not isinstance(sold, str) or sold < opened):
+                return False
+            try:
+                sold_at, _ = _trade_timestamp_db(sold, 'sell_time')
+            except ValueError:
+                return False
+            if sold_at != sold:
+                return False
+            if partial == 0:
+                # The frozen margin already describes the remaining position.
+                if margin != leg['margin'] or reason is not None and booked_reason != reason:
+                    return False
+                terminal_time = sold
+            else:
+                if type(margin) not in (int, float) or not math.isfinite(margin) or margin < 0:
+                    return False
+                if latest_partial_time is None or sold > latest_partial_time:
+                    latest_partial_time = sold
+    return terminal_time is not None and (latest_partial_time is None or latest_partial_time <= terminal_time)
+
+
 def _closed_generations_complete(connection, host, row, rows, legs, *, reason=None):
     from core.database import (_base_symbol,_is_futures_ptype,
         _metric_bot_for_mode,_strict_claim_extra_object)
 
-    allowed={leg['base']:{leg['entry_id']} for leg in row['plan'].get('retained',[])}
+    retained={leg['base']:leg for leg in row['plan'].get('retained',[])}
+    allowed={base:{leg['entry_id']} for base,leg in retained.items()}
     for leg in row['plan']['entries']:allowed.setdefault(leg['base'],set()).add(leg['entry_id'])
     for base,current in rows.items():
         if base not in allowed or current.get('entry_id') not in allowed[base]:return False
+        kept=retained.get(base)
+        if kept is not None and current.get('entry_id')==kept['entry_id'] and (
+                current.get('buy_time')!=kept['buy_time'] or current.get('position_type')!=kept['side']):
+            return False
     metric_bot=_metric_bot_for_mode(host.BOT_NAME,host.simulation)
     for leg in legs:
         base, identity = leg['base'],leg['entry_id']
@@ -501,23 +582,7 @@ def _closed_generations_complete(connection, host, row, rows, legs, *, reason=No
                     or current.get('position_type')!=matches[0]['side']
                     or matches[0]['entry_id']==identity):return False
             replacement=matches[0]
-        # Malformed local rows cannot transfer unbounded TEXT/BLOB values.
-        trades = connection.execute(
-            "SELECT CASE WHEN typeof(entry_id)='text' AND length(CAST(entry_id AS BLOB))<=64 THEN entry_id END,"
-            "CASE WHEN typeof(is_partial)='integer' THEN is_partial END,"
-            "CASE WHEN typeof(invested_usdt) IN ('integer','real') THEN invested_usdt END,"
-            "CASE WHEN typeof(symbol)='text' AND length(CAST(symbol AS BLOB))<=64 THEN symbol END,"
-            "CASE WHEN typeof(is_futures)='integer' THEN is_futures END,"
-            "CASE WHEN typeof(is_sim)='integer' THEN is_sim END,"
-            "CASE WHEN typeof(position_type)='text' AND length(CAST(position_type AS BLOB))<=16 THEN position_type END,"
-            "CASE WHEN typeof(buy_time)='text' AND length(CAST(buy_time AS BLOB))<=64 THEN buy_time END,"
-            "CASE WHEN typeof(reason)='text' AND length(CAST(reason AS BLOB))<=64 THEN reason END "
-            'FROM main.trades WHERE bot_name=? AND entry_id=? LIMIT 2',(metric_bot,identity)).fetchmany(2)
-        if (len(trades)!=1 or trades[0][0]!=identity or trades[0][1]!=0
-                or trades[0][2]!=leg['margin'] or _base_symbol(trades[0][3])!=base
-                or trades[0][4]!=1 or trades[0][5]!=int(host.simulation)
-                or trades[0][6]!=leg['side'] or trades[0][7]!=leg['buy_time']
-                or reason is not None and trades[0][8]!=reason):
+        if not _close_bookings_complete(connection, metric_bot, host.simulation, leg, reason):
             return False
         if connection.execute('SELECT 1 FROM main.futures_state WHERE bot_name=? AND entry_id=? LIMIT 1',
                 (metric_bot,identity)).fetchone() is not None:
@@ -687,6 +752,11 @@ def plan_close_admitted(host,base,row):
     known+= [leg for leg in operation['plan'].get('retained',[]) if leg['base']==base and leg['entry_id']==row.get('entry_id')]
     known+= [leg for leg in operation['plan']['entries'] if leg['base']==base and leg['entry_id']==row.get('entry_id')]
     if len(known)!=1 or row.get('position_type')!=known[0]['side']:return False
+    if 'buy_time' in known[0]:
+        # The frozen plan owns this opening, even if its ID is reused later.
+        frozen_buy_time = known[0]['buy_time']
+        if type(frozen_buy_time) is not str or not frozen_buy_time or row.get('buy_time') != frozen_buy_time:
+            return False
     if row.get('accounting_already_booked') or row.get('verified_flat_pending_accounting'):
         return True  # Original accounting/cleanup has its own generation checks.
     if host.simulation is True:

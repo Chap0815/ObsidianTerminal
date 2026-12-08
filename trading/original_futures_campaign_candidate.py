@@ -1,4 +1,4 @@
-"""Brain-only minimal FUTURES candidate projection on existing native readers.
+"""Advisory FUTURES candidate projection on existing native readers.
 
 This is a software-evidence projection, not a qualification callback. It cannot
 supply known private costs, missing Raw6 windows or a training descriptor. Public
@@ -24,6 +24,8 @@ def read_original_futures_campaign_candidate(connection,*,cost_receipts,observat
         if row['record']['kind']=='original_futures_feature_receipt_v1']
     raw6=[];candidate_utc_day=None;candidate_interval=None;reference=None
     if len(feature)!=1:missing.append('one_original_raw6_feature_receipt')
+    elif cutoff_ms is not None and not feature[0]['available_at_cutoff']:
+        missing.append('raw6_feature_not_available_at_cutoff')
     else:
         result=feature[0];source=result['record']['observation']
         if (source['feature_schema']!='original_futures_preentry_v1'
@@ -60,10 +62,14 @@ def read_original_futures_campaign_candidate(connection,*,cost_receipts,observat
     filled=[row['record']['observation']['native_result'] for row in lifecycle['observations']
         if row['record']['kind']=='original_futures_entry_receipt_v1']
     margin=filled[0]['margin_usdt'] if len(filled)==1 else None
+    booked_visible = cutoff_ms is None or evidence['available_at_cutoff']
+    if not booked_visible:
+        missing.append('booked_net_diagnostic_not_available_at_cutoff')
     # Diagnostic only: SQL profit is already net. Never deduct fees/funding a
     # second time. Missing private costs mean this value is NOT a training label.
     net_booked_return_bps=(10000*evidence['net_booked_profit_usdt']/margin
-        if evidence['technical_scalar_cost_join_verified'] and type(margin) in (int,float) and margin>0 else None)
+        if booked_visible and evidence['technical_scalar_cost_join_verified']
+        and type(margin) in (int,float) and margin>0 else None)
     return dict(state='UNREADY',entry_id=entry_id,scope=dict(expected_scope),direction=direction,
         feature_schema='original_futures_preentry_v1',feature_order=list(FEATURE_ORDER),raw6=raw6,
         feature_reference=reference,candidate_observed_interval=candidate_interval,

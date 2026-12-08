@@ -121,6 +121,33 @@ def calc_liquidation_price(entry: float,
     return liq if math.isfinite(liq) and liq > 0 else 0.0
 
 
+def _cross_margin_contribution(entry, quantity, margin_rate, mark) -> float | None:
+    entry = _finite_float(entry)
+    quantity = _finite_float(quantity)
+    margin_rate = _finite_float(margin_rate)
+    mark = _finite_float(mark)
+    if (entry is None or entry <= 0.0 or quantity is None
+            or margin_rate is None or not 0.0 <= margin_rate < 1.0
+            or mark is None or mark <= 0.0):
+        return None
+    contribution = quantity * (mark - entry) - margin_rate * abs(quantity) * mark
+    return contribution if math.isfinite(contribution) else None
+
+
+def cross_margin_headroom(legs, collateral: float) -> float | None:
+    """Return marked equity minus maintenance margin for a complete paper book."""
+    collateral_value = _finite_float(collateral)
+    if collateral_value is None or collateral_value <= 0.0:
+        return None
+    try:
+        contributions = [_cross_margin_contribution(*row) for row in legs]
+        if not contributions or any(value is None for value in contributions):
+            return None
+        return math.fsum([collateral_value, *contributions])
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def cross_liquidation_price(entry: float, qty_signed: float, mm_rate: float,
                             mark: float, others, collateral: float):
     """CROSS-margin liquidation price for ONE leg of a shared-collateral book.
@@ -173,22 +200,9 @@ def cross_liquidation_price(entry: float, qty_signed: float, mm_rate: float,
     other_sum = 0.0
     try:
         for row in others:
-            e_i, q_i, mm_i, mk_i = row
-            e_i = _finite_float(e_i)
-            q_i = _finite_float(q_i)
-            mm_i = _finite_float(mm_i)
-            mk_i = _finite_float(mk_i)
-            if (
-                e_i is None
-                or q_i is None
-                or mm_i is None
-                or mk_i is None
-                or e_i <= 0.0
-                or not 0.0 <= mm_i < 1.0
-                or mk_i <= 0.0
-            ):
+            contribution = _cross_margin_contribution(*row)
+            if contribution is None:
                 return None
-            contribution = q_i * (mk_i - e_i) - mm_i * abs(q_i) * mk_i
             other_sum += contribution
             if not math.isfinite(other_sum):
                 return None

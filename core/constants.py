@@ -136,6 +136,7 @@ STOCK_TOKEN_BASES: frozenset = frozenset({
     "DIS", "SPOT", "SNAP", "UBER", "LYFT", "ABNB",
     "SPX", "NDX", "DJI", "QQQ", "SPY", "ARKK",
     "SOXL", "SOXS", "TQQQ", "SQQQ", "UPRO", "SPXU",
+    "SITM", "SNXX",
     "XAU", "XAG",
 })
 

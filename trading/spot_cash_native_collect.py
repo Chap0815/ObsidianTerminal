@@ -974,6 +974,8 @@ def _futures_private_group(*, compiled=None):
             '_futures_private_bindings','_futures_private_capability','_inspect_futures_private_capability',
             '_futures_private_project','_validate_futures_entry_private_source',
             '_futures_private_decimal','_futures_private_parse','_futures_private_clock_entry',
+            '_futures_private_income_row','_futures_funding_child_windows','_futures_funding_confirm_parents',
+            '_validate_futures_funding_partitions',
             '_futures_private_session','validate_futures_private_cost_read',
             '_futures_private_compile_sources','_futures_private_compile_fence'):
         specs[name]=(__name__,name)
@@ -1489,6 +1491,18 @@ def _futures_private_decimal(value):
     return Decimal(value)
 
 
+def _futures_private_income_row(item, symbol):
+    if item.get('incomeType') != 'FUNDING_FEE' or item.get('symbol') != symbol:
+        raise ValueError('explicit funding-type/native-symbol scope differs')
+    key = _digits(item.get('tranId'))
+    _futures_private_decimal(item.get('income'))
+    _text(item.get('asset'), 32)
+    stamp = int(_digits(item.get('time')))
+    if stamp <= 0:
+        raise ValueError('positive actual native income time required')
+    return key, stamp
+
+
 def _futures_private_parse(source,order_before,order_after,trade_pages,income_page):
     """Internal identity/reconciliation only; NEVER allocation/finality/label."""
     from decimal import Decimal,localcontext
@@ -1529,15 +1543,11 @@ def _futures_private_parse(source,order_before,order_after,trade_pages,income_pa
         if source['contract_size']!=1 or float(quantity)!=source['contracts']:
             reasons.append('native_quantity_vs_original_fragment_unqualified')
     for item in income_page or():
-        if item.get('incomeType')!='FUNDING_FEE'or item.get('symbol')!=symbol:
-            raise ValueError('explicit funding-type/native-symbol scope differs')
-        key=_digits(item.get('tranId'))
+        key,_stamp=_futures_private_income_row(item,symbol)
         if key in income_seen:
             if income_seen[key]!=_bytes(item):raise ValueError('native income identity conflicts')
             continue
         income_seen[key]=_bytes(item)
-        _futures_private_decimal(item.get('income'));_text(item.get('asset'),32)
-        if int(_digits(item.get('time')))<=0:raise ValueError('positive actual native income time required')
         funding.append(item)
     return dict(data_status='internally_reconciled'if not reasons else'unavailable',reason_codes=sorted(set(reasons)),
         order_bound_fills=fills,signed_funding_account_rows=funding,
@@ -1545,6 +1555,34 @@ def _futures_private_parse(source,order_before,order_after,trade_pages,income_pa
         funding_history_completeness='unknown',funding_paid_for_entry=None,
         private_fee_policy='native_signed_commission_by_original_currency_unallocated_v1',
         cash_label_qualified=False,native_training_qualified=False,serving_authorized=False)
+
+
+def _futures_funding_child_windows(rows, symbol, lo, hi, limit):
+    if len(rows) > limit:
+        raise _Incomplete('native_funding_response_over_limit')
+    seen = {}
+    for item in rows:
+        try:
+            key, stamp = _futures_private_income_row(item, symbol)
+        except (TypeError, ValueError) as error:
+            raise _Incomplete('native_funding_partition_row_unqualified') from error
+        encoded = _bytes(item)
+        if seen.setdefault(key, encoded) != encoded:
+            raise _Incomplete('native_funding_partition_row_unqualified')
+        if not lo <= stamp <= hi:
+            raise _Incomplete('native_funding_row_outside_requested_window')
+    if len(rows) < limit:
+        return ()
+    if lo == hi:
+        raise _Incomplete('native_funding_page_saturated')
+    middle = (lo + hi) // 2
+    return ((lo, middle), (middle + 1, hi))
+
+
+def _futures_funding_confirm_parents(parents, leaves):
+    leaf_rows = {_hash(row) for row in leaves}
+    if any(_hash(row) not in leaf_rows for parent in parents for row in parent):
+        raise _Incomplete('native_funding_parent_rows_unconfirmed')
 
 
 def collect_futures_private_cost_read(authority,*,limits=None,funding_window=None, absolute_deadline_monotonic_ns=None):
@@ -1576,7 +1614,7 @@ def collect_futures_private_cost_read(authority,*,limits=None,funding_window=Non
             raise ValueError('positive original absolute private deadline required')
         deadline=min(deadline,absolute_deadline_monotonic_ns)
     if entry_source:deadline=min(deadline,source['original_operation_deadline_monotonic_ns'])
-    observations=[];pages=[];income=None;order_before=order_after=None;reasons=[]
+    observations=[];pages=[];income=None;funding_pages=None;order_before=order_after=None;reasons=[]
     calls=byte_count=row_count=reserved_weight=actual_calls=0;meters=[];current_reservation=None
     def request(kind,params):
         nonlocal calls,byte_count,row_count,reserved_weight,actual_calls,current_reservation
@@ -1644,12 +1682,45 @@ def collect_futures_private_cost_read(authority,*,limits=None,funding_window=Non
         if entry_source:pass  # Account funding is outside this Entry-commission subject.
         elif funding_window is None:reasons.append('native_funding_request_window_unspecified')
         else:
-            income=request('income',dict(symbol=target['native_symbol'],incomeType='FUNDING_FEE',
-                startTime=funding_window[0],endTime=funding_window[1],limit=limits.page_limit))
-            if len(income)>=limits.page_limit:reasons.append('native_funding_page_saturated')
-            for item in income:
-                stamp=int(_digits(item.get('time')))
-                if not funding_window[0]<=stamp<=funding_window[1]:reasons.append('native_funding_row_outside_requested_window')
+            def read_income(lo, hi):
+                return request('income', dict(symbol=target['native_symbol'], incomeType='FUNDING_FEE',
+                                              startTime=lo, endTime=hi, limit=limits.page_limit))
+
+            income = read_income(*funding_window)
+            if len(income) == limits.page_limit and funding_window[0] < funding_window[1]:
+                try:
+                    children = functions['_futures_funding_child_windows'](
+                        income, target['native_symbol'], *funding_window, limits.page_limit)
+                except _Incomplete:
+                    children = ()  # Preserve v1 diagnostics for a malformed root page.
+            else:
+                children = ()
+            if children:
+                # A full page may have omitted rows at either endpoint. Split
+                # inclusive windows without using response order as a cursor.
+                funding_pages = [income]
+                parents = [income]
+                pending = list(reversed(children))
+                leaves = []
+                income = None
+                while pending:
+                    lo, hi = pending.pop()
+                    page = read_income(lo, hi)
+                    funding_pages.append(page)
+                    children = functions['_futures_funding_child_windows'](
+                        page, target['native_symbol'], lo, hi, limits.page_limit)
+                    if children:
+                        parents.append(page)
+                        pending.extend(reversed(children))
+                    else:
+                        leaves.extend(page)
+                functions['_futures_funding_confirm_parents'](parents, leaves)
+                income = leaves
+            else:
+                if len(income)>=limits.page_limit:reasons.append('native_funding_page_saturated')
+                for item in income:
+                    stamp=int(_digits(item.get('time')))
+                    if not funding_window[0]<=stamp<=funding_window[1]:reasons.append('native_funding_row_outside_requested_window')
         order_after=request('order',params)
     except _Incomplete as error:reasons.append(str(error))
     except Exception:
@@ -1666,7 +1737,8 @@ def collect_futures_private_cost_read(authority,*,limits=None,funding_window=Non
     if parsed is None or parsed['data_status']!='internally_reconciled':reasons.append('native_um_order_fills_unready')
     functions['_futures_private_capability'](authority);after=functions['_sample']()
     if time.monotonic_ns()>deadline:reasons.append('native_um_finalization_after_deadline')
-    facts=dict(kind='dev_futures_private_cost_native_read_v1',schema_version=1,
+    version = 1 if funding_pages is None else 2
+    facts=dict(kind=f'dev_futures_private_cost_native_read_v{version}',schema_version=version,
         state='observed'if not reasons else'incomplete',
         profile_id='binance_usdm_entry_order_fills_read_v1'if entry_source else'binance_usdm_order_fills_funding_read_v1',
         scope=source['scope'],source_binding=source,native_sdk_loaded_sha256s=saved['profiles'],
@@ -1679,6 +1751,8 @@ def collect_futures_private_cost_read(authority,*,limits=None,funding_window=Non
             projected_rows=row_count,observed_parsed_response_bytes=byte_count,native_rpc_observations=meters,
             physical_HTTP_hops_verified=False,complete_wire_bytes_verified=False,cluster_IP_weight_verified=False),
         verification_flags=dict(_FUTURES_PRIVATE_FALSE))
+    if funding_pages is not None:
+        facts['funding_pages'] = funding_pages
     functions['validate_futures_private_cost_read'](facts)
     raw=_bytes(facts)
     if len(raw)>1536*1024:raise ValueError('native UM read facts exceed durable receipt allowance')
@@ -1697,6 +1771,69 @@ def inspect_futures_private_cost_read(handle):
     return SpotCashReadFacts(raw)
 
 
+def _validate_futures_funding_partitions(value, observations, functions):
+    pages = value['funding_pages']
+    window = value['requested_funding_window']
+    if (window is None or type(pages) is not list or not 1 <= len(pages) <= 64
+            or not len(pages) <= len(observations) <= len(pages) + 1):
+        raise ValueError('bounded original funding partition required')
+    first = value['observations'].index(observations[0])
+    if value['observations'][first:first + len(observations)] != observations:
+        raise ValueError('original funding partition observations must be contiguous')
+    pending = [tuple(window)]
+    parents = []
+    leaves = []
+    failure = None
+    limit = observations[0]['request']['limit']
+    total_rows = 0
+    for index, observation in enumerate(observations):
+        query = observation['request']
+        if (failure is not None or not pending or pending.pop() != (query['startTime'], query['endTime'])
+                or query['limit'] != limit):
+            raise ValueError('native funding partition requests differ')
+        if index == len(pages):
+            if (value['observations'][-1] is not observation or value['order_after'] is not None
+                    or 'native_um_completion_after_deadline' not in value['reason_codes']):
+                raise ValueError('missing native funding partition page without a terminal deadline observation')
+            break
+        page = pages[index]
+        if type(page) is not list or len(page) > 1000:
+            raise ValueError('bounded original funding partition page required')
+        total_rows += len(page)
+        if total_rows > 5000 or _bytes(functions['_futures_private_project'](page, 'income')[0]) != _bytes(page):
+            raise ValueError('native funding partition page is not safely projected')
+        if functions['_hash'](page) != observation['sanitized_response_sha256']:
+            raise ValueError('native funding partition page differs from original observation')
+        try:
+            children = functions['_futures_funding_child_windows'](
+                page, query['symbol'], query['startTime'], query['endTime'], limit)
+        except _Incomplete as error:
+            failure = str(error)
+            children = ()
+        if index == 0 and not children:
+            raise ValueError('partitioned funding requires a divisible saturated root page')
+        if children:
+            parents.append(page)
+            pending.extend(reversed(children))
+        elif failure is None:
+            leaves.extend(page)
+
+    complete = not pending and failure is None and len(pages) == len(observations)
+    if complete:
+        try:
+            functions['_futures_funding_confirm_parents'](parents, leaves)
+        except _Incomplete as error:
+            failure = str(error)
+            complete = False
+    aggregate = value['signed_funding_account_rows']
+    if complete:
+        if _bytes(aggregate) != _bytes(leaves):
+            raise ValueError('native funding aggregate differs from complete partition leaves')
+    elif (aggregate is not None or value['state'] != 'incomplete'
+          or (failure is not None and failure not in value['reason_codes'])):
+        raise ValueError('incomplete native funding partition cannot publish an aggregate')
+
+
 def validate_futures_private_cost_read(value):
     from trading.native_training_qualification import _origin
     group,group_binding=_origin(__name__,'_futures_private_group')
@@ -1708,8 +1845,12 @@ def validate_futures_private_cost_read(value):
     expected={'kind','schema_version','state','profile_id','scope','source_binding','native_sdk_loaded_sha256s',
         'observations','order_before','order_after','trade_pages','signed_funding_account_rows','requested_funding_window',
         'parsed_data','reason_codes','observed_interval','resources','verification_flags'}
-    if (type(value)is not dict or set(value)!=expected or value['kind']!='dev_futures_private_cost_native_read_v1'
-            or type(value['schema_version'])is not int or value['schema_version']!=1
+    version = value.get('schema_version') if type(value) is dict else None
+    partitioned = type(version) is int and version == 2
+    if partitioned:
+        expected.add('funding_pages')
+    if (type(value)is not dict or set(value)!=expected or type(version)is not int or version not in (1,2)
+            or value['kind']!=f'dev_futures_private_cost_native_read_v{version}'
             or value['profile_id']not in('binance_usdm_order_fills_funding_read_v1','binance_usdm_entry_order_fills_read_v1')
             or value['state']not in('observed','incomplete')):raise ValueError('closed UM native-read hull required')
     if _bytes(value['verification_flags'])!=_bytes(_FUTURES_PRIVATE_FALSE):raise ValueError('native read data cannot grant authority')
@@ -1724,7 +1865,7 @@ def validate_futures_private_cost_read(value):
     entry_source=type(source)is dict and source.get('kind')=='original_futures_entry_private_source_binding_v1'
     if entry_source:
         functions['_validate_futures_entry_private_source'](source)
-        if (value['profile_id']!='binance_usdm_entry_order_fills_read_v1'
+        if (partitioned or value['profile_id']!='binance_usdm_entry_order_fills_read_v1'
                 or value['signed_funding_account_rows']is not None or value['requested_funding_window']is not None
                 or any(item.get('path')=='income'for item in value['observations'])):
             raise ValueError('Entry commission profile cannot include account funding')
@@ -1741,6 +1882,13 @@ def validate_futures_private_cost_read(value):
         raise ValueError('closed actual original native order target required')
     if type(source['generation_registration'])is not dict or set(source['generation_registration'])!={'generation_id','registration_ref','registry_namespace_sha256','database_identity','registry_identity'}:
         raise ValueError('closed original generation reference required')
+    funding_window = value['requested_funding_window']
+    if funding_window is not None and (
+            type(funding_window) is not list or len(funding_window) != 2
+            or any(type(bound) is not int or not 0 < bound < 2**63 for bound in funding_window)
+            or not 0 <= funding_window[1] - funding_window[0] <= 7 * 86400000):
+        raise ValueError('bounded native funding observation window required')
+    income_observations = []
     if type(value['observations'])is not list or len(value['observations'])>64:raise ValueError('bounded native RPC observations required')
     for item in value['observations']:
         if type(item)is not dict or set(item)!={'path','api','method','request','SDK_weight','api_call_budget_reserved',
@@ -1760,6 +1908,13 @@ def validate_futures_private_cost_read(value):
         if 'limit'in query and(type(query['limit'])is not int or not 1<=query['limit']<=1000):raise ValueError('native page limit domain')
         for key in('startTime','endTime'):
             if key in query and(type(query[key])is not int or not 0<query[key]<2**63):raise ValueError('native request time domain')
+        if item['path'] == 'income':
+            if not partitioned:
+                if income_observations:
+                    raise ValueError('multiple native funding observations')
+                if [query['startTime'], query['endTime']] != funding_window:
+                    raise ValueError('funding observation window differs from declared window')
+            income_observations.append(item)
     profiles=value['native_sdk_loaded_sha256s']
     if type(profiles)is not dict or not 1<=len(profiles)<=128 or any(type(key)is not str or len(key)>256
             or type(item)is not str or re.fullmatch('[0-9a-f]{64}',item)is None for key,item in profiles.items()):
@@ -1775,11 +1930,47 @@ def validate_futures_private_cost_read(value):
     for key in('order_before','order_after'):
         if value[key]is not None and _bytes(functions['_futures_private_project'](value[key],'order')[0])!=_bytes(value[key]):
             raise ValueError('native order is not safely projected')
-    if value['signed_funding_account_rows']is not None and(type(value['signed_funding_account_rows'])is not list or len(value['signed_funding_account_rows'])>1000):
-        raise ValueError('bounded native funding page required')
-    if value['signed_funding_account_rows']is not None and _bytes(functions['_futures_private_project'](value['signed_funding_account_rows'],'income')[0])!=_bytes(value['signed_funding_account_rows']):
-        raise ValueError('native income page is not safely projected')
+    funding_rows = value['signed_funding_account_rows']
+    income_observation = income_observations[0] if income_observations else None
+    if partitioned:
+        functions['_validate_futures_funding_partitions'](value, income_observations, functions)
+    elif funding_rows is not None:
+        if type(funding_rows) is not list or len(funding_rows) > 1000:
+            raise ValueError('bounded native funding page required')
+        if income_observation is None:
+            raise ValueError('funding page missing native observation')
+        if _bytes(functions['_futures_private_project'](funding_rows, 'income')[0]) != _bytes(funding_rows):
+            raise ValueError('native income page is not safely projected')
+        if functions['_hash'](funding_rows) != income_observation['sanitized_response_sha256']:
+            raise ValueError('funding page differs from native observation')
+
+        funding_reasons = set()
+        if len(funding_rows) >= income_observation['request']['limit']:
+            funding_reasons.add('native_funding_page_saturated')
+        for item in funding_rows:
+            try:
+                stamp = int(_digits(item.get('time')))
+            except (TypeError, ValueError):
+                funding_reasons.add('native_um_private_read_error')
+                break
+            if not funding_window[0] <= stamp <= funding_window[1]:
+                funding_reasons.add('native_funding_row_outside_requested_window')
+        if funding_reasons and (value['state'] != 'incomplete'
+                                or not funding_reasons.issubset(value['reason_codes'])):
+            raise ValueError('funding completeness status differs from native page')
+    elif not entry_source:
+        if value['state'] != 'incomplete':
+            raise ValueError('observed exit read lacks native funding page')
+        if income_observation is not None and (
+                value['observations'][-1] is not income_observation
+                or value['order_after'] is not None
+                or 'native_um_completion_after_deadline' not in value['reason_codes']):
+            raise ValueError('missing native funding page without a terminal deadline observation')
     parsed=value['parsed_data']
+    if value['state'] == 'observed' and (
+            value['scope']['mode'] != 'LIVE' or value['reason_codes']
+            or type(parsed) is not dict or parsed.get('data_status') != 'internally_reconciled'):
+        raise ValueError('observed private read requires reconciled LIVE data')
     if parsed is not None:
         if (parsed.get('funding_paid_for_entry')is not None or parsed.get('funding_entry_allocation')!='unknown'
                 or parsed.get('commission_settlement_finality')!='unknown'or parsed.get('funding_history_completeness')!='unknown'

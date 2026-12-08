@@ -366,7 +366,7 @@ def claims_digest(connection):
 
 
 @contextmanager
-def _stable_state(host, expected_digest):
+def _locked_state(host):
     from _thread import LockType
     from bot_utils.trade_state import TradeState
     state=host.state
@@ -375,11 +375,27 @@ def _stable_state(host, expected_digest):
     if not state._lock.acquire(timeout=.05):
         raise RecoveryConflict('CROSS state proof lock unavailable')
     try:
-        if _digest(_plain(state._trades,limit=_MAX_PLAN)) != expected_digest:
-            raise RecoveryConflict('original CROSS state changed')
-        yield
+        yield state._trades
     finally:
         state._lock.release()
+
+
+@contextmanager
+def _stable_state(host, expected_digest):
+    with _locked_state(host) as rows:
+        if _digest(_plain(rows,limit=_MAX_PLAN)) != expected_digest:
+            raise RecoveryConflict('original CROSS state changed')
+        yield
+
+
+def current_entry_close_basis_complete(host):
+    from core.cross_bot import CrossBot
+
+    try:
+        with _locked_state(host) as rows:
+            return CrossBot._cross_close_basis_complete(host, rows)
+    except RecoveryConflict:
+        return False
 
 
 def _progress(raw):
@@ -554,6 +570,14 @@ def record_progress(connection, owner, *, operation_id, revision, phase, progres
     return _Commit(operation_id,revision+1,owner.nonce)
 
 
+def has_committed_risk_target(connection, scope, risk_bytes):
+    return connection.execute(
+        "SELECT 1 FROM main.cross_rebalance_operations "
+        "WHERE scope=? AND phase='COMMITTED' AND target_risk=? LIMIT 1",
+        (scope, risk_bytes),
+    ).fetchone() is not None
+
+
 def read_committed_slot_basis(connection, scope, risk_bytes):
     from trading.cross_slot_returns import validate_slot_basis
 
@@ -568,8 +592,13 @@ def read_committed_slot_basis(connection, scope, risk_bytes):
         return None
     if row[0] is None:
         raise RecoveryConflict("bounded CROSS committed slot progress required")
-    basis = _progress(row[0])["legs"].get("slot_return_basis_v1")
-    return validate_slot_basis(basis) if basis is not None else None
+    progress = _progress(row[0])["legs"]
+    if "slot_return_basis_v2" in progress:
+        basis = progress["slot_return_basis_v2"]
+        return validate_slot_basis(basis) if basis is not None else None
+    # Empty historical books need no generation evidence. A nonempty v1
+    # cannot bind its marks to opening times, even if current IDs look alike.
+    return {} if progress.get("slot_return_basis_v1") == {} else None
 
 
 def finish(connection,owner,*,operation_id,revision,unchanged=False,preflight_attempt=None):
@@ -623,7 +652,7 @@ def finish(connection,owner,*,operation_id,revision,unchanged=False,preflight_at
                 active = CrossBot._active_legs(owner.host, owner.host.state._trades)
                 basis = extend_slot_basis(active, row["plan"], previous=previous, new_slot=new_slot)
                 progress = _progress(progress_raw)
-                progress["legs"]["slot_return_basis_v1"] = basis
+                progress["legs"]["slot_return_basis_v2"] = basis
                 progress_raw = _plain(progress, limit=_MAX_PROGRESS)
             _write_risk_cas(transaction,row['pending_risk'],result,
                 'cross risk intent cleared without mutation' if unchanged else 'cross risk apply committed')
@@ -735,6 +764,10 @@ def before_mutation(role,args=(),kwargs=None):
         committed=record_progress(connection,owner,operation_id=authority.operation_id,
             revision=authority.revision,phase=phase,progress=progress)
         authority.revision=committed.revision
+    if role=='exchange.create_order' and not reducing and not current_entry_close_basis_complete(owner.host):
+        from bot_utils.futures_order import FuturesOrderNotSubmitted
+
+        raise FuturesOrderNotSubmitted('CROSS close evidence changed before opening RPC')
 
 
 def before_close(host):

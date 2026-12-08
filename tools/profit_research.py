@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from contextlib import ExitStack, contextmanager
+from datetime import datetime
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -225,6 +227,12 @@ def _original_futrend_snapshots(options, registry_root):
         recheck()
 
 
+def _booked_timestamp(value: str) -> datetime:
+    if re.search(r"[.,][0-9]{7}", value):
+        raise argparse.ArgumentTypeError("booked PnL timestamps support at most six fractional digits")
+    return datetime.fromisoformat(value)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -240,6 +248,10 @@ def _parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="read-only readiness and data report")
     status.add_argument("--minimum-cost-samples", type=_positive_int, default=50)
     status.add_argument("--minimum-expectancy-rows", type=_positive_int, default=1200)
+    status.add_argument("--booked-from", type=_booked_timestamp,
+                        help="inclusive terminal close for booked PnL, as an ISO timestamp with timezone")
+    status.add_argument("--booked-until", type=_booked_timestamp,
+                        help="exclusive terminal close for booked PnL, as an ISO timestamp with timezone")
     status.add_argument("--write-report", action="store_true")
     status.add_argument("--settled-funding-snapshot", action="append", type=Path,
                         help="local FUTURES SIM funding-cost diagnostics; never training labels")
@@ -366,6 +378,9 @@ def main(argv: list[str] | None = None) -> int:
         root = _real_project_root(args.root)
         if args.command == "status":
             funding_options = {}
+            booked_window = None
+            if args.booked_from is not None or args.booked_until is not None:
+                booked_window = (args.booked_from, args.booked_until)
             if args.settled_funding_snapshot:
                 from trading.settled_funding_model import load_settled_funding_provider
                 funding_options["settled_funding_provider"] = load_settled_funding_provider(
@@ -374,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 minimum_cost_samples=args.minimum_cost_samples,
                 minimum_expectancy_rows=args.minimum_expectancy_rows,
+                booked_window=booked_window,
                 **funding_options,
             )
             if args.write_report:

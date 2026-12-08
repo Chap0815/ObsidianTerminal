@@ -11,6 +11,10 @@ import math
 from typing import Any
 
 from bot_utils.order_utils import order_id_text_or_none
+from trading.close_protection import (
+    UNPRICED_PROTECTION_REASON as UNPRICED_PROTECTION_REASON,
+    matches_unpriced_protection_snapshot as matches_unpriced_protection_snapshot,
+)
 
 
 def _f(value: Any, default: float = 0.0) -> float:
@@ -61,6 +65,23 @@ def pending_close_values(state: dict) -> tuple[float, float, float, str | None]:
         raise ValueError("durable close fragment average price is invalid")
     oid = _order_id_text_or_none(state.get("pending_close_order_id"))
     return amount, price, fee, oid
+
+
+def cross_remaining_exposure_fraction(row: dict, *, allow_unresolved_exit=False) -> float | None:
+    """Read the LIVE portion still exposed without changing the booking basis."""
+    if not allow_unresolved_exit and row.get("full_exit_client_order_id"):
+        # The last durable fill cannot certify the rest of an active order.
+        return None
+    try:
+        filled, _price, _fee, order_id = pending_close_values(row)
+    except ValueError:
+        return None
+    if filled == 0.0:
+        return 1.0
+    amount = _f(row.get("amount"))
+    if not order_id or not 0.0 < filled < amount:
+        return None
+    return (amount - filled) / amount
 
 
 def add_close_fragment_update(

@@ -544,6 +544,7 @@ def _ensure_futures_partial_exit_intent(state, sym: str, row: dict, *, requested
     uuid4, = services.resolve('uuid', 'uuid4')
 
     make_client_order_id, = services.resolve('trading.execution_quality', 'make_client_order_id')
+    from trading.original_close_capture import invoke_native_close_leaf
 
 
 
@@ -551,7 +552,7 @@ def _ensure_futures_partial_exit_intent(state, sym: str, row: dict, *, requested
 
     client_order_id = make_client_order_id(
 
-        f"{entry_id}:{uuid4().hex}",
+        f"{entry_id}:{invoke_native_close_leaf('source.uuid4', uuid4, ()).hex}",
 
         f"{bot_name}:{sym}:partial",
 
@@ -571,7 +572,7 @@ def _ensure_futures_partial_exit_intent(state, sym: str, row: dict, *, requested
 
         _PARTIAL_EXIT_OBSERVED_FILLED: 0.0,
 
-        _PARTIAL_EXIT_CREATED_AT: _utc_now_str(),
+        _PARTIAL_EXIT_CREATED_AT: invoke_native_close_leaf('service.utc_time_str', _utc_now_str, ()),
 
     }
 
@@ -741,6 +742,8 @@ def _clear_futures_partial_exit_intent(state, sym: str, row: dict, *, services=N
 def _persist_full_exit_intent_generation(state, sym, row, fields, *, services=None):
     services = _resolve_services(services)
     same_position_generation, update_many_if_current = services.resolve('bot_utils.trade_state', 'same_position_generation', 'update_many_if_current')
+    buy_time = row.get("buy_time")
+    opening_guard = {"expected_fields": {"buy_time": buy_time}} if buy_time else {}
 
 
 
@@ -750,13 +753,16 @@ def _persist_full_exit_intent_generation(state, sym, row, fields, *, services=No
 
         current = getter(sym)
 
-        if not same_position_generation(current, row) and current != row:
+        if (not isinstance(current, dict) or current.get("buy_time") != buy_time
+                or (not same_position_generation(current, row) and current != row)):
 
             return False
 
     from trading.original_futures_state_capture import invoke_original_futures_state_active_update
 
-    if not invoke_original_futures_state_active_update(update_many_if_current, state, sym, fields, row):
+    if not invoke_original_futures_state_active_update(
+        update_many_if_current, state, sym, fields, row, **opening_guard,
+    ):
 
         return False
 
@@ -768,7 +774,7 @@ def _persist_full_exit_intent_generation(state, sym, row, fields, *, services=No
 
             return False
 
-        if not isinstance(current, dict) or any(
+        if not isinstance(current, dict) or current.get("buy_time") != buy_time or any(
 
             key not in current or current[key] != value for key, value in fields.items()
 
@@ -1035,10 +1041,13 @@ def _bound_partial_trade_aggregate(order, trades, request, client_id, requested_
 
 
 def _qualified_partial_order_price(order, actual_filled, request, client_id,
-                                    requested_amount, contract_size, *, services):
+                                    requested_amount, contract_size, *, mexc_catalog_size=None, services):
     extract, = services.resolve('bot_utils.futures_exits', '_extract_fill_from_order')
     math = services.global_value('math')
-    price = extract(order, contract_size=contract_size) if actual_filled > 0 else None
+    price_options = dict(contract_size=contract_size)
+    if mexc_catalog_size is not None:
+        price_options['mexc_catalog_size'] = mexc_catalog_size
+    price = extract(order, **price_options) if actual_filled > 0 else None
     info = order.get("info")
     for source in (order, info if isinstance(info, dict) else {}):
         for key in ("trades", "fills"):
@@ -1069,6 +1078,13 @@ def _qualified_partial_order_price(order, actual_filled, request, client_id,
                   price is not None and quantity * trade_price >= actual_filled * price):
                 raise ValueError("partial-exit trades contradict cumulative fill")
     return price
+
+
+def sim_entry_contract_size(host, row: dict) -> float:
+    """Use the contract size bound to the simulated opening when available."""
+    if host.simulation:
+        return FuturesPartialExitHelpers._safe_positive_float(row.get("entry_contract_size"), 0.0)
+    return 0.0
 
 
 def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, entry, liq_price, margin, lev, pos_type, *, services=None) -> bool:
@@ -1203,15 +1219,20 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
             partial_pct = 1.0
 
     symbol_full = f"{sym}/USDT:USDT"
-    from trading.position_cash_runtime import is_position_cash_candidate, resolve_position_cash_fragment
+    from trading.position_cash_runtime import (
+        is_mexc_whole_position_cash, resolve_mexc_whole_position_cash,
+        is_position_cash_candidate, resolve_position_cash_fragment,
+    )
     position_cash_candidate = not self.simulation and is_position_cash_candidate(
         d, bot_name=self.BOT_NAME, symbol=sym, contract_size=d.get("entry_contract_size"))
+    mexc_position_cash = not self.simulation and is_mexc_whole_position_cash(self.ex, d, bot_name=self.BOT_NAME)
 
     if (
 
         not self.simulation
 
         and not position_cash_candidate
+        and not mexc_position_cash
         and d.get("entry_funding_window_unverified") is True
 
     ):
@@ -1336,9 +1357,13 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
     # firing correctly and skipping erroneously.
 
-    contract_size = FuturesExitsMixin._safe_positive_float(
-
-        self._get_contract_size(symbol_full), 0.0)
+    opening_contract_size = (
+        FuturesExitsMixin._safe_positive_float(d.get("entry_contract_size"), 0.0)
+        or FuturesExitsMixin._safe_positive_float(d.get("contract_size"), 0.0)
+    )
+    contract_size = opening_contract_size or FuturesExitsMixin._safe_positive_float(
+        self._get_contract_size(symbol_full), 0.0,
+    )
 
     remaining_after = amount_total - raw_partial
 
@@ -1836,7 +1861,7 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
                     expected_amount=partial_amount,
 
-                    contract_size=d.get("entry_contract_size") or d.get("contract_size"),
+                    contract_size=opening_contract_size or None,
 
                 )
 
@@ -1874,11 +1899,13 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
                 expected_size = (
 
-                    d.get("entry_contract_size") or d.get("contract_size")
-
-                    or futures_contract_size_or_none(self.ex, symbol_full)
+                    opening_contract_size or futures_contract_size_or_none(self.ex, symbol_full)
 
                 )
+                mexc_catalog_size = None
+                if request[3] == 'mexc':
+                    _mexc_close_catalog_size, = services.resolve('bot_utils.futures_exits', '_mexc_close_catalog_size')
+                    mexc_catalog_size = _mexc_close_catalog_size(self.ex, symbol_full)
 
                 order_ids = _explicit_order_ids(order)
 
@@ -1900,7 +1927,7 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
                     order, actual_filled, request, client_order_id, partial_amount,
 
-                    expected_size, services=services,
+                    expected_size, mexc_catalog_size=mexc_catalog_size, services=services,
 
                 )
 
@@ -2064,7 +2091,7 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
                                 refreshed, refreshed_filled, request, client_order_id, partial_amount,
 
-                                expected_size, services=services,
+                                expected_size, mexc_catalog_size=mexc_catalog_size, services=services,
 
                             )
 
@@ -2090,9 +2117,7 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
                                     refreshed, contract_size=(
 
-                                        d.get("entry_contract_size") or d.get("contract_size")
-
-                                        or futures_contract_size_or_none(self.ex, symbol_full)))
+                                        opening_contract_size or futures_contract_size_or_none(self.ex, symbol_full)))
 
                                 if fallback_fill > 0:
 
@@ -2394,7 +2419,7 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
                 return False
 
-            if not position_cash_candidate and d.get("entry_funding_window_unverified") is True:
+            if not position_cash_candidate and not mexc_position_cash and d.get("entry_funding_window_unverified") is True:
 
                 exact_funding = fetch_realized_funding(
 
@@ -2476,6 +2501,11 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
     if self.simulation:
 
+        # A cutoff alone records an attempt. The simulated fill still uses
+        # this attempt's price until its accounting WAL is written.
+        if d.get("funding_partial_close_time") is not None:
+            d = dict(d)
+            d.pop("funding_partial_close_time")
         freeze_funding_close_time, = services.resolve('bot_utils.futures_funding', 'freeze_funding_close_time')
 
         partial_sell_time = freeze_funding_close_time(
@@ -2600,6 +2630,29 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
         )
 
+    elif mexc_position_cash:
+        from trading.position_activity import MEXC_TERMINAL_PARTIAL_FILL, MEXC_TERMINAL_REDUCTIONS, record_mexc_terminal_reduction
+
+        try:
+            reductions = record_mexc_terminal_reduction(d, order_id=exch_oid, client_order_id=client_order_id,
+                filled_contracts=partial_amount, cumulative_contracts=original_amount - d['amount'] + partial_amount)
+        except (ValueError, TypeError, OverflowError):
+            log_event(f"Partial-TP {sym}: MEXC terminal fill does not match the original reduction inventory", "ERROR")
+            return False
+        checkpoint = {MEXC_TERMINAL_REDUCTIONS: reductions, _PARTIAL_EXIT_OBSERVED_FILLED: partial_amount,
+            MEXC_TERMINAL_PARTIAL_FILL: dict(order_id=exch_oid, client_order_id=client_order_id,
+                contracts=partial_amount, price=fill_price, fee=partial_fee)}
+        if not _persist_futures_partial_accounting_wal(self.state, sym, d, checkpoint):
+            return False
+        d.update(checkpoint)
+        cash_fragment = resolve_mexc_whole_position_cash(self.ex, bot_name=self.BOT_NAME, symbol=sym, row=d,
+            sell_time=partial_sell_time, closed_amount=partial_amount, contract_size=contract_size,
+            exchange_order_id=exch_oid, close_client_order_id=client_order_id, is_partial=True)
+        if cash_fragment is None:
+            log_event(f"Partial-TP {sym}: MEXC terminal fill retained pending position funding", "WARN")
+            return False
+        funding_partial, funding_evidence = cash_fragment
+        partial_sell_time = funding_evidence['binding']['sell_time']
     elif position_cash_candidate:
         cash_fragment = resolve_position_cash_fragment(
             self.ex, bot_name=self.BOT_NAME, symbol=sym, row=d,
@@ -2780,6 +2833,8 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
             pass  # Physical fill remains on the original recovery path.
 
     updates["accounting_pending_partials"] = pending
+    if mexc_position_cash:
+        updates[MEXC_TERMINAL_PARTIAL_FILL] = None
 
     try:
 

@@ -33,6 +33,7 @@ _PROFILE_CACHE = None
 _RESEARCH_PROFILE = None
 _RESEARCH_BINDING = None
 _ENTRY_ORDER_DISPATCH = ContextVar('native_entry_order_dispatch', default=None)
+_ENTRY_ORDER_TIMING = ContextVar('native_entry_order_timing', default=None)
 _PUBLIC_READ_DEADLINE = ContextVar('native_public_read_deadline', default=None)
 
 
@@ -45,6 +46,7 @@ class _PublicReadDeadline:
     session: _PinnedSession
     adapter: _PinnedAdapter
     deadline: float
+    method: str = 'GET'
     active: bool = False
     request: requests.PreparedRequest | None = None
     sockets: dict = field(default_factory=dict)
@@ -92,14 +94,14 @@ class _PublicReadDeadline:
 
 
 @contextmanager
-def bound_public_read_transport(client, deadline):
-    """Bound individual native reads for the caller's owned GET receiver."""
+def bound_public_read_transport(client, deadline, *, method='GET'):
+    """Bound individual native reads for the caller's owned request."""
     session = getattr(client, 'session', None)
     adapter = session.adapters.get('https://') if type(session) is _PinnedSession else None
     if type(adapter) is not _PinnedAdapter:
         yield
         return
-    read = _PublicReadDeadline(session, adapter, deadline)
+    read = _PublicReadDeadline(session, adapter, deadline, method)
     token = _PUBLIC_READ_DEADLINE.set(read)
     try:
         yield
@@ -126,10 +128,26 @@ class _EntryOrderDispatch:
     adapter_active: bool = False
     connection: _PinnedHTTPSConnection | None = None
     write_phase: str = 'idle'
+    timing: list[tuple[str, float]] | None = None
 
     def require_time(self):
-        if time.monotonic() >= self.deadline:
+        checked_at = time.monotonic()
+        if checked_at >= self.deadline:
+            if not self.attempted and self.timing is not None:
+                self.timing.append(('deadline_veto', checked_at))
             raise self.unresolved if self.attempted else self.not_submitted
+        return checked_at
+
+
+@contextmanager
+def observe_entry_order_timing():
+    """Collect local times from deadline checks on bound HTTPS orders."""
+    observations = []
+    token = _ENTRY_ORDER_TIMING.set(observations)
+    try:
+        yield observations
+    finally:
+        _ENTRY_ORDER_TIMING.reset(token)
 
 
 @contextmanager
@@ -144,7 +162,8 @@ def bound_entry_order_transport(create, deadline, not_submitted, unresolved):
     if type(adapter) is not _PinnedAdapter:
         yield
         return
-    dispatch = _EntryOrderDispatch(session, adapter, deadline, not_submitted, unresolved)
+    dispatch = _EntryOrderDispatch(session, adapter, deadline, not_submitted, unresolved,
+                                   timing=_ENTRY_ORDER_TIMING.get())
     token = _ENTRY_ORDER_DISPATCH.set(dispatch)
     try:
         yield
@@ -404,9 +423,13 @@ class _PinnedHTTPSConnection(HTTPSConnection):
         if self.sock is not sock:
             raise NativeTLSPolicyError('bound entry order TLS socket changed')
         _check_connection(self)
-        dispatch.require_time()
+        checked_at = dispatch.require_time()
         dispatch.attempted = True
-        sock.sendall(data)
+        try:
+            sock.sendall(data)
+        finally:
+            if dispatch.timing is not None:
+                dispatch.timing.append(('submit_check', checked_at))
         dispatch.write_phase = 'body'
 
 
@@ -505,6 +528,10 @@ class _PinnedAdapter(HTTPAdapter):
                 raise NativeTLSPolicyError('nested bound entry order adapter dispatch')
             dispatch.require_time()
             dispatch.adapter_active = True
+            read = _PUBLIC_READ_DEADLINE.get()
+            if read is not None:
+                prior_read_active = read.active
+                read.active = read.adapter is self and read.request is request
             try:
                 response = super().send(request,*args,**kwargs)
             except BaseException as error:
@@ -517,6 +544,8 @@ class _PinnedAdapter(HTTPAdapter):
                 return response
             finally:
                 dispatch.adapter_active = False
+                if read is not None:
+                    read.active = prior_read_active
         if dispatch is not None and dispatch.adapter_active:
             dispatch.adapter_active = False
             try:
@@ -535,6 +564,61 @@ class _PinnedAdapter(HTTPAdapter):
 
 
 class _PinnedSession(requests.Session):
+    _mexc_contract = False
+
+    @contextmanager
+    def _mexc_send_capacity(self, request, kwargs):
+        if not self._mexc_contract:
+            yield
+            return
+        path = urlsplit(request.url).path
+        if request.method == 'POST' and path == '/api/v1/private/order/create':
+            route = 'order'
+        elif request.method == 'GET' and path == '/api/v1/private/position/position_mode':
+            route = 'position_mode'
+        else:
+            yield
+            return
+
+        from core.database import complete_mexc_contract_send_slot, reserve_mexc_contract_send_slot
+
+        deadline = time.monotonic() + .25
+        dispatch = _ENTRY_ORDER_DISPATCH.get()
+        read = _PUBLIC_READ_DEADLINE.get()
+        request_deadline = None
+        if dispatch is not None and dispatch.request is request:
+            request_deadline = dispatch.deadline
+        elif read is not None and read.request is request:
+            request_deadline = read.deadline
+        if request_deadline is not None:
+            deadline = min(deadline, request_deadline)
+        try:
+            slot = reserve_mexc_contract_send_slot(route, deadline)
+        except Exception as error:
+            raise NativeTLSPolicyError('MEXC contract send capacity unavailable') from error
+        if slot is None:
+            raise NativeTLSPolicyError('MEXC contract send capacity exhausted')
+        try:
+            # A slot stays pending while this request can still write. Never
+            # follow a redirect with the same signed request and reservation.
+            kwargs['allow_redirects'] = False
+            if dispatch is not None and dispatch.request is request:
+                dispatch.require_time()
+            elif read is not None and read.request is request and time.monotonic() >= read.deadline:
+                raise TimeoutError('MEXC position mode deadline expired')
+            if request_deadline is not None:
+                remaining = request_deadline - time.monotonic()
+                if remaining <= 0:
+                    if dispatch is not None and dispatch.request is request:
+                        dispatch.require_time()
+                    raise TimeoutError('MEXC contract request deadline expired')
+                timeout = kwargs.get('timeout')
+                if type(timeout) in (int, float):
+                    kwargs['timeout'] = min(timeout, remaining)
+            yield
+        finally:
+            complete_mexc_contract_send_slot(slot, time.monotonic() + .25)
+
     def merge_environment_settings(self,url,proxies,stream,verify,cert):
         _verify_arguments(self.verify,self.cert)
         _verify_environment(self)
@@ -573,9 +657,10 @@ class _PinnedSession(requests.Session):
         read = _PUBLIC_READ_DEADLINE.get()
         if read is not None:
             prior_read = read.request
-            read.request = request if read.session is self and request.method == 'GET' else None
+            read.request = request if read.session is self and request.method == read.method else None
         try:
-            return super().send(request,**kwargs)
+            with self._mexc_send_capacity(request, kwargs):
+                return super().send(request,**kwargs)
         finally:
             if dispatch is not None:
                 dispatch.request = previous
@@ -639,6 +724,7 @@ def install_native_tls(exchange,context):
         if old is not None:
             _validate_existing_session(old)
         new = _PinnedSession()
+        new._mexc_contract = getattr(exchange, 'id', None) == 'mexc'
         if old is not None:
             for name in ('headers','proxies','params'):
                 setattr(new,name,getattr(old,name).copy())

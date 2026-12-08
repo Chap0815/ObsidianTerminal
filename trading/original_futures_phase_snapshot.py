@@ -8,7 +8,7 @@ import builtins
 import io
 import inspect
 import uuid
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 import os
 from pathlib import Path
 import sys
@@ -23,7 +23,8 @@ _LIVE = WeakKeyDictionary()
 _LIVE_LOCK = threading.RLock()
 _MAX_LIVE = 8
 _MAX_LIVE_BYTES = 32 * 1024 * 1024
-_OPENING = {}
+_OPENING = WeakKeyDictionary()
+_RETIRED = WeakSet()
 _PHASES = WeakKeyDictionary()
 _PAIRS = WeakKeyDictionary()
 
@@ -84,6 +85,7 @@ def _guard():
             or globals().get('_LIVE') is not _PIN_LIVE or globals().get('_PHASES') is not _PIN_PHASES
             or globals().get('_PAIRS') is not _PIN_PAIRS or globals().get('_LIVE_LOCK') is not _PIN_LOCK
             or globals().get('_OPENING') is not _PIN_OPENING
+            or globals().get('_RETIRED') is not _PIN_RETIRED
             or _Token is not _PIN_TOKEN or _PhaseReceipt is not _PIN_RECEIPT or _Pair is not _PIN_PAIR
             or _limits_current is not _PIN_LIMITS_FN or _limits_current.__code__ is not _PIN_LIMITS_CODE
             or _classes_current is not _PIN_CLASSES_FN or _classes_current.__code__ is not _PIN_CLASSES_CODE
@@ -106,6 +108,13 @@ def _guard():
                 (name not in('_begin_phase_locked','direct_market_roles') and defaults is not None)):
             raise ValueError('original phase helper defaults changed')
         profiles[name]=binding.sha256
+    for name, pin, expected, code in _PIN_REGISTRY_HELPERS:
+        fn, binding = _origin(__name__, name)
+        if (globals().get(name) is not expected or globals().get(pin) is not expected
+                or fn is not expected or fn.__code__ is not code
+                or fn.__defaults__ is not None or fn.__kwdefaults__ is not None or not binding.matches(fn)):
+            raise ValueError('original phase registry helper source changed')
+        profiles[name] = binding.sha256
     fn, binding = _origin('trading.native_training_qualification', '_origin_source_check')
     if qualification._origin_source_check is not fn or not binding.matches(fn):
         raise ValueError('original shared source checker changed')
@@ -530,12 +539,68 @@ def _actor():
     return os.getpid(), threading.get_ident()
 
 
+def _registry_call(operation, *args):
+    lock = _PIN_LOCK
+    qualification = _PIN_QUALIFICATION_MODULE
+    deadline = qualification._ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    depth = lock._recursion_count()
+    try:
+        if deadline is None:
+            lock.acquire()
+        else:
+            if time.monotonic is not _PIN_MONOTONIC:
+                raise ValueError('original phase deadline clock changed')
+            remaining = deadline - _PIN_MONOTONIC()
+            if (remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))
+                    or _PIN_MONOTONIC() >= deadline):
+                raise qualification.OriginalQuoteSourceDeadlineExpired('original phase registry deadline expired')
+        return operation(*args)
+    finally:
+        # An interrupt can arrive after native acquire and before its return.
+        if lock._recursion_count() > depth:
+            lock.release()
+
+
+def _retire_phase(token):
+    # The caller owns the token. Revoke it before trying the shared lock.
+    _PIN_RETIRED.add(token)
+    lock = _PIN_LOCK
+    depth = lock._recursion_count()
+    try:
+        if lock.acquire(blocking=False):
+            _PIN_OPENING.pop(token, None)
+            _PIN_LIVE.pop(token, None)
+    finally:
+        if lock._recursion_count() > depth:
+            lock.release()
+
+
+def _reap_retired_phases():
+    # Called under the registry lock before applying the count or byte limit.
+    for registry in (_PIN_OPENING, _PIN_LIVE):
+        for token in tuple(registry):
+            if token in _PIN_RETIRED:
+                registry.pop(token, None)
+
+
+def _owns_live_phase(token):
+    # Only for cancellation. The owning actor is fixed at publication and
+    # no other actor can publish or remove this token while it is active.
+    if type(token) is not _PIN_TOKEN or token in _PIN_RETIRED:
+        return False
+    state = _PIN_LIVE.get(token)
+    return state is not None and state['actor'] == _actor()
+
+
 def _state(token):
+    if _registry_call is not _PIN_REGISTRY_CALL or _registry_call.__code__ is not _PIN_REGISTRY_CODE:
+        raise ValueError('source registry guard changed')
     if type(token) is not _Token:
         raise ValueError('original phase token required')
-    with _LIVE_LOCK:
-        state = _LIVE.get(token)
-    if state is None or state['actor'] != _actor():
+    if token in _PIN_RETIRED:
+        raise ValueError('open same-actor source phase required')
+    state = _PIN_REGISTRY_CALL(_PIN_LIVE.get, token)
+    if state is None or state['actor'] != _actor() or token in _PIN_RETIRED:
         raise ValueError('open same-actor source phase required')
     return state
 
@@ -1845,21 +1910,25 @@ def _begin_phase_locked(phase, roles, guard_profiles=None, pre_scope=None):
             or _collect_phase.__globals__ is not globals() or _collect_phase.__defaults__ is not None
             or _collect_phase.__kwdefaults__ is not None or _collect_phase.__closure__ is not None):
         raise ValueError('original opening source phase bindings changed')
-    collected = False
+    admitted = collected = False
+
+    def register():
+        nonlocal admitted
+        _PIN_REAP_RETIRED()
+        if len(_PIN_LIVE)+len(_PIN_OPENING)>=_MAX_LIVE:
+            raise ValueError('live source phase budget exceeded')
+        admitted = True
+        _PIN_OPENING[token]=0
+
     try:
-        with _PIN_LOCK:
-            if len(_PIN_LIVE)+len(_PIN_OPENING)>=_MAX_LIVE:
-                raise ValueError('live source phase budget exceeded')
-            _PIN_OPENING[token]=0
+        _PIN_REGISTRY_CALL(register)
         result = _PIN_COLLECT_PHASE(token,phase,roles,guard_profiles,pre_scope)
         collected = True
         return result
     finally:
-        with _PIN_LOCK:
-            _PIN_OPENING.pop(token,None)
-            if not collected:
-                # The collector can publish before an interrupted return.
-                _PIN_LIVE.pop(token,None)
+        if admitted and not collected:
+            # The collector can publish before an interrupted return.
+            _PIN_RETIRE_PHASE(token)
 
 
 def _read_opening_source(token,path,check_source_time):
@@ -1872,19 +1941,23 @@ def _read_opening_source(token,path,check_source_time):
     # releasing the lock. Replace it with the observed byte count before compile.
     check_source_time()
     limit=_LIMIT+1
-    with _PIN_LOCK:
+
+    def reserve():
+        _PIN_REAP_RETIRED()
         current=_PIN_OPENING[token]
         if sum(row['total'] for row in _PIN_LIVE.values())+sum(_PIN_OPENING.values())+limit>_MAX_LIVE_BYTES:
             raise ValueError('live source phase budget exceeded')
         _PIN_OPENING[token]=current+limit
+        return current
+
+    current = _PIN_REGISTRY_CALL(reserve)
     check_source_time()
     raw,identity=_PIN_READ_SOURCE_FN(path)
     check_source_time()
     total=current+len(raw)
     if total>_TOTAL:
         raise ValueError('source total byte budget exceeded')
-    with _PIN_LOCK:
-        _PIN_OPENING[token]=total
+    _PIN_REGISTRY_CALL(_PIN_OPENING.__setitem__, token, total)
     return raw,identity
 
 
@@ -1919,14 +1992,17 @@ def _collect_phase(token,phase,roles,guard_profiles,pre_scope):
             return function(*args)
         check_source_time()
         lock = qualification._ORIGIN_SOURCE_COMPILES_LOCK
-        remaining = deadline - _PIN_MONOTONIC()
-        if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
-            raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
+        depth = lock._recursion_count()
         try:
+            remaining = deadline - _PIN_MONOTONIC()
+            if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
+                raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
             check_source_time()
             result = function(*args)
         finally:
-            lock.release()
+            # An interrupt can arrive after the native acquisition has gained a level.
+            if lock._recursion_count() > depth:
+                lock.release()
         check_source_time()
         return result
 
@@ -2087,7 +2163,7 @@ def _collect_phase(token,phase,roles,guard_profiles,pre_scope):
     if types.MappingProxyType is not _PIN_MAPPING_PROXY:
         raise ValueError('original immutable phase path map required')
     check_source_time()
-    with _PIN_LOCK:
+    def publish():
         if _PIN_OPENING.get(token)!=total:
             raise ValueError('original opening source phase charge differs')
         state = dict(actor=_actor(), phase=phase, roles=roles, role_paths=role_paths,
@@ -2097,6 +2173,7 @@ def _collect_phase(token,phase,roles,guard_profiles,pre_scope):
         check_source_time()
         _PIN_LIVE[token] = state
         del _PIN_OPENING[token]
+    _PIN_REGISTRY_CALL(publish)
     return token
 
 
@@ -2208,15 +2285,17 @@ def resolve_phase(token, module_name, name):
         if time.monotonic is not _PIN_MONOTONIC:
             raise ValueError('original phase deadline clock changed')
         lock = qualification._ORIGIN_SOURCE_COMPILES_LOCK
-        remaining = deadline - _PIN_MONOTONIC()
-        if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
-            raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
+        depth = lock._recursion_count()
         try:
+            remaining = deadline - _PIN_MONOTONIC()
+            if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
+                raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
             if _PIN_MONOTONIC() >= deadline:
                 raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
             result = loaded_check(*args)
         finally:
-            lock.release()
+            if lock._recursion_count() > depth:
+                lock.release()
         if _PIN_MONOTONIC() >= deadline:
             raise qualification.OriginalQuoteSourceDeadlineExpired('original quote source proof deadline expired')
     if state['compiled'].get(path) is not root:
@@ -2322,8 +2401,9 @@ def phase_participant_data(token, module_name, name):
 
 def end_phase(token):
     if _guard is not _PIN_GUARD or _guard.__code__ is not _PIN_GUARD_CODE:raise ValueError('source guard changed')
-    state = _state(token)
+    state = None
     try:
+        state = _state(token)
         current_guards=_guard()
         if current_guards!=state['guard_profiles']:raise ValueError('phase guard source profiles changed')
         _caller('trading.original_futures_market_capture', '_NativeTrace.__enter__' if state['phase'] == 'PRE' else '_market_post', inspect.currentframe().f_back)
@@ -2375,20 +2455,25 @@ def end_phase(token):
         check_source_time()
         if len(canonical(snapshot))>128*1024:raise ValueError('bounded source phase receipt bytes')
         receipt=_PhaseReceipt(_SEAL)
-        with _LIVE_LOCK:
+        def publish():
             check_source_time()
+            if token in _PIN_RETIRED or _PIN_LIVE.get(token) is not state:
+                raise ValueError('open same-actor source phase required')
             if len(_PHASES)>=128:raise ValueError('bounded source phase receipt registry')
             _PHASES[receipt]=snapshot
+        _PIN_REGISTRY_CALL(publish)
         return receipt
     finally:
-        with _LIVE_LOCK:
-            _LIVE.pop(token, None)
+        if state is not None or _PIN_OWNS_LIVE_PHASE(token):
+            _PIN_RETIRE_PHASE(token)
 
 
 def abort_phase(token):
-    _state(token)
-    with _LIVE_LOCK:
-        _LIVE.pop(token, None)
+    if type(token) is not _PIN_TOKEN:
+        raise ValueError('original phase token required')
+    if not _PIN_OWNS_LIVE_PHASE(token):
+        raise ValueError('open same-actor source phase required')
+    _PIN_RETIRE_PHASE(token)
 
 
 
@@ -2468,23 +2553,30 @@ def seal_pair(pre, post, facts):
     pair=_Pair(_SEAL)
     lock=_LIVE_LOCK
     if lock is not _PIN_LOCK:raise ValueError('original phase pair registry lock changed')
-    acquired=False
-    try:
-        if deadline_monotonic is not None:
-            remaining=deadline_monotonic-time.monotonic()
-            acquired=remaining>0 and lock.acquire(timeout=min(remaining,threading.TIMEOUT_MAX))
-            if not acquired or time.monotonic() >= deadline_monotonic:
-                raise TimeoutError('native phase pair admission deadline expired')
-        # The bounded path already owns the original reentrant lock.
+
+    def publish():
+        if len(_PAIRS)>=128 or sum(len(row[2]) for row in _PAIRS.values())+len(raw)>16*1024*1024:
+            raise ValueError('bounded native phase pair registry')
+        facts_sha256=digest(facts)
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise TimeoutError('native phase pair admission deadline expired')
+        _PAIRS[pair]=(pre,post,raw,facts_sha256)
+
+    if deadline_monotonic is None:
         with lock:
-            if len(_PAIRS)>=128 or sum(len(row[2]) for row in _PAIRS.values())+len(raw)>16*1024*1024:
-                raise ValueError('bounded native phase pair registry')
-            facts_sha256=digest(facts)
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            publish()
+    else:
+        depth=lock._recursion_count()
+        try:
+            remaining=deadline_monotonic-time.monotonic()
+            if (remaining<=0 or not lock.acquire(timeout=min(remaining,threading.TIMEOUT_MAX))
+                    or time.monotonic() >= deadline_monotonic):
                 raise TimeoutError('native phase pair admission deadline expired')
-            _PAIRS[pair]=(pre,post,raw,facts_sha256)
-    finally:
-        if acquired:lock.release()
+            publish()
+        finally:
+            # A native interrupt can land after acquire but before Python sees its return.
+            if lock._recursion_count()>depth:
+                lock.release()
     return pair
 
 
@@ -2513,6 +2605,7 @@ _PIN_PHASES=_PHASES
 _PIN_PAIRS=_PAIRS
 _PIN_LOCK=_LIVE_LOCK
 _PIN_OPENING=_OPENING
+_PIN_RETIRED=_RETIRED
 _PIN_COLLECT_PHASE=_collect_phase
 _PIN_COLLECT_PHASE_CODE=_collect_phase.__code__
 _PIN_OPENING_SOURCE=_read_opening_source
@@ -2626,6 +2719,17 @@ _PIN_LIMITS_FN=_limits_current
 _PIN_LIMITS_CODE=_limits_current.__code__
 _PIN_STATE_FN=_state
 _PIN_STATE_CODE=_state.__code__
+_PIN_REGISTRY_CALL=_registry_call
+_PIN_REGISTRY_CODE=_registry_call.__code__
+_PIN_RETIRE_PHASE=_retire_phase
+_PIN_REAP_RETIRED=_reap_retired_phases
+_PIN_OWNS_LIVE_PHASE=_owns_live_phase
+_PIN_REGISTRY_HELPERS=tuple((fn.__name__, pin, fn, fn.__code__) for pin, fn in (
+    ('_PIN_REGISTRY_CALL', _PIN_REGISTRY_CALL),
+    ('_PIN_RETIRE_PHASE', _PIN_RETIRE_PHASE),
+    ('_PIN_REAP_RETIRED', _PIN_REAP_RETIRED),
+    ('_PIN_OWNS_LIVE_PHASE', _PIN_OWNS_LIVE_PHASE),
+))
 _PIN_ACTOR_FN=_actor
 _PIN_ACTOR_CODE=_actor.__code__
 _PIN_CODEC_CHECK=_codec_current

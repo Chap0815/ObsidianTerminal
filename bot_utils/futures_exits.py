@@ -104,32 +104,61 @@ def _block_emergency_fragment(bot_name, sym) -> None:
         _EMERGENCY_CLOSE_FRAGMENT_BLOCKED.add(key)
 
 
+def _emergency_opening_matches(current, expected_row) -> bool:
+    from bot_utils.trade_state import same_position_generation
+
+    return (
+        isinstance(current, dict)
+        and current.get("buy_time") == expected_row.get("buy_time")
+        and (same_position_generation(current, expected_row) or current == expected_row)
+    )
+
+
+def _emergency_opening_fields(row) -> dict | None:
+    buy_time = row.get("buy_time")
+    return {"buy_time": buy_time} if buy_time else None
+
+
+def _emergency_exit_intent_pending(row: dict, *, allow_mexc_terminal_partial: bool = False) -> bool:
+    from core.futures_bot_exits import _futures_exit_intent_schema_status
+
+    if _futures_exit_intent_schema_status(row, "full")[0]:
+        return True
+    partial_pending, partial_valid = _futures_exit_intent_schema_status(row, "partial")
+    if not (partial_valid and allow_mexc_terminal_partial):
+        return partial_pending
+
+    from trading.position_activity import validate_mexc_terminal_partial_fill
+
+    try:
+        validate_mexc_terminal_partial_fill(row)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    # The owner checks the current native position and persists the handoff under this lock.
+    return False
+
+
+def _persist_emergency_close_fields(state, sym, fields, expected_row) -> bool:
+    from bot_utils.trade_state import update_many_if_current
+
+    persisted = update_many_if_current(
+        state, sym, fields, expected_row, expected_fields=_emergency_opening_fields(expected_row),
+    )
+    getter = getattr(state, "get", None)
+    if persisted and callable(getter):
+        current = getter(sym)
+        return (
+            _emergency_opening_matches(current, {**expected_row, **fields})
+            and all(current.get(key) == value for key, value in fields.items())
+        )
+    return persisted
+
+
 def _persist_emergency_fragment(
     *, state, sym, fields, expected_row, bot_name, log_event, error_logger
 ) -> bool:
     try:
-        from bot_utils.trade_state import (
-            same_position_generation,
-            update_many_if_current,
-        )
-
-        persisted = update_many_if_current(
-            state, sym, fields, expected_row,
-        )
-        getter = getattr(state, "get", None)
-        if persisted and callable(getter):
-            current = getter(sym)
-            persisted = bool(
-                (
-                    same_position_generation(current, expected_row)
-                    or current == {**expected_row, **fields}
-                )
-                and isinstance(current, dict)
-                and all(
-                    current.get(key) == value
-                    for key, value in fields.items()
-                )
-            )
+        persisted = _persist_emergency_close_fields(state, sym, fields, expected_row)
     except Exception as exc:
         persisted = False
         if error_logger:
@@ -156,7 +185,21 @@ def _utc_now_str() -> str:
     return _date()
 
 
-def _extract_fill_from_order(order: dict, *, contract_size=None) -> Optional[float]:
+def _mexc_close_catalog_size(ex, symbol_full: str) -> float | None:
+    if not _is_mexc_swap_symbol(ex, symbol_full):
+        return None
+    import ccxt
+    from bot_utils.futures_order import futures_contract_size_or_none
+    from bot_utils.thread_exchange import ThreadLocalExchange
+
+    base = ex.base if type(ex) is ThreadLocalExchange else ex
+    if ccxt.__version__ != '4.5.64' or type(base) is not ccxt.mexc:
+        return None
+
+    return futures_contract_size_or_none(ex, symbol_full)
+
+
+def _extract_fill_from_order(order: dict, *, contract_size=None, mexc_catalog_size=None) -> Optional[float]:
     """Execution average, with actual cost/quantity agreement when supplied.
 
     ``price`` is an order quote, not evidence of an executed market price.
@@ -202,8 +245,23 @@ def _extract_fill_from_order(order: dict, *, contract_size=None) -> Optional[flo
         if not math.isfinite(inferred) or inferred <= 0:
             return None
         if averages:
-            return averages[0] if math.isclose(
-                averages[0], inferred, rel_tol=1e-8, abs_tol=1e-12) else None
+            average = averages[0]
+            if math.isclose(average, inferred, rel_tol=1e-8, abs_tol=1e-12):
+                return average
+            catalog_size = positive(mexc_catalog_size)
+            # Pinned MEXC CCXT derives unified cost from mutable market
+            # metadata when the venue gives only execution price and volume.
+            # An explicit raw quote cost must still agree with the opening size.
+            if (catalog_size is not None and type(info) is dict
+                    and not any(key in info for key in ('cummulativeQuoteQty', 'cumulativeQuoteQty', 'dealValue', 'cost'))
+                    and _order_id_text(info.get('orderId')) == _order_id_text(order.get('id')) != ''
+                    and _order_id_text(info.get('side')) in ('2', '4')
+                    and positive(info.get('dealVol')) == filled
+                    and positive(info.get('dealAvgPrice')) == average
+                    and ('dealAvgPriceStr' not in info or positive(info['dealAvgPriceStr']) == average)
+                    and math.isclose(cost, average * filled * catalog_size, rel_tol=1e-8, abs_tol=1e-12)):
+                return average
+            return None
         # CCXT can derive cost from a quoted price even without a real fill
         # average.  Such an order still needs authenticated fill recovery.
         if positive(order.get("price")) is not None:
@@ -390,7 +448,8 @@ def _resolve_fill_price(ex,
     ):
         return fallback, "fallback"
 
-    fp = _extract_fill_from_order(order, contract_size=contract_size)
+    mexc_catalog_size = _mexc_close_catalog_size(ex, symbol_full)
+    fp = _extract_fill_from_order(order, contract_size=contract_size, mexc_catalog_size=mexc_catalog_size)
     if fp is not None:
         return fp, "order"
 
@@ -449,7 +508,7 @@ def _resolve_fill_price(ex,
                     except Exception:
                         pass
                     continue
-                fp = _extract_fill_from_order(fetched, contract_size=contract_size)
+                fp = _extract_fill_from_order(fetched, contract_size=contract_size, mexc_catalog_size=mexc_catalog_size)
                 if fp is not None:
                     _adopt_verified_fill_snapshot(order, fetched, fp)
                     return fp, "fetch_order"
@@ -607,14 +666,15 @@ def _check_min_notional(ex, symbol_full: str,
 def _close_single_position(**kw):
     """Serialize the per-symbol emergency close against the monitor/reconcile
     close (the SAME close_lock those paths use) so a concurrent close can't
-    double-book the trade or double-remove state. Fail-open: if the lock can't be
-    acquired we still close  flattening a live position outranks the double-book
-    guard on shutdown. If a concurrent close already booked+removed the symbol
-    while we waited, bail without re-booking.
+    double-book the trade or double-remove state. Native owner closes require
+    this lock. The legacy unscoped helper keeps its flatten-only fallback.
     """
     from core.symbol_locks import close_lock
     from bot_utils.shutdown_control import is_approved_close_generation
     authorized = kw.pop("authorized_close_generations", None)
+    owner_close = kw.pop("owner_close", None)
+    close_block_reason = kw.pop("close_block_reason", None)
+    snapshot = kw.get("d")
     sym = kw.get("sym")
     state = kw.get("state")
     bot_name = kw.get("bot_name")
@@ -638,11 +698,11 @@ def _close_single_position(**kw):
                     sym,
                     timeout=15.0,
                     bot_name=bot_name,
-                    fail_open=authorized is None,
+                    fail_open=authorized is None and owner_close is None,
                 )
             )
         except Exception:
-            if authorized is not None:
+            if authorized is not None or owner_close is not None or close_block_reason is not None:
                 return (sym, "failed", 0.0, "close lock unavailable")
             return _flatten_without_accounting(**kw)
         if _emergency_fragment_is_blocked(bot_name, sym):
@@ -653,7 +713,7 @@ def _close_single_position(**kw):
                 "close fragment recovery blocked; physical close not repeated",
             )
         if got is not True:
-            if authorized is not None:
+            if authorized is not None or owner_close is not None or close_block_reason is not None:
                 return (sym, "failed", 0.0, "close lock held")
             return _flatten_without_accounting(**kw)
         if got and state is not None:
@@ -664,7 +724,6 @@ def _close_single_position(**kw):
                 if not state_present:
                     if kw.get("simulation") is True:
                         return (sym, "closed", 0.0, None)
-                    snapshot = kw.get("d")
                     pos_type = (
                         snapshot.get("position_type")
                         if isinstance(snapshot, dict)
@@ -718,10 +777,34 @@ def _close_single_position(**kw):
                         state, sym, live, bot_name=kw.get("bot_name"),
                         mode_is_sim=kw.get("simulation"), is_futures=True):
                     return (sym, "failed", 0.0, "partial accounting WAL is not verified durable")
+            if close_block_reason is not None:
+                blocked = close_block_reason(sym, live)
+                if blocked is not None:
+                    return (sym, "failed", 0.0, blocked)
+            if owner_close is not None:
+                if not isinstance(snapshot, dict) or not _emergency_opening_matches(live, snapshot):
+                    return (sym, "failed", 0.0, "managed position opening changed")
+                if _emergency_exit_intent_pending(
+                    live,
+                    allow_mexc_terminal_partial=(
+                        bot_name == "FUTURES" and kw.get("simulation") is False
+                        and getattr(kw.get("ex"), "id", None) == "mexc"
+                    ),
+                ):
+                    return (sym, "failed", 0.0, "pending exit intent requires owner recovery")
+                pnl = owner_close(sym, live, kw["reason"])
+                if type(pnl) not in (int, float) or not math.isfinite(pnl):
+                    return (sym, "failed", 0.0, "owner close incomplete")
+                return (sym, "closed", pnl, None)
+            return _close_single_position_impl(**kw)
+        if owner_close is not None or close_block_reason is not None:
+            return (sym, "failed", 0.0, "managed state unavailable")
         return _close_single_position_impl(**kw)
 
 
 def _flatten_without_accounting(**kw):
+    import uuid
+
     sym = kw.get("sym")
     d = kw.get("d") or {}
     ex = kw.get("ex")
@@ -775,33 +858,46 @@ def _flatten_without_accounting(**kw):
             leverage=max(1, int(__import__("math").ceil(lev))),
         )
         from bot_utils.trade_state import registry_order_guard
-        with registry_order_guard(state, sym, d) as ownership_live:
+
+        def blocked_reason(ownership_live):
             if not isinstance(ownership_live, dict):
-                return (sym, "failed", 0.0, "managed state unavailable")
+                return "managed state unavailable"
             if ownership_live.get("claim_conflict"):
-                return (sym, "failed", 0.0, "registry claim conflict")
+                return "registry claim conflict"
+            if not _emergency_opening_matches(ownership_live, d):
+                return "managed position opening changed"
             if _emergency_fragment_is_blocked(kw.get("bot_name"), sym):
-                return (
-                    sym,
-                    "failed",
-                    0.0,
-                    "close fragment recovery blocked; physical close not repeated",
-                )
+                return "close fragment recovery blocked; physical close not repeated"
             if ownership_live.get("accounting_pending") or ownership_live.get(
                 "accounting_already_booked"
             ) or ownership_live.get("verified_flat_pending_accounting"):
-                return (
-                    sym,
-                    "failed",
-                    0.0,
-                    "accounting recovery pending; physical close not repeated",
-                )
-            create_order_with_retry(
-                ex, symbol_full, side, close_amount, params=params,
+                return "accounting recovery pending; physical close not repeated"
+            if _emergency_exit_intent_pending(ownership_live):
+                return "pending exit intent requires owner recovery"
+            return None
+
+        veto_reason = None
+
+        def admit():
+            nonlocal veto_reason
+            # An ordinary read can miss a conflict deferred by the outer guard.
+            with registry_order_guard(state, sym, d) as ownership_live:
+                veto_reason = blocked_reason(ownership_live)
+                return veto_reason is None
+
+        with registry_order_guard(state, sym, d) as ownership_live:
+            reason = blocked_reason(ownership_live)
+            if reason is not None:
+                return (sym, "failed", 0.0, reason)
+            order = create_order_with_retry(
+                ex, symbol_full, side, close_amount,
+                params=dict(params, clientOrderId="obx-" + uuid.uuid4().hex[:20]),
                 shutdown_event=shutdown_event, max_attempts=5,
                 action_label=f"emergency flatten {sym}",
-                log_event=log_event, abort_on_shutdown=False,
+                log_event=log_event, abort_on_shutdown=False, admit_reduce_submission=admit,
             )
+            if order is None:
+                return (sym, "failed", 0.0, veto_reason or "flatten dispatch was not admitted")
         closed_ok, remaining = verify_position_closed(
             ex,
             symbol_full,
@@ -869,6 +965,8 @@ def _close_single_position_impl(*,
         pending_fragment_amount = 0.0
         pending_fragment_price = 0.0
         if not simulation:
+            if _emergency_exit_intent_pending(d):
+                return (sym, "failed", 0.0, "pending exit intent requires owner recovery")
             from bot_utils.close_fragments import pending_close_values
             pending_fragment_amount, pending_fragment_price, _fee, _oid = \
                 pending_close_values(d)
@@ -1051,6 +1149,10 @@ def _close_single_position_impl(*,
                         return (sym, "failed", 0.0, "managed state unavailable")
                     if ownership_live.get("claim_conflict"):
                         return (sym, "failed", 0.0, "registry claim conflict")
+                    if not _emergency_opening_matches(ownership_live, d):
+                        return (sym, "failed", 0.0, "managed position opening changed")
+                    if _emergency_exit_intent_pending(ownership_live):
+                        return (sym, "failed", 0.0, "pending exit intent requires owner recovery")
                     order = create_order_with_retry(
                         ex, symbol_full, close_side, close_amount,
                         params=reduce_only_params(
@@ -1386,7 +1488,14 @@ def _close_single_position_impl(*,
         )
 
         from bot_utils.futures_funding import freeze_funding_close_time
-        sell_time = freeze_funding_close_time(state, sym, d, _utc_now_str())
+        if (simulation and d.get("funding_close_time") is not None
+                and not (d.get("accounting_pending") or d.get("accounting_already_booked")
+                         or d.get("verified_flat_pending_accounting"))):
+            # A bare cutoff belongs to an earlier attempt, not this valuation.
+            d = dict(d, funding_close_time=None)
+        sell_time = freeze_funding_close_time(
+            state, sym, d, _utc_now_str(), require_current_opening=True,
+        )
         if sell_time is None:
             log_event(f"  {sym}: emergency funding cutoff not durable; accounting deferred", "ERROR")
             return sym, "failed", 0.0, "close funding cutoff not durable"
@@ -1409,7 +1518,26 @@ def _close_single_position_impl(*,
             d.get("entry_funding_window_unverified") is True
             or d.get("accounting_pending_funding_unverified") is True
         )
-        if not simulation:
+        from bot_utils.futures_funding import has_pending_funding_scope_conflict
+        from trading.position_cash_runtime import (
+            MEXC_CLOSE_CID_FIELD, is_mexc_whole_position_cash, mexc_whole_close_client_id, resolve_mexc_whole_position_cash,
+        )
+        mexc_whole_cash = not simulation and is_mexc_whole_position_cash(ex, d, bot_name=bot_name)
+        mexc_close_cid = mexc_whole_close_client_id(d) if mexc_whole_cash else None
+        if mexc_whole_cash:
+            if order is not None and _explicit_client_order_ids(order) == {client_order_id}:
+                mexc_close_cid = client_order_id
+            cash_fragment = resolve_mexc_whole_position_cash(ex, bot_name=bot_name, symbol=sym, row=d,
+                sell_time=sell_time, closed_amount=amount, contract_size=_cs, exchange_order_id=exch_oid,
+                close_client_order_id=mexc_close_cid)
+            funding_resolution_pending = cash_fragment is None
+            if cash_fragment is not None:
+                funding_pd, funding_evidence = cash_fragment
+                sell_time = funding_evidence['binding']['sell_time']
+        elif not simulation and has_pending_funding_scope_conflict(d):
+            funding_evidence = d["accounting_pending_funding_evidence"]
+            funding_resolution_pending = True
+        elif not simulation:
             try:
                 notional = margin * lev if margin > 0 else 0.0
                 if partial_sold_flag and amount > 0 and original_amount > 0:
@@ -1504,34 +1632,17 @@ def _close_single_position_impl(*,
             "accounting_pending_entry_quality_reasons": d.get(
                 "entry_quality_reasons"),
         }
+        if mexc_whole_cash and mexc_close_cid is not None:
+            pending_close[MEXC_CLOSE_CID_FIELD] = mexc_close_cid
+            if not funding_resolution_pending:
+                pending_close['funding_close_time'] = sell_time
         if funding_resolution_pending:
             pending_close["accounting_pending_funding_unverified"] = True
         elif funding_window_unverified:
             pending_close["entry_funding_window_unverified"] = False
             pending_close["accounting_pending_funding_unverified"] = False
         try:
-            from bot_utils.trade_state import (
-                same_position_generation,
-                update_many_if_current,
-            )
-
-            pending_persisted = update_many_if_current(
-                state, sym, pending_close, d,
-            )
-            getter = getattr(state, "get", None)
-            if pending_persisted and callable(getter):
-                current = getter(sym)
-                pending_persisted = bool(
-                    (
-                        same_position_generation(current, d)
-                        or current == {**d, **pending_close}
-                    )
-                    and isinstance(current, dict)
-                    and all(
-                        current.get(key) == value
-                        for key, value in pending_close.items()
-                    )
-                )
+            pending_persisted = _persist_emergency_close_fields(state, sym, pending_close, d)
         except Exception as state_err:
             pending_persisted = False
             if error_logger:
@@ -1643,6 +1754,7 @@ def _close_single_position_impl(*,
             "accounting_booked_exchange_order_id": exch_oid,
             "accounting_booked_reason": f"Emergency Close ({reason})",
         }
+        opening_fields = _emergency_opening_fields(d)
         try:
             # Scope by bot: FUTURES + CROSS share futures_state; unscoped would
             # delete the other bot's dashboard row for the same base coin.
@@ -1668,7 +1780,7 @@ def _close_single_position_impl(*,
 
                 keep = dict(restore_fields)
                 keep["futures_state_cleanup_pending"] = True
-                update_many_if_current(state, sym, keep, d)
+                update_many_if_current(state, sym, keep, d, expected_fields=opening_fields)
             except Exception as state_error:
                 if error_logger:
                     try:
@@ -1694,7 +1806,7 @@ def _close_single_position_impl(*,
         try:
             from bot_utils.trade_state import remove_with_restore_fields
             removed_state = remove_with_restore_fields(
-                state, sym, restore_fields, expected_row=d
+                state, sym, restore_fields, expected_row=d, expected_fields=opening_fields,
             )
         except Exception as cleanup_error:
             removed_state = False
@@ -1706,6 +1818,7 @@ def _close_single_position_impl(*,
                     sym,
                     restore_fields,
                     d,
+                    expected_fields=opening_fields,
                 )
             except Exception as state_error:
                 if error_logger:
@@ -1800,6 +1913,8 @@ def emergency_close_all_futures(*,
                                   error_logger: Optional[Callable] = None,
                                   max_parallel: int = _MAX_PARALLEL_CLOSES,
                                   authorized_close_generations: frozenset[str] | None = None,
+                                  owner_close: Optional[Callable] = None,
+                                  close_block_reason: Optional[Callable[[str, dict], str | None]] = None,
                                   ) -> dict:
     """Close ALL open futures positions cleanly on shutdown.
 
@@ -1857,13 +1972,15 @@ def emergency_close_all_futures(*,
             "ERROR",
         )
         return snapshot_failure
+    if bot_name == "FUTREND" and simulation is False:
+        safe_log_event("FUTREND LIVE close requires the native FUTREND position owner", "ERROR")
+        failed = [f"{_emergency_symbol_label(sym)}: native FUTREND close required" for sym in snapshot]
+        if not failed:
+            failed = ["native FUTREND close required"]
+        return {"closed_count": 0, "failed_count": len(failed), "failed": failed}
     if not snapshot:
         safe_log_event("Emergency close: no open positions", "INFO")
         return {"closed_count": 0, "failed_count": 0, "failed": []}
-    if bot_name == "FUTREND" and simulation is False and authorized_close_generations is not None:
-        safe_log_event("FUTREND LIVE launcher close requires the native FUTREND position owner", "ERROR")
-        failed = [f"{_emergency_symbol_label(sym)}: native FUTREND close required" for sym in snapshot]
-        return {"closed_count": 0, "failed_count": len(failed), "failed": failed}
 
     parallel_limit = (
         min(max_parallel, _MAX_PARALLEL_CLOSES)
@@ -1901,6 +2018,10 @@ def emergency_close_all_futures(*,
     )
     if authorized_close_generations is not None:
         worker_kwargs_common["authorized_close_generations"] = authorized_close_generations
+    if owner_close is not None:
+        worker_kwargs_common["owner_close"] = owner_close
+    if close_block_reason is not None:
+        worker_kwargs_common["close_block_reason"] = close_block_reason
 
     try:
         ex_pool = ThreadPoolExecutor(

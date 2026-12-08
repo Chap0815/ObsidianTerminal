@@ -261,6 +261,10 @@ def _windows_process_name_snapshot() -> dict[int, str]:
             raise OSError(ctypes.get_last_error(), "process name snapshot close failed")
 
 
+class _IncompleteBotProcessScan(RuntimeError):
+    """A fresh inventory may resolve an otherwise ambiguous process scan."""
+
+
 def _scan_active_bot_processes(
     *,
     process_iter=None,
@@ -527,7 +531,7 @@ def _scan_active_bot_processes(
         scan_incomplete = True
 
     if scan_incomplete or not saw_current:
-        raise RuntimeError("bot process scan incomplete")
+        raise _IncompleteBotProcessScan("bot process scan incomplete")
     return found
 
 
@@ -1547,6 +1551,7 @@ class ObsidianApp(ctk.CTk):
             self.cards[bot] = self._build_bot_card(main, bot, col)
         self.training_panel = TrainingStatusPanel(
             main, compact=True, on_research_start=self._start_research,
+            on_spot_research_start=lambda: self._start_research(bot="SPOT"),
             on_research_evaluate=self._evaluate_research,
             on_research_finish=self._research_finished,
             on_research_cancel=self._cancel_research)
@@ -1588,7 +1593,7 @@ class ObsidianApp(ctk.CTk):
             self.status_text.set("Research-Oberflaeche nicht gestartet (" + type(error).__name__ + ")")
         self._refresh_training_status()
 
-    def _start_research(self):
+    def _start_research(self, *, bot="TREND"):
         """Explicitly start SIM collection; evaluation is a separate UI action."""
         from research_serving import current_binding
         if current_binding() is not None:
@@ -1599,33 +1604,25 @@ class ObsidianApp(ctk.CTk):
             return
         try:
             manager = self._research_manager
+            if manager is not None and manager.snapshot().get("active") is True:
+                return
+            from tkinter import filedialog
+            workspace_base = filedialog.askdirectory(
+                parent=self, title="SIM-Research-Arbeitsbereich w\u00e4hlen",
+                mustexist=True)
+            # A native modal picker runs a nested Tk loop. Recheck ownership
+            # before allocating a child with the selected bot.
+            if (not workspace_base
+                    or getattr(self, "_ui_dispatch_closed", False)
+                    or getattr(self, "_clean_shutdown_completed", False)
+                    or self._research_manager is not manager):
+                return
             if manager is None:
-                from tkinter import filedialog
-                workspace_base = filedialog.askdirectory(
-                    parent=self, title="SIM-Research-Arbeitsbereich w\u00e4hlen",
-                    mustexist=True)
-                # A native modal picker runs a nested Tk loop. Closing the
-                # launcher during that loop must never start a detached child.
-                if (not workspace_base
-                        or getattr(self, "_ui_dispatch_closed", False)
-                        or getattr(self, "_clean_shutdown_completed", False)):
-                    return
                 from research_process_manager import ResearchProcessManager
                 manager = ResearchProcessManager(PROJECT_ROOT)
                 self._research_manager = manager
-                manager.start(Path(workspace_base))
-            elif manager.snapshot().get("active") is not True:
-                from tkinter import filedialog
-                workspace_base = filedialog.askdirectory(
-                    parent=self, title="SIM-Research-Arbeitsbereich w\u00e4hlen",
-                    mustexist=True)
-                # A native modal picker runs a nested Tk loop. Closing the
-                # launcher during that loop must never start a detached child.
-                if (not workspace_base
-                        or getattr(self, "_ui_dispatch_closed", False)
-                        or getattr(self, "_clean_shutdown_completed", False)):
-                    return
-                manager.start(Path(workspace_base))
+            start_options = {} if bot == "TREND" else {"bot": bot}
+            manager.start(Path(workspace_base), **start_options)
         except Exception as exc:
             try:
                 self.status_text.set("Research nicht gestartet (" + type(exc).__name__ + ")")
@@ -1634,7 +1631,7 @@ class ObsidianApp(ctk.CTk):
         self._refresh_training_status()
 
     def _evaluate_research(self):
-        """End this owned collection and request fitting, only after real READY."""
+        """End the ready collection and request its bot's research action."""
         from research_serving import current_binding
         if current_binding() is not None:
             self.status_text.set("LAB-Serving erteilt keine Trainingsfreigabe.")
@@ -1649,7 +1646,8 @@ class ObsidianApp(ctk.CTk):
             current = manager.snapshot()
             if current.get("active") is not True or current.get("state") != "ready":
                 return
-            manager.request(mode="fit", max_job_seconds=900)
+            mode = "corpus" if current.get("bot") == "SPOT" else "fit"
+            manager.request(mode=mode, max_job_seconds=900)
         except Exception as exc:
             try:
                 self.status_text.set("Research-Auswertung nicht gestartet (" + type(exc).__name__ + ")")
@@ -2136,11 +2134,15 @@ class ObsidianApp(ctk.CTk):
         if today_observed_var is not None:
             # The compact TODAY cell keeps the economic figure. Its separate
             # full-width note remains readable without a tooltip or aggregation.
-            ctk.CTkLabel(hero, textvariable=today_observed_var,
+            today_note = ctk.CTkLabel(hero, textvariable=today_observed_var,
                           font=ctk.CTkFont(FONT_BODY, 11),
                           text_color=COLORS["text_muted"], height=34,
-                          anchor="w", justify="left", width=1
-                          ).grid(row=2, column=0, sticky="ew", pady=(4, 0))
+                          anchor="w", justify="left", width=1)
+        else:
+            today_note = ctk.CTkFrame(hero, fg_color="transparent", width=1, height=34)
+        today_note.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        if today_observed_var is None:
+            today_note.grid_remove()
 
         # Historical context follows the primary metrics and parameter controls.
         spark_wrap = ctk.CTkFrame(card, fg_color=COLORS["panel_alt"],
@@ -2581,6 +2583,7 @@ class ObsidianApp(ctk.CTk):
             "total_var":    total_var,
             "today_var":    today_var,
             "today_observed_var": today_observed_var,
+            "today_note":    today_note,
             "wr_var":       wr_var,
             "payoff_var":   payoff_var,
             "payoff_lbl":   payoff_lbl,
@@ -2720,6 +2723,8 @@ class ObsidianApp(ctk.CTk):
         visible_count = training_index + 1
         cols = max(1, int(getattr(self, "_current_card_columns",
                                   self.MAX_CARD_COLUMNS)))
+        # Reserve the note's height only in the visible row that contains it.
+        observed_day_row = visible.index("FUTREND") // cols if "FUTREND" in visible else None
         for idx, bot in enumerate(visible):
             card = self.cards[bot]
             col = idx % cols
@@ -2729,6 +2734,10 @@ class ObsidianApp(ctk.CTk):
             card["col"] = col
             card["frame"].grid(row=row, column=col, sticky="nsew",
                                  padx=padx, pady=pady)
+            if row == observed_day_row:
+                card["today_note"].grid()
+            else:
+                card["today_note"].grid_remove()
 
         for bot in BOT_ORDER:
             if bot not in visible:
@@ -5048,7 +5057,14 @@ class ObsidianApp(ctk.CTk):
         unreadable status file cannot prove that no bot process exists.
         """
         if not telemetry:
-            active = _scan_active_bot_processes(include_pids=True)
+            for attempt in range(3):
+                try:
+                    active = _scan_active_bot_processes(include_pids=True)
+                    break
+                except _IncompleteBotProcessScan:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.1)
             external = {}
             for bot_name, evidence in active.items():
                 bot = self.bots[bot_name]
@@ -6012,7 +6028,7 @@ class ObsidianApp(ctk.CTk):
             messagebox.showerror(
                 "Obsidian Shutdown",
                 "Der Launcher bleibt geoeffnet, weil der Bot-Prozessscan "
-                f"nicht vollstaendig war:\n{exc}",
+                f"keine vollstaendige Windows-Prozessliste bestaetigen konnte.\n\n{exc}",
             )
             return
         if external:

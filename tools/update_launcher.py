@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bot_utils.subprocess_capture import run_bounded_capture  # noqa: E402
+from bot_utils.subprocess_capture import process_inventory_wrapper_python, run_bounded_capture  # noqa: E402
 from bot_utils.runtime_threads import (  # noqa: E402
     thread_definitely_never_started,
 )
@@ -57,6 +57,10 @@ _LAUNCHER_RESTART_READY_TIMEOUT_SEC = 20.0
 _TASKLIST_SCAN_MAX_OUTPUT_BYTES = 64 * 1024
 _UPDATE_LOG_LOCK = threading.Lock()
 _STDLIB_THREAD_TYPE = threading.Thread
+
+
+class _IncompleteLauncherScan(RuntimeError):
+    """The process inventory returned an unidentified candidate."""
 
 
 def _now() -> str:
@@ -1020,12 +1024,14 @@ def _launcher_processes_via_cim() -> list[str]:
     out: list[str] = []
     seen: set[int] = set()
     current = os.getpid()
+    incomplete = False
     for text in lines[:-1]:
         if re.fullmatch(
             r"runtime process scan unknown \(pid [1-9][0-9]*\)",
             text,
         ):
-            raise RuntimeError("launcher scan returned incomplete CIM output")
+            incomplete = True
+            continue
         match = re.fullmatch(r"pid ([1-9][0-9]*)", text)
         if match is None:
             raise RuntimeError("launcher scan returned malformed CIM output")
@@ -1035,6 +1041,8 @@ def _launcher_processes_via_cim() -> list[str]:
         if pid not in seen:
             seen.add(pid)
             out.append(text)
+    if incomplete:
+        raise _IncompleteLauncherScan("launcher scan returned incomplete CIM output")
     return out
 
 
@@ -1049,7 +1057,7 @@ def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
                 cwd=str(ROOT),
                 timeout=_CIM_SCAN_TIMEOUT_SEC,
                 max_output_bytes=_CIM_SCAN_MAX_OUTPUT_BYTES,
-                wrapper_python=sys.executable,
+                wrapper_python=process_inventory_wrapper_python(),
                 **_hidden_kwargs(),
             )
         except Exception as exc:
@@ -1066,10 +1074,24 @@ def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
 
 def _wait_for_launcher_exit(parent_pid: int, timeout: float = 45.0) -> None:
     deadline = time.monotonic() + timeout
+    incomplete = None
     while time.monotonic() < deadline:
-        if not _pid_alive(parent_pid) and not _launcher_processes():
-            return
-        time.sleep(0.5)
+        if not _pid_alive(parent_pid):
+            try:
+                active = _launcher_processes()
+            except _IncompleteLauncherScan as exc:
+                # A process can disappear between the two inventory backends.
+                # Require a fresh complete scan before proceeding.
+                incomplete = exc
+            else:
+                incomplete = None
+                if not active and time.monotonic() < deadline:
+                    return
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.5, remaining))
+    if incomplete is not None:
+        raise incomplete
     raise RuntimeError(
         "Launcher wurde nicht vollstaendig beendet. Update abgebrochen; bitte Launcher schliessen."
     )

@@ -145,6 +145,7 @@ class ClosedSlotLeg:
     base: str
     side: str
     price: float | None
+    buy_time: str | None
 
 
 @dataclass(frozen=True)
@@ -207,7 +208,7 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
             raise ValueError("unconsumed CROSS trade evidence exceeds bound")
         rows = conn.execute(
             """SELECT id,buy_price,sell_price,invested_usdt,position_type,
-                      leverage,is_sim,is_futures,is_partial,reason,bot_name,entry_id,symbol
+                      leverage,is_sim,is_futures,is_partial,reason,bot_name,entry_id,symbol,buy_time
                FROM trades WHERE bot_name IN ('CROSS','CROSS (SIM)') AND id>? AND id<=?
                ORDER BY id LIMIT ?""",
             (cursor, through_id, MAX_CLOSED_TRADES + 1),
@@ -238,7 +239,7 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
             identity = item["entry_id"]
             full_closes.append(ClosedSlotLeg(
                 identity if type(identity) is str and 1 <= len(identity) <= 64 else None,
-                _base_symbol(item["symbol"]), item["position_type"], item["sell_price"],
+                _base_symbol(item["symbol"]), item["position_type"], item["sell_price"], item["buy_time"],
             ))
             if item["reason"] not in _EARLY_CLOSE_REASONS:
                 continue

@@ -538,7 +538,11 @@ def validate_monitor_heal_cas_request(event):
                 or options!={'expected_row':row}):
             raise ValueError('monitor stale removal loses its expected generation')
         return row
-    if service!='service.update_many_if_current' or len(operands)!=4 or options:
+    # Keep earlier recorded requests readable. New basis-heal captures require
+    # the exact guard at the original runtime callsite.
+    exact_basis = (row.get('entry_price_unverified') is True
+        and set(options)=={'require_unchanged_row'} and options['require_unchanged_row'] is True)
+    if service!='service.update_many_if_current' or len(operands)!=4 or (options and not exact_basis):
         raise ValueError('monitor State write is outside original generation CAS')
     fields=_shared.document_plain_value(before,operands[2])
     expected=_shared.document_plain_value(before,operands[3])

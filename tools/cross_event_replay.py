@@ -4,18 +4,22 @@ JSON events remain declared inputs. No exchange, config, account, file or
 runtime host is opened here. This does not rehydrate an original caller/ACK.
 """
 from __future__ import annotations
+from bisect import bisect_left, bisect_right
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import math
 import time
 from datetime import datetime, timezone
+from fractions import Fraction
 from types import SimpleNamespace
 
 from trading.cross_execution_policy import (run_cross_apply, run_cross_neutrality, run_cross_topup,
     cross_topup_counts)
 from trading.strategy_event_contract import canonical_json, validate_trace
-from trading.historical_futures_evidence import HistoricalFundingTimeline, IncompleteFundingEvidence
+from trading.historical_futures_evidence import (
+    HistoricalFundingTimeline, IncompleteFundingEvidence, validate_funding_collection_cycle,
+)
 
 MAX_SECONDS = 30.0
 MAX_REPORT_BYTES = 12 * 1024 * 1024
@@ -29,6 +33,11 @@ def _num(value, *, positive=False):
     if type(value) not in (int,float) or not math.isfinite(value) or not 0 <= value <= 1e15 or (positive and value <= 0):
         raise ValueError('invalid declared CROSS numeric operand')
     return float(value)
+
+
+def _quantity(value, *, positive=True):
+    """Keep the declared decimal units exact through additions and subtractions."""
+    return Fraction(str(_num(value, positive=positive)))
 
 
 def _exact(value, fields):
@@ -54,8 +63,8 @@ def _model_projected_book_allowed(marked, planned, prepared, notional, gross_cap
             return False
         costs.append((side, cost))
     try:
-        gross = math.fsum(cost for _side, cost in costs)
-        net = math.fsum(cost if side == 'LONG' else -cost for side, cost in costs)
+        gross = sum(cost for _side, cost in costs)
+        net = sum(cost if side == 'LONG' else -cost for side, cost in costs)
         tol = max(0.0, tolerance_pct()) / 100.0
         return (math.isfinite(gross) and math.isfinite(net) and math.isfinite(gross_cap)
                 and gross > 0 and gross <= gross_cap and abs(net) / gross <= tol)
@@ -86,16 +95,19 @@ def _declared_funding(engine, spec):
         except (OverflowError, OSError, ValueError) as exc:
             raise ValueError('invalid funding timestamp') from exc
     lots, initial_sums, mutations = {}, {}, {}
-    def add_lot(row, *, initial):
+    def add_lot(row, *, initial, legacy_amount=None):
         _exact(row, 'lot_id entry_id symbol side base_amount opened_ms')
         identity, symbol, side, opened = row['lot_id'], row['symbol'], row['side'], row['opened_ms']
         if (type(identity) is not str or not identity or identity in lots or symbol not in engine.symbols
                 or side not in ('LONG', 'SHORT') or type(opened) is not int or opened < 0
                 or (initial and opened > start)):
             raise ValueError('invalid declared funding lot')
-        amount = _num(row['base_amount'], positive=True)
+        amount = _quantity(row['base_amount']) if initial else row['base_amount']
+        if not 0 < amount <= 10**15:
+            raise ValueError('invalid declared funding lot quantity')
         lots[identity] = dict(entry_id=row['entry_id'], symbol=symbol, side=side,
-                              amount=amount, since=start if initial else opened)
+                              amount=amount, since=start if initial else opened,
+                              legacy_amount=float(amount) if initial else legacy_amount)
         mutations.setdefault(symbol, []).append(start if initial else opened)
         return amount
     for row in spec['initial_lots']:
@@ -103,7 +115,7 @@ def _declared_funding(engine, spec):
         base = _base(row['symbol']); pos = engine.data['initial_state']['data']['positions'].get(base)
         if pos is None or pos['entry_id'] != row['entry_id'] or pos['position_type'] != row['side']:
             raise ValueError('funding initial lot scope differs from position')
-        initial_sums[base] = math.fsum((initial_sums.get(base, 0), amount))
+        initial_sums[base] = initial_sums.get(base, 0) + amount
     for base, pos in engine.data['initial_state']['data']['positions'].items():
         if not math.isclose(initial_sums.get(base, 0), pos['amount'] * pos['contract_size'], rel_tol=1e-12, abs_tol=0):
             raise ValueError('funding initial lots do not conserve base quantity')
@@ -142,7 +154,8 @@ def _declared_funding(engine, spec):
             return dict(status='UNKNOWN', cost_usdt=None, known_subtotal_usdt=None,
                         reason='fill_execution_chronology_unknown', pit_available=False)
         prior_ms = when
-        base_amount = _num(p['amount'], positive=True) * _num(p['contract_size'], positive=True)
+        base_amount = _quantity(p['amount']) * _quantity(p['contract_size'])
+        legacy_base_amount = p['amount'] * p['contract_size']
         operation = engine.operations[p['intent_id']]
         allocations = change['close_allocations']
         if type(allocations) is not list or len(allocations) > 512:
@@ -151,23 +164,35 @@ def _declared_funding(engine, spec):
             if allocations or type(change['open_lot_id']) is not str:
                 raise ValueError('invalid funding open allocation')
             add_lot(dict(lot_id=change['open_lot_id'], entry_id=p['entry_id'], symbol=p['symbol'],
-                         side=p['position_side'], base_amount=base_amount, opened_ms=when), initial=False)
+                         side=p['position_side'], base_amount=base_amount, opened_ms=when),
+                    initial=False, legacy_amount=legacy_base_amount)
         else:
             if change['open_lot_id'] is not None or not allocations:
                 raise ValueError('invalid funding close allocation')
-            used = set(); total = 0.0
+            used = set(); total = 0
             for allocation in allocations:
                 engine._checkpoint()
                 _exact(allocation, 'lot_id base_amount')
-                identity = allocation['lot_id']; amount = _num(allocation['base_amount'], positive=True)
+                identity = allocation['lot_id']
+                declared_amount = _num(allocation['base_amount'], positive=True)
+                amount = _quantity(declared_amount)
                 if identity in used or identity not in lots:
                     raise ValueError('unknown or duplicate funding lot allocation')
                 used.add(identity); lot = lots[identity]
+                # Match only the old serialized arithmetic for this same lot
+                # or single-fill allocation. Do not round other allocations.
+                if (declared_amount == lot['legacy_amount']
+                        and math.isclose(declared_amount, lot['amount'], rel_tol=1e-12, abs_tol=0)):
+                    amount = lot['amount']
+                elif len(allocations) == 1 and declared_amount == legacy_base_amount:
+                    amount = base_amount
                 if ((lot['entry_id'], lot['symbol'], lot['side']) != (p['entry_id'], p['symbol'], p['position_side'])
                         or amount > lot['amount'] or when <= lot['since']):
                     raise ValueError('funding lot allocation scope or quantity invalid')
                 segments.append((lot['symbol'], lot['side'], amount, lot['since'], when))
-                lot['amount'] -= amount; total = math.fsum((total, amount))
+                lot['amount'] -= amount
+                lot['legacy_amount'] -= declared_amount
+                total += amount
             if not math.isclose(total, base_amount, rel_tol=1e-12, abs_tol=0):
                 raise ValueError('funding close allocations do not conserve base')
             mutations.setdefault(p['symbol'], []).append(when)
@@ -176,7 +201,7 @@ def _declared_funding(engine, spec):
         if lot['amount'] > 0:
             segments.append((lot['symbol'], lot['side'], lot['amount'], lot['since'], end))
             base = _base(lot['symbol'])
-            remaining[base] = math.fsum((remaining.get(base, 0), lot['amount']))
+            remaining[base] = remaining.get(base, 0) + lot['amount']
     if set(remaining) != set(engine.positions) or any(
             not math.isclose(remaining[base], row['amount'] * row['contract_size'], rel_tol=1e-12, abs_tol=0)
             for base, row in engine.positions.items()):
@@ -189,40 +214,67 @@ def _declared_funding(engine, spec):
                 or lo > start or hi < end or lo < 0 or type(item['rows']) is not list or len(item['rows']) > 512):
             raise ValueError('invalid declared funding history window')
         rows, times = [], []
+        missing_times = set()
         for row in item['rows']:
             engine._checkpoint()
             _exact(row, 'settlement_ms rate mark_usdt_per_base cycle_hours')
             ms = row['settlement_ms']; rate = row['rate']; cycle = row['cycle_hours']
-            if ms is None or rate is None or cycle is None or row['mark_usdt_per_base'] is None:
-                return dict(status='UNKNOWN', cost_usdt=None, known_subtotal_usdt=None,
-                            reason='settlement_operand_unknown', pit_available=False)
-            if (type(ms) is not int or not lo <= ms <= hi or type(rate) not in (int, float)
-                    or not math.isfinite(rate) or type(cycle) is not int or cycle <= 0):
+            if ((ms is not None and (type(ms) is not int or not lo <= ms <= hi))
+                    or (rate is not None and (type(rate) not in (int, float) or not math.isfinite(rate)))
+                    or (cycle is not None and (type(cycle) is not int or cycle <= 0))):
                 raise ValueError('invalid declared funding settlement')
-            rows.append((stamp(ms), float(rate), _num(row['mark_usdt_per_base'], positive=True), cycle)); times.append(ms)
+            if ms is not None:
+                times.append(ms)
+            settlement_time = stamp(ms) if ms is not None else None
+            if cycle is not None:
+                cycle = validate_funding_collection_cycle(cycle)
+            mark = row['mark_usdt_per_base']
+            if mark is not None:
+                mark = _num(mark, positive=True)
+            if ms is None or rate is None or cycle is None or mark is None:
+                missing_times.add(ms)
+                continue
+            rows.append((settlement_time, float(rate), mark, cycle))
         if len(times) != len(set(times)):
             raise ValueError('duplicate declared funding settlement')
-        histories[symbol] = (HistoricalFundingTimeline.from_settled_history({symbol: rows}), times)
+        timeline = HistoricalFundingTimeline.from_settled_history({symbol: rows})
+        histories[symbol] = (timeline, sorted(times), missing_times)
     costs = []
-    try:
-        for symbol, side, amount, opened, closed in segments:
-            engine._checkpoint()
+    missing_reasons = set()
+    coverage_reason = 'settlement_evidence_or_membership_unknown'
+    operand_reason = 'settlement_operand_unknown'
+    for symbol, side, amount, opened, closed in segments:
+        engine._checkpoint()
+        try:
             if symbol not in histories:
                 raise IncompleteFundingEvidence('history absent')
-            timeline, times = histories[symbol]
+            timeline, times, missing_times = histories[symbol]
+            if missing_times:
+                # Include the nearest settlement on each side of the hold.
+                first = max(0, bisect_right(times, opened) - 1)
+                last = bisect_left(times, closed)
+                if None in missing_times or any(t in missing_times for t in times[first:last + 1]):
+                    missing_reasons.add(operand_reason)
+                    continue
             if any(abs(t - m) <= 15000 for t in times for m in mutations.get(symbol, [])):
                 raise IncompleteFundingEvidence('settlement membership ambiguous')
             if any(abs(t - end) <= 15000 for t in times):
                 raise IncompleteFundingEvidence('settlement horizon ambiguous')
             if not timeline.has_complete_coverage(symbol, stamp(opened), stamp(closed)):
                 raise IncompleteFundingEvidence('settlement coverage incomplete')
-            costs.append(timeline.charge(symbol, side, amount, stamp(opened), stamp(closed),
-                                         base_amount=amount, require_complete=True).cost_usdt)
-    except IncompleteFundingEvidence:
-        return dict(status='UNKNOWN', cost_usdt=None, known_subtotal_usdt=math.fsum(costs),
-                    reason='settlement_evidence_or_membership_unknown', pit_available=False)
-    return dict(status='DECLARED_EX_POST_MODEL', cost_usdt=math.fsum(costs),
-                known_subtotal_usdt=math.fsum(costs), reason=None, pit_available=False)
+            charge_amount = float(amount)
+            costs.append(timeline.charge(symbol, side, charge_amount, stamp(opened), stamp(closed),
+                                         base_amount=charge_amount, require_complete=True).cost_usdt)
+        except IncompleteFundingEvidence:
+            missing_reasons.add(coverage_reason)
+    if missing_reasons:
+        reason = operand_reason if operand_reason in missing_reasons else coverage_reason
+        return dict(status='UNKNOWN', cost_usdt=None,
+                    known_subtotal_usdt=math.fsum(costs) if costs else None,
+                    reason=reason, pit_available=False)
+    total = math.fsum(costs)
+    return dict(status='DECLARED_EX_POST_MODEL', cost_usdt=total,
+                known_subtotal_usdt=total, reason=None, pit_available=False)
 
 
 @dataclass
@@ -243,6 +295,7 @@ class _State:
     def __init__(self, engine): self.engine = engine
     def has(self, base): return base in self.engine.positions
     def get(self, base): return self.engine.positions.get(base)
+    def get_all(self): return deepcopy(self.engine.positions)
 
 
 class _Host:
@@ -267,7 +320,12 @@ class _Host:
     def _neutrality_guard(self, *, force):
         self.engine.problems.add('original_topup_neutrality_guard_unavailable')
         raise _ReplayStopped()
-    def _close_leg(self, base, row, reason): self.engine.request_close(base, row, reason)
+    def _close_leg(self, base, row, reason, *, neutrality_rows=None):
+        if neutrality_rows is not None and (
+            self.engine.pending or self.engine.positions != neutrality_rows
+        ):
+            return False
+        self.engine.request_close(base, row, reason)
     def _enforce_neutrality(self, book):
         return run_cross_neutrality(self, book, services=self.engine.services)
 
@@ -275,6 +333,9 @@ class _Host:
 class _CrossPorts:
     @staticmethod
     def _active_legs(host): return deepcopy(host.engine.positions)
+    @staticmethod
+    def _neutrality_book_legs(host, rows):
+        return None if host.engine.pending else rows
     @staticmethod
     def _entry_recovery_allows_live_open(host):
         return not host.engine.pending and host.engine.open_allowed
@@ -292,7 +353,8 @@ class _CrossPorts:
         for base,row in rows.items():
             price = host.engine.last_prices.get(base)
             if price is None: return None
-            result[base] = (row['position_type'], row['amount'] * row['contract_size'] * price)
+            _, held = host.engine.position_quantities[base]
+            result[base] = (row['position_type'], held * _quantity(row['contract_size']) * _quantity(price))
         return result
     @staticmethod
     def _prepare_cross_live_entries(host, legs, notional, book, prices, sym_map, final, lookback):
@@ -300,7 +362,7 @@ class _CrossPorts:
         return {base: SimpleNamespace(actual_cost=notional) for base,side in legs}
     @staticmethod
     def _cross_projected_book_allows_entries(host, marked, legs, prepared, notional, gross):
-        return math.fsum(cost for side,cost in marked.values()) + len(legs)*notional <= gross
+        return sum(cost for _side, cost in marked.values()) + len(legs) * notional <= gross
     @staticmethod
     def _open_leg_with_quality(host, base, symbol, side, notional, price, leverage,
                                book, prices, final, lookback, **kwargs):
@@ -326,6 +388,21 @@ class _TopupPorts(_CrossPorts):
     def _rebalance_interval_sec(host): return 1
     @staticmethod
     def _completed_cross_flat_slot(host, slot): return False
+    @staticmethod
+    def _cross_topup_generations_match(host, _journal, _connection, _scope):
+        engine = host.engine
+        committed = engine.committed_generations
+        # The declared model binds a unique entry ID to base and side. Its
+        # trace has no opening timestamps or original slot authority.
+        return committed is not None and all(
+            committed.get(identity) == leg
+            for identity, leg in engine._active_generation_basis().items()
+        )
+    @staticmethod
+    def _cross_opening_has_booked_identity(host, authority, planned):
+        # The model has no frozen runtime entry IDs here. The explicit order
+        # event still rejects reuse against the modeled generation ledger.
+        return False
     @staticmethod
     def _cross_market_structure(book, prices, volumes, funding): return None
     @staticmethod
@@ -373,7 +450,8 @@ class _TopupPorts(_CrossPorts):
             if fee['currency']!='USDT' or type(fee['amount']) not in (int,float) or not math.isfinite(fee['amount']):
                 engine.problems.add('modeled_topup_fee_unknown');raise _ReplayStopped()
             fees.append(float(fee['amount']))
-        engine.topup_balance-=math.fsum(fill['cost'] for fill in own)/leverage+math.fsum(fees)
+        opening_cost = float(sum(fill['cost'] for fill in own))
+        engine.topup_balance -= opening_cost / leverage + math.fsum(fees)
         if engine.topup_balance < 0:
             engine.problems.add('modeled_topup_balance_negative');raise _ReplayStopped()
     @staticmethod
@@ -391,6 +469,7 @@ class _TopupPorts(_CrossPorts):
     def _finish_cross_risk_apply(host, authority):
         engine=host.engine
         if not engine.topup_commit['finish']:return False
+        engine.committed_generations.update(engine._active_generation_basis())
         engine.risk_pending=None
         return True
 
@@ -426,6 +505,7 @@ class _Engine:
             raise ValueError('invalid modeled committed slots')
         self.positions=deepcopy(init['positions']);self.committed_slots=set(init['committed_slots'])
         entry_ids=set()
+        self.position_quantities = {}
         for base,row in self.positions.items():
             _exact(row,'entry_id position_type amount contract_size')
             if type(base) is not str or base+'/USDT:USDT' not in data['symbols'] or row['position_type'] not in ('LONG','SHORT'):
@@ -433,10 +513,14 @@ class _Engine:
             if type(row['entry_id']) is not str or not row['entry_id'] or row['entry_id'] in entry_ids:
                 raise ValueError('invalid or duplicate leg generation')
             entry_ids.add(row['entry_id'])
-            _num(row['amount'],positive=True);_num(row['contract_size'],positive=True)
+            amount = _quantity(row['amount'])
+            _num(row['contract_size'],positive=True)
+            self.position_quantities[base] = (amount, amount)
         self.seen_entries={row['entry_id']:('initial',base) for base,row in self.positions.items()}
+        self.committed_generations = self._active_generation_basis() if self.committed_slots else None
         self.receipt_identity={}
         self.pending={};self.orders={};self.operations={};self.fills={};self.receipts={'state_receipt': set(), 'accounting_receipt': set()};self.applies=[]
+        self.exchange_order_intents={}
         self.original_basis_projection={base:dict(entry_id=row['entry_id'],original_amount=row['amount'],
             contract_size=row['contract_size'],declared_close_filled=0.0,fee=None) for base,row in self.positions.items()}
         self.modeled_slots=[];self.problems=set();self.last_prices={};self.decision=None;self.requests=[]
@@ -449,9 +533,13 @@ class _Engine:
         self.host=_Host(self)
         self.services=SimpleNamespace(cross_type=_CrossPorts, attempt_type=_Attempt,
             log_event=lambda *args,**kwargs: None, observe_apply=None,
+            budget_number=lambda value: _quantity(value, positive=False), sum_budget_cost=sum,
             load_claim_check=lambda: self.claim_check, load_balance_reader=lambda: self.balance)
     def claim_check(self, symbol, bot, *, is_futures): return symbol in self.claimed
     def balance(self, exchange, *, error_logger): return self.free_balance
+    def _active_generation_basis(self):
+        return {row['entry_id']: [base, row['position_type']] for base, row in self.positions.items()}
+
     def _checkpoint(self):
         if not 0 <= self.deadline-time.monotonic() <= MAX_SECONDS:
             raise ValueError('CROSS replay time budget exceeded')
@@ -585,6 +673,7 @@ class _Engine:
                              exposure_mult=_num(facts['exposure_mult']))
         services=SimpleNamespace(cross_type=_TopupPorts,owner_scope=lambda:lambda _host:nullcontext(),
             logger=lambda:lambda *args,**kwargs:None,claim_check=lambda:self.claim_check,
+            budget_number=lambda value: _quantity(value, positive=False), sum_budget_cost=sum,
             paused_check=lambda:lambda *args,**kwargs:(not gates['pause_clear'],'declared'),
             frozen_inputs=lambda:lambda _row:None,connection=lambda:lambda:None,
             journal=lambda:Journal,begin_capture=lambda:lambda *args,**kwargs:None,
@@ -616,7 +705,9 @@ class _Engine:
         if pending['action']=='close':
             if quantity != pending['requested'] or multiplier != pending['requested_contract_size']:
                 raise ValueError('close quantity or multiplier differs from modeled request')
-        elif price != pending['requested_price'] or quantity*multiplier*price > pending['requested_notional']:
+        elif (price != pending['requested_price']
+              or _quantity(quantity) * _quantity(multiplier) * _quantity(price)
+              > pending['requested_notional']):
             raise ValueError('open quantity exceeds modeled notional or price differs')
         old_request=pending.get('requested_quantity')
         if old_request is not None and (old_request!=quantity or pending['request_multiplier']!=multiplier
@@ -633,6 +724,11 @@ class _Engine:
         pending['intent_id']=p['intent_id'];pending['entry_id']=p['entry_id']
         if p['order_id'] is not None:
             if pending['order_id'] not in (None,p['order_id']):raise ValueError('order identity changed')
+            # Keep the exchange identity after the modeled request is released.
+            order_subject=(p['symbol'],p['order_id'])
+            intent=self.exchange_order_intents.setdefault(order_subject,p['intent_id'])
+            if intent!=p['intent_id']:
+                raise ValueError('exchange order identity reused across CROSS intents')
             pending['order_id']=p['order_id']
         previous=pending.get('order_status');status=p['status']
         terminal={'filled','canceled','rejected','not_submitted'}
@@ -666,20 +762,20 @@ class _Engine:
         if p['quantity_unit']!='contracts' or p['contract_size'] is None:
             raise ValueError('explicit linear contract size required')
         prior = [self.fills[identity] for identity in pending['fills']]
-        amount = _num(p['amount'],positive=True)
+        amount = _quantity(p['amount'])
         if (_num(p['contract_size'],positive=True) != pending.get('request_multiplier')
-                or math.fsum([amount] + [x['amount'] for x in prior]) > pending['requested_quantity']):
+                or amount + sum(x['amount'] for x in prior) > _quantity(pending['requested_quantity'])):
             raise ValueError('declared fills exceed modeled request or multiplier differs')
         if pending['action']=='open':
             if p['price'] is None:raise ValueError('modeled open requires explicitly priced fills')
-            cost=amount*_num(p['contract_size'],positive=True)*_num(p['price'],positive=True)
-            if math.fsum([cost]+[x['cost'] for x in prior]) > pending['requested_notional']:
+            cost = amount * _quantity(p['contract_size']) * _quantity(p['price'])
+            if cost + sum(fill['cost'] for fill in prior) > pending['requested_notional']:
                 raise ValueError('declared fills exceed modeled opening notional')
         else:cost=None
         if p['fee']['amount'] is None:self.problems.add('fee_unknown')
         if p['price'] is None:self.problems.add('fill_price_unknown')
         self.fills[p['fill_id']]=dict(raw=canonical,event_id=event['event_id'],base=base,
-            amount=_num(p['amount'],positive=True), contract_size=_num(p['contract_size'],positive=True),
+            amount=amount, contract_size=_num(p['contract_size'],positive=True),
             state=False,accounting=False,applied=False,cost=cost)
         pending['fills'].append(p['fill_id'])
     def receipt(self,event,events):
@@ -712,30 +808,40 @@ class _Engine:
                 row=self.positions.get(base)
                 if row is None or row['entry_id']!=pending['entry_id'] or row['contract_size']!=fill['contract_size']:
                     raise ValueError('state generation or multiplier differs')
-                remaining=row['amount']-fill['amount']
+                original, held = self.position_quantities[base]
+                remaining = held - fill['amount']
                 if remaining < 0:raise ValueError('close fill exceeds position')
                 # A terminal removal requires both explicit declared receipts.
                 if remaining==0 and not fill['accounting']:return
                 projection=self.original_basis_projection.get(base)
                 if projection is None or projection['entry_id']!=row['entry_id']:
                     raise ValueError('modeled original basis missing')
-                projection['declared_close_filled']+=fill['amount']
-                if remaining==0:self.positions.pop(base)
-                else:row['amount']=remaining
+                projection['declared_close_filled'] = float(original - remaining)
+                if remaining == 0:
+                    self.positions.pop(base)
+                    self.position_quantities.pop(base)
+                else:
+                    row['amount'] = float(remaining)
+                    self.position_quantities[base] = (original, remaining)
             else:
                 row=self.positions.get(base)
                 if row is None:
+                    self.position_quantities[base] = (fill['amount'], fill['amount'])
                     self.positions[base]=dict(entry_id=pending['entry_id'],position_type=pending['side'],
-                        amount=fill['amount'],contract_size=fill['contract_size'])
+                        amount=float(fill['amount']),contract_size=fill['contract_size'])
                     self.original_basis_projection[base]=dict(entry_id=pending['entry_id'],
-                        original_amount=fill['amount'],contract_size=fill['contract_size'],
+                        original_amount=float(fill['amount']),contract_size=fill['contract_size'],
                         declared_close_filled=0.0,fee=None)
                 else:
                     if (row['entry_id']!=pending['entry_id'] or row['position_type']!=pending['side']
                             or row['contract_size']!=fill['contract_size']):
                         raise ValueError('modeled entry fragment generation differs')
-                    row['amount']+=fill['amount']
-                    self.original_basis_projection[base]['original_amount']+=fill['amount']
+                    original, held = self.position_quantities[base]
+                    original += fill['amount']
+                    held += fill['amount']
+                    self.position_quantities[base] = (original, held)
+                    row['amount'] = float(held)
+                    self.original_basis_projection[base]['original_amount'] = float(original)
             fill['applied']=True
         if self.pending.get(base) is pending:self._maybe_release(base)
     def _maybe_release(self,base):
@@ -748,7 +854,7 @@ class _Engine:
         fills=[self.fills[identity] for identity in pending['fills']]
         if all(fill['applied'] and fill['state'] and fill['accounting'] for fill in fills):
             if (pending.get('order_status')=='filled'
-                    and math.fsum(fill['amount'] for fill in fills) != pending['requested_quantity']):
+                    and sum(fill['amount'] for fill in fills) != _quantity(pending['requested_quantity'])):
                 self.problems.add('filled_status_does_not_prove_requested_quantity')
                 return
             if pending['action']=='close' and base in self.positions:
@@ -756,13 +862,20 @@ class _Engine:
             self.pending.pop(base)
 
 
+    def pending_projection(self):
+        result = deepcopy(self.pending)
+        for operation in result.values():
+            if operation['action'] == 'open':
+                operation['requested_notional'] = float(operation['requested_notional'])
+        return result
+
     def accept_next(self, *, in_helper=False):
         self._checkpoint()
         event=self.data['events'][self.cursor];self.cursor+=1
         kind=event['kind'];payload=event['payload']
         # This is the state when the input event was accepted, before its effects.
         frame=dict(event_id=event['event_id'],kind=kind,semantics='input_accepted_snapshot',
-            modeled_economic_positions=deepcopy(self.positions), modeled_pending=deepcopy(self.pending),
+            modeled_economic_positions=deepcopy(self.positions), modeled_pending=self.pending_projection(),
             outer_risk_pending=deepcopy(self.risk_pending))
         self.total+=len(canonical_json(frame))
         if self.total>MAX_REPORT_BYTES:raise ValueError('CROSS report budget exceeded')
@@ -808,6 +921,7 @@ class _Engine:
                         or not self.applies or self.applies[-1]['slot']!=slot or not self.applies[-1]['complete']):
                     raise ValueError('modeled slot commit is not eligible')
                 self.committed_slots.add(slot);self.modeled_slots.append(slot);self.risk_pending=None
+                self.committed_generations = self._active_generation_basis()
             else:raise ValueError('unsupported CROSS decision')
         elif kind=='order':self.order(event)
         elif kind=='fill':self.fill(event)
@@ -906,7 +1020,7 @@ def simulate_cross_events(trace: dict) -> dict:
         qualification='NO_GO',research_only=True,input_sha256=validated.sha256,input_kind=data['input_kind'],
         input_snapshots=engine.frames,policy_log=engine.policy_log,applies=engine.applies,
         modeled_requests=engine.requests,modeled_economic_positions=engine.positions,
-        modeled_pending=engine.pending,original_basis_projection=engine.original_basis_projection,
+        modeled_pending=engine.pending_projection(),original_basis_projection=engine.original_basis_projection,
         original_state_projection_verified=False,outer_risk_pending=engine.risk_pending,modeled_slot_commits=engine.modeled_slots,
         modeled_receipt_ids_by_kind={kind:sorted(ids) for kind,ids in engine.receipts.items()},
         problems=sorted(engine.problems),shared_apply_policy=True,model_ports=True,outer_runtime_parity=False,

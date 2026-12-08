@@ -218,6 +218,8 @@ class OriginalCrossRuntimeCapture:
                     ('trading.cross_execution_policy', 'cross_topup_counts'),
                     ('core.cross_bot', '_cross_topup_services'),
                     ('core.cross_bot', 'CrossBot._topup_counts'),
+                    ('core.cross_bot', 'CrossBot._cross_topup_generations_match'),
+                    ('core.cross_bot', 'CrossBot._cross_opening_has_booked_identity'),
                     ('core.cross_bot', 'CrossBot._cross_projected_book_allows_entries'),
                     ('core.cross_bot', '_rebalance_now_sec'),
                     ('core.cross_bot', '_encode_rebalance_state'),
@@ -496,6 +498,7 @@ def invoke_original_cross_apply(host, function, book, params, sym_map, prices, a
                 ('trading.cross_execution_policy', 'run_cross_apply'),
                 ('trading.cross_execution_policy', 'run_cross_neutrality'),
                 ('core.cross_bot', 'CrossBot._enforce_neutrality'),
+                ('core.cross_bot', 'CrossBot._neutrality_book_legs'),
                 ('core.cross_bot', '_cross_apply_services'),
                 ('core.cross_bot', '_cross_apply_claim_check'),
                 ('core.cross_bot', '_cross_apply_balance_reader'),
@@ -1156,6 +1159,19 @@ def begin_original_cross_private_call(role, native_function, args, kwargs, calle
                   derived_objects=[], completed=False)
     value['private_tickets'].append(ticket)
     return ticket
+
+
+def cancel_original_cross_private_call(ticket):
+    """Discard a prepared ticket when the native call was never dispatched."""
+    value = _CURRENT.get()
+    if value is None:
+        return
+    tickets = value.get('private_tickets', ())
+    for index, issued in enumerate(tickets):
+        if issued is ticket and not issued['completed']:
+            tickets.pop(index)
+            _private_release_ticket(value, ticket)
+            return
 
 
 def finish_original_cross_private_call(ticket, result=None, error=None):

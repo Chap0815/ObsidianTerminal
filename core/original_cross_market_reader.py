@@ -133,7 +133,8 @@ def read_original_cross_market_context(connection,*,observation_receipts,expecte
         guards=[resolve(r,'guard')for r in data['guard_refs']]
         def guard(name,args,kwargs):
             found=[v for v in guards if v is not None and v['data']['name']==name
-                and canonical(v['data']['args'])==canonical(args)and canonical(v['data']['kwargs'])==canonical(kwargs)]
+                and canonical(v['data']['args'])==canonical(args)
+                and (kwargs is None or canonical(v['data']['kwargs'])==canonical(kwargs))]
             if len(found)!=1:
                 unavailable.append('original_universe_filter_operand_missing');return None
             return found[0]['data']['result']
@@ -152,7 +153,7 @@ def read_original_cross_market_context(connection,*,observation_receipts,expecte
                 if original_match is not True:raise ValueError('original ticker symbol predicate failed')
                 if not full.endswith(':USDT'):continue
                 base=full.split('/')[0].upper()
-                if guard('_is_crypto_base',[base],{})is not True:continue
+                if guard('_is_crypto_base',[base],None)is not True:continue
                 if guard('market_active_cache',[full],{})is False:continue
                 if guard('is_blacklisted',[base,'CROSS'],{})is not False:continue
                 raw=row['quote_volume']
@@ -272,6 +273,12 @@ def read_original_cross_market_context(connection,*,observation_receipts,expecte
             if node is not None and node['observed_interval']['monotonic_after_ns']>feature['observed_interval']['monotonic_after_ns']:
                 unavailable.append('market_dependency_after_original_feature_computation')
     dag=bool(link is not None and all(v is not None for v in selected.values())and universe_complete and not unavailable)
+    visible=cutoff_ms is None or dag
+    if not visible:
+        raw_values={}
+        windows={}
+        parser_operands={}
+        u=b=link=None
     fields=[]
     for name in _CROSS_FEATURE_ORDER:
         raw=raw_values.get(name);is_funding=name in ('funding_rate_pct','expected_funding_carry_8h_pct','funding_coverage')
@@ -297,7 +304,7 @@ def read_original_cross_market_context(connection,*,observation_receipts,expecte
         candidate=candidate,market_link=link,market_observation_ids=list(subjects),receipt_record_ids=raw_ids,
         fields=fields,parser_operands=parser_operands,price_measurement_windows=windows,
         unavailable_reason_codes=sorted(set(unavailable)),original_software_dependency_dag_verified=dag,
-        per_key_current_funding_write_verified=funding_complete,native_market_inputs_verified=False,
+        per_key_current_funding_write_verified=bool(link is not None and funding_complete),native_market_inputs_verified=False,
         upstream_market_utc_window=None,source_authority_verified=False,account_truth_verified=False,
         paid_fee_knownness_verified=False,funding_knownness_verified=False,cash_label_qualified=False,
         raw_training_qualified=False,serving_authorized=False,full_goal_complete=False)

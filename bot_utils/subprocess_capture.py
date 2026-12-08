@@ -390,6 +390,15 @@ def _wrapper_python_executable() -> str:
     return executable
 
 
+def process_inventory_wrapper_python() -> str:
+    """Use one native gate process so CIM can exclude its immediate parent."""
+    if sys.platform == "win32" and sys.prefix != sys.base_prefix:
+        # The venv console is a redirector on Windows. Its command line also
+        # contains the inventory's search patterns and can match its own scan.
+        return sys._base_executable
+    return sys.executable
+
+
 def _prepare_windows_gated_spawn(
     args: Sequence[str | PathLike[str]],
     popen_kwargs: dict[str, Any],

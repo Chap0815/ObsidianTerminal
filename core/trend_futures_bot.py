@@ -505,9 +505,26 @@ class TrendFuturesBot(FuturesBot):
                                    lambda: {'symbol': full, 'size_mult': size_mult, 'entry_meta': entry_meta},
                                    run_futrend_open_position, (self, services, base, full, size_mult, entry_meta))
 
-    def _advance_launcher_native_close(self, approved: frozenset[str], *, new_request: bool) -> bool:
+    def _queue_native_signal_close(self, signum) -> bool:
+        """Record a live signal without stopping the physical and cash workers."""
+        import signal
+
+        supported = (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", signal.SIGTERM))
+        if (self.simulation is not False or signum not in supported
+                or self._shutdown_event.is_set()):
+            return False
+        if not getattr(self, "_native_signal_close_requested", False):
+            self._native_signal_close_generations = None
+            self._launcher_native_close_retry_at = 0.0
+        self._launcher_native_close_requested = True
+        self._native_signal_close_requested = True
+        return True
+
+    def _advance_launcher_native_close(self, approved: frozenset[str] | None, *, new_request: bool) -> bool:
         """Close through the live native owner before stopping its accounting workers."""
-        from bot_utils.shutdown_control import is_approved_close_generation
+        from bot_utils.shutdown_control import (
+            close_generation_token, close_position_generation_key, is_approved_close_generation,
+        )
         from core.logger import log_event
 
         if new_request:
@@ -515,6 +532,8 @@ class TrendFuturesBot(FuturesBot):
             self._launcher_native_close_retry_at = 0.0
         if (not getattr(self, "_launcher_native_close_requested", False)
                 or self._shutdown_event.is_set()):
+            return False
+        if approved is None and not getattr(self, "_native_signal_close_requested", False):
             return False
 
         guard = self._launcher_native_entry_lock
@@ -526,6 +545,20 @@ class TrendFuturesBot(FuturesBot):
                 return False
             if not rows:
                 return self._entry_recovery_allows_live_open()
+            reason = "Launcher close request"
+            if approved is None:
+                reason = "Shutdown signal"
+                approved = self._native_signal_close_generations
+                if approved is None:
+                    if not self._entry_recovery_allows_live_open():
+                        return False
+                    tokens = set()
+                    for symbol, row in rows.items():
+                        generation = close_position_generation_key(row)
+                        if generation is None:
+                            return False
+                        tokens.add(close_generation_token(symbol, generation))
+                    approved = self._native_signal_close_generations = frozenset(tokens)
             now = time.monotonic()
             if now < self._launcher_native_close_retry_at:
                 return False
@@ -537,7 +570,7 @@ class TrendFuturesBot(FuturesBot):
             for symbol, row in rows.items():
                 if row.get("verified_flat_pending_accounting") or row.get("accounting_already_booked"):
                     continue
-                self._close_position(symbol, row, reason="Launcher close request")
+                self._close_position(symbol, row, reason=reason)
         except Exception as error:
             self._log_error("FUTREND launcher native close", error)
         finally:

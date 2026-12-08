@@ -20,6 +20,9 @@ def _note(error, text):
 def original_closed(actor):
     """Fresh resource evidence, never an ACK inferred from run() returning."""
     from bot_utils.runtime_threads import _RuntimeShutdownFinalizationState
+    from trading.original_trend_worker_capture import (
+        DevSpotWorkerCaptureSettings, DevTrendWorkerCaptureSettings,
+        SpotSimSourceClosedAudit, TrendSimSourceClosedAudit)
     if (not actor.has_run or actor.closed or actor._run_active
             or (actor.pid, actor.thread) != (os.getpid(), threading.get_ident())):
         return False
@@ -31,17 +34,31 @@ def original_closed(actor):
                                          and final.retry_thread.is_alive()):
             return False
     settings = actor.settings
-    if len(settings.native_run) != 1:
+    host = actor.host
+    if host.simulation is not True or settings.host is not host:
         return False
-    states = settings.native_run[0].states
-    if not 2 <= len(states) <= 6:
+    if host.BOT_NAME == 'SPOT' and type(settings) is DevSpotWorkerCaptureSettings:
+        states = tuple(settings.worker_states)
+        if settings.native_run or tuple(state['role'] for state in states) != ('monitor', 'scan'):
+            return False
+        audit_type = SpotSimSourceClosedAudit
+        resources_closed = actor.capture.original_spot_capture_resources_closed
+    elif host.BOT_NAME == 'TREND' and type(settings) is DevTrendWorkerCaptureSettings:
+        if len(settings.native_run) != 1:
+            return False
+        states = settings.native_run[0].states
+        if not 2 <= len(states) <= 6:
+            return False
+        audit_type = TrendSimSourceClosedAudit
+        resources_closed = actor.capture.original_trend_capture_resources_closed
+    else:
         return False
     for state in states:
         if (state['thread'].is_alive() or state.get('worker_closed') is not True
                 or state.get('failure_count', 0) or state['cleanup_retained']
-                or state.get('SIM_source_closed_audit') is None):
+                or type(state.get('SIM_source_closed_audit')) is not audit_type):
             return False
-    return actor.capture.original_trend_capture_resources_closed(actor.host) is True
+    return resources_closed(host) is True
 
 
 class TrainingCoordinator:
@@ -87,8 +104,11 @@ class TrainingCoordinator:
         from trading.original_raw_training import sample_native_fit_clock
         from trading.original_trend_worker_capture import OriginalTrendSimClosedSourceRead
         from trading.original_spot_sim_training_job import (
-            run_original_trend_sim_training_job, SIMJobCleanupError)
+            run_original_spot_sim_worker_corpus_job, run_original_trend_sim_training_job, SIMJobCleanupError)
         actor = self.actor
+        spot = getattr(actor.host, 'BOT_NAME', None) == 'SPOT'
+        if spot and self.request.mode != 'corpus':
+            raise ValueError('SPOT research supports corpus only')
         if not original_closed(actor):
             raise RuntimeError('genuine original joined closure required')
         self.checkpoint()
@@ -124,10 +144,12 @@ class TrainingCoordinator:
                          progress=lambda *_: self.checkpoint())
         self.backup.close()
         self.backup = None
-        owner = reopen_dev_readonly_owner_write_journal(self.main,
-            journal_capability=registration.capability, deadline=self.deadline)
+        states = settings.worker_states if spot else settings.native_run[0].states
+        if not spot:
+            owner = reopen_dev_readonly_owner_write_journal(self.main,
+                journal_capability=registration.capability, deadline=self.deadline)
         latest = max(state['SIM_source_closed_audit'].to_native()['closure_clock']['interval'][1]
-                     for state in settings.native_run[0].states)
+                     for state in states)
         pause = threading.Event()
         while True:
             self.checkpoint()
@@ -137,23 +159,27 @@ class TrainingCoordinator:
                 break
             pause.wait(.01)
         # Genuine receiver independently checks the original closed roster.
-        with OriginalTrendSimClosedSourceRead(actor.host, connection=self.main,
-                journal_capability=registration.capability, as_of_ms=cutoff):
-            self.checkpoint()
+        if not spot:
+            with OriginalTrendSimClosedSourceRead(actor.host, connection=self.main,
+                    journal_capability=registration.capability, as_of_ms=cutoff):
+                self.checkpoint()
         self.checkpoint()
         (saved / 'data').mkdir(parents=True, exist_ok=False)
         self.main.execute('BEGIN').close()
         primary = None
         try:
-            self.result = run_original_trend_sim_training_job(actor.host,
+            options = dict(
                 connection=self.main, journal_capability=registration.capability,
-                owner_journal_capability=owner, as_of_ms=cutoff, deadline=self.deadline,
-                output=root / 'main-job-export', ui_status_root=saved,
-                fit=self.request.mode == 'fit', registry_root=research,
-                trial_id='research-' + self.request.request_id,
-                native_training_qualification_callback=(self._qualification_handles.append
-                    if self.request.mode == 'fit' else None),
-                checkpoint=self.checkpoint)
+                as_of_ms=cutoff, deadline=self.deadline, output=root / 'main-job-export',
+                ui_status_root=saved, checkpoint=self.checkpoint)
+            if spot:
+                self.result = run_original_spot_sim_worker_corpus_job(actor.host, **options)
+            else:
+                fit = self.request.mode == 'fit'
+                self.result = run_original_trend_sim_training_job(actor.host, **options,
+                    owner_journal_capability=owner, fit=fit, registry_root=research,
+                    trial_id='research-' + self.request.request_id,
+                    native_training_qualification_callback=self._qualification_handles.append if fit else None)
         except BaseException as error:
             primary = error
             if isinstance(error, SIMJobCleanupError):

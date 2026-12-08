@@ -18,7 +18,9 @@ from uuid import uuid4
 
 import portalocker
 
-from core.original_receipt_store import ReceiptStore, _FACTS, _WITNESSES, _validate_record
+from core.original_receipt_store import (
+    ReceiptStore, _FACTS, _WITNESSES, _validate_record, _validate_witness,
+)
 from trading.file_paths import io_path, logical_path, sqlite_file_uri
 from trading.original_persistence_receipts import (
     MAX_FACT_BYTES, ClockSample, OperationContext, ReceiptQueue, canonical, runtime_clock_sample,
@@ -238,15 +240,20 @@ class SegmentedReceiptBackend:
         from sqlite_safety import harden_sqlite_connection
         harden_sqlite_connection(conn, close_on_failure=False)
         self._validate_header(meta)
-        self._release_connection(meta)
+        # SQLite still needs to apply its rollback journal after this probe.
+        self._release_connection(meta, pin_signature=False)
         if (_identity(_plain(meta['path'])) != meta['identity']
                 or _identity(_plain(journal)) != journal_identity):
             raise ValueError('receipt recovery file identity changed')
 
     def _open(self, meta, *, create=False):
         path = meta['path']
-        if _identity(_plain(path)) != meta['identity']:
+        original = _plain(path)
+        if _identity(original) != meta['identity']:
             raise ValueError('receipt segment replaced before open')
+        if (meta.get('sealed') and 'file_signature' in meta
+                and (original.st_size, original.st_mtime_ns) != meta['file_signature']):
+            raise ValueError('sealed receipt segment changed outside its owner')
         if not create:
             self._probe_before_recovery(meta)
         from sqlite_safety import open_sqlite_rw
@@ -271,7 +278,7 @@ class SegmentedReceiptBackend:
             raise ValueError('receipt physical SQLite page bound unavailable')
         return conn
 
-    def _release_connection(self, meta):
+    def _release_connection(self, meta, *, pin_signature=True):
         conn = meta.get('connection')
         if conn is not None:
             try:
@@ -282,8 +289,13 @@ class SegmentedReceiptBackend:
                 raise
             self._handles.remove(conn)
             meta['connection'] = None
+            if not pin_signature:
+                return
             info = _plain(meta['path'])
-            meta['file_signature'] = (info.st_size, info.st_mtime_ns)
+            signature = (info.st_size, info.st_mtime_ns)
+            if meta.get('sealed') and meta.get('file_signature', signature) != signature:
+                raise ValueError('sealed receipt segment changed outside its owner')
+            meta['file_signature'] = signature
 
     def _validate_header(self, meta):
         conn = meta['connection']
@@ -425,10 +437,47 @@ class SegmentedReceiptBackend:
         conn = meta['connection']
         conn.execute(f'UPDATE {_HEADER} SET sealed=1')
         conn.commit()
+        # Seal is a writer-owned change. Pin the committed immutable image.
+        meta.pop('file_signature', None)
         meta['sealed'] = True
         self._release_connection(meta)
         self._active = None
         self._health['rotations'] += 1
+
+    def _age_retention_due(self, meta, now):
+        anchor = meta.get('retention_anchor_ms', meta['created_ms'])
+        return now is not None and anchor > 0 and now - anchor >= self.retention_ms
+
+    def _receipt_retention_anchor(self, meta, now):
+        newest = meta['created_ms']
+        rows = meta['connection'].execute(f'''
+            SELECT f.record_id, f.payload_sha256, f.payload_bytes,
+                   CASE WHEN length(f.payload) <= ? THEN f.payload END,
+                   w.payload_sha256,
+                   CASE WHEN length(w.payload) <= ? THEN w.payload END
+            FROM {_FACTS} f LEFT JOIN {_WITNESSES} w USING(record_id)
+            ORDER BY f.rowid DESC
+        ''', (MAX_FACT_BYTES, MAX_FACT_BYTES))
+        for record_id, digest, declared_bytes, raw, witness_digest, witness_raw in rows:
+            if raw is None or witness_raw is None:
+                raise ValueError('incomplete or oversized receipt in sealed segment retention')
+            fact = _validate_record(raw)
+            if (len(raw) != declared_bytes or hashlib.sha256(raw).hexdigest() != digest
+                    or fact['record_id'] != record_id
+                    or canonical(fact['scope']) != self.scope_bytes):
+                raise ValueError('receipt fact conflicts with sealed segment retention')
+            witness = _validate_witness(witness_raw, witness_digest, record_id, digest)
+            witness_upper = witness['available_by_ms']
+            fact_upper = fact.get('original_ack_upper_ms', witness_upper)
+            if fact_upper is None or witness_upper is None:
+                # Do not infer the age of a receipt without a usable clock bound.
+                return 0
+            newest = max(newest, fact_upper, witness_upper)
+            if now - newest < self.retention_ms:
+                # This bound is sufficient to defer deletion. Recheck once
+                # it expires, since older insertions can carry later clocks.
+                return newest
+        return newest
 
     def _retain(self, *, now, capacity=False):
         candidates = sorted((m for m in self._segments.values() if m['sealed']),
@@ -437,8 +486,7 @@ class SegmentedReceiptBackend:
             # Zero denotes unknown creation time, never epoch-zero evidence.
             # Unknown clocks pause age deletion; capacity deletion stays bounded
             # and deterministic (known timestamp, then immutable segment ID).
-            age = (now is not None and meta['created_ms'] > 0
-                   and now - meta['created_ms'] >= self.retention_ms)
+            age = self._age_retention_due(meta, now)
             pressure = capacity and (len(self._segments) >= self.max_segments
                 or sum(_plain(m['path']).st_size for m in self._segments.values())
                    + 3 * self.segment_bytes + _JOURNAL_OVERHEAD > self.namespace_bytes)
@@ -448,12 +496,17 @@ class SegmentedReceiptBackend:
                 raise ValueError('cannot retain/delete a receipt segment with an open handle')
             # Pending facts are evidence of an interrupted witness, never a
             # disposable completed segment, even if its ordinary age expires.
-            self._open(meta)
-            self._validate_header(meta)
-            pending = meta['pending']
-            self._release_connection(meta)
-            if pending:
-                continue
+            try:
+                self._open(meta)
+                if meta['pending']:
+                    continue
+                if not pressure:
+                    # The sealed-file signature guards this cached bound.
+                    meta['retention_anchor_ms'] = self._receipt_retention_anchor(meta, now)
+                    if not self._age_retention_due(meta, now):
+                        continue
+            finally:
+                self._release_connection(meta)
             self._inventory()
             if (_identity(_plain(meta['path'])) != meta['identity']
                     or meta['path'].parent != self.directory
@@ -482,8 +535,8 @@ class SegmentedReceiptBackend:
         now = self._now()
         # Let the singleton take its ordinary retention path whenever it could
         # prune a segment. A speculative batch never deletes a predecessor.
-        return now is None or all(other is self._active or not other['created_ms']
-            or now - other['created_ms'] < self.retention_ms for other in self._segments.values())
+        return not any(other is not self._active and self._age_retention_due(other, now)
+                       for other in self._segments.values())
 
     def _try_append_batch(self, raws):
         self._owned_thread()
@@ -577,9 +630,11 @@ class SegmentedReceiptBackend:
                         'WHERE record_id=?', (record['record_id'],)).fetchone()
                     if match_pending and witness is not None:
                         match['pending_count'] -= 1
+                        match.pop('retention_anchor_ms', None)
                     match['pending'] = match['pending_count'] > 0
-                    info = _plain(match['path'])
-                    match['file_signature'] = (info.st_size, info.st_mtime_ns)
+                    if match_pending:
+                        info = _plain(match['path'])
+                        match['file_signature'] = (info.st_size, info.st_mtime_ns)
                 if not match['pending']:
                     pending_segments.discard(match['id'])
                 self._health['pendingRecovery'] = bool(pending_segments)

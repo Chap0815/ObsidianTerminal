@@ -28,7 +28,8 @@ def _research_sources():
     sources = _sources()
     for name in ('core/paths.py', 'trading/file_paths.py', 'trading/closed_sim_campaign_research_fit.py',
                  'trading/closed_spot_sim_campaign_reader.py', 'trading/model_review_status.py',
-                 'trading/original_spot_sim_training_job.py', 'tools/original_futrend_train.py'):
+                 'trading/original_spot_sim_training_job.py', 'tools/original_futrend_train.py',
+                 'tools/closed_sim_campaign_fit.py'):
         raw = (root / name).read_bytes()
         sources[name] = dict(sha256=sha256(raw).hexdigest(), bytes=len(raw))
     return sources
@@ -39,12 +40,30 @@ def _same_file(left, right):
     return left == right or (left.exists() and right.exists() and left.samefile(right))
 
 
+def _fold_prediction_support(fitted):
+    """Count exact out-of-sample outputs within each chronological fold."""
+    summaries = []
+    offset = 0
+    for fold in fitted.folds:
+        end = offset + fold.test_rows
+        predictions = fitted.predictions[offset:end]
+        summaries.append(dict(test_start=fold.test_start, test_rows=fold.test_rows,
+            distinct_net_scores=len({row.predicted_net_bps for row in predictions}),
+            distinct_positive_probabilities=len({row.probability_positive for row in predictions})))
+        offset = end
+    if offset != len(fitted.predictions):
+        raise ValueError('original SIM prediction count differs from the completed folds')
+    return summaries
+
+
 def fit_closed_sim_campaign_research(exports, *, expected_scope, as_of_ms, deadline, registry_root, trial_id,
                                      min_train=1000, test_size=200, purge_seconds=691200.0, ridge=1.0,
-                                     calibration_fraction=0.20, min_calibration=30):
+                                     calibration_fraction=0.20, min_calibration=30, resume=False):
     """Register and evaluate an explicit offline SIM trial using the original fitter."""
     remaining_sqlite_timeout(deadline)
     validate_trial_registry_options(registry_root, trial_id)
+    if type(resume) is not bool:
+        raise ValueError('offline campaign fit resume must be boolean')
     if registry_root is None:
         raise ValueError('explicit research registry required for a durable campaign fit')
     registry_root = checked_path(registry_root, label='offline closed SIM trial registry')
@@ -62,7 +81,7 @@ def fit_closed_sim_campaign_research(exports, *, expected_scope, as_of_ms, deadl
                                              deadline=deadline)
     for export in exports:
         directory = checked_path(export['output'], label='closed SIM campaign export')
-        paths = export['receipt_paths'] if expected_scope['bot'] == 'TREND' else (export['receipt_path'],)
+        paths = export['receipt_paths'] if 'receipt_paths' in export else (export['receipt_path'],)
         receipts = tuple(checked_path(path, label='closed SIM campaign receipt') for path in paths)
         if (registry_db == directory or directory in registry_db.parents
                 or any(_same_file(registry_db, path) for path in receipts)):
@@ -76,14 +95,24 @@ def fit_closed_sim_campaign_research(exports, *, expected_scope, as_of_ms, deadl
         min_calibration=min_calibration, grouping_policy=GROUPED_UTC_DAY_POLICY,
         skip_unready_folds=True, final_as_of=final_as_of.isoformat())
     groups = len({row.cluster_id for row in labels})
+    campaigns_after_cutoff = corpus['coverage']['unknown_rows']
+    vectors = {tuple(float(row.features[name]) for name in feature_order) for row in labels}
+    support = dict(distinct_vectors=len(vectors),
+        distinct_values={name: len({vector[index] for vector in vectors})
+                         for index, name in enumerate(feature_order)})
     dataset = dict(sha256=corpus['dataset_sha256'], scope=corpus['scope'], raw_policy_sha256=corpus['raw_policy_sha256'],
         target_domain=corpus['target_domain'], export_sha256s=data['export_sha256s'],
-        selected_basis_sha256=digest(data['selected_basis']), rows=len(labels), utc_day_groups=groups)
+        selected_basis_sha256=digest(data['selected_basis']), rows=len(labels), utc_day_groups=groups,
+        campaigns_after_cutoff=campaigns_after_cutoff, feature_support=support)
     result = dict(kind='closed_sim_campaign_research_fit_v1', schema_version=1, state='fit_unready',
         dataset=dataset, sources=sources, controls=controls, trial_registration=None, model=None,
         training_qualified=False, serving_authorized=False, promotion_eligible=False)
-    unready_reason = 'insufficient_real_campaign_rows_or_utc_day_groups'
-    if len(labels) >= min_train + test_size and groups >= 3:
+    unready_reason = ('campaigns_not_yet_available_at_cutoff' if not labels and campaigns_after_cutoff
+                      else 'insufficient_real_campaign_rows_or_utc_day_groups')
+    enough_data = len(labels) >= min_train + test_size and groups >= 3
+    if resume and not enough_data:
+        raise ValueError('closed SIM fit resume requires the original eligible dataset')
+    if enough_data:
         remaining_sqlite_timeout(deadline)
         if _research_sources() != sources:
             raise ValueError('original SIM research source changed before registration')
@@ -91,7 +120,7 @@ def fit_closed_sim_campaign_research(exports, *, expected_scope, as_of_ms, deadl
             experiment_name='closed_sim_campaign_research_fit', sources=sources, dataset=dataset, controls=controls,
             baseline=dict(basis='fixed_original_grouped_estimator', prior_performance_verified=False),
             split_policy=dict(method='whole_utc_day_grouped_availability_purged',
-                independent_holdout_verified=False))
+                independent_holdout_verified=False), existing='required' if resume else 'veto')
         result['trial_registration'] = planned
         remaining_sqlite_timeout(deadline)
         try:
@@ -111,6 +140,7 @@ def fit_closed_sim_campaign_research(exports, *, expected_scope, as_of_ms, deadl
         else:
             result.update(state='fitted', model=asdict(fitted.final_model),
                 folds=[asdict(fold) for fold in fitted.folds], predictions=[asdict(row) for row in fitted.predictions],
+                fold_prediction_support=_fold_prediction_support(fitted),
                 calibration=asdict(fitted.calibration), grouping_audit=fitted.grouping_audit,
                 final_grouping=fitted.final_grouping,
                 skipped_unready_folds=[asdict(fold) for fold in fitted.skipped_unready_folds])

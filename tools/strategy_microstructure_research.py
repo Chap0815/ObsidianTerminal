@@ -24,6 +24,7 @@ if __package__ in {None, ""}:
 
 from sqlite_safety import harden_sqlite_connection
 from core.constants import MARKET_REGIME_EVIDENCE_MAX_AGE_SECONDS  # noqa: E402
+from trading.execution_cost_model import validate_execution_cost_pair  # noqa: E402
 from trading.exit_evidence import classify_exit_reason  # noqa: E402
 from trading.profit_research_runner import _complete_expectancy_campaign  # noqa: E402
 
@@ -44,6 +45,7 @@ ARRIVAL_CAPTURE_FAILURE_REASONS = {
     "arrival_tca_invalid",
     "bundle_persist_failed",
     "capture_validation_failed",
+    "entry_orderbook_depth_unqualified",
     "markout_schedule_failed",
     "orderbook_fetch_failed",
 }
@@ -1318,11 +1320,21 @@ def _scope_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     symbol_rows: dict[str, list[float]] = defaultdict(list)
     for row in completed:
         symbol_rows[row["symbol"]].append(row["campaign"]["net_return_bps"])
-    costs = [
-        _finite(row["tca"].get("fill", {}).get("total_cost_bps"))
-        for row in rows if isinstance(row.get("tca"), dict)
-    ]
-    costs = [value for value in costs if value is not None]
+    costs = []
+    for row in rows:
+        tca = row.get("tca")
+        if not isinstance(tca, dict):
+            continue
+        arrival, fill = tca.get("arrival"), tca.get("fill")
+        if not isinstance(arrival, dict) or not isinstance(fill, dict):
+            continue
+        try:
+            validate_execution_cost_pair(arrival, fill)
+        except ValueError:
+            continue
+        total = _finite(fill.get("total_cost_bps"))
+        if total is not None:
+            costs.append(total)
     spreads = [
         _finite(row["tca"].get("arrival", {}).get("spread_bps"))
         for row in rows if isinstance(row.get("tca"), dict)

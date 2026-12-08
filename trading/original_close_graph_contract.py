@@ -36,7 +36,9 @@ market amount_to_precision create_order fetch_order fetch_positions fetch_fundin
 fetch_funding_payments fetch_funding_rate fetch_funding_interval fetch_open_orders fetch_orders fetch_closed_orders fetch_canceled_orders
 fetch_my_trades fetch_ticker contractPrivateGetOrderExternalSymbolExternalOid
 request_position_funding request_position_activity request_protective_positions
+mexc_close_position_mode mexc_close_market_order
 '''.split())
+MEXC_CLOSE_SERVICES = frozenset({'exchange.mexc_close_position_mode', 'exchange.mexc_close_market_order'})
 PHYSICAL_STATE_SERVICES = frozenset({
     'state.physical_initialize', 'state.physical_reporting',
     'state.physical_observation', 'state.physical_checkpoint', 'state.physical_zero_terminal'})
@@ -798,6 +800,7 @@ def validate_close_graph_event(value, *, _family=None):
             'service.record_api_error': ('bot_utils.api_budget', 'record_api_error'),
             'service._find_order_by_client_id': ('bot_utils.futures_order', '_find_order_by_client_id'),
             'exchange.fetch_funding_interval': ('ccxt.base.exchange', 'Exchange.fetch_funding_interval')}
+        fixed.update({name: ('ccxt.base.exchange', 'Exchange.fetch2') for name in MEXC_CLOSE_SERVICES})
         if _family is not None:
             fixed.pop(ROOT_SERVICE, None)
             fixed.update(_family['fixed'])
@@ -824,6 +827,42 @@ def validate_close_graph_event(value, *, _family=None):
         # supplied business operands, so it is declared before receiver use.
         if not operands or not _same(operands[0], receiver):
             raise ValueError('original startup method Self differs from its receiver')
+    if service in MEXC_CLOSE_SERVICES:
+        if ('scope_version' not in value['scope'] or value['scope']['venue'] != 'mexc' or value['scope']['mode'] != 'LIVE'
+                or receiver is None or receiver['kind'] != 'exchange' or keyword_items):
+            raise ValueError('MEXC market close source lacks its private LIVE scope')
+        wire = document_plain_value(before, args)
+        if service == 'exchange.mexc_close_position_mode':
+            if not _same(wire, ['position/position_mode', ['contract', 'private'], 'GET', {'maxRetriesOnFailure': 0}]):
+                raise ValueError('MEXC close mode read differs from its fixed private wire route')
+        else:
+            facts = value['close_invocation']['caller_facts']
+            target = facts['symbol'].split(':', 1)[0].replace('/', '_')
+            leg = facts['row'].get('position_type')
+            action = {'LONG': 4, 'SHORT': 2}.get(leg)
+            if len(wire) != 4 or wire[:3] != ['order/create', ['contract', 'private'], 'POST'] or type(wire[3]) is not dict:
+                raise ValueError('MEXC close order differs from its fixed private wire route')
+            body = wire[3]
+            mode = body.get('positionMode')
+            vol = body.get('vol')
+            cid = body.get('externalOid')
+            fields = {'symbol', 'price', 'vol', 'type', 'side', 'openType', 'externalOid', 'positionMode', 'maxRetriesOnFailure'}
+            if mode == 2:
+                fields.add('reduceOnly')
+            if 'leverage' in body:
+                fields.add('leverage')
+            if (set(body) != fields or type(mode) is not int or mode not in (1, 2)
+                    or type(body['type']) is not int or body['type'] != 5
+                    or type(body['openType']) is not int or body['openType'] not in (1, 2)
+                    or (body['openType'] == 1 or 'leverage' in body)
+                        and (type(body.get('leverage')) is not int or body['leverage'] <= 0)
+                    or (mode == 2 and body.get('reduceOnly') is not True)
+                    or body['symbol'] != target or type(body['side']) is not int or body['side'] != action
+                    or type(body['price']) is not int or body['price'] != 0
+                    or type(body['maxRetriesOnFailure']) is not int or body['maxRetriesOnFailure'] != 0
+                    or type(vol) not in (int, float) or not math.isfinite(vol) or vol <= 0
+                    or type(cid) is not str or not 0 < len(cid) <= 256):
+                raise ValueError('MEXC close wire leaves its original market, leg or reduce-only contract')
     notification = _notification_view(service, before, nodes, operands)
     if service in ('source.public_funding_interval_response','source.bitget_public_funding_rate_response'):
         if (receiver is not None or keyword_items or len(operands) != 3

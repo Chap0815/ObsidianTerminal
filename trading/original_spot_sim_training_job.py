@@ -63,16 +63,23 @@ class SIMJobCleanupError(RuntimeError):
             raise errors[0]
         return not self._connections and self._job is None
 
-def _paths(receipt_paths, output, ui_status_root, registry_root):
+def _paths(receipt_paths, output, ui_status_root, registry_root, *, allow_unwritten=False):
     from trading.file_paths import checked_path, io_path
     if type(receipt_paths) not in (tuple, list) or not 1 <= len(receipt_paths) <= 128:
         raise ValueError('1..128 explicit original receipt paths required')
     paths = tuple(checked_path(p, label='original SIM receipt') for p in receipt_paths)
+    present = []
     identities = []
     for path in paths:
-        value = io_path(path).stat()
+        try:
+            value = io_path(path).stat()
+        except FileNotFoundError:
+            if not allow_unwritten:
+                raise
+            continue  # The SPOT closure context independently anchors any unwritten partition.
         if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1:
             raise ValueError('regular unaliased original SIM receipt required')
+        present.append(path)
         identities.append((value.st_dev, value.st_ino))
     if len(set(identities)) != len(identities):
         raise ValueError('original SIM receipt identity repeats')
@@ -99,7 +106,7 @@ def _paths(receipt_paths, output, ui_status_root, registry_root):
             raise ValueError('original SIM receipt overlaps status data')
         if registry_root is not None and (registry == data or registry in data.parents or data in registry.parents):
             raise ValueError('original SIM registry overlaps status data')
-    return paths, output, tuple(identities)
+    return tuple(present), output, tuple(identities)
 
 
 def _check_receipts(paths, identities):
@@ -261,6 +268,26 @@ def _original_trend_sim_input_context(host, connection, journal_capability,
             owner_journal_capability=owner_journal_capability, deadline=deadline)
 
 
+@contextmanager
+def _original_spot_sim_worker_input_context(host, connection, journal_capability, as_of_ms, deadline):
+    from trading.original_trend_worker_capture import OriginalSpotSimClosedSourceRead
+    from trading.original_trend_sim_training_inputs import select_original_spot_sim_corpus_inputs
+
+    with OriginalSpotSimClosedSourceRead(host, connection=connection,
+            journal_capability=journal_capability, as_of_ms=as_of_ms) as receiver:
+        selection = select_original_spot_sim_corpus_inputs(receiver, deadline=deadline)
+        yield dict(selection, spot_worker=True)
+
+
+def run_original_spot_sim_worker_corpus_job(host, *, connection, journal_capability,
+        as_of_ms, deadline, output, ui_status_root, checkpoint=None):
+    """Export a corpus-only report and the two original SPOT receipt partitions."""
+    return _run_original_spot_sim_training_job(
+        _original_spot_sim_worker_input_context(host, connection, journal_capability, as_of_ms, deadline),
+        as_of_ms=as_of_ms, deadline=deadline, output=output, ui_status_root=ui_status_root,
+        checkpoint=checkpoint, export_campaign_data=True)
+
+
 def run_original_spot_sim_training_job(receipt_paths, *, subjects, scope, as_of_ms,
         deadline, output, ui_status_root, closed_owner_services=(), fit=False,
         min_train=1000, test_size=200, purge_seconds=691200., ridge=1.,
@@ -334,17 +361,20 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
             subjects = selection['subjects']
             scope = selection['scope']
             closed_owner_services = selection['closed_owner_services']
+            spot_worker = selection.get('spot_worker') is True
             if export_campaign_data and (scope.get('bot') not in ('SPOT', 'TREND') or scope.get('mode') != 'SIM'
                     or type(closed_owner_services) is not tuple
-                    or not 1 <= len(closed_owner_services) <= (6 if scope['bot'] == 'TREND' else 1)
+                    or (spot_worker and (scope['bot'] != 'SPOT' or len(closed_owner_services) != 2))
+                    or (not spot_worker and not 1 <= len(closed_owner_services) <= (6 if scope['bot'] == 'TREND' else 1))
                     or any(service.scope != scope for service in closed_owner_services)):
                 raise ValueError('campaign DATA export requires original closed SIM owners')
             worker_export = export_campaign_data and len(closed_owner_services) > 1
-            paths, output, identities = _paths(receipt_paths, output, ui_status_root, registry_root)
+            paths, output, identities = _paths(receipt_paths, output, ui_status_root, registry_root,
+                allow_unwritten=spot_worker)
             sources = _sources()
             if ui_status_root is not None:
                 try:
-                    root = validate_original_training_status_root(ui_status_root, segments=paths,
+                    root = validate_original_training_status_root(ui_status_root, segments=receipt_paths,
                         output=output, registry_root=registry_root)
                     job = start_capture_training_job(root, mode='fit' if fit else 'corpus')
                 except CaptureTrainingJobBusy:
@@ -365,20 +395,27 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
                     native_training_qualification_callback=native_training_qualification_callback)
                 if export_campaign_data:
                     from trading.native_spot_data_publication import (
-                        collect_closed_same_actor_sim_campaigns_data, collect_closed_trend_sim_campaigns_data,
+                        collect_closed_same_actor_sim_campaigns_data, collect_closed_spot_sim_worker_campaigns_data,
+                        collect_closed_trend_sim_campaigns_data,
                     )
                     _checkpoint(checkpoint)
                     projections = report['corpus']['campaign_projections']
                     if worker_export:
-                        campaigns = collect_closed_trend_sim_campaigns_data(services=closed_owner_services,
-                            subjects=subjects, projections=projections, scope=scope, receipt_paths=paths,
-                            deadline=deadline, checkpoint=checkpoint)
+                        collect = (collect_closed_spot_sim_worker_campaigns_data if spot_worker
+                                   else collect_closed_trend_sim_campaigns_data)
+                        if projections or not spot_worker:
+                            selected = {projection['entry_id'] for projection in projections}
+                            qualified = (tuple(subject for subject in subjects if subject['entry_id'] in selected)
+                                         if spot_worker else subjects)
+                            campaigns = collect(services=closed_owner_services,
+                                subjects=qualified, projections=projections, scope=scope, receipt_paths=paths,
+                                deadline=deadline, checkpoint=checkpoint)
                     else:
                         campaigns = collect_closed_same_actor_sim_campaigns_data(connections,
                             service=closed_owner_services[0], subjects=subjects, as_of_ms=as_of_ms,
                             deadline=deadline, raw_policy_sha256=raw_policy_sha256, checkpoint=checkpoint)
                     expected = {item['entry_id']: item for item in projections}
-                    if {item['projection']['entry_id']: item['projection'] for item in campaigns} != expected:
+                    if {item['projection']['entry_id']: item['projection'] for item in (campaigns or ())} != expected:
                         raise ValueError('campaign DATA differs from the original job corpus')
                 _check_receipts(paths, identities)
                 if _sources() != sources or report['sources'] != sources:
@@ -410,9 +447,14 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
         _checkpoint(checkpoint)
         report_path = output / 'original_spot_sim.report.json'
         if campaign_bytes is None:
-            io_path(output).mkdir(parents=True, exist_ok=False)
-            _atomic_write(report_path, encoded, existing='veto')
-            export_sha = _export_digest(output, {report_path.name: encoded})
+            if spot_worker:
+                export_sha = _publish_sim_campaign_export(
+                    output, {report_path.name: encoded}, deadline=deadline, checkpoint=checkpoint,
+                    sources=campaign_sources)
+            else:
+                io_path(output).mkdir(parents=True, exist_ok=False)
+                _atomic_write(report_path, encoded, existing='veto')
+                export_sha = _export_digest(output, {report_path.name: encoded})
         else:
             campaign_path = output / 'original_spot_sim.campaigns.json'
             export_sha = _publish_sim_campaign_export(

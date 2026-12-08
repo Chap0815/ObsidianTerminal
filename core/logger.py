@@ -230,7 +230,25 @@ def log_event(msg, level="INFO"):
 
 _STRUCT_LOG_LOCK          = threading.Lock()
 _STRUCT_LOG_PATH_OVERRIDE = [None]
-_STRUCT_LOG_QUEUE: queue.Queue = queue.Queue(maxsize=5000)
+
+
+class _StructuredLogQueue(queue.Queue):
+    def try_put(self, item) -> bool:
+        """Enqueue only if the queue mutex and one free slot are available."""
+        if not self.not_full.acquire(blocking=False):
+            return False
+        try:
+            if self.maxsize > 0 and self._qsize() >= self.maxsize:
+                return False
+            self._put(item)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+            return True
+        finally:
+            self.not_full.release()
+
+
+_STRUCT_LOG_QUEUE = _StructuredLogQueue(maxsize=5000)
 
 _STRUCT_WRITE_FAILS       = 0
 _STRUCT_WRITE_LOSSES      = 0
@@ -1114,14 +1132,14 @@ def _bounded_struct_value(
     return _redact_value(text, field_name)
 
 
-def _build_struct_log_item(event: str, fields: dict) -> tuple[str, str]:
+def _build_struct_log_item(event: str, fields: dict, *, wall_timestamp: str | None = None) -> tuple[str, str]:
     event_text = _safe_log_text(event)
     event_truncated = len(event_text) > _STRUCT_LOG_STRING_MAX_CHARS
     if event_truncated:
         event_text = "[TRUNCATED_EVENT]"
     else:
         event_text = _redact_value(event_text, "event")
-    record = {"ts": _date(), "event": event_text}
+    record = {"ts": _date() if wall_timestamp is None else wall_timestamp, "event": event_text}
     truncated_fields = []
     added_fields = []
     for index, (key, value) in enumerate(fields.items()):
@@ -1197,6 +1215,24 @@ def log_struct(event: str, **fields) -> bool:
         _log_struct_submit_error("structured log queue", exc)
         return False
     return True
+
+
+def try_log_struct(event: str, **fields) -> bool:
+    """Queue diagnostics with an active writer, using an unsynchronized UTC timestamp."""
+    try:
+        if _logger_worker_status(_STRUCT_WRITER_THREAD, _STRUCT_WRITER_START_UNCERTAIN) == "alive":
+            timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            if _STRUCT_LOG_QUEUE.try_put(_build_struct_log_item(event, fields, wall_timestamp=timestamp)):
+                return True
+    except Exception:
+        pass
+    # Count a rejected event when possible without waiting or writing to stderr.
+    if _STRUCT_DROP_LOCK.acquire(blocking=False):
+        try:
+            _STRUCT_DROP_COUNTER[0] += 1
+        finally:
+            _STRUCT_DROP_LOCK.release()
+    return False
 
 
 _STRUCT_DROP_COUNTER = [0]

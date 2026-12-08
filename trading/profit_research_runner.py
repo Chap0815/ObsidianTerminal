@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Mapping
 
+from bot_utils.order_utils import order_id_text_or_none
 from sqlite_safety import harden_sqlite_connection
 from trading.experiment_registry import register_experiment_trial as register_experiment_trial
 from core.constants import MARKET_REGIME_EVIDENCE_MAX_AGE_SECONDS
@@ -26,8 +27,7 @@ from trading.execution_cost_model import (
     normalize_execution_cost_limit,
     normalize_execution_cost_minimum_samples,
     resolve_execution_cost_notional,
-    validate_execution_cost_arrival,
-    validate_execution_cost_fill,
+    validate_execution_cost_pair,
 )
 from trading.execution_policy import (
     ExecutionPolicyEvidence,
@@ -625,6 +625,17 @@ def _complete_expectancy_campaign(
     opened_at = next(iter(opened))
     if any(value < opened_at for value in closed_values):
         return None, "noncausal_trade_close"
+    if expected_is_sim == 0:
+        partial_orders = set()
+        for row, partial in parsed_rows:
+            if not partial or "exchange_order_id" not in row.keys():
+                continue
+            order_id = order_id_text_or_none(row["exchange_order_id"])
+            if order_id is None:
+                continue
+            if order_id in partial_orders:
+                return None, "repeated_partial_exchange_order"
+            partial_orders.add(order_id)
     profits = [_finite(row["profit_usdt"]) for row in campaign]
     invested_values = [_finite(row["invested_usdt"]) for row in campaign]
     if (
@@ -650,13 +661,14 @@ def _complete_expectancy_campaign(
         "opened_at": opened_at,
         "closed_at": closed_at,
         "terminal_reason": terminal_row["reason"],
+        "position_type": terminal_row["position_type"],
         "profit": profit,
         "invested": invested,
     }, None
 
 
 def _campaign_funding_rejection_reason(campaign, *, normalized_bot: str) -> str | None:
-    """Only the label producer calls this; descriptive cashflows stay visible."""
+    """Apply the label's funding trust policy to each fragment of a position."""
     from trading.funding_evidence import funding_net_label_is_trusted, funding_quality_for_trade
 
     for row in campaign:
@@ -1139,8 +1151,7 @@ def load_execution_cost_observations(
                     rejection_counts["noncausal_candidate_anchor"] += 1
                 continue
         try:
-            validate_execution_cost_arrival(arrival)
-            validate_execution_cost_fill(fill)
+            validate_execution_cost_pair(arrival, fill)
             observed_notional = resolve_execution_cost_notional(
                 notional, arrival
             )
@@ -2156,6 +2167,8 @@ def _empty_exit_evidence_report(*, schema_ready: bool = True) -> dict:
         "terminal_exits": 0,
         "by_class": {},
         "by_scope": {},
+        "booked_pnl_by_scope": {},
+        "funding_proof_by_scope": {},
         "training_label_policy": "strategy_exit_only",
         "position_integrity": {
             "trade_fragments": 0,
@@ -2200,16 +2213,96 @@ def _canonical_exit_scope(campaign: list[sqlite3.Row]) -> tuple[str, int] | None
     return _canonical_exit_bot(row["bot_name"], row["is_sim"])
 
 
-def build_exit_evidence_report(root: str | Path) -> dict:
-    """Classify exits from complete, scope-canonical independent positions."""
+def _complete_live_futures_exit_generations(campaign):
+    """Separate reused FUTURES LIVE IDs only when each booking is anchored."""
+    first = campaign[0]
+    symbol, side = first["symbol"], first["position_type"]
+    if not symbol or side not in {"LONG", "SHORT"}:
+        return []
+    by_open = defaultdict(list)
+    for row in campaign:
+        if (
+            row["bot_name"] != first["bot_name"]
+            or row["is_sim"] != 0
+            or row["symbol"] != symbol
+            or row["position_type"] != side
+            or row["is_futures"] != 1
+        ):
+            return []
+        opened = _utc_datetime(row["buy_time"])
+        if opened is None:
+            return []
+        by_open[opened].append(row)
+    if len(by_open) < 2:
+        return []
+
+    generations = []
+    seen_orders = set()
+    previous_close = None
+    for opened, fragments in sorted(by_open.items()):
+        if previous_close is not None and opened <= previous_close:
+            return []
+        orders = {row["exchange_order_id"] for row in fragments}
+        if any(
+            not isinstance(order, str)
+            or not 1 <= len(order) <= 256
+            or order != order.strip()
+            or any(ord(char) < 32 or ord(char) == 127 for char in order)
+            for order in orders
+        ):
+            return []
+        if seen_orders.intersection(orders):
+            return []
+        complete, rejection = _complete_expectancy_campaign(
+            fragments, normalized_bot="FUTURES", expected_is_sim=0,
+        )
+        if rejection is not None or complete is None:
+            return []
+        generations.append((fragments, complete))
+        seen_orders.update(orders)
+        previous_close = complete["closed_at"]
+    return generations
+
+
+def _sum_booked_profit(profits) -> float | None:
+    """Sum the recorded PnL once, with an explicit unknown on overflow."""
+    try:
+        total = math.fsum(profits)
+    except (OverflowError, ValueError):
+        return None
+    return total if math.isfinite(total) else None
+
+
+def build_exit_evidence_report(
+    root: str | Path, *, booked_window: tuple[datetime, datetime] | None = None,
+) -> dict:
+    """Classify complete positions and optionally limit booked PnL by terminal close."""
+    from trading.funding_evidence import MAX_FUNDING_EVIDENCE_BYTES
+
+    window_metadata = {}
+    if booked_window is not None:
+        if not isinstance(booked_window, tuple) or len(booked_window) != 2 or any(
+            not isinstance(bound, datetime) or bound.utcoffset() is None for bound in booked_window
+        ):
+            raise ValueError("booked PnL requires both timezone-aware window bounds")
+        start, end = (_utc_datetime(bound) for bound in booked_window)
+        if start is None or end is None:
+            raise ValueError("booked PnL bounds must be representable in UTC")
+        if start >= end:
+            raise ValueError("booked PnL window must start before it ends")
+        booked_window = start, end
+        window_metadata["booked_window"] = {
+            "from_utc": start.isoformat(), "until_utc": end.isoformat(), "basis": "terminal_close_half_open",
+        }
     path = Path(root) / "data" / "trading_bot.db"
+    empty_report = {**_empty_exit_evidence_report(schema_ready=False), **window_metadata}
     try:
         conn = _read_connection(path)
     except FileNotFoundError:
-        return _empty_exit_evidence_report(schema_ready=False)
+        return empty_report
     try:
         if not _table_exists(conn, "trades"):
-            return _empty_exit_evidence_report(schema_ready=False)
+            return empty_report
         columns = {
             str(row["name"]) for row in conn.execute("PRAGMA table_info(trades)")
         }
@@ -2218,12 +2311,19 @@ def build_exit_evidence_report(root: str | Path) -> dict:
             "invested_usdt", "is_sim", "is_partial",
         }
         if not required <= columns:
-            return _empty_exit_evidence_report(schema_ready=False)
-        optional_columns = ("reason", "symbol", "is_futures", "position_type")
+            return empty_report
+        optional_columns = (
+            "reason", "symbol", "is_futures", "position_type", "funding_paid", "exchange_order_id",
+        )
         optional_sql = [
             name if name in columns else f"NULL AS {name}"
             for name in optional_columns
         ]
+        optional_sql.append(
+            "CASE WHEN length(CAST(funding_evidence_json AS BLOB)) "
+            f"<= {MAX_FUNDING_EVIDENCE_BYTES} THEN funding_evidence_json END AS funding_evidence_json"
+            if "funding_evidence_json" in columns else "NULL AS funding_evidence_json"
+        )
         rows = conn.execute(
             "SELECT rowid AS _row_id, entry_id, bot_name, buy_time, sell_time, "
             "profit_usdt, invested_usdt, is_partial, is_sim, "
@@ -2236,6 +2336,8 @@ def build_exit_evidence_report(root: str | Path) -> dict:
 
     by_class: Counter = Counter()
     by_scope: dict[str, Counter] = defaultdict(Counter)
+    scoped_positions = defaultdict(list)
+    funding_proof_by_scope = defaultdict(lambda: {"verified_positions": 0, "unverified_positions": 0})
     rejections: Counter = Counter()
     unkeyed_fragments = 0
     grouped: dict[tuple, list[sqlite3.Row]] = defaultdict(list)
@@ -2273,14 +2375,68 @@ def build_exit_evidence_report(root: str | Path) -> dict:
             normalized_bot=bot,
             expected_is_sim=is_sim,
         )
-        if rejection_reason is not None or complete is None:
+        if rejection_reason is None and complete is not None:
+            generations = [(campaign, complete)]
+        elif scope == ("FUTURES", 0) and rejection_reason == "terminal_count_invalid":
+            generations = _complete_live_futures_exit_generations(campaign)
+        else:
+            generations = []
+        if not generations:
             rejections[rejection_reason or "invalid_trade_position"] += 1
             continue
-        exit_class = classify_exit_reason(complete["terminal_reason"])
         mode = "SIM" if is_sim == 1 else "LIVE"
-        by_class[exit_class] += 1
-        by_scope[f"{bot}|{mode}"][exit_class] += 1
-        valid_positions += 1
+        scoped_name = f"{bot}|{mode}"
+        for fragments, position in generations:
+            exit_class = classify_exit_reason(position["terminal_reason"])
+            by_class[exit_class] += 1
+            by_scope[scoped_name][exit_class] += 1
+            if booked_window is None or booked_window[0] <= position["closed_at"] < booked_window[1]:
+                scoped_positions[scoped_name].append((exit_class, position))
+                if bot in {"FUTURES", "FUTREND", "CROSS"}:
+                    proof = _campaign_funding_rejection_reason(fragments, normalized_bot=bot)
+                    field = "verified_positions" if proof is None else "unverified_positions"
+                    funding_proof_by_scope[scoped_name][field] += 1
+            valid_positions += 1
+    booked_pnl = {}
+    for scope, positions in sorted(scoped_positions.items()):
+        is_cross = scope in {"CROSS|SIM", "CROSS|LIVE"}
+        profits_by_class = defaultdict(list)
+        disaster_profits = []
+        disaster_positions_by_side = defaultdict(list)
+        for exit_class, position in positions:
+            profit = position["profit"]
+            profits_by_class[exit_class].append(profit)
+            reason = position["terminal_reason"]
+            if is_cross and isinstance(reason, str) and reason.strip().lower() == "cross disaster-stop":
+                disaster_profits.append(profit)
+                side = _candidate_direction(position["position_type"]) or "UNKNOWN"
+                disaster_positions_by_side[side].append(position)
+        booked = {
+            "closed_positions": len(positions),
+            "utc_close_dates": len({position["closed_at"].date() for _, position in positions}),
+            "booked_profit_usdt": _sum_booked_profit(position["profit"] for _, position in positions),
+            "booked_profit_usdt_by_exit_class": {
+                exit_class: _sum_booked_profit(profits)
+                for exit_class, profits in sorted(profits_by_class.items())
+            },
+        }
+        if is_cross:
+            booked["disaster_stops"] = {
+                "closed_positions": len(disaster_profits),
+                "booked_profit_usdt": _sum_booked_profit(disaster_profits),
+                "by_side": {
+                    side: {
+                        "closed_positions": len(group),
+                        "booked_profit_usdt": _sum_booked_profit(position["profit"] for position in group),
+                        "utc_entry_hours": len({
+                            position["opened_at"].replace(minute=0, second=0, microsecond=0)
+                            for position in group
+                        }),
+                    }
+                    for side, group in sorted(disaster_positions_by_side.items())
+                },
+            }
+        booked_pnl[scope] = booked
     return {
         "terminal_exits": valid_positions,
         "by_class": dict(sorted(by_class.items())),
@@ -2288,6 +2444,9 @@ def build_exit_evidence_report(root: str | Path) -> dict:
             scope: dict(sorted(counts.items()))
             for scope, counts in sorted(by_scope.items())
         },
+        "booked_pnl_by_scope": booked_pnl,
+        "funding_proof_by_scope": dict(sorted(funding_proof_by_scope.items())),
+        **window_metadata,
         "training_label_policy": "strategy_exit_only",
         "position_integrity": {
             "trade_fragments": len(rows),
@@ -2375,11 +2534,13 @@ def build_research_status(
     minimum_cost_samples: int = 50,
     minimum_expectancy_rows: int = 1_200,
     settled_funding_provider=None,
+    booked_window: tuple[datetime, datetime] | None = None,
 ) -> dict:
     required_expectancy_rows = _positive_integer(
         minimum_expectancy_rows, "minimum_expectancy_rows"
     )
     project = Path(root)
+    exit_evidence = build_exit_evidence_report(project, booked_window=booked_window)
     expectancy = {}
     for bot in EXPECTANCY_FEATURES:
         expectancy[bot] = {}
@@ -2418,7 +2579,7 @@ def build_research_status(
         "ofi": build_ofi_report(project),
         "carry": build_carry_preview(project),
         "expectancy": expectancy,
-        "exit_evidence": build_exit_evidence_report(project),
+        "exit_evidence": exit_evidence,
         "experiments": _registry_status(project),
         **({"funding_cost_diagnostics": build_settled_funding_diagnostics(project, settled_funding_provider)}
            if settled_funding_provider is not None else {}),

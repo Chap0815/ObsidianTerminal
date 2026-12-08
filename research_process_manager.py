@@ -22,6 +22,7 @@ class ResearchProcessManager:
         self._job = None
         self._threads = []
         self._run_id = self._request_id = self._runtime_root = None
+        self._bot = 'TREND'
         self._runtime_pid = self._terminal = self._error = None
         self._deadline_reason = None
         self._state = 'idle'
@@ -37,7 +38,7 @@ class ResearchProcessManager:
         # Call under the manager lock. The watcher exits on _dead separately.
         return self._dead and not any(thread.is_alive() for thread in self._threads)
 
-    def start(self, workspace_base: Path, *, gui_lab_manifest: Path | None = None,
+    def start(self, workspace_base: Path, *, bot: str | None = None, gui_lab_manifest: Path | None = None,
               gui_lab_sha256: str | None = None) -> str:
         """Explicitly create a fresh empty namespace; never adopt existing state."""
         from research_runtime import _resolve_without_reparse, _validate_runtime_root
@@ -47,6 +48,8 @@ class ResearchProcessManager:
 
         if gui_lab_manifest is None and gui_lab_sha256 is not None:
             raise ValueError('a serving LAB digest requires a selected manifest')
+        if bot is not None and (type(bot) is not str or bot not in ('TREND', 'SPOT') or gui_lab_manifest is not None):
+            raise ValueError('explicit TREND or SPOT training bot required')
         with self._lock:
             self._refresh()
             if not self._retired():
@@ -79,6 +82,8 @@ class ResearchProcessManager:
             if not _resolve_without_reparse(tmp).is_dir():
                 raise ValueError('real workspace tmp directory required')
             self._serving_gui = gui_lab_manifest is not None
+            self._bot = None if self._serving_gui else (bot or 'TREND')
+            self._allowed = ()
             self._gui_actions_sent = 0
             self._run_id, self._request_id, self._runtime_root = run_id, uuid.uuid4().hex, runtime
             self._runtime_pid = self._terminal = self._error = self._pending = None
@@ -102,17 +107,20 @@ class ResearchProcessManager:
             env.pop(LAB_PROFILE_ENV, None)
             env.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
             executable = sys.executable
+            selection = []
             if gui_lab_manifest is not None:
                 env[LAB_PROFILE_ENV] = str(lab_profile.path)
                 from launcher.config.settings import _get_python_exe
                 executable = _get_python_exe()  # Console pipe semantics, hidden by CREATE_NO_WINDOW.
+                selection = ['--serving-gui', '--lab-manifest', str(gui_lab_manifest), '--lab-sha256', gui_lab_sha256]
+            elif self._bot == 'SPOT':
+                selection = ['--bot', 'SPOT']
             try:
                 proc = self._spawn(
                     command=[executable, '-I', '-B', '-X', 'utf8',
                              str(source / 'research_worker.py'), '--runtime-root', str(runtime),
-                             '--run-id', run_id, '--request-id', self._request_id]
-                            + (['--serving-gui', '--lab-manifest', str(gui_lab_manifest), '--lab-sha256', gui_lab_sha256]
-                               if gui_lab_manifest is not None else []), cwd=source,
+                             '--run-id', run_id, '--request-id', self._request_id] + selection,
+                    cwd=source,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     close_fds=True, env=env,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -258,6 +266,8 @@ class ResearchProcessManager:
             raise ValueError('corpus/fit and integer job duration 1..900 required')
         with self._lock:
             self._refresh()
+            if self._bot == 'SPOT' and mode != 'corpus':
+                raise ValueError('SPOT research supports corpus only')
             if self._dead or self._cancelled or self._pending is not None or self._job_deadline is not None:
                 raise RuntimeError('one live uncancelled request per run required')
             now = time.monotonic_ns()
@@ -325,6 +335,8 @@ class ResearchProcessManager:
                 raise ValueError('unbound or replayed ready')
             if getattr(self, '_serving_gui', False) and message['allowed_modes'] != []:
                 raise ValueError('serving GUI has no training modes')
+            if self._bot == 'SPOT' and message['allowed_modes'] != ['corpus']:
+                raise ValueError('SPOT child must advertise only corpus')
             self._runtime_pid = message['runtime_pid']
             self._allowed = tuple(message['allowed_modes'])
             self._state = 'cancelling' if self._cancelled else 'ready'
@@ -509,7 +521,7 @@ class ResearchProcessManager:
         with self._lock:
             self._refresh()
             retired = self._retired()
-            return dict(state=self._state, run_id=self._run_id, runtime_pid=self._runtime_pid,
+            return dict(state=self._state, bot=self._bot, run_id=self._run_id, runtime_pid=self._runtime_pid,
                 resources_closed=retired and self._terminal is not None and self._eof and self._error is None,
                 active=not retired, error_type=self._error or self._deadline_reason,
                 job_deadline_ns=self._job_deadline, stop_deadline_ns=self._stop_deadline)

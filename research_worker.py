@@ -21,6 +21,7 @@ def _arguments(argv):
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--request-id', required=True)
     parser.add_argument('--max-job-seconds', type=int, default=900)
+    parser.add_argument('--bot', choices=('TREND', 'SPOT'))
     parser.add_argument('--serving-gui', action='store_true')
     parser.add_argument('--serving-bot', action='store_true')
     parser.add_argument('--lab-manifest')
@@ -166,6 +167,8 @@ def main(argv=None):
     args = _arguments(argv)
     if args.serving_gui and args.serving_bot:
         raise ValueError('one explicit serving role required')
+    if args.bot is not None and (args.serving_gui or args.serving_bot):
+        raise ValueError('training bot selection cannot alter serving')
     if args.serving_bot:
         if args.lab_manifest is not None or args.lab_sha256 is not None or any(type(v) is not int or v <= 0 for v in (
                 args.startup_gate, args.control_read_handle, args.control_write_handle)):
@@ -190,17 +193,22 @@ def main(argv=None):
     reader, writer = open_child_endpoint()
     from research_control_state import ChildSession
     from research_child import prepare_research_child, current_research_actor
-    session = ChildSession(args.run_id, os.getpid(), expected_request_id=args.request_id)
+    spot = args.bot == 'SPOT'
+    modes = ('corpus',) if spot else ('corpus', 'fit')
+    session = ChildSession(args.run_id, os.getpid(), expected_request_id=args.request_id,
+                           **({'allowed_modes': modes} if spot else {}))
     actor = control = coordinator = primary = None
     terminal = 'failed'
     try:
         actor = prepare_research_child(runtime_root=args.runtime_root,
             registration_request_id='research-' + args.run_id,
-            deadline=time.monotonic() + 180.)
+            deadline=time.monotonic() + 180., **({'bot': 'SPOT'} if spot else {}))
+        if spot and (actor.host.BOT_NAME != 'SPOT' or actor.host.simulation is not True):
+            raise RuntimeError('original SPOT SIM actor required')
         control = ChildControl(actor, session, reader, writer)
         control.start()  # Bootstrap's genuine quiet-thread requirement has ended.
         control.send(dict(kind='ready', schema_version=1, run_id=args.run_id,
-                          runtime_pid=os.getpid(), allowed_modes=['corpus', 'fit']))
+                          runtime_pid=os.getpid(), allowed_modes=list(modes)))
         if session.begin_run():  # Atomic DATA lifecycle point; no lock across run.
             actor.run()  # Always the actual original process Main.
         control.run_finished.set()

@@ -302,7 +302,7 @@ def _validate_monitor_position_reservations(events):
 
 def _validate(graph, deadline, *, allow_funding_transport_errors=False, funding_plan=None,
               family=None, monitor_row=False, joined_close=False, fair_expiry=False, create_expiry=False,
-              physical_partial_recovery=False):
+              physical_family=None):
     _preflight = _close_preflight if family is None else _recovery_preflight
     from trading.original_close_graph_contract import (
         CLOSE_GRAPH_KIND, FALSE_FIELDS, ROOT_SERVICE, EXCHANGE_SERVICES,
@@ -316,9 +316,9 @@ def _validate(graph, deadline, *, allow_funding_transport_errors=False, funding_
         validate_close_graph_pair = family.validate_recovery_graph_pair
     outer = _OUTER if family is None else _OUTER | _RECOVERY_OUTER
     _preflight(graph, deadline)
-    if monitor_row or physical_partial_recovery:
+    if monitor_row or physical_family is not None:
         from core.original_close_graph_reader import _current_futrend_family
-        current_family = 'monitor_row' if monitor_row else 'physical_partial_recovery'
+        current_family = 'monitor_row' if monitor_row else physical_family
         CLOSE_GRAPH_KIND, ROOT_SERVICE, _, validate_close_graph_pair, owner, held = (
             _current_futrend_family(current_family))
         if monitor_row:
@@ -343,7 +343,7 @@ def _validate(graph, deadline, *, allow_funding_transport_errors=False, funding_
     if type(records) is not list or type(pairs) is not list or len(records) > 10000 or len(pairs) > 5000:
         raise UnsupportedCloseReplay('original close graph exceeds its bounded roster')
     events = [root, *[row['event'] for row in records], final]
-    if family is None and not monitor_row and not physical_partial_recovery and not joined_close:
+    if family is None and not monitor_row and physical_family is None and not joined_close:
         from trading.original_close_graph_contract import close_event_uses_mark_deadline
 
         if any(close_event_uses_mark_deadline(event) for event in events):
@@ -368,7 +368,7 @@ def _validate(graph, deadline, *, allow_funding_transport_errors=False, funding_
         parent_event = requests_by_hash.get(event['parent_request_sha256'])
         if service in PROTECTIVE_CLOSE_CLOCKS:
             validate_protective_close_clock_parent(root, event, parent_event)
-        if family is None and not monitor_row and not physical_partial_recovery and service == 'service.try_consume_api_call':
+        if family is None and not monitor_row and physical_family is None and service == 'service.try_consume_api_call':
             validate_protective_order_budget(root, event, parent_event)
         if 'protective_dispatch' in event:
             validate_protective_dispatch_root(root, event)
@@ -480,6 +480,28 @@ def _validate(graph, deadline, *, allow_funding_transport_errors=False, funding_
             documents.observe(event['document_after'])
         if event['phase'] == 'request':
             ordinal += 1
+            if event['request']['service'] == 'exchange.mexc_close_market_order':
+                from trading.original_close_graph_contract import document_parts, document_plain_value
+
+                if index < 2:
+                    raise UnsupportedCloseReplay('MEXC close order has no native mode predecessor')
+                mode_start, mode_end = events[index - 2:index]
+                if (mode_start['phase'] != 'request' or mode_end['phase'] != 'completion'
+                        or mode_start['request']['service'] != 'exchange.mexc_close_position_mode'
+                        or mode_end['request_event_id'] != mode_start['record_id']
+                        or not _same(mode_start['receiver'], event['receiver'])
+                        or mode_start['parent_request_sha256'] != event['parent_request_sha256']
+                        or mode_end['outcome']['status'] != 'returned'):
+                    raise UnsupportedCloseReplay('MEXC close order and native mode receiver differ')
+                before, after = event['document_before'], mode_end['document_after']
+                _, close_args, _, _ = document_parts(before)
+                _, _, _, mode_result = document_parts(after, after=True)
+                close_mode = document_plain_value(before, close_args)[3]['positionMode']
+                reply = document_plain_value(after, mode_result)
+                if (type(reply) is not dict or reply.get('success') is not True
+                        or (type(reply.get('code')), reply.get('code')) not in ((int, 0), (str, '0'))
+                        or (type(reply.get('data')), reply.get('data')) not in ((int, close_mode), (str, str(close_mode)))):
+                    raise UnsupportedCloseReplay('MEXC close order differs from its authenticated mode acknowledgement')
             if event['request']['service'] == 'source.public_funding_interval_response':
                 from trading.original_close_graph_contract import validate_public_funding_interval_link
                 if index < 2:
@@ -502,7 +524,7 @@ def _validate(graph, deadline, *, allow_funding_transport_errors=False, funding_
         raise UnsupportedCloseReplay('original close stack is unfinished')
     if monitor_row:
         _validate_monitor_position_reservations(events)
-    if monitor_row or physical_partial_recovery:
+    if monitor_row or physical_family is not None:
         current_family_label = current_family.replace('_', ' ')
         if any(getattr(owner, name) is not function or not proof.matches(function)
                for name, function, proof in held):
@@ -1001,14 +1023,14 @@ def _decode_original_graph_wire(raw, deadline):
 
 def _import_original_graph_payload(value, deadline, *, family=None, allow_funding_transport_errors=False,
                                    monitor_row=False, joined_close=False, fair_expiry=False, create_expiry=False,
-                                   physical_partial_recovery=False):
+                                   physical_family=None):
     from core.original_receipt_store import _validate_record, _validate_witness
     from core.original_close_graph_reader import _bound
     fields={'schema_version','kind','domain','graph','receipts','durable_original_issuer',
         'capability_recovered','continuation_verified','serving_authorized'}
     domain = 'monitor_row' if monitor_row else 'close' if family is None else 'recovery'
-    if physical_partial_recovery:
-        domain = 'physical_partial_recovery'
+    if physical_family is not None:
+        domain = physical_family
     if(type(value)is not dict or set(value)!=fields or type(value['schema_version'])is not int
             or value['schema_version']!=1 or value['kind']!='original_native_graph_export_v1'
             or value['domain']!=domain
@@ -1044,7 +1066,7 @@ def _import_original_graph_payload(value, deadline, *, family=None, allow_fundin
     _root,_final,events=_validate(graph,deadline,family=family,
         allow_funding_transport_errors=allow_funding_transport_errors,monitor_row=monitor_row,
         joined_close=joined_close, fair_expiry=fair_expiry, create_expiry=create_expiry,
-        physical_partial_recovery=physical_partial_recovery)
+        physical_family=physical_family)
     selected={event['record_id']:event for event in events}
     for pair in graph['pairs']:
         for leaf in pair['leaf_records']:selected[leaf['record_id']]=leaf['record']
@@ -1705,16 +1727,25 @@ def import_original_close_graph(raw, *, max_seconds=30., allow_funding_transport
 
 def import_original_physical_partial_recovery_graph(raw, *, max_seconds=30.):
     """Validate exported schema-8 partial recovery DATA without opening a replay host."""
+    return _import_original_physical_partial_wire(raw, max_seconds, 'physical_partial_recovery')
+
+
+def import_original_physical_partial_graph(raw, *, max_seconds=30.):
+    """Validate exported schema-7 initial partial-close DATA without opening a replay host."""
+    return _import_original_physical_partial_wire(raw, max_seconds, 'physical_partial')
+
+
+def _import_original_physical_partial_wire(raw, max_seconds, family):
     if type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30:
-        raise UnsupportedCloseReplay('bounded physical partial recovery import required')
+        raise UnsupportedCloseReplay(f'bounded {family.replace("_", " ")} import required')
     deadline = time.monotonic() + max_seconds
     try:
         value = _decode_original_graph_wire(raw, deadline)
-        return _import_original_graph_payload(value, deadline, physical_partial_recovery=True)
+        return _import_original_graph_payload(value, deadline, physical_family=family)
     except (UnsupportedCloseReplay, TimeoutError):
         raise
     except Exception as error:
-        raise UnsupportedCloseReplay('invalid physical partial recovery wire') from error
+        raise UnsupportedCloseReplay(f'invalid {family.replace("_", " ")} wire') from error
 
 
 _PARTIAL_RECOVERY_ROOT = 'host.physical_partial_recovery'
@@ -1729,18 +1760,54 @@ _PARTIAL_RECOVERY_ROLES = (
     'service.try_consume_api_call', *_PARTIAL_RECOVERY_CLOCK, _PARTIAL_RECOVERY_POSITIONS, *_PARTIAL_RECOVERY_CLOCK,
     *_PARTIAL_RECOVERY_CLOCK, _PARTIAL_RECOVERY_CHECKPOINT,
 )
+_RECOVERY_CID_INDEX = _PARTIAL_RECOVERY_ROLES.index(_PARTIAL_RECOVERY_CID)
+_MEXC_PARTIAL_RECOVERY_ROLES = (
+    *_PARTIAL_RECOVERY_ROLES[:_RECOVERY_CID_INDEX],
+    'service.try_consume_api_call', *_PARTIAL_RECOVERY_ROLES[_RECOVERY_CID_INDEX:],
+)
 _PARTIAL_RECOVERY_EXTERNAL = frozenset({
     _PARTIAL_RECOVERY_CID, _PARTIAL_RECOVERY_POSITIONS, 'service.try_consume_api_call', *_PARTIAL_RECOVERY_CLOCK,
 })
 
+_PARTIAL_SUBMIT_ROOT = 'host.physical_partial_tp'
+_PARTIAL_SUBMIT_STATE = ('state.physical_initialize', 'state.physical_reporting', 'state.physical_observation')
+_PARTIAL_SUBMIT_ROLES = (
+    _PARTIAL_SUBMIT_ROOT, 'resolve.host.state', _PARTIAL_SUBMIT_STATE[0], 'exchange.amount_to_precision',
+    'source.uuid4', 'service.utc_time_str', _PARTIAL_SUBMIT_STATE[1], 'context.factory', 'context.enter',
+    'service.try_consume_api_call', *_PARTIAL_RECOVERY_CLOCK, _PARTIAL_RECOVERY_POSITIONS, *_PARTIAL_RECOVERY_CLOCK,
+    'service.try_consume_api_call', *_PARTIAL_RECOVERY_CLOCK, _PARTIAL_RECOVERY_POSITIONS, *_PARTIAL_RECOVERY_CLOCK,
+    'exchange.create_order', 'service.utc_time_str', 'context.exit',
+    'service._find_order_by_client_id', _PARTIAL_RECOVERY_CID, _PARTIAL_SUBMIT_STATE[2],
+)
+_PARTIAL_SUBMIT_EXTERNAL = _PARTIAL_RECOVERY_EXTERNAL | {
+    'exchange.amount_to_precision', 'source.uuid4', 'exchange.create_order',
+}
+_MEXC_CLOSE_MODE = 'exchange.mexc_close_position_mode'
+_MEXC_CLOSE_POST = 'exchange.mexc_close_market_order'
+_MEXC_CLOSE_PORTS = frozenset({_MEXC_CLOSE_MODE, _MEXC_CLOSE_POST})
+_MARKET_SUBMIT_INDEX = _PARTIAL_SUBMIT_ROLES.index('exchange.create_order')
+_PARTIAL_SUBMIT_CID_INDEX = _PARTIAL_SUBMIT_ROLES.index(_PARTIAL_RECOVERY_CID)
+_ARCHIVED_MEXC_PARTIAL_SUBMIT_ROLES = (
+    *_PARTIAL_SUBMIT_ROLES[:_MARKET_SUBMIT_INDEX],
+    'service.try_consume_api_call', _MEXC_CLOSE_MODE, _MEXC_CLOSE_POST,
+    *_PARTIAL_SUBMIT_ROLES[_MARKET_SUBMIT_INDEX + 1:],
+)
+_MEXC_PARTIAL_SUBMIT_ROLES = (
+    *_PARTIAL_SUBMIT_ROLES[:_MARKET_SUBMIT_INDEX],
+    'service.try_consume_api_call', 'service.try_consume_api_call', _MEXC_CLOSE_MODE, _MEXC_CLOSE_POST,
+    *_PARTIAL_SUBMIT_ROLES[_MARKET_SUBMIT_INDEX + 1:_PARTIAL_SUBMIT_CID_INDEX],
+    'service.try_consume_api_call', *_PARTIAL_SUBMIT_ROLES[_PARTIAL_SUBMIT_CID_INDEX:],
+)
+_MEXC_PARTIAL_SUBMIT_EXTERNAL = (_PARTIAL_SUBMIT_EXTERNAL - {'exchange.create_order'}) | _MEXC_CLOSE_PORTS
+
 
 class _PhysicalPartialRecoveryTape:
-    def __init__(self, events, deadline):
+    def __init__(self, events, deadline, *, external=_PARTIAL_RECOVERY_EXTERNAL):
         self.deadline = deadline
         self.stopped = threading.Event()
         self.cursor = 0
         self.pairs = [(start, end) for start, end in zip(events, events[1:])
-                      if start['phase'] == 'request' and start['request']['service'] in _PARTIAL_RECOVERY_EXTERNAL]
+                      if start['phase'] == 'request' and start['request']['service'] in external]
         if any(end['phase'] != 'completion' or end['request_event_id'] != start['record_id']
                for start, end in self.pairs):
             raise UnsupportedCloseReplay('physical recovery external request has native children')
@@ -1764,7 +1831,9 @@ class _PhysicalPartialRecoveryTape:
 
 
 class _PhysicalPartialRecoverySession(_Session):
-    def __init__(self, graph, host, io, events, leaf, lease):
+    sdk_roles = frozenset({_PARTIAL_RECOVERY_CID, _PARTIAL_RECOVERY_POSITIONS})
+
+    def __init__(self, graph, host, io, events, leaf, lease, *, mexc_recovery_budget=False):
         super().__init__(graph, host, io, events)
         self.family = 'physical_partial_recovery'
         self.outer = _PARTIAL_RECOVERY_EXTERNAL
@@ -1772,6 +1841,7 @@ class _PhysicalPartialRecoverySession(_Session):
         self.lease = lease
         self.checkpoint = leaf
         self.checkpoint_verified = False
+        self.mexc_recovery_budget_replay = mexc_recovery_budget
 
     def _require_sdk(self, role, function):
         from trading.original_close_capture import _position_request_target
@@ -1781,10 +1851,14 @@ class _PhysicalPartialRecoverySession(_Session):
                 or function.__self__ is not current or not _same_lease(self.lease, lease)
                 or (role == _PARTIAL_RECOVERY_POSITIONS and not _position_request_target(self.host, function))):
             raise UnsupportedCloseReplay('physical recovery SDK receiver or lease changed')
+        if self.mexc_recovery_budget_replay or getattr(self, 'mexc_native_close_replay', False):
+            from trading.original_persistence_receipts import require_credential_capture_binding
+
+            require_credential_capture_binding(self.host, self.events[0]['scope'], self.exchange, receiver=current)
 
     def _begin(self, role, function, args, kwargs, **options):
         from trading.original_close_capture import _MexcExternalOrderBinding
-        if role in (_PARTIAL_RECOVERY_CID, _PARTIAL_RECOVERY_POSITIONS):
+        if role in self.sdk_roles:
             self._require_sdk(role, function)
         if role == _PARTIAL_RECOVERY_CID:
             options['binding'] = _MexcExternalOrderBinding(self, function)
@@ -1792,7 +1866,7 @@ class _PhysicalPartialRecoverySession(_Session):
 
     def _target_unchanged(self, start):
         role = start['request']['service']
-        if role in (_PARTIAL_RECOVERY_CID, _PARTIAL_RECOVERY_POSITIONS):
+        if role in self.sdk_roles:
             self._require_sdk(role, self.targets[start['record_id']][0])
         super()._target_unchanged(start)
 
@@ -1831,17 +1905,118 @@ class _PhysicalPartialRecoverySession(_Session):
             raise _Abort('physical recovery checkpoint differs') from error
 
 
-def _invoke_physical_partial_recovery_replay(host, function, args, kwargs, frame):
+class _PhysicalPartialSubmitSession(_PhysicalPartialRecoverySession):
+    sdk_roles = (_PhysicalPartialRecoverySession.sdk_roles
+                 | {'exchange.create_order', 'exchange.amount_to_precision'} | _MEXC_CLOSE_PORTS)
+
+    def __init__(self, graph, host, io, events, leaves, lease, *, mexc_native_close):
+        super().__init__(graph, host, io, events, None, lease)
+        self.family = 'physical_partial'
+        self.mexc_native_close_replay = mexc_native_close
+        self.mexc_close_submit_seen = False
+        self.outer = _MEXC_PARTIAL_SUBMIT_EXTERNAL if mexc_native_close else _PARTIAL_SUBMIT_EXTERNAL
+        self.leaves = leaves
+        self.initial_revision = None
+        self.verified_writes = []
+
+    def _require_sdk(self, role, function):
+        if role == 'exchange.amount_to_precision':
+            from trading.spot_cash_native_collect import _receiver, _same_lease
+            _, lease, _ = _receiver(self.exchange)
+            if (self.host.ex is not self.exchange or type(function) is not MethodType
+                    or function.__self__ is not self.exchange.base or not _same_lease(self.lease, lease)):
+                raise UnsupportedCloseReplay('physical submit precision lost its original SDK base')
+        else:
+            super()._require_sdk(role, function)
+            if role in _MEXC_CLOSE_PORTS:
+                import ccxt
+                from config.native_tls_policy import _PinnedSession
+
+                if (type(function.__self__) is not ccxt.mexc or function.__func__ is not ccxt.mexc.fetch2
+                        or type(function.__self__.session) is not _PinnedSession):
+                    raise UnsupportedCloseReplay('physical submit lost the original pinned MEXC transport receiver')
+
+    def invoke(self, role, function, args, kwargs, *, external=False, graph_role='call'):
+        if role == 'service.try_consume_api_call' and args == ('mexc_contract_close_position_mode',):
+            from trading.original_close_graph_contract import document_parts, document_plain_value
+
+            self._check()
+            snapshot = self.events[self.cursor]['document_before']
+            _, _, options_token, _ = document_parts(snapshot)
+            recorded = document_plain_value(snapshot, options_token)
+            recorded_deadline = recorded.get('deadline_monotonic')
+            live_deadline = kwargs.get('deadline_monotonic')
+            if (type(recorded_deadline) is not float or not 0 < recorded_deadline < math.inf
+                    or type(live_deadline) is not float or not time.monotonic() < live_deadline < math.inf):
+                raise _Abort('MEXC replay position-mode reservation lost its valid deadline')
+            # Only the recorded budget port sees the captured absolute clock.
+            # The surrounding replay still uses its own real timeout.
+            kwargs = {**kwargs, 'deadline_monotonic': recorded_deadline}
+        if role in ('exchange.create_order', _MEXC_CLOSE_POST):
+            state = self.host.state
+            if role == _MEXC_CLOSE_POST:
+                body = args[3]
+                base = self.events[0]['close_invocation']['caller_facts']['symbol'].split('/', 1)[0]
+                row = state.get(base)
+                if (type(row) is not dict or row.get('partial_exit_client_order_id') != body.get('externalOid')
+                        or row.get('partial_exit_requested_amount') != body.get('vol')):
+                    raise _Abort('MEXC physical replay POST differs from its persisted partial intent')
+                self.mexc_close_submit_seen = True
+            else:
+                base = args[0].split('/', 1)[0]
+            with state._lock:
+                guard_count = state._registry_order_inflight.get(base, 0)
+            if guard_count != 1 or self.verified_writes != list(_PARTIAL_SUBMIT_STATE[:2]):
+                raise _Abort('physical submit Create lacks its durable intent and active order guard')
+        if role not in _PARTIAL_SUBMIT_STATE:
+            return super().invoke(role, function, args, kwargs, external=external, graph_role=graph_role)
+        from bot_utils.trade_state import TradeState
+        from trading.futrend_close_policy import _physical_claim_mirror
+
+        try:
+            start, views = self._begin(role, function, args, kwargs, graph_role=graph_role)
+            state = self.host.state
+            if (type(state) is not TradeState or type(function) is not MethodType
+                    or function.__self__ is not state or function.__func__ is not TradeState.update_many):
+                raise UnsupportedCloseReplay('physical submit write lost its original State')
+            location, revision = state._db_file, state._persisted_rev
+            _physical_recovery_isolated_store(location)
+            if role == 'state.physical_reporting':
+                initial = self.leaves['state.physical_initialize']['record']['facts']['revision']
+                intent = self.leaves[_PARTIAL_SUBMIT_ROOT]
+                if self.initial_revision is None or revision - self.initial_revision != intent['record']['facts']['revision'] - initial:
+                    raise UnsupportedCloseReplay('physical submit has no matching durable intent revision')
+                self._verify_durable_state_snapshot(state, location, self.initial_revision, intent)
+                _physical_claim_mirror(self.host, args[0], kwargs['expected_row'])
+            result = function(*args, **kwargs)
+            if result is not True:
+                raise UnsupportedCloseReplay('physical submit State write did not succeed')
+            self._verify_durable_state_snapshot(state, location, revision, self.leaves[role])
+            self._finish(start, views, result)
+            if role == 'state.physical_initialize':
+                self.initial_revision = state._persisted_rev
+            self.verified_writes.append(role)
+            return result
+        except Exception as error:
+            raise _Abort('physical submit State write differs') from error
+
+
+def _invoke_physical_partial_replay(host, function, args, kwargs, frame, kind):
     from trading.original_close_capture import _CLOSE
     session = _CLOSE.get()
     if session is None or session.replay_mode is not True:
         return False, None
-    if (type(session) is not _PhysicalPartialRecoverySession or session.host is not host
+    submit = kind == 'private_partial_tp'
+    expected = _PhysicalPartialSubmitSession if submit else _PhysicalPartialRecoverySession
+    if submit and session.family != 'physical_partial':
+        return False, None
+    if (type(session) is not expected or session.host is not host
             or not session.current() or session.cursor != 0 or session.stack):
-        raise _Abort('physical recovery replay lost its original root scope')
+        raise _Abort('physical partial replay lost its original root scope')
     from trading.original_runtime_capture import _PhysicalCallerFrame
-    binding = _PhysicalCallerFrame(host, 'private_partial_recovery', args, kwargs, frame)
-    result = session.invoke(_PARTIAL_RECOVERY_ROOT, function, args, kwargs, graph_role='root')
+    binding = _PhysicalCallerFrame(host, kind, args, kwargs, frame)
+    result = session.invoke(_PARTIAL_SUBMIT_ROOT if submit else _PARTIAL_RECOVERY_ROOT,
+                            function, args, kwargs, graph_role='root')
     if not binding.matches():
         raise _Abort('physical recovery original wrapper changed during replay')
     return True, result
@@ -1878,34 +2053,68 @@ def replay_original_physical_partial_recovery_graph(raw, *, trusted_host_factory
     The trusted factory owns a dedicated, quiescent research host and disposes
     of its isolated preimage after divergence, including a late checkpoint error.
     """
+    return _replay_physical_partial_graph(
+        raw, trusted_host_factory, max_seconds, family='physical_partial_recovery')
+
+
+def replay_original_physical_partial_graph(raw, *, trusted_host_factory, max_seconds=30.):
+    """Replay one recorded MEXC nonterminal Schema 7 submit on its isolated preimage.
+
+    The Create response is replayed from the graph. The dedicated host owns
+    the actual local State writes and must be discarded after divergence.
+    """
+    return _replay_physical_partial_graph(raw, trusted_host_factory, max_seconds, family='physical_partial')
+
+
+def _replay_physical_partial_graph(raw, trusted_host_factory, max_seconds, *, family):
     if type(max_seconds) not in (int, float) or not 0 < max_seconds <= 30:
-        raise UnsupportedCloseReplay('bounded physical partial recovery replay required')
+        raise UnsupportedCloseReplay('bounded physical partial replay required')
     deadline = time.monotonic() + max_seconds
+    submit = family == 'physical_partial'
     try:
-        graph = _import_original_graph_payload(
-            _decode_original_graph_wire(raw, deadline), deadline, physical_partial_recovery=True)
-        root, _, events = _validate(graph, deadline, physical_partial_recovery=True)
+        graph = _import_original_graph_payload(_decode_original_graph_wire(raw, deadline), deadline, physical_family=family)
+        root, _, events = _validate(graph, deadline, physical_family=family)
         requests = [event for event in events if event['phase'] == 'request']
-        if tuple(event['request']['service'] for event in requests) != _PARTIAL_RECOVERY_ROLES:
-            raise UnsupportedCloseReplay('unsupported physical partial recovery request roster')
-        if (requests[3]['parent_request_sha256'] != requests[2]['request']['sha256']
-                or any(event['parent_request_sha256'] != root['request']['sha256']
-                       for index, event in enumerate(requests[1:], 1) if index != 3)):
-            raise UnsupportedCloseReplay('physical partial recovery request parents differ')
-        leaves = [(pair['request']['request']['service'], leaf) for pair in graph['pairs']
-                  for leaf in pair['leaf_records']]
-        if (len(leaves) != 1 or leaves[0][0] != _PARTIAL_RECOVERY_CHECKPOINT
-                or leaves[0][1]['record']['kind'] != 'state_file_write_ack'):
-            raise UnsupportedCloseReplay('physical partial recovery needs its original checkpoint evidence')
-        tape = _PhysicalPartialRecoveryTape(events, deadline)
+        actual_roles = tuple(event['request']['service'] for event in requests)
+        mexc_native_close = submit and actual_roles == _MEXC_PARTIAL_SUBMIT_ROLES
+        mexc_recovery_budget = not submit and actual_roles == _MEXC_PARTIAL_RECOVERY_ROLES
+        if submit:
+            role_roster = _MEXC_PARTIAL_SUBMIT_ROLES if mexc_native_close else _PARTIAL_SUBMIT_ROLES
+        else:
+            role_roster = _MEXC_PARTIAL_RECOVERY_ROLES if mexc_recovery_budget else _PARTIAL_RECOVERY_ROLES
+        archived_submit = submit and actual_roles == _ARCHIVED_MEXC_PARTIAL_SUBMIT_ROLES
+        if (actual_roles != role_roster and not archived_submit
+                or (submit or mexc_recovery_budget) and root['scope']['venue'] != 'mexc'):
+            raise UnsupportedCloseReplay('unsupported physical partial request roster or venue')
+        if not (mexc_native_close or mexc_recovery_budget):
+            raise UnsupportedCloseReplay('historical physical partial graph has no recorded order recovery budget')
+        lookup_parent = requests[role_roster.index('service._find_order_by_client_id')]['request']['sha256']
+        recovery_budget_request = (requests[role_roster.index(_PARTIAL_RECOVERY_CID) - 1]
+                                   if mexc_native_close or mexc_recovery_budget else None)
+        if any(event['parent_request_sha256'] != (lookup_parent if role == _PARTIAL_RECOVERY_CID or event is recovery_budget_request
+                                                 else root['request']['sha256'])
+               for role, event in zip(role_roster[1:], requests[1:], strict=True)):
+            raise UnsupportedCloseReplay('physical partial request parents differ')
+        leaf_pairs = [(pair['request']['request']['service'], leaf) for pair in graph['pairs']
+                      for leaf in pair['leaf_records']]
+        expected_leaves = (_PARTIAL_SUBMIT_ROOT, *_PARTIAL_SUBMIT_STATE) if submit else (_PARTIAL_RECOVERY_CHECKPOINT,)
+        if (tuple(role for role, _ in leaf_pairs) != expected_leaves
+                or any(leaf['record']['kind'] != 'state_file_write_ack' for _, leaf in leaf_pairs)):
+            raise UnsupportedCloseReplay('physical partial replay needs its original State write evidence')
+        leaves = dict(leaf_pairs)
+        tape = _PhysicalPartialRecoveryTape(events, deadline,
+            external=_MEXC_PARTIAL_SUBMIT_EXTERNAL if mexc_native_close else _PARTIAL_SUBMIT_EXTERNAL
+                     if submit else _PARTIAL_RECOVERY_EXTERNAL)
 
         from bot_utils.thread_exchange import ThreadLocalExchange
         from bot_utils.trade_state import TradeState
         from core.futures_bot import FuturesBot
+        from core.futures_bot_exits import FuturesExitsMixin
         from core.trend_futures_bot import TrendFuturesBot
         from trading.futrend_close_policy import _physical_claim_mirror, _physical_live_row
         from trading.futures_reduce_fill_ledger import runtime_scope
         from trading.original_close_capture import _CLOSE
+        from trading.original_persistence_receipts import require_credential_capture_binding
         from trading.original_runtime_capture import _RUNTIME
         from trading.spot_cash_native_collect import _receiver, _same_lease
 
@@ -1920,22 +2129,41 @@ def replay_original_physical_partial_recovery_graph(raw, *, trusted_host_factory
             scope = runtime_scope(host)
             if any(root['scope'].get(key) != value for key, value in scope.items()):
                 raise UnsupportedCloseReplay('physical recovery original scope differs')
-            _, lease, _ = _receiver(host.ex)
+            receiver, lease, _ = _receiver(host.ex)
+            require_credential_capture_binding(host, root['scope'], host.ex, receiver=receiver)
             facts = root['close_invocation']['caller_facts']
             base = facts['symbol'].split('/', 1)[0]
             row = host.state.get(base)
             if not _same(row, facts['row']) or not _same(_Session._read_isolated_state(state).get(base), row):
                 raise UnsupportedCloseReplay('physical recovery State preimage differs')
-            caller = host._recover_pending_partial_exit
-            if type(caller) is not MethodType or caller.__self__ is not host or caller.__func__ is not TrendFuturesBot._recover_pending_partial_exit:
-                raise UnsupportedCloseReplay('physical recovery needs its original wrapper')
-            session = _PhysicalPartialRecoverySession(graph, host, tape, events, leaves[0][1], lease)
+            if submit:
+                try:
+                    _physical_claim_mirror(host, base, row)
+                except ValueError as error:
+                    raise UnsupportedCloseReplay('physical submit Claim preimage differs') from error
+                caller, target = host._execute_partial_tp, FuturesExitsMixin._execute_partial_tp
+                args = (base, row, *(facts[name] for name in
+                    ('curr', 'move_pct', 'pnl_pct_margin', 'entry', 'liq_price', 'margin', 'lev', 'pos_type')))
+                session = _PhysicalPartialSubmitSession(
+                    graph, host, tape, events, leaves, lease, mexc_native_close=mexc_native_close,
+                )
+            else:
+                caller, target = host._recover_pending_partial_exit, TrendFuturesBot._recover_pending_partial_exit
+                args = (base, row, facts['curr'])
+                session = _PhysicalPartialRecoverySession(
+                    graph, host, tape, events, leaves[_PARTIAL_RECOVERY_CHECKPOINT], lease,
+                    mexc_recovery_budget=mexc_recovery_budget,
+                )
+            if type(caller) is not MethodType or caller.__self__ is not host or caller.__func__ is not target:
+                raise UnsupportedCloseReplay('physical partial replay needs its original wrapper')
             token = _CLOSE.set(session)
             try:
-                result = caller(base, row, facts['curr'])
-                if (result is not True or session.stack or session.targets or session.cursor != len(events)
-                        or tape.cursor != len(tape.pairs) or not session.checkpoint_verified):
-                    raise UnsupportedCloseReplay('physical recovery replay did not consume its recorded execution')
+                result = caller(*args)
+                verified = (session.verified_writes == list(_PARTIAL_SUBMIT_STATE) if submit else session.checkpoint_verified)
+                expected_return = False if submit else True
+                if (result is not expected_return or session.stack or session.targets or session.cursor != len(events)
+                        or tape.cursor != len(tape.pairs) or not verified):
+                    raise UnsupportedCloseReplay('physical partial replay did not consume its recorded execution')
                 tape.remaining()
             finally:
                 _CLOSE.reset(token)
@@ -1945,18 +2173,21 @@ def replay_original_physical_partial_recovery_graph(raw, *, trusted_host_factory
                     or runtime_scope(host) != scope or not _same_lease(lease, final_lease)
                     or any(FuturesBot._runtime_threads(host).values())):
                 raise UnsupportedCloseReplay('physical recovery final owner or store differs')
-            expected = leaves[0][1]['record']['facts']['snapshot'][base]
+            expected = leaves[expected_leaves[-1]]['record']['facts']['snapshot'][base]
             final = _physical_live_row(host, base, expected)
             _physical_claim_mirror(host, base, final)
+            if submit and state_owner._registry_order_inflight:
+                raise UnsupportedCloseReplay('physical submit retained an active State order guard')
             tape.remaining()
         return dict(state='REPLAYED', consumed_event_pairs=len(events)//2, external_answers=tape.cursor,
-                    native_execution_replay_verified=True, checkpoint_verified=True,
+                    native_execution_replay_verified=True, checkpoint_verified=not submit,
                     durable_original_issuer='UNKNOWN', original_first_ack_verified=False,
                     account_truth_verified=False, source_authority_verified=False, serving_authorized=False)
     except UnsupportedCloseReplay:
         raise
     except (_Abort, Exception) as error:
-        raise UnsupportedCloseReplay('physical partial recovery replay diverged') from error
+        detail = 'physical partial submit replay diverged' if submit else 'physical partial recovery replay diverged'
+        raise UnsupportedCloseReplay(detail) from error
 
 def import_original_monitor_row_graph(raw, *, max_seconds=30.):
     """Import bounded schema-17 monitor row DATA without a nested Close."""

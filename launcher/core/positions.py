@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from contextlib import ExitStack
 from datetime import datetime, timezone
 
 from bot_utils.api_budget import (
@@ -46,6 +47,7 @@ from bot_utils.trade_state import (
 )
 from launcher.config.settings import BOT_META, PROJECT_ROOT
 from sqlite_safety import SQLiteMigrationRequired
+from trading.cross_close_evidence import FIELD as CROSS_CLOSE_FIELD
 
 
 def _utc_now_str() -> str:
@@ -125,6 +127,15 @@ class _LauncherCloseBudgetUnavailable(RuntimeError):
 
 def _create_futures_close_order_budgeted(ex, symbol_full: str, side: str,
                                          amount: float, params: dict):
+    from bot_utils.futures_order import (
+        _is_mexc_swap_symbol, _mexc_market_close_receiver, create_order_with_retry,
+    )
+
+    if _is_mexc_swap_symbol(ex, symbol_full) and _mexc_market_close_receiver(ex) is not None:
+        return create_order_with_retry(
+            ex, symbol_full, side, amount, params,
+            shutdown_event=None, max_attempts=1, action_label='launcher_futures_close',
+        )
     try:
         reservation = try_consume_api_call(
             "launcher_futures_close_create_order",
@@ -480,7 +491,13 @@ def _futures_dashboard_matches_json_generation(
         return True
     local_id = _causal_entry_id_or_none(raw_local_id)
     dashboard_id = _causal_entry_id_or_none(dashboard_row.get("entry_id"))
-    return local_id is not None and dashboard_id == local_id
+    buy_time = json_row.get("buy_time") or json_row.get("opened_at")
+    return (
+        local_id is not None
+        and dashboard_id == local_id
+        and _valid_buy_time(buy_time)
+        and dashboard_row.get("opened_at") == buy_time
+    )
 
 
 def _invalid_json_position_rows(state: dict) -> list:
@@ -624,17 +641,36 @@ def _launcher_futures_close_funding(
     bot_name: str | None = None, exchange_order_id: str | None = None,
 ) -> float | None:
     """Resolve the complete close window before freezing realized accounting."""
-    from bot_utils.futures_funding import fetch_or_estimate_funding, fetch_realized_funding
+    from bot_utils.futures_funding import (
+        fetch_or_estimate_funding, fetch_realized_funding, has_pending_funding_scope_conflict,
+    )
     from bot_utils.fee_math import safe_remaining_funding
 
     opened = row.get("opened_at") or row.get("buy_time")
     resolution = _resolution_evidence if isinstance(_resolution_evidence, dict) else {}
     resolution.clear()
-    from trading.position_cash_runtime import is_position_cash_candidate, resolve_position_cash_fragment
+    from trading.position_cash_runtime import (
+        is_mexc_whole_position_cash, mexc_whole_close_client_id, resolve_mexc_whole_position_cash,
+        is_position_cash_candidate, resolve_position_cash_fragment,
+    )
     cash_size = _positive_finite(row.get("entry_contract_size"))
     native_row = dict(row)
+    raw = row.get('_raw_json_state')
     native_row.setdefault("buy_time", opened)
     native_symbol = symbol_full.split('/')[0]
+    mexc_row = {**native_row, **raw} if isinstance(raw, dict) else native_row
+    if is_mexc_whole_position_cash(ex, mexc_row, bot_name=bot_name):
+        resolved = resolve_mexc_whole_position_cash(ex, bot_name=bot_name, symbol=native_symbol,
+            row=mexc_row, sell_time=until_time, closed_amount=amount,
+            contract_size=_positive_finite(mexc_row.get('entry_contract_size'))
+                          or _positive_finite(mexc_row.get('contract_size')),
+            exchange_order_id=exchange_order_id, close_client_order_id=mexc_whole_close_client_id(mexc_row))
+        if resolved is None:
+            return None
+        cost, evidence = resolved
+        resolution.update(source='private_position_payments', position_cash_evidence=evidence,
+                          mexc_close_execution_time=evidence['binding']['sell_time'])
+        return cost
     if is_position_cash_candidate(native_row, bot_name=bot_name, symbol=native_symbol,
                                   contract_size=cash_size):
         resolved = resolve_position_cash_fragment(ex, bot_name=bot_name, symbol=native_symbol,
@@ -645,6 +681,8 @@ def _launcher_futures_close_funding(
         cost, evidence = resolved
         resolution.update(source='private_position_payments', position_cash_evidence=evidence)
         return cost
+    if has_pending_funding_scope_conflict(row):
+        return None
     full_notional = notional * original_amount / amount
     if not math.isfinite(full_notional) or full_notional <= 0:
         return None
@@ -897,16 +935,18 @@ def _validate_futures_inventory_rows(futures_rows: list) -> None:
 
 def _close_inventory(json_rows: dict, futures_rows: list) -> frozenset[tuple[str, tuple]]:
     from core.database import _base_symbol
-    from bot_utils.trade_state import _position_generation_key
+    from bot_utils.shutdown_control import close_position_generation_key
 
     _validate_futures_inventory_rows(futures_rows)
     inventory = set()
     json_by_base = {_base_symbol(symbol): row for symbol, row in json_rows.items()}
     rows = list(json_rows.items())
     for row in futures_rows:
+        local = json_by_base.get(_base_symbol(row["symbol"]))
+        if local and not _futures_dashboard_matches_json_generation(row, local):
+            continue
         basis = dict(row, buy_time=row.get("opened_at"), buy_price=row.get("entry_price"))
-        if _position_generation_key(basis) is None and row.get("entry_id") is None:
-            local = json_by_base.get(_base_symbol(row["symbol"]))
+        if close_position_generation_key(basis) is None and row.get("entry_id") is None:
             if (local is not None and local.get("buy_time") == basis["buy_time"]
                     and local.get("buy_price", local.get("buy")) == basis["buy_price"]
                     and local.get("position_type") == basis.get("position_type")):
@@ -914,11 +954,55 @@ def _close_inventory(json_rows: dict, futures_rows: list) -> frozenset[tuple[str
         rows.append((row["symbol"], basis))
     for symbol, row in rows:
         base = _base_symbol(symbol)
-        generation = _position_generation_key(row)
+        generation = close_position_generation_key(row)
         if not base or generation is None:
             raise ValueError("position inventory lacks a verified generation")
         inventory.add((base, generation))
     return frozenset(inventory)
+
+
+def _unrepresented_cross_live_claims(json_rows: dict, futures_rows: list, *,
+                                     claims=None) -> dict[str, dict]:
+    """Find active CROSS claims with no matching operational close source."""
+    from bot_utils.shutdown_control import close_position_generation_key
+    from core.database import _base_symbol, _strict_claim_extra_object, get_open_positions_db
+
+    if claims is None:
+        claims = get_open_positions_db("CROSS")
+    if not claims:
+        return {}
+    unresolved = {}
+    for claim in claims:
+        base = _base_symbol(claim["symbol"])
+        if not base:
+            raise ValueError("CROSS claim lacks a symbol")
+        extra = _strict_claim_extra_object(claim.get("extra_json"))
+        identity = dict(claim, entry_id=extra.get("entry_id"),
+                        original_amount=extra.get("original_amount")) if extra is not None else None
+        generation = close_position_generation_key(identity) if identity is not None else None
+        try:
+            inventory = _close_inventory(
+                {symbol: row for symbol, row in json_rows.items() if _base_symbol(symbol) == base},
+                [row for row in futures_rows if _base_symbol(row["symbol"]) == base],
+            )
+        except ValueError:
+            # A malformed opening only prevents matching its own claim.
+            inventory = frozenset()
+        if (base, generation) not in inventory:
+            unresolved[base] = {
+                "symbol": base, "bot_name": "CROSS", "position_type": claim.get("position_type"),
+                "opened_at": claim.get("buy_time"), "claim_without_close_source": True,
+            }
+    return unresolved
+
+
+def _same_close_opening(current: dict, expected: dict) -> bool:
+    from bot_utils.trade_state import same_position_generation
+
+    return current == expected or (
+        current.get("buy_time") == expected.get("buy_time")
+        and same_position_generation(current, expected)
+    )
 
 
 def read_close_position_inventory(
@@ -931,6 +1015,10 @@ def read_close_position_inventory(
     if is_futures:
         from core.database import get_futures_state
         futures_rows = _get_futures_state_for_mode(get_futures_state, bot_name, mode_is_sim)
+        if bot_name == "CROSS" and mode_is_sim is False and _unrepresented_cross_live_claims(
+            json_rows, futures_rows,
+        ):
+            raise ValueError("CROSS claim lacks a matching close source")
     return _close_inventory(json_rows, futures_rows)
 
 
@@ -1282,14 +1370,31 @@ def get_open_futures_positions(bot_name: str = None,
             return rows
         _validate_futures_inventory_rows(rows)
         from core.database import _base_symbol
-        present = {_base_symbol(row["symbol"]) for row in rows}
         json_rows = _read_close_json_positions(_state_path_for_mode(bot_name, mode_is_sim))
-        return rows + [
+        unresolved = {}
+        if bot_name == "CROSS" and not mode_is_sim:
+            unresolved = _unrepresented_cross_live_claims(json_rows, rows)
+            local_by_symbol = {_base_symbol(symbol): row for symbol, row in json_rows.items()}
+            rows = [
+                _cross_live_position_view(row, local_by_symbol.get(_base_symbol(row["symbol"])))
+                for row in rows
+                if _base_symbol(row["symbol"]) not in local_by_symbol
+                or _futures_dashboard_matches_json_generation(
+                    row, local_by_symbol[_base_symbol(row["symbol"])],
+                )
+            ]
+        present = {_base_symbol(row["symbol"]) for row in rows}
+        missing = [
             dict(row, symbol=symbol, opened_at=row.get("buy_time"),
                  entry_price=row.get("buy_price", row.get("buy")),
                  current_price=row.get("last_price"), margin_usdt=row.get("invested_usdt"))
             for symbol, row in json_rows.items() if _base_symbol(symbol) not in present
         ]
+        if bot_name == "CROSS" and not mode_is_sim:
+            missing = [_cross_live_position_view(row, row) for row in missing]
+        return [
+            row for row in rows + missing if _base_symbol(row["symbol"]) not in unresolved
+        ] + [_cross_live_position_view(row, None) for row in unresolved.values()]
     except Exception as e:
         # silent_log = rate-limited stderr
         try:
@@ -1301,6 +1406,29 @@ def get_open_futures_positions(bot_name: str = None,
         if strict:
             raise
         return []
+
+
+def _cross_live_position_view(mirror: dict, local: dict | None) -> dict:
+    from bot_utils.close_fragments import cross_remaining_exposure_fraction
+
+    opening = (local.get("buy_time") or local.get("opened_at")) if local is not None else None
+    remaining = (
+        cross_remaining_exposure_fraction(local)
+        if local is not None and _valid_buy_time(opening) and mirror.get("opened_at") == opening
+        and local.get("entry_id") is not None
+        and _futures_dashboard_matches_json_generation(mirror, local)
+        else None
+    )
+    if remaining is not None:
+        basis = _positive_finite(local.get("invested_usdt"))
+        shown = _positive_finite(mirror.get("margin_usdt"))
+        if basis is None or shown is None or not math.isclose(shown, basis * remaining, rel_tol=1e-9):
+            remaining = None
+    if remaining is None:
+        return dict(mirror, remaining_exposure_unknown=True, invalid_state=True,
+                    state_error="CROSS remaining exposure unconfirmed",
+                    margin_usdt=None, position_size_usdt=None, unrealized_pnl=None, unrealized_pct=None)
+    return mirror
 
 
 def refresh_positions_with_live_prices(positions: list) -> list:
@@ -1316,6 +1444,8 @@ def refresh_positions_with_live_prices(positions: list) -> list:
     """
     if not positions:
         return positions
+    if all(row.get("remaining_exposure_unknown") is True for row in positions):
+        return _refresh_futures_positions_with_exchange(positions, None)
 
     # Try once to grab a futures exchange handle so we can refresh prices.
     # If this fails (e.g. user in a blocked region), we still recompute
@@ -1343,6 +1473,9 @@ def _refresh_futures_positions_with_exchange(positions: list, ex) -> list:
     for p in positions:
         p2 = dict(p)
         p2.update(price_source="stored", price_stale=True, price_refreshed_at=None)
+        if p.get("remaining_exposure_unknown") is True:
+            refreshed.append(p2)
+            continue
         try:
             p2.pop("invalid_state", None)
             p2.pop("state_error", None)
@@ -1462,20 +1595,28 @@ def direct_close_remaining_futures(
     *,
     authorized_inventory: frozenset[tuple[str, tuple]] | None = None,
 ) -> dict:
-    """Run the futures fallback close and release its one-shot client."""
+    """Keep standalone bot startup excluded through direct-close cleanup."""
     owned_exchanges: list = []
-    try:
-        return _direct_close_remaining_futures(
-            log,
-            sim_only,
-            reason=reason,
-            bot_name=bot_name,
-            authorized_inventory=authorized_inventory,
-            _owned_exchanges=owned_exchanges,
-        )
-    finally:
-        for exchange in owned_exchanges:
-            _close_exchange_quietly(exchange)
+    with ExitStack() as stack:
+        try:
+            from bots._bootstrap import bot_instance_guard
+
+            stack.enter_context(bot_instance_guard(bot_name))
+        except (ImportError, RuntimeError, SystemExit, ValueError):
+            log("error", f"{bot_name} direct close aborted because the bot instance lock is unavailable")
+            return {"closed": 0, "failed": ["instance_lock"], "total_pnl": 0.0}
+        try:
+            return _direct_close_remaining_futures(
+                log,
+                sim_only,
+                reason=reason,
+                bot_name=bot_name,
+                authorized_inventory=authorized_inventory,
+                _owned_exchanges=owned_exchanges,
+            )
+        finally:
+            for exchange in owned_exchanges:
+                _close_exchange_quietly(exchange)
 
 
 def _direct_close_remaining_futures(
@@ -1511,6 +1652,7 @@ def _direct_close_remaining_futures(
     except Exception as e:
         log("error", f"DB-Import fehlgeschlagen: {e}")
         return {"closed": 0, "failed": ["db_import"], "total_pnl": 0.0}
+    from trading.position_cash_runtime import is_mexc_whole_position_cash
 
     # Per-bot margin mode (CROSS=cross, FUTURES=isolated). CROSS reduce-only
     # closes are rejected by MEXC if sent with the wrong margin mode.
@@ -1549,6 +1691,24 @@ def _direct_close_remaining_futures(
     except ValueError as e:
         log("error", f"Futures inventory read failed: {e}")
         return {"closed": 0, "failed": ["futures_state"], "total_pnl": 0.0}
+
+    unresolved = {}
+    cross_live = bot_name == "CROSS" and sim_only is False
+    cross_sim = bot_name == "CROSS" and sim_only is True
+    if cross_live:
+        from core.database import _base_symbol, get_open_positions_db
+        try:
+            unresolved = _unrepresented_cross_live_claims(json_trades, positions)
+        except Exception:
+            log("error", "CROSS claim inventory read failed")
+            return {"closed": 0, "failed": ["claim_registry"], "total_pnl": 0.0}
+        if unresolved:
+            log("error", "CROSS claims lack matching close sources: " + ", ".join(sorted(unresolved)))
+            if authorized_inventory is not None:
+                return {"closed": 0, "failed": sorted(unresolved), "total_pnl": 0.0}
+            positions = [row for row in positions if _base_symbol(row["symbol"]) not in unresolved]
+            json_trades = {symbol: row for symbol, row in json_trades.items()
+                           if _base_symbol(symbol) not in unresolved}
 
     # Union: ``futures_state`` has CURRENT values (from the monitor
     # thread), JSON has original data (entry_price, amount). Combine both.
@@ -1625,72 +1785,75 @@ def _direct_close_remaining_futures(
             "_raw_json_state": dict(jt) if jt else None,
         }
 
+    def _project_json_futures_position(sym, j):
+        # Accept legacy ("buy") or StateManager ("buy_price"). last_price
+        # defaults to 0 when Monitor hasn't ticked yet.
+        _buy = _finite_float(_state_value_prefer_key(j, "buy_price", "buy"))
+        _last = _finite_float(j.get("last_price") or 0)
+        _current = _last if (_last is not None and _last > 0) else _buy
+        return {
+            "symbol":        sym,
+            "position_type": j.get("position_type", "LONG"),
+            "entry_price":   _buy,
+            "current_price": _current,
+            "margin_usdt":   _finite_float(j.get("invested_usdt", 0)),
+            "leverage":      _finite_float(j.get("leverage", 3)),
+            "unrealized_pnl": 0.0,
+            "unrealized_pct": 0.0,
+            "liquidation_price": _finite_float(j.get("liquidation_price", 0)),
+            "funding_paid":  _finite_float(j.get("funding_paid", 0.0)),
+            "opened_at":     j.get("buy_time") or j.get("opened_at"),
+            "amount":            _finite_float(j.get("amount", 0)),
+            "original_amount":   _finite_float(
+                j.get("original_amount", j.get("amount", 0))),
+            "partial_sold":      bool(j.get("partial_sold")),
+            "funding_booked_on_partials": j.get("funding_booked_on_partials"),
+            "funding_booked_on_partials_known": (
+                j.get("funding_booked_on_partials_known") is True
+            ),
+            "entry_funding_window_unverified": (
+                j.get("entry_funding_window_unverified") is True
+            ),
+            "initial_entry_fee": j.get("initial_entry_fee"),
+            "fees_paid":         j.get("fees_paid"),
+            "entry_id":          j.get("entry_id"),
+            "claim_release_pending": bool(j.get("claim_release_pending")),
+            "accounting_already_booked": bool(j.get("accounting_already_booked")),
+            "accounting_pending": bool(j.get("accounting_pending")),
+            "accounting_pending_reason": j.get("accounting_pending_reason"),
+            "accounting_pending_sell_price": j.get("accounting_pending_sell_price"),
+            "accounting_pending_sell_time": j.get("accounting_pending_sell_time"),
+            "accounting_pending_profit_pct": j.get("accounting_pending_profit_pct"),
+            "accounting_pending_profit_usdt": j.get("accounting_pending_profit_usdt"),
+            "accounting_pending_fees_usdt": j.get("accounting_pending_fees_usdt"),
+            "accounting_pending_funding_paid": j.get("accounting_pending_funding_paid"),
+            "accounting_pending_funding_evidence": j.get("accounting_pending_funding_evidence"),
+            "funding_close_time": j.get("funding_close_time"),
+            "funding_partial_close_time": j.get("funding_partial_close_time"),
+            "accounting_pending_funding_unverified": (
+                j.get("accounting_pending_funding_unverified") is True
+            ),
+            "accounting_pending_exchange_order_id": j.get("accounting_pending_exchange_order_id"),
+            "accounting_pending_mfe_pct": j.get("accounting_pending_mfe_pct"),
+            "accounting_pending_mae_pct": j.get("accounting_pending_mae_pct"),
+            "accounting_pending_giveback_pct": j.get("accounting_pending_giveback_pct"),
+            "accounting_pending_partials": j.get("accounting_pending_partials"),
+            **{key: j.get(key) for key in (
+                "entry_price_unverified", "entry_basis_pending_closes", "entry_basis_remaining_amount",
+                "futures_entry_client_order_id", "futures_entry_order_id",
+                "futures_entry_observed_amount", "futures_entry_requested_amount", "entry_contract_size",
+                "entry_position_identity_v1", "entry_position_submission_v1",
+            ) if key in j},
+            "_state_source": "json",
+            "_raw_json_state": dict(j),
+        }
+
     for sym, j in json_trades.items():
         if sym not in symbols_to_close:
-            # Accept legacy ("buy") or StateManager ("buy_price"). last_price
-            # defaults to 0 when Monitor hasn't ticked yet.
-            _buy = _finite_float(_state_value_prefer_key(j, "buy_price", "buy"))
-            _last = _finite_float(j.get("last_price") or 0)
-            _current = _last if (_last is not None and _last > 0) else _buy
-            symbols_to_close[sym] = {
-                "symbol":        sym,
-                "position_type": j.get("position_type", "LONG"),
-                "entry_price":   _buy,
-                "current_price": _current,
-                "margin_usdt":   _finite_float(j.get("invested_usdt", 0)),
-                "leverage":      _finite_float(j.get("leverage", 3)),
-                "unrealized_pnl": 0.0,
-                "unrealized_pct": 0.0,
-                "liquidation_price": _finite_float(j.get("liquidation_price", 0)),
-                "funding_paid":  _finite_float(j.get("funding_paid", 0.0)),
-                "opened_at":     j.get("buy_time") or j.get("opened_at"),
-                "amount":            _finite_float(j.get("amount", 0)),
-                "original_amount":   _finite_float(
-                    j.get("original_amount", j.get("amount", 0))),
-                "partial_sold":      bool(j.get("partial_sold")),
-                "funding_booked_on_partials": j.get("funding_booked_on_partials"),
-                "funding_booked_on_partials_known": (
-                    j.get("funding_booked_on_partials_known") is True
-                ),
-                "entry_funding_window_unverified": (
-                    j.get("entry_funding_window_unverified") is True
-                ),
-                "initial_entry_fee": j.get("initial_entry_fee"),
-                "fees_paid":         j.get("fees_paid"),
-                "entry_id":          j.get("entry_id"),
-                "claim_release_pending": bool(j.get("claim_release_pending")),
-                "accounting_already_booked": bool(j.get("accounting_already_booked")),
-                "accounting_pending": bool(j.get("accounting_pending")),
-                "accounting_pending_reason": j.get("accounting_pending_reason"),
-                "accounting_pending_sell_price": j.get("accounting_pending_sell_price"),
-                "accounting_pending_sell_time": j.get("accounting_pending_sell_time"),
-                "accounting_pending_profit_pct": j.get("accounting_pending_profit_pct"),
-                "accounting_pending_profit_usdt": j.get("accounting_pending_profit_usdt"),
-                "accounting_pending_fees_usdt": j.get("accounting_pending_fees_usdt"),
-                "accounting_pending_funding_paid": j.get("accounting_pending_funding_paid"),
-                "accounting_pending_funding_evidence": j.get("accounting_pending_funding_evidence"),
-                "funding_close_time": j.get("funding_close_time"),
-                "funding_partial_close_time": j.get("funding_partial_close_time"),
-                "accounting_pending_funding_unverified": (
-                    j.get("accounting_pending_funding_unverified") is True
-                ),
-                "accounting_pending_exchange_order_id": j.get("accounting_pending_exchange_order_id"),
-                "accounting_pending_mfe_pct": j.get("accounting_pending_mfe_pct"),
-                "accounting_pending_mae_pct": j.get("accounting_pending_mae_pct"),
-                "accounting_pending_giveback_pct": j.get("accounting_pending_giveback_pct"),
-                "accounting_pending_partials": j.get("accounting_pending_partials"),
-                **{key: j.get(key) for key in (
-                    "entry_price_unverified", "entry_basis_pending_closes", "entry_basis_remaining_amount",
-                    "futures_entry_client_order_id", "futures_entry_order_id",
-                    "futures_entry_observed_amount", "futures_entry_requested_amount", "entry_contract_size",
-                    "entry_position_identity_v1", "entry_position_submission_v1",
-                ) if key in j},
-                "_state_source": "json",
-                "_raw_json_state": dict(j),
-            }
+            symbols_to_close[sym] = _project_json_futures_position(sym, j)
 
     if not symbols_to_close:
-        return {"closed": 0, "failed": [], "total_pnl": 0.0}
+        return {"closed": 0, "failed": sorted(unresolved), "total_pnl": 0.0}
     if bot_name == "FUTREND" and sim_only is False:
         log("error", "FUTREND LIVE close requires the native FUTREND position owner; launcher has kept the position state")
         return {"closed": 0, "failed": list(symbols_to_close), "total_pnl": 0.0}
@@ -1701,7 +1864,15 @@ def _direct_close_remaining_futures(
             raise TypeError("position lock is not callable")
     except Exception as e:
         log("error", f"Close lock unavailable: {e}")
-        return {"closed": 0, "failed": ["close_lock"], "total_pnl": 0.0}
+        return {"closed": 0, "failed": [*sorted(unresolved), "close_lock"], "total_pnl": 0.0}
+
+    def dashboard_matches_approved_opening(symbol, position):
+        observed = _get_futures_state_for_mode(get_futures_state, bot_name, sim_only)
+        _validate_futures_inventory_rows(observed)
+        matching = [row for row in observed if row["symbol"] == symbol]
+        expected = _close_inventory({}, [position])
+        return (len(matching) == 1 and expected <= authorized_inventory
+                and _close_inventory({}, matching) == expected)
 
     def _connect_close_exchange():
         try:
@@ -1721,7 +1892,7 @@ def _direct_close_remaining_futures(
 
     closed = 0
     total_pnl = 0.0
-    failed_syms: list = []  # track close failures so we don't wipe their state
+    failed_syms: list = sorted(unresolved)  # track close failures so we don't wipe their state
     skip_state_cleanup: set[str] = set()
     failed_position_updates: dict = {}
 
@@ -1798,9 +1969,8 @@ def _direct_close_remaining_futures(
             return dict(row) if isinstance(row, dict) else None
 
         def update_many(self, symbol, fields, *, expected_row=None,
-                        seed_verified_cleanup=False, exact_expected=False):
-            from bot_utils.trade_state import same_position_generation
-
+                        seed_verified_cleanup=False, exact_expected=False,
+                        require_unchanged_row=False, expected_fields=None):
             latest = _read_positions_json(trades_file)
             if not isinstance(latest, dict):
                 return False
@@ -1814,7 +1984,15 @@ def _direct_close_remaining_futures(
                 current = dict(expected)
             if not isinstance(current, dict) or not isinstance(expected, dict):
                 return False
-            if (exact_expected or not same_position_generation(current, expected)) and current != expected:
+            if exact_expected or require_unchanged_row:
+                same_opening = current == expected
+            else:
+                same_opening = _same_close_opening(current, expected)
+            if not same_opening:
+                return False
+            if expected_fields is not None and any(
+                key not in current or current[key] != value for key, value in expected_fields.items()
+            ):
                 return False
             updated = dict(current)
             updated.update(fields)
@@ -2037,10 +2215,16 @@ def _direct_close_remaining_futures(
             return True
 
         try:
+            claim_guard = (
+                {"expected_buy_time": opened_at}
+                if entry_id is not None and _valid_buy_time(opened_at)
+                else {}
+            )
             claim_released = remove_open_position(
                 bot_name,
                 sym,
                 expected_entry_id=entry_id,
+                **claim_guard,
             )
         except Exception as e:
             keep = _retry_copy()
@@ -2079,16 +2263,14 @@ def _direct_close_remaining_futures(
         for symbol, position in symbols_to_close.items()
     }
     close_items = list(symbols_to_close.items())
+    # Frozen terminal WALs can finish before fresh positions start I/O.
+    local_replays = {
+        symbol for symbol, position in close_items
+        if sim_only and position.get("accounting_pending") is True
+        and position.get("accounting_pending_sell_time")
+    }
     if needs_sim_exchange:
-        # Frozen terminal WALs can finish before fresh positions start I/O.
-        # Legacy rows without a cutoff keep the existing connection/clock order.
-        local_replays = {
-            symbol for symbol, position in close_items
-            if position.get("accounting_pending") is True and position.get("accounting_pending_sell_time")
-        }
         close_items.sort(key=lambda item: item[0] not in local_replays)
-    else:
-        local_replays = set()
     for sym, p in close_items:
         if needs_sim_exchange and sym not in local_replays:
             # The factory may sync the venue clock. Keep it outside all symbol close locks.
@@ -2103,17 +2285,71 @@ def _direct_close_remaining_futures(
             continue
         try:
             manual_state = _LauncherCloseState(sym, p)
-            if not sim_only and isinstance(p.get("_raw_json_state"), dict):
-                from bot_utils.trade_state import same_position_generation
-
-                expected = p["_raw_json_state"]
-                current = manual_state.get(sym)
-                if (not isinstance(current, dict)
-                        or (not same_position_generation(current, expected)
-                            and current != expected)):
+            expected = p.get("_raw_json_state")
+            current = None
+            if sim_only or authorized_inventory is not None or isinstance(expected, dict):
+                skip_state_cleanup.add(sym)
+                current = (_read_close_json_positions(trades_file).get(sym)
+                           if sim_only else manual_state.get(sym))
+                if isinstance(expected, dict):
+                    current_matches = isinstance(current, dict) and _same_close_opening(current, expected)
+                else:
+                    current_matches = current is None and (
+                        authorized_inventory is None or dashboard_matches_approved_opening(sym, p)
+                    )
+                if not current_matches:
                     failed_syms.append(sym)
                     log("error", f"{sym}: manual close generation changed; state kept")
                     continue
+                if (sim_only and isinstance(current, dict)
+                        and (current != expected or current.get("accounting_pending"))):
+                    p = _project_json_futures_position(sym, current)
+                    manual_state.position = p
+                skip_state_cleanup.discard(sym)
+            if cross_live:
+                skip_state_cleanup.add(sym)
+                base = _base_symbol(sym)
+                claims = [claim for claim in get_open_positions_db("CROSS")
+                          if _base_symbol(claim["symbol"]) == base]
+                if _unrepresented_cross_live_claims(
+                    {sym: current} if isinstance(current, dict) else {},
+                    [row for row in positions if _base_symbol(row["symbol"]) == base],
+                    claims=claims,
+                ):
+                    failed_syms.append(sym)
+                    log("error", f"{sym}: CROSS claim changed before close; state kept")
+                    continue
+                skip_state_cleanup.discard(sym)
+            if not sim_only and isinstance(p.get("_raw_json_state"), dict):
+                flat_accounting_replay = (
+                    current.get("verified_flat_pending_accounting") is True
+                    and current.get("accounting_pending") is True
+                    and current.get("entry_price_unverified") is not True
+                    and not current.get("entry_basis_pending_closes")
+                    and not current.get("accounting_pending_partials")
+                    and _valid_buy_time(current.get("buy_time"))
+                    and _valid_buy_time(current.get("accounting_pending_sell_time"))
+                    and is_mexc_whole_position_cash(ex, current, bot_name=bot_name)
+                )
+                if flat_accounting_replay or (cross_live and any(current.get(field) is True for field in (
+                    "verified_flat_pending_accounting", "accounting_pending", "claim_release_pending",
+                ))):
+                    from bot_utils.futures_order import verify_position_closed
+
+                    try:
+                        flat, _ = verify_position_closed(
+                            ex, f"{sym}/USDT:USDT", timeout=5.0,
+                            expected_position_side=_normalized_futures_position_side(
+                                current.get("position_type")
+                            ),
+                        )
+                    except Exception:
+                        flat = False
+                    if not flat:
+                        failed_syms.append(sym)
+                        skip_state_cleanup.add(sym)
+                        log("error", f"{sym}: fresh flatness check failed; close state and claim kept")
+                        continue
                 p.update(current)
                 p["_raw_json_state"] = dict(current)
                 for target, source in (
@@ -2127,6 +2363,7 @@ def _direct_close_remaining_futures(
                 basis_recovery = (current.get("entry_price_unverified") is True
                                   or bool(current.get("entry_basis_pending_closes"))
                                   or ("entry_price_unverified" in current
+                                      and not flat_accounting_replay
                                       and current.get("verified_flat_pending_accounting") is True
                                       and (current.get("pending_close_filled_amount")
                                            or current.get("accounting_pending")
@@ -2142,12 +2379,28 @@ def _direct_close_remaining_futures(
                         ex=ex, state=manual_state, BOT_NAME=bot_name, simulation=False,
                         _log_error=lambda *args: log("error", f"{sym}: basis recovery failed"),
                     )
+
+                    def read_recovered_opening(expected):
+                        latest = manual_state.get(sym)
+                        if isinstance(latest, dict) and (
+                            _same_close_opening(latest, expected) or latest == p.get("_raw_json_state")
+                        ):
+                            return latest
+                        failed_syms.append(sym)
+                        skip_state_cleanup.add(sym)
+                        log("error", f"{sym}: close generation changed during basis recovery; state kept")
+                        return None
+
                     healed = _heal_futures_entry_price_basis(owner, sym, current, already_locked=True)
-                    current = manual_state.get(sym) or current
+                    current = read_recovered_opening(current)
+                    if current is None:
+                        continue
                     if healed and current.get("accounting_pending_partials"):
                         FuturesExitsMixin._retry_pending_partial_accounting(
                             owner, sym, current, already_locked=True)
-                        current = manual_state.get(sym) or current
+                        current = read_recovered_opening(current)
+                        if current is None:
+                            continue
                     p.update(current)
                     p["_raw_json_state"] = dict(current)
                     p["entry_price"] = current.get("buy_price", current.get("buy"))
@@ -2158,17 +2411,20 @@ def _direct_close_remaining_futures(
                                 and (already_booked
                                      or (_offline_accounting_retry_due(current)
                                          and FuturesReconcileMixin._record_offline_close(owner, sym, current)))):
-                            fresh = manual_state.get(sym) or current
+                            fresh = read_recovered_opening(current)
+                            if fresh is None:
+                                continue
                             if _cleanup_futures_state_then_claim(sym, {**p, **fresh}):
                                 closed += 1
                                 booked_profit = _finite_float(fresh.get("accounting_pending_profit_usdt"))
                                 if booked_profit is not None:
                                     total_pnl += booked_profit
-                                continue
-                        fresh = manual_state.get(sym)
-                        if isinstance(fresh, dict) and same_position_generation(fresh, current):
-                            p.update(fresh)
-                            p["_raw_json_state"] = dict(fresh)
+                            continue
+                        fresh = read_recovered_opening(current)
+                        if fresh is None:
+                            continue
+                        p.update(fresh)
+                        p["_raw_json_state"] = dict(fresh)
                         failed_syms.append(sym)
                         failed_position_updates[sym] = _failed_futures_state(p)
                         continue
@@ -2186,7 +2442,7 @@ def _direct_close_remaining_futures(
                             failed_position_updates[sym] = _failed_futures_state(p)
                             continue
                         p["amount"] = safe_qty
-                elif current.get("verified_flat_pending_accounting"):
+                elif current.get("verified_flat_pending_accounting") and not flat_accounting_replay:
                     failed_syms.append(sym)
                     log("error", f"{sym}: verified flat; waiting for complete fill accounting")
                     continue
@@ -2287,13 +2543,24 @@ def _direct_close_remaining_futures(
                     pending_mae = _finite_float(pending_mae)
                 if pending_giveback is not None:
                     pending_giveback = _finite_float(pending_giveback)
+                from bot_utils.futures_funding import has_pending_funding_scope_conflict
+                mexc_cash_replay = not sim_only and is_mexc_whole_position_cash(
+                    ex, pending_retry_state, bot_name=bot_name,
+                )
                 if (
                     not sim_only
                     and (
                         p.get("entry_funding_window_unverified") is True
                         or p.get("accounting_pending_funding_unverified") is True
+                        or has_pending_funding_scope_conflict(p)
+                        or mexc_cash_replay
                     )
                 ):
+                    if pending_pnl is None or pending_funding is None:
+                        failed_syms.append(sym)
+                        skip_state_cleanup.add(sym)
+                        log("error", f"{sym}: pending accounting has invalid prior profit or funding")
+                        continue
                     from bot_utils.futures_funding import (
                         freeze_funding_close_time, live_close_funding_evidence,
                     )
@@ -2329,7 +2596,29 @@ def _direct_close_remaining_futures(
                         exact_funding = None
                     if exact_funding is None:
                         failed_syms.append(sym)
+                        if mexc_cash_replay:
+                            skip_state_cleanup.add(sym)
+                            log("error", f"{sym}: pending MEXC cash binding is unavailable")
+                            continue
                         pending_retry_state["accounting_pending_funding_unverified"] = True
+                        if resolution.get("position_scope_conflict") is True:
+                            evidence = live_close_funding_evidence(
+                                bot_name=bot_name, symbol=sym, row=close_row, sell_time=frozen,
+                                closed_amount=pending_amount, contract_size=None,
+                                booked_cost=pending_funding or 0.0, resolution=resolution,
+                                exchange_order_id=p.get("accounting_pending_exchange_order_id"),
+                            )
+                            fields = {"accounting_pending_funding_evidence": evidence,
+                                      "accounting_pending_funding_unverified": True}
+                            pending_retry_state.update(fields)
+                            try:
+                                conflict_durable = manual_state.update_many(
+                                    sym, fields, expected_row=_failed_futures_state(p),
+                                )
+                            except Exception:
+                                conflict_durable = False
+                            if not conflict_durable:
+                                log("error", f"{sym}: funding position conflict could not be persisted; retrying state write")
                         failed_position_updates[sym] = pending_retry_state
                         log("error", f"{sym}: exact pending funding or prior partial allocation unavailable")
                         continue
@@ -2346,9 +2635,13 @@ def _direct_close_remaining_futures(
                         resolution=resolution,
                         exchange_order_id=p.get("accounting_pending_exchange_order_id"),
                     )
-                    if pending_pnl is not None and pending_funding is not None:
+                    if 'mexc_close_execution_time' in resolution:
+                        pending_sell_time = resolution['mexc_close_execution_time']
+                        pending_retry_state.update(funding_close_time=pending_sell_time,
+                            accounting_pending_sell_time=pending_sell_time)
+                    if exact_funding != pending_funding:
                         pending_pnl = round(
-                            pending_pnl + pending_funding - exact_funding, 2
+                            pending_pnl + pending_funding - exact_funding, 4 if mexc_cash_replay else 2,
                         )
                     pending_funding = exact_funding
                     pending_retry_state[
@@ -2359,7 +2652,7 @@ def _direct_close_remaining_futures(
                     ] = pending_pnl
                     pending_retry_state["accounting_pending_funding_unverified"] = False
                     pending_retry_state["entry_funding_window_unverified"] = False
-                if not sim_only:
+                if not sim_only and not mexc_cash_replay:
                     from trading.position_cash_runtime import (
                         is_position_cash_candidate, frozen_position_cash_fragment,
                     )
@@ -2457,10 +2750,8 @@ def _direct_close_remaining_futures(
                     giveback_pct=pending_giveback,
                     mode_is_sim=sim_only,
                 )
-                from trading.cross_close_evidence import FIELD as cross_close_field
-
-                if cross_close_field in p:
-                    pending_kwargs["cross_close_evidence"] = p[cross_close_field]
+                if CROSS_CLOSE_FIELD in p:
+                    pending_kwargs["cross_close_evidence"] = p[CROSS_CLOSE_FIELD]
                 if not sim_only and not manual_state.update_many(
                     sym, pending_retry_state, expected_row=_failed_futures_state(p),
                 ):
@@ -2595,6 +2886,18 @@ def _direct_close_remaining_futures(
                 closed += 1
                 continue
 
+            if sim_only and isinstance(current, dict):
+                if current.get("verified_flat_pending_accounting"):
+                    failed_syms.append(sym)
+                    skip_state_cleanup.add(sym)
+                    log("error", f"{sym}: verified flat; waiting for complete fill accounting")
+                    continue
+                if isinstance(expected, dict) and expected.get("accounting_pending") and ex is None:
+                    failed_syms.append(sym)
+                    skip_state_cleanup.add(sym)
+                    log("warn", f"{sym}: close state changed from accounting recovery; retry close")
+                    continue
+
             if not sim_only and ex is None:
                 log("error",
                     f"{sym}: LIVE close skipped - exchange unavailable. "
@@ -2604,7 +2907,23 @@ def _direct_close_remaining_futures(
 
             # Live price for accurate PnL (same for SIM and LIVE)
             curr = _positive_finite(p.get("current_price")) or entry
-            if ex is not None:
+            unverified_basis = False
+            basis_row = None
+            if cross_sim:
+                from core.cross_bot import (
+                    cross_sim_market_classification_available,
+                    cross_sim_price_basis_unverified,
+                )
+
+                basis_row = manual_state.get(sym)
+                if (isinstance(expected, dict) != isinstance(basis_row, dict)
+                        or isinstance(expected, dict) and not _same_close_opening(basis_row, expected)):
+                    failed_syms.append(sym)
+                    skip_state_cleanup.add(sym)
+                    log("error", f"{sym}: manual close generation changed; state kept")
+                    continue
+                unverified_basis = cross_sim_price_basis_unverified(ex, sym, basis_row or {})
+            if ex is not None and not unverified_basis:
                 try:
                     t = _fetch_launcher_ticker_budgeted(
                         ex,
@@ -2618,6 +2937,27 @@ def _direct_close_remaining_futures(
                             curr = fresh
                 except Exception:
                     pass
+            # A cold SDK connection may have loaded its market catalog in fetch_ticker.
+            if cross_sim and (
+                unverified_basis or cross_sim_price_basis_unverified(ex, sym, basis_row or {})
+            ):
+                held = basis_row is not None and (
+                    basis_row.get("cross_sim_price_basis_unverified") is True
+                    or manual_state.update_many(
+                        sym, {"cross_sim_price_basis_unverified": True},
+                        expected_row=basis_row, exact_expected=True,
+                    )
+                )
+                failed_syms.append(sym)
+                skip_state_cleanup.add(sym)
+                suffix = "" if held else "; hold persistence pending"
+                log("warn", f"{sym}: SIM price basis unverified; state kept{suffix}")
+                continue
+            if cross_sim and not cross_sim_market_classification_available(ex, symbol_full):
+                failed_syms.append(sym)
+                skip_state_cleanup.add(sym)
+                log("warn", f"{sym}: SIM market classification unavailable; retry close when available")
+                continue
             if curr <= 0:
                 curr = entry  # last resort
 
@@ -2710,13 +3050,14 @@ def _direct_close_remaining_futures(
                 from types import SimpleNamespace
                 from bot_utils.close_fragments import pending_close_values
                 from core.futures_bot_exits import (
+                    _FULL_EXIT_AMOUNT,
                     _defer_verified_flat_close,
                     _recover_or_submit_futures_full_exit,
                     _verify_full_exit_coverage,
                 )
 
                 owner = SimpleNamespace(
-                    BOT_NAME=bot_name, state=manual_state, ex=ex,
+                    BOT_NAME=bot_name, state=manual_state, ex=ex, simulation=False,
                     _shutdown_event=None,
                     _log_error=lambda context, exc: log("error", f"{context}: {exc}"),
                 )
@@ -2745,11 +3086,14 @@ def _direct_close_remaining_futures(
                             evidence = (prior_amount, prior_price, prior_fee, prior_oid)
                     if evidence is None:
                         close_side = "sell" if pos_type == "LONG" else "buy"
-                        residual = max(0.0, amount - prior_amount)
-                        try:
-                            close_amt = _positive_finite(ex.amount_to_precision(symbol_full, residual))
-                        except Exception:
-                            close_amt = residual
+                        if close_row.get("full_exit_client_order_id"):
+                            close_amt = _positive_finite(close_row.get(_FULL_EXIT_AMOUNT))
+                        else:
+                            residual = max(0.0, amount - prior_amount)
+                            try:
+                                close_amt = _positive_finite(ex.amount_to_precision(symbol_full, residual))
+                            except Exception:
+                                close_amt = residual
                         if close_amt is None or close_amt <= 0:
                             failed_syms.append(sym)
                             log("error", f"{sym}: invalid precision amount from exchange; state kept")
@@ -2804,6 +3148,8 @@ def _direct_close_remaining_futures(
                         else:
                             log("error", f"{sym}: verified-flat accounting marker could not be persisted")
                         continue
+                    if cross_live and CROSS_CLOSE_FIELD in close_row:
+                        p[CROSS_CLOSE_FIELD] = close_row[CROSS_CLOSE_FIELD]
                     price_move = ((curr - entry) if pos_type == "LONG" else (entry - curr)) / entry * 100.0
                     pnl_usdt = round(
                         notional * price_move / 100.0 - entry_fee - exit_fee - funding_for_close, 2,
@@ -2878,6 +3224,9 @@ def _direct_close_remaining_futures(
             close_row = _failed_futures_state(p)
             close_row.setdefault("buy_time", buy_time)
             close_row.setdefault("buy", entry)
+            if sim_only:
+                # A bare cutoff belongs to an earlier attempt, not this valuation.
+                close_row.pop("funding_close_time", None)
             sell_time = freeze_funding_close_time(
                 manual_state, sym, close_row, _utc_now_str(),
             )
@@ -2889,6 +3238,7 @@ def _direct_close_remaining_futures(
             funding_evidence = None
             funding_resolution = {}
             if not sim_only:
+                from bot_utils.futures_funding import live_close_funding_evidence
                 try:
                     exact_funding = _launcher_futures_close_funding(
                         ex, symbol_full, p, amount=amount,
@@ -2914,6 +3264,13 @@ def _direct_close_remaining_futures(
                         "accounting_pending_exchange_order_id": exchange_order_id,
                         "accounting_pending_mode_is_sim": False,
                     })
+                    if funding_resolution.get("position_scope_conflict") is True:
+                        retry_state["accounting_pending_funding_evidence"] = live_close_funding_evidence(
+                            bot_name=bot_name, symbol=sym, row=close_row, sell_time=sell_time,
+                            closed_amount=amount, contract_size=contract_size,
+                            booked_cost=funding_for_close, resolution=funding_resolution,
+                            exchange_order_id=exchange_order_id,
+                        )
                     try:
                         pending_durable = manual_state.update_many(
                             sym, retry_state, expected_row=_failed_futures_state(p),
@@ -2936,6 +3293,8 @@ def _direct_close_remaining_futures(
                         )
                     continue
                 funding_for_close = exact_funding
+                if 'mexc_close_execution_time' in funding_resolution:
+                    sell_time = funding_resolution['mexc_close_execution_time']
                 pnl_usdt = round(
                     notional * (price_move / 100.0)
                     - entry_fee
@@ -2945,7 +3304,6 @@ def _direct_close_remaining_futures(
                 )
                 p["entry_funding_window_unverified"] = False
                 p["accounting_pending_funding_unverified"] = False
-                from bot_utils.futures_funding import live_close_funding_evidence
                 funding_evidence = funding_resolution.get("position_cash_evidence") if funding_resolution.get("source") == "private_position_payments" else live_close_funding_evidence(
                     bot_name=bot_name, symbol=sym, row=close_row, sell_time=sell_time,
                     closed_amount=amount, contract_size=contract_size,
@@ -2982,6 +3340,8 @@ def _direct_close_remaining_futures(
                 "entry_funding_window_unverified": False,
                 "accounting_pending_funding_unverified": False,
             }
+            if 'mexc_close_execution_time' in funding_resolution:
+                accounting_wal['funding_close_time'] = sell_time
             if not manual_state.update_many(
                 sym, accounting_wal, expected_row=_failed_futures_state(p),
             ):
@@ -3004,6 +3364,8 @@ def _direct_close_remaining_futures(
                 exchange_order_id=exchange_order_id,
                 entry_id=p.get("entry_id"),
                 mode_is_sim=sim_only,
+                **({"cross_close_evidence": p[CROSS_CLOSE_FIELD]}
+                   if cross_live and CROSS_CLOSE_FIELD in p else {}),
             )
             if saved_ok is not True:
                 log("error",
@@ -3073,48 +3435,61 @@ def _direct_close_remaining_futures(
     # of them  permanent orphans.
     state_cleanup_failed = False
     try:
-        from bot_utils.trade_state import same_position_generation
+        from contextlib import ExitStack
 
-        latest = _read_close_json_positions(trades_file)
-        remaining = dict(latest)
-        missing = object()
-        for symbol, position in symbols_to_close.items():
-            if symbol in skip_state_cleanup:
-                continue
-            expected = target_generations[symbol]
-            current = remaining.get(symbol)
-            same = (
-                isinstance(current, dict)
-                and (same_position_generation(current, expected) or current == expected
-                     or current == confirmed_close_snapshots.get(symbol))
-            )
-            if symbol not in failed_syms:
-                if same:
-                    remaining.pop(symbol, None)
-                continue
-            candidate = failed_position_updates.get(symbol)
-            if candidate is None:
-                if current is None and not expected:
-                    remaining[symbol] = _json_state_from_futures_row(position)
-                continue
-            if current is None:
-                if not expected:
-                    reconstructed = _json_state_from_futures_row(position)
-                    reconstructed.update(candidate)
-                    remaining[symbol] = reconstructed
-                continue
-            if not same:
-                continue  # A successor generation is never this close's cleanup target.
-            merged = dict(current)
-            for key, value in candidate.items():
-                before = expected.get(key, missing)
-                now = current.get(key, missing)
-                if value != before and (now == before or now == value):
-                    merged[key] = value
-            remaining[symbol] = merged
-        if remaining != latest and not _atomic_save_json_confirmed(trades_file, remaining):
-            state_cleanup_failed = True
-            log("error", "State cleanup write failed - stale positions may remain")
+        with ExitStack() as held_locks:
+            if authorized_inventory is not None:
+                for symbol in sorted(symbols_to_close.keys() - skip_state_cleanup):
+                    if held_locks.enter_context(_close_lock(symbol, timeout=2.0, bot_name=bot_name)) is not True:
+                        skip_state_cleanup.add(symbol)
+                        if symbol not in failed_syms:
+                            failed_syms.append(symbol)
+            latest = _read_close_json_positions(trades_file)
+            remaining = dict(latest)
+            missing = object()
+            for symbol, position in symbols_to_close.items():
+                if symbol in skip_state_cleanup:
+                    continue
+                expected = target_generations[symbol]
+                current = remaining.get(symbol)
+                same = (
+                    isinstance(current, dict)
+                    and (_same_close_opening(current, expected)
+                         or current == confirmed_close_snapshots.get(symbol))
+                )
+                if symbol not in failed_syms:
+                    if same:
+                        remaining.pop(symbol, None)
+                    continue
+                candidate = failed_position_updates.get(symbol)
+                if candidate is None:
+                    if current is None and not expected:
+                        remaining[symbol] = _json_state_from_futures_row(position)
+                    continue
+                if current is None:
+                    if not expected:
+                        if (authorized_inventory is not None
+                                and not dashboard_matches_approved_opening(symbol, position)):
+                            continue
+                        reconstructed = _json_state_from_futures_row(position)
+                        if candidate is not None:
+                            reconstructed.update(candidate)
+                        remaining[symbol] = reconstructed
+                    continue
+                if candidate is None:
+                    continue
+                if not same:
+                    continue  # A successor generation is never this close's cleanup target.
+                merged = dict(current)
+                for key, value in candidate.items():
+                    before = expected.get(key, missing)
+                    now = current.get(key, missing)
+                    if value != before and (now == before or now == value):
+                        merged[key] = value
+                remaining[symbol] = merged
+            if remaining != latest and not _atomic_save_json_confirmed(trades_file, remaining):
+                state_cleanup_failed = True
+                log("error", "State cleanup write failed - stale positions may remain")
         if failed_syms:
             log("warn",
                 f" Kept {len(failed_syms)} position(s) in state due to "
@@ -3219,7 +3594,8 @@ def _direct_close_remaining_spot(
         if entry_id is None:
             expected = dict(row, position_type=row.get("position_type") or "SPOT")
             return remove_open_position(bot_name, symbol, expected_legacy_row=expected)
-        return remove_open_position(bot_name, symbol, expected_entry_id=entry_id)
+        claim_guard = {"expected_buy_time": row["buy_time"]} if _valid_buy_time(row.get("buy_time")) else {}
+        return remove_open_position(bot_name, symbol, expected_entry_id=entry_id, **claim_guard)
 
     verified_cleanup_rows = {}
     for sym, d in list(json_trades.items()):
@@ -3231,7 +3607,7 @@ def _direct_close_remaining_spot(
             continue
         try:
             current = _read_close_json_positions(trades_file).get(sym)
-            if not isinstance(current, dict) or (current != d and not same_position_generation(current, d)):
+            if not isinstance(current, dict) or not _same_close_opening(current, d):
                 failed_syms.append(sym)
                 log("error", f"{sym}: close generation changed while waiting for the lock")
                 continue
@@ -3972,7 +4348,7 @@ def _direct_close_remaining_spot(
                 current = remaining.get(sym)
                 if current is None:
                     continue
-                if current != expected and not same_position_generation(current, expected):
+                if not _same_close_opening(current, expected):
                     if sym not in failed_syms:
                         failed_syms.append(sym)
                     continue

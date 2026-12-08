@@ -13,11 +13,14 @@ from datetime import datetime
 
 
 FUNDING_EVIDENCE_SCHEMA = 1
+MEXC_WHOLE_POSITION_BASIS = "mexc_whole_position_payments_v1"
 MAX_FUNDING_EVIDENCE_BYTES = 8 * 1024
 _BOTS = frozenset({"SPOT", "TREND", "FUTURES", "FUTREND", "CROSS"})
 _STATUSES = frozenset({"verified_account_payment", "estimated_public_model", "unknown"})
 _SOURCE_BASES = frozenset({
     ("private_account_payments", "account_payment_sum_v1"),
+    ("private_account_payments", MEXC_WHOLE_POSITION_BASIS),
+    ("position_scope_conflict", "unknown"),
     ("public_settlements", "settlement_mark_quantity_v1"),
     ("public_current_rate_schedule", "entry_notional_current_rate_schedule_v1"),
     ("unavailable", "unknown"),
@@ -156,7 +159,9 @@ def validate_funding_evidence(value: dict) -> dict:
             if (
                 binding["mode"] != "LIVE" or source != "private_account_payments"
                 or binding["is_partial"] or position != fragment
-                or previously not in (None, 0.0) or observed < 1
+                or previously not in (None, 0.0)
+                or (observed < 1 and (basis != MEXC_WHOLE_POSITION_BASIS or cost != 0.0))
+                or (basis == MEXC_WHOLE_POSITION_BASIS and binding['bot_name'] not in ('FUTURES', 'CROSS'))
             ):
                 raise ValueError("verified funding requires an exact LIVE account payment allocation")
         elif source not in {"public_settlements", "public_current_rate_schedule"}:

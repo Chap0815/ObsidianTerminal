@@ -638,6 +638,15 @@ def claim_recovery_metadata(
                 except (TypeError, ValueError, OverflowError):
                     pass
                 metadata["entry_position_identity_v1"] = identity
+        from trading.original_position_identity import MEXC_OBSERVATION_FIELD, normalize_mexc_entry_position_observation
+        if MEXC_OBSERVATION_FIELD in extra and row.get('bot_name') in ('FUTURES', 'CROSS'):
+            try:
+                observation = normalize_mexc_entry_position_observation(extra[MEXC_OBSERVATION_FIELD],
+                    row={**extra, 'position_type': row.get('position_type')}, symbol=f'{symbol}/USDT:USDT')
+            except (TypeError, ValueError, OverflowError, UnicodeError):
+                pass  # A corrupt optional observation cannot authorize position cash.
+            else:
+                metadata[MEXC_OBSERVATION_FIELD] = observation
         basis_keys = (
             "entry_price_unverified", "entry_basis_pending_closes", "entry_basis_remaining_amount",
             "spot_entry_client_order_id", "spot_entry_order_id", "spot_entry_observed_amount",
@@ -645,7 +654,8 @@ def claim_recovery_metadata(
             "spot_entry_initial_invested_usdt", "futures_entry_client_order_id",
             "futures_entry_order_id", "futures_entry_observed_amount", "futures_entry_requested_amount",
         )
-        has_basis = any(key in extra for key in basis_keys)
+        flat_order_field = "verified_flat_full_exit_v1"
+        has_basis = flat_order_field in extra or any(key in extra for key in basis_keys)
         if has_basis:
             from bot_utils.order_utils import order_id_text_or_none
             from bot_utils.state_persist import _valid_entry_basis_close_fragments
@@ -683,7 +693,7 @@ def claim_recovery_metadata(
                            "accounting_pending_profit_usdt", "accounting_pending_invested_usdt",
                            "accounting_pending_fees_usdt", "funding_paid", "accounting_pending_funding_paid")
             text_wal = ("verified_flat_reason", "verified_flat_time", "verified_flat_at", "accounting_pending_sell_time",
-                        "accounting_pending_exchange_order_id", "accounting_pending_reason")
+                        "accounting_pending_exchange_order_id", "accounting_pending_reason", "accounting_pending_mexc_close_cid")
             for key in boolean_wal + numeric_wal + text_wal:
                 if key not in extra:
                     continue
@@ -691,8 +701,20 @@ def claim_recovery_metadata(
                 valid = (type(value) is bool if key in boolean_wal
                          else _strict_finite_float(value) is not None if key in numeric_wal
                          else isinstance(value, str) and bool(value.strip()) and len(value) <= 512)
+                if (key == "accounting_pending_exchange_order_id" and value is None
+                        and flat_order_field in extra and extra.get("accounting_pending") is True):
+                    # Allocated history can have a scoped close without an OID
+                    # in the frozen booking payload. Preserve its dedup key.
+                    valid = True
                 if key in {"verified_flat_time", "verified_flat_at", "accounting_pending_sell_time"}:
                     valid = _canonical_trade_timestamp(value) is not None
+                    if not valid and key == "verified_flat_at" and row.get("bot_name") == "FUTURES":
+                        # Preserve the original flatness observation before
+                        # deriving the whole-second accounting cutoff.
+                        parsed = _utc_datetime_or_none(value)
+                        valid = parsed is not None and value == parsed.isoformat(
+                            sep=" ", timespec="milliseconds"
+                        )
                 valid_basis = valid_basis and valid
                 if valid:
                     metadata[key] = copy.deepcopy(value)
@@ -716,7 +738,7 @@ def claim_recovery_metadata(
             fragment_keys = ("pending_close_filled_amount", "pending_close_notional_sum",
                              "pending_close_price", "pending_close_fee", "pending_close_order_id",
                              "pending_close_reason")
-            close_oid = None
+            close_oid, close_amount = None, 0.0
             if any(key in extra for key in fragment_keys):
                 from bot_utils.close_fragments import pending_close_values
                 try:
@@ -730,6 +752,36 @@ def claim_recovery_metadata(
                     recovered[symbol] = {"claim_recovery_invalid": True}
                     continue
                 metadata.update({key: copy.deepcopy(extra[key]) for key in fragment_keys if key in extra})
+            from trading.position_activity import (MEXC_TERMINAL_PARTIAL_FILL, MEXC_TERMINAL_REDUCTIONS,
+                validate_mexc_terminal_partial_fill, validate_mexc_terminal_reductions)
+            if MEXC_TERMINAL_REDUCTIONS in extra:
+                try:
+                    reductions = validate_mexc_terminal_reductions(extra[MEXC_TERMINAL_REDUCTIONS])
+                    terminal_fills = math.fsum(item['filled_contracts'] for item in reductions)
+                    current_amount = _strict_finite_float(row.get('amount'))
+                    original_amount = _strict_finite_float(extra.get('original_amount'))
+                    prior_fills = original_amount - current_amount
+                    partial_fill = _strict_nonnegative_float(extra.get('partial_exit_observed_filled')) or 0.0
+                    observed_fills = prior_fills + close_amount + partial_fill
+                    last = reductions[-1]
+                    if (row.get('bot_name') not in ('FUTURES', 'CROSS') or prior_fills < 0
+                            or (terminal_fills > observed_fills and not math.isclose(terminal_fills, observed_fills, rel_tol=1e-9))
+                            or (close_oid is not None and math.isclose(terminal_fills, observed_fills, rel_tol=1e-9)
+                                and last['order_id'] != close_oid)
+                            or (partial_fill > 0 and terminal_fills > prior_fills and close_oid is None
+                                and last['client_order_id'] != extra.get('partial_exit_client_order_id'))):
+                        raise ValueError('MEXC terminal inventory differs from the claim fill checkpoint')
+                except (TypeError, ValueError, OverflowError):
+                    recovered[symbol] = {'claim_recovery_invalid': True}
+                    continue
+                metadata[MEXC_TERMINAL_REDUCTIONS] = reductions
+            if extra.get(MEXC_TERMINAL_PARTIAL_FILL) is not None:
+                try:
+                    terminal_partial = validate_mexc_terminal_partial_fill(extra)
+                except (TypeError, ValueError, OverflowError):
+                    recovered[symbol] = {'claim_recovery_invalid': True}
+                    continue
+                metadata[MEXC_TERMINAL_PARTIAL_FILL] = terminal_partial
             cross_close_field = "cross_terminal_close_v1"
             if cross_close_field in extra:
                 from trading.cross_close_evidence import validate_close_evidence
@@ -774,6 +826,33 @@ def claim_recovery_metadata(
             if not exit_valid:
                 recovered[symbol] = {"claim_recovery_invalid": True}
                 continue
+            if flat_order_field in extra:
+                flat_order = extra[flat_order_field]
+                cid = metadata.get("full_exit_client_order_id")
+                oid = flat_order.get("order_id") if type(flat_order) is dict else None
+                liq = extra.get("liquidation_price")
+                side = row.get("position_type")
+                if (
+                    row.get("bot_name") != "FUTURES" or row.get("state") != "OPEN"
+                    or metadata.get("verified_flat_pending_accounting") is not True
+                    or metadata.get("full_exit_mode") != "LIVE"
+                    or side not in ("LONG", "SHORT") or metadata.get("full_exit_position_side") != side
+                    or _strict_finite_float(metadata.get("full_exit_base_filled_amount")) != 0.0
+                    or not metadata.get("full_exit_created_at")
+                    or not (metadata.get("verified_flat_at") or metadata.get("verified_flat_time"))
+                    or type(flat_order) is not dict
+                    or set(flat_order) != {"entry_id", "client_order_id", "order_id"}
+                    or flat_order["entry_id"] != entry_id
+                    or not cid or flat_order["client_order_id"] != cid
+                    or (oid is not None and order_id_text_or_none(oid) != oid)
+                    or (close_oid is not None and oid != close_oid)
+                    or (liq is not None and _strict_nonnegative_float(liq) is None)
+                ):
+                    recovered[symbol] = {"claim_recovery_invalid": True}
+                    continue
+                metadata[flat_order_field] = copy.deepcopy(flat_order)
+                if liq is not None:
+                    metadata["liquidation_price"] = liq
         if _has_raw_partial_evidence(extra):
             metadata["partial_claim_recovery_invalid"] = True
 

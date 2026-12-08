@@ -47,6 +47,7 @@ def _capture_training_job_cards(status: dict) -> tuple[dict[str, str], ...]:
     if job.get("unavailable", True) and state != "not_run":
         state = "unknown"
     mode, observation = job.get("mode"), job.get("observation", "unknown")
+    accepted = count(job.get("accepted_campaigns"))
     value = "Not assessed"
     detail = "The current job observation could not be verified."
     if state == "processing":
@@ -64,7 +65,10 @@ def _capture_training_job_cards(status: dict) -> tuple[dict[str, str], ...]:
         detail += " A heartbeat does not prove work progress."
     elif state == "completed" and job.get("export_committed") is True:
         if mode == "corpus" and job.get("training_state") == "not_requested":
-            value, detail = "Corpus exported", "A research corpus report was committed; no model fit was requested."
+            if accepted == 0:
+                value, detail = "No qualified campaigns", "The research report was saved with zero accepted campaigns."
+            else:
+                value, detail = "Corpus exported", "A research corpus report was committed; no model fit was requested."
         elif mode == "fit" and job.get("training_state") == "fitted":
             value, detail = "Research model fitted", "A research model report was committed."
     elif state == "not_ready" and mode == "fit" and job.get("training_state") == "not_ready":
@@ -87,7 +91,6 @@ def _capture_training_job_cards(status: dict) -> tuple[dict[str, str], ...]:
     age = job.get("heartbeat_age_seconds")
     if type(age) in (int, float) and 0 <= age <= 10**12 and math.isfinite(age):
         detail += f" Observed heartbeat age: {age:.0f} s."
-    accepted = count(job.get("accepted_campaigns"))
     if accepted is not None and job.get("export_committed") is True:
         detail += f" {accepted:,} accepted campaigns in the export."
     exit_code = job.get("observer_exit_code")
@@ -100,13 +103,17 @@ def _capture_training_job_cards(status: dict) -> tuple[dict[str, str], ...]:
     if previous is not None:
         history_value, history_detail = "Not assessed", "Previous export evidence could not be verified."
         if type(previous) is dict:
-            kind = ("Corpus exported" if previous.get("mode") == "corpus" and previous.get("training_state") == "not_requested"
-                    else "Research model fitted" if previous.get("mode") == "fit" and previous.get("training_state") == "fitted" else None)
+            previous_count = count(previous.get("accepted_campaigns"))
+            kind = None
+            if previous.get("mode") == "corpus" and previous.get("training_state") == "not_requested":
+                kind = "No qualified campaigns" if previous_count == 0 else "Corpus exported"
+            elif previous.get("mode") == "fit" and previous.get("training_state") == "fitted":
+                kind = "Research model fitted"
             stamp = _job_utc(previous.get("finished_utc"))
             hashes = all(type(previous.get(key)) is str and len(previous[key]) == 64
                          and all(char in "0123456789abcdef" for char in previous[key])
                          for key in ("report_sha256", "export_sha256"))
-            if kind and stamp and hashes and count(previous.get("accepted_campaigns")) is not None:
+            if kind and stamp and hashes and previous_count is not None:
                 history_value = f"{kind} · {stamp}"
                 history_detail = (f"{previous['accepted_campaigns']:,} accepted campaigns. "
                     "This saved export is separate from the current attempt. "

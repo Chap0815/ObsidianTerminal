@@ -43,7 +43,7 @@ _ISOLATED_NATIVE_IMPORT_SMOKE = (
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bot_utils.subprocess_capture import run_bounded_capture  # noqa: E402
+from bot_utils.subprocess_capture import process_inventory_wrapper_python, run_bounded_capture  # noqa: E402
 from trading.file_paths import io_path  # noqa: E402
 
 try:
@@ -1138,7 +1138,7 @@ def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
                 cwd=str(ROOT),
                 timeout=_CIM_SCAN_TIMEOUT_SEC,
                 max_output_bytes=_CIM_SCAN_MAX_OUTPUT_BYTES,
-                wrapper_python=sys.executable,
+                wrapper_python=process_inventory_wrapper_python(),
                 **_hidden_kwargs(),
             )
         except Exception as exc:

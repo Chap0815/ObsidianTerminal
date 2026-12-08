@@ -161,7 +161,24 @@ def validate_original_futures_state_observation(value):
         kwargs=value['call_kwargs'];_shape(kwargs,('create_fields','finalize_entry','create_if_absent'))
         if (kwargs['create_fields'] is not None and type(kwargs['create_fields']) is not dict
                 or type(kwargs['finalize_entry']) is not bool or type(kwargs['create_if_absent']) is not bool):raise ValueError('closed futures promotion operands required')
-    elif value['call_kwargs']:raise ValueError('unexpected futures state keyword operands')
+    elif value['call_kwargs']:
+        expected = value['expected_row']
+        if type(expected) is not dict:raise ValueError('original futures guard needs an expected row')
+        buy_time = expected.get('buy_time')
+        guards = {'buy_time': buy_time} if type(buy_time) is str and buy_time else {}
+        if value['stage'] in ('recovery_wal', 'recovery_clear'):
+            pending = expected.get('accounting_pending_partials')
+            if type(pending) not in (dict, list) or not pending:
+                raise ValueError('partial replay guard needs an existing WAL')
+            partial_key = 'accounting_pending_partials'
+            updates = value['updates']
+            if set(updates) != {partial_key} or type(updates[partial_key]) is not list:
+                raise ValueError('partial replay can only write its WAL list')
+            guards[partial_key] = pending
+        elif value['stage'] not in ('partial_wal', 'terminal_wal', 'recovery_terminal_wal', 'terminal_remove') or not guards:
+            raise ValueError('unexpected futures guarded operation')
+        if canonical(value['call_kwargs']) != canonical({'expected_fields': guards}):
+            raise ValueError('unexpected futures state keyword operands')
     for key in ('revision_before','revision_after','monotonic_before_ns','monotonic_after_ns'):
         if type(value[key]) is not int or value[key]<0:raise ValueError('invalid futures state revision/time')
     if value['revision_after']<value['revision_before'] or value['monotonic_after_ns']<value['monotonic_before_ns']:
@@ -204,6 +221,45 @@ def validate_original_futures_state_observation(value):
             raise ValueError('incomplete original futures state observation')
         if target=='remove_with_restore_fields' and (value['after'] is not None or not removal['absence_record_ids'] or removal['restoration_record_ids']):
             raise ValueError('original futures removal requires non-restored native absence')
+        guard = value['call_kwargs'].get('expected_fields')
+        if guard is not None:
+            buy_time = guard.get('buy_time')
+
+            def matches_opening(row):
+                return (type(row) is dict and row.get('entry_id') == value['entry_id']
+                        and row.get('buy_time') == buy_time)
+
+            if not matches_opening(value['expected_row']) or not matches_opening(value['before']):
+                raise ValueError('original futures receipt has a different source opening')
+            partial_key = 'accounting_pending_partials'
+            guarded_partial = partial_key in guard
+            if guarded_partial:
+                after = value['after']
+                updated = value['updates'].get(partial_key)
+                if (canonical(value['before'].get(partial_key)) != canonical(guard[partial_key])
+                        or type(updated) is not list or type(after) is not dict
+                        or canonical(after.get(partial_key)) != canonical(updated)):
+                    raise ValueError('original futures partial replay has a different WAL')
+            if target == 'remove_with_restore_fields':
+                expected_records = set(removal['marker_record_ids'])
+                absent_records = set(removal['absence_record_ids'])
+            else:
+                if not matches_opening(value['after']):
+                    raise ValueError('original futures WAL has a different persisted opening')
+                expected_records = ids
+                absent_records = set()
+            for record in records:
+                snapshot = record['facts']['snapshot']
+                if record['record_id'] in absent_records and value['symbol'] in snapshot:
+                    raise ValueError('original futures absence ACK still contains the position')
+                if record['record_id'] in expected_records:
+                    row = snapshot.get(value['symbol'])
+                    if not matches_opening(row):
+                        raise ValueError('original futures ACK has a different opening')
+                    if guarded_partial and canonical(row.get(partial_key)) != canonical(updated):
+                        raise ValueError('original futures partial ACK has a different WAL')
+                    if target == 'remove_with_restore_fields' and row.get('claim_release_pending') is not True:
+                        raise ValueError('original futures removal marker was not persisted')
     elif value['observation_id'] is not None:raise ValueError('unconfirmed futures state cannot carry an observation ID')
     return _plain(value)
 
@@ -218,8 +274,9 @@ def _invoke(host,stage,function,state,symbol,updates,expected_row,*,target_servi
         if recovery_role is not None:
             if recovery_role!='service.update_many_if_current':raise ValueError('unsupported futures recovery state port')
             from trading.original_recovery_capture import observe_native_recovery_call
-            return observe_native_recovery_call(recovery_role,function,args,{})
-        if target_service=='remove_with_restore_fields':return function(state,symbol,updates,expected_row=expected_row)
+            return observe_native_recovery_call(recovery_role,function,args,call_kwargs)
+        if target_service=='remove_with_restore_fields':
+            return function(state,symbol,updates,expected_row=expected_row,**call_kwargs)
         return function(*args,**call_kwargs)
     session=_ACTIVE.get()
     if session is None:return call(),None
@@ -262,11 +319,13 @@ def _invoke(host,stage,function,state,symbol,updates,expected_row,*,target_servi
                     and type(r.get('facts',{}).get('revision')) is int and prepared['revision']<r['facts']['revision']<=revision
                     and r['facts'].get('snapshot_sha256')==digest(r['facts'].get('snapshot'))]
                 removal=dict(marker_record_ids=[],absence_record_ids=[],restoration_record_ids=[])
+                guard = prepared['kwargs'].get('expected_fields')
                 if target_service=='remove_with_restore_fields':
                     for r in linked:
                         snapshot=r['facts']['snapshot'];row=snapshot.get(symbol)
                         if symbol not in snapshot:removal['absence_record_ids'].append(r['record_id'])
-                        elif type(row) is dict and row.get('entry_id')==entry:
+                        elif (type(row) is dict and row.get('entry_id')==entry
+                                and (guard is None or row.get('buy_time')==guard['buy_time'])):
                             if removal['absence_record_ids']:removal['restoration_record_ids'].append(r['record_id'])
                             elif row.get('claim_release_pending') is True:removal['marker_record_ids'].append(r['record_id'])
                     match=after is None and bool(removal['absence_record_ids']) and not removal['restoration_record_ids']
@@ -280,6 +339,12 @@ def _invoke(host,stage,function,state,symbol,updates,expected_row,*,target_servi
                         'no_proven_promotion' if target_service=='promote_position_generation' else 'no_proven_update')
                 same=(type(prepared['before']) is dict and prepared['before'].get('entry_id')==entry
                     or stage=='entry_promotion' and prepared['before'] is None)
+                if guard is not None:
+                    same = same and prepared['before'].get('buy_time') == guard.get('buy_time')
+                    if 'accounting_pending_partials' in guard:
+                        same = same and canonical(prepared['before'].get('accounting_pending_partials')) == canonical(guard['accounting_pending_partials'])
+                    if target_service != 'remove_with_restore_fields':
+                        match = match and after.get('buy_time') == guard.get('buy_time')
                 recorded=(primary is None and result is True and type(entry) is str and bool(entry)
                     and prepared['direction'] in ('LONG','SHORT') and same and match and bool(linked) and health['dropped']==0)
                 clock=_sample();end=time.monotonic_ns()
@@ -313,34 +378,41 @@ def _invoke(host,stage,function,state,symbol,updates,expected_row,*,target_servi
     return result,observation
 
 
-def invoke_original_futures_state_update(host,stage,function,state,symbol,updates,expected_row,*,port_role=None,recovery_role=None):
-    result,_=_invoke(host,stage,function,state,symbol,updates,expected_row,target_service='update_many_if_current',call_kwargs={},port_role=port_role,recovery_role=recovery_role)
+def invoke_original_futures_state_update(host,stage,function,state,symbol,updates,expected_row,*,port_role=None,recovery_role=None,expected_fields=None):
+    guards = {} if expected_fields is None else {'expected_fields': expected_fields}
+    result,_=_invoke(host,stage,function,state,symbol,updates,expected_row,target_service='update_many_if_current',call_kwargs=guards,port_role=port_role,recovery_role=recovery_role)
     return result
 
 
-def invoke_original_futures_state_active_update(function,state,symbol,updates,expected_row):
+def invoke_original_futures_state_active_update(function,state,symbol,updates,expected_row,*,expected_fields=None):
+    guards = {} if expected_fields is None else {'expected_fields': expected_fields}
     session=_ACTIVE.get()
     if session is None or type(updates) is not dict or 'accounting_pending_partials' not in updates:
-        return function(state,symbol,updates,expected_row)
+        return function(state,symbol,updates,expected_row,**guards)
     host=_state(session)['host']
-    if _caller(host,'partial_wal') is None:return function(state,symbol,updates,expected_row)
-    return invoke_original_futures_state_update(host,'partial_wal',function,state,symbol,updates,expected_row)
+    if _caller(host,'partial_wal') is None:
+        return function(state,symbol,updates,expected_row,**guards)
+    return invoke_original_futures_state_update(
+        host,'partial_wal',function,state,symbol,updates,expected_row,expected_fields=expected_fields,
+    )
 
 
-def invoke_original_futures_state_remove(host,function,state,symbol,restore_fields,*,expected_row=None):
-    result,_=_invoke(host,'terminal_remove',function,state,symbol,restore_fields,expected_row,target_service='remove_with_restore_fields',call_kwargs={})
+def invoke_original_futures_state_remove(host,function,state,symbol,restore_fields,*,expected_row=None,expected_fields=None):
+    guards = {} if expected_fields is None else {'expected_fields': expected_fields}
+    result,_=_invoke(host,'terminal_remove',function,state,symbol,restore_fields,expected_row,target_service='remove_with_restore_fields',call_kwargs=guards)
     return result
 
 
-def invoke_original_futures_state_replay_update(function,state,symbol,updates,expected_row):
+def invoke_original_futures_state_replay_update(function,state,symbol,updates,expected_row,*,expected_fields=None):
     session=_ACTIVE.get()
     if session is not None and type(updates) is dict and updates.get('accounting_pending') is True:
         host=_state(session)['host']
         if _caller(host,'recovery_terminal_wal') is not None:
             return invoke_original_futures_state_update(host,'recovery_terminal_wal',function,state,symbol,updates,expected_row,
-                recovery_role='service.update_many_if_current')
+                recovery_role='service.update_many_if_current',expected_fields=expected_fields)
     from trading.original_recovery_capture import observe_native_recovery_call
-    return observe_native_recovery_call('service.update_many_if_current',function,(state,symbol,updates,expected_row),{})
+    guards = {} if expected_fields is None else {'expected_fields': expected_fields}
+    return observe_native_recovery_call('service.update_many_if_current',function,(state,symbol,updates,expected_row),guards)
 
 
 def invoke_original_futures_state_promotion(host,function,state,symbol,updates,expected_row,*,create_fields=None,finalize_entry=False,create_if_absent=True):

@@ -79,22 +79,26 @@ def _quiet():
         raise RuntimeError('other live Python threads: ownership not established')
 
 
-def _defaults(source):
-    path = source / 'bots' / 'main_bot_balanced.py'
+def _defaults(source, bot='TREND'):
+    module, class_name = {
+        'SPOT': ('main_bot_aggressive.py', 'AggressiveBot'),
+        'TREND': ('main_bot_balanced.py', 'BalancedBot'),
+    }[bot]
+    path = source / 'bots' / module
     with path.open('rb') as stream:
         raw = stream.read(131073)
     if len(raw) > 131072:
-        raise ValueError('BalancedBot source exceeds bounded read')
+        raise ValueError('original bot source exceeds bounded read')
     tree = ast.parse(raw.decode('utf-8-sig'), filename=str(path))
     values = []
     for cls in tree.body:
-        if isinstance(cls, ast.ClassDef) and cls.name == 'BalancedBot':
+        if isinstance(cls, ast.ClassDef) and cls.name == class_name:
             for node in cls.body:
                 if isinstance(node, ast.Assign) and any(
                         isinstance(t, ast.Name) and t.id == 'DEFAULTS' for t in node.targets):
                     values.append(ast.literal_eval(node.value))
     if len(values) != 1 or type(values[0]) is not dict:
-        raise ValueError('one literal original BalancedBot.DEFAULTS required')
+        raise ValueError('one literal original bot DEFAULTS required')
     result = values[0]
     if any(type(k) is not str or type(v) not in (str, int, float, bool, type(None))
            or type(v) is float and not math.isfinite(v) for k, v in result.items()):
@@ -102,7 +106,7 @@ def _defaults(source):
     return result, hashlib.sha256(raw).hexdigest()
 
 
-def _config(defaults, overrides):
+def _config(defaults, overrides, bot='TREND'):
     if overrides is None:
         overrides = {}
     if type(overrides) is not dict:
@@ -128,7 +132,7 @@ def _config(defaults, overrides):
             raise ValueError('unsupported trend volatility mode')
         result[key] = value
     result.update(_FORCED)
-    return {'TREND': result}
+    return {bot: result}
 
 
 class ActorCleanupPending(RuntimeError):
@@ -221,7 +225,8 @@ class OwnedActor:
             if (research_runtime.research_runtime_paths(self.record.source_root) is not self.record
                     or Path.cwd().resolve(strict=True) != self.record.runtime_root):
                 raise RuntimeError('research namespace or dedicated cwd changed')
-            if self.capture is not None and self.capture._SIM_CLOSED_READ.get() is not None:
+            if self.capture is not None and (self.capture._SIM_CLOSED_READ.get() is not None
+                    or self.capture._SPOT_SIM_CLOSED_READ.get() is not None):
                 raise RuntimeError('Main closed-source read scope active')
             # Never adopt new handles here: the shared DB closer closes all Main TLS slots.
             for name in ('_conn_local', '_tight_conn_local', '_retired_conn_local',
@@ -238,6 +243,12 @@ class OwnedActor:
                 except sqlite3.ProgrammingError as error:
                     if type(handle) is not sqlite3.Connection or str(error) != 'Cannot operate on a closed database.':
                         raise
+            if self._failed_connect_before_workers():
+                if host._failed_startup_exchange_closed is True:
+                    return self.close(deadline)
+                if self not in _KEEP_ALIVE:
+                    _KEEP_ALIVE.append(self)
+                return False
             from bot_utils.runtime_threads import finalize_runtime_shutdown, shared_runtime_resource_closers
             from core.runtime_status import write_runtime_status
             from core.logger import log_event
@@ -245,6 +256,9 @@ class OwnedActor:
             if getattr(host, '_dev_trend_worker_capture', None) is not None:
                 from trading.original_trend_worker_capture import original_trend_capture_resources_closed
                 closers['native_trend_capture'] = lambda: original_trend_capture_resources_closed(host)
+            if getattr(host, '_dev_spot_worker_capture', None) is not None:
+                from trading.original_trend_worker_capture import original_spot_capture_resources_closed
+                closers['native_spot_capture'] = lambda: original_spot_capture_resources_closed(host)
             feed = getattr(host, '_ws_feed', None)
             if feed is not None:
                 closers['price_feed_resources'] = lambda: feed.stop(timeout=0.0) is True
@@ -279,6 +293,20 @@ class OwnedActor:
             if handle is not None and not any(handle is h for h in self._main_handles):
                 raise RuntimeError('foreign Main database handle; close separately')
 
+    def _failed_connect_before_workers(self):
+        host = self._host
+        return (
+            self.has_run and not self._run_active and host is not None
+            and getattr(host, 'simulation', None) is True
+            and type(getattr(host, '_failed_startup_exchange_closed', None)) is bool
+            and self.settings is not None and not self.settings.native_run
+            and not getattr(self.settings, 'worker_states', ())
+            and all(getattr(host, name, None) is None for name in (
+                'ex', 'state', 'safe_mode', '_runtime_shutdown_finalization_state',
+                '_scan_thread', '_monitor_thread', '_reconcile_thread', '_markout_thread',
+            ))
+        )
+
     def _idle(self):
         if (threading.current_thread() is not threading.main_thread()
                 or (os.getpid(), threading.get_ident()) != (self.pid, self.thread)):
@@ -297,15 +325,19 @@ class OwnedActor:
                    for value in vars(host).values()):
                 raise RuntimeError('host thread remains active')
             if self.capture is not None:
-                if self.capture._SIM_CLOSED_READ.get() is not None:
+                if (self.capture._SIM_CLOSED_READ.get() is not None
+                        or self.capture._SPOT_SIM_CLOSED_READ.get() is not None):
                     raise RuntimeError('Main closed-source read scope active')
-                if not self.capture.original_trend_capture_resources_closed(host):
+                if (not self.capture.original_trend_capture_resources_closed(host)
+                        or not self.capture.original_spot_capture_resources_closed(host)):
                     raise RuntimeError('capture resources are not confirmed closed')
             final = getattr(host, '_runtime_shutdown_finalization_state', None)
             ran = self.has_run or final is not None or any(
                 getattr(host, name, None) is not None for name in ('ex', 'state', 'safe_mode')) or bool(
                 self.settings is not None and self.settings.native_run)
-            if ran:
+            failed_connect_closed = (self._failed_connect_before_workers()
+                                     and host._failed_startup_exchange_closed is True)
+            if ran and not failed_connect_closed:
                 from bot_utils.runtime_threads import _RuntimeShutdownFinalizationState
                 if type(final) is not _RuntimeShutdownFinalizationState:
                     raise RuntimeError('original shutdown finalization proof absent')
@@ -390,7 +422,19 @@ class OwnedActor:
 def provision_original_trend_sim_actor(*, runtime_root, registration_request_id,
         deadline, config_overrides=None, exchange_factory=None, pass_seconds=180.,
         cleanup_seconds=60.) -> OwnedActor:
+    return provision_original_sim_actor(
+        bot='TREND', runtime_root=runtime_root, registration_request_id=registration_request_id,
+        deadline=deadline, config_overrides=config_overrides, exchange_factory=exchange_factory,
+        pass_seconds=pass_seconds, cleanup_seconds=cleanup_seconds,
+    )
+
+
+def provision_original_sim_actor(*, bot, runtime_root, registration_request_id,
+        deadline, config_overrides=None, exchange_factory=None, pass_seconds=180.,
+        cleanup_seconds=60.) -> OwnedActor:
     global _ATTEMPTED
+    if type(bot) is not str or bot not in ('SPOT', 'TREND'):
+        raise ValueError('SPOT or TREND research bot required')
     _quiet()
     _budget(deadline)
     if _ATTEMPTED:
@@ -417,8 +461,8 @@ def provision_original_trend_sim_actor(*, runtime_root, registration_request_id,
     checked, identity = research_runtime._validate_runtime_root(root, source)
     if checked != record.runtime_root or identity != record.root_identity:
         raise RuntimeError('empty runtime root identity mismatch')
-    defaults, digest = _defaults(source)
-    root_config = _config(defaults, config_overrides)
+    defaults, digest = _defaults(source, bot)
+    root_config = _config(defaults, config_overrides, bot)
     payload = json.dumps(root_config, allow_nan=False, sort_keys=True).encode('utf-8')
     actor = OwnedActor(record)
     actor.defaults_sha256 = digest
@@ -436,6 +480,8 @@ def provision_original_trend_sim_actor(*, runtime_root, registration_request_id,
             raise RuntimeError('cwd changed before first write')
         if _backends_loaded():
             raise RuntimeError('backend imported during preflight')
+        if bot == 'SPOT':
+            os.environ['BOT_NAME'] = bot
         with (root / 'bot_config.json').open('xb') as stream:
             stream.write(payload)
             stream.flush()
@@ -445,19 +491,25 @@ def provision_original_trend_sim_actor(*, runtime_root, registration_request_id,
             raise RuntimeError('fresh original config/DB namespace required')
         from bot_utils.config import merge_runtime_config
         from trading.risk_manager import validate_config_or_die
-        merged = merge_runtime_config('TREND', defaults, root_config)
+        merged = merge_runtime_config(bot, defaults, root_config)
         if any(merged.get(k, v) is not v for k, v in _FORCED.items()):
             raise RuntimeError('forced SIM safety settings were altered by merge')
-        validate_config_or_die('TREND')
+        validate_config_or_die(bot)
         _budget(deadline)
-        from bots.main_bot_balanced import BalancedBot
-        if BalancedBot.DEFAULTS != defaults or _defaults(source)[1] != digest:
+        if bot == 'TREND':
+            from bots.main_bot_balanced import BalancedBot as original_host
+        else:
+            from bots.main_bot_aggressive import AggressiveBot as original_host
+            if exchange_factory is None:
+                from config.exchange_config import get_public_spot_exchange_connection
+                exchange_factory = get_public_spot_exchange_connection
+        if original_host.DEFAULTS != defaults or _defaults(source, bot)[1] != digest:
             raise RuntimeError('original defaults changed during provisioning')
-        host_type = BalancedBot
+        host_type = original_host
         if exchange_factory is not None:
-            class LocalResearchTrend(BalancedBot):
+            class LocalResearchBot(original_host):
                 EXCHANGE_FACTORY = staticmethod(exchange_factory)
-            host_type = LocalResearchTrend
+            host_type = LocalResearchBot
         actor._host = host_type.__new__(host_type)
         host_type.__init__(actor._host, simulation=True)
         from core import database
@@ -473,6 +525,8 @@ def provision_original_trend_sim_actor(*, runtime_root, registration_request_id,
         actor._adopt_database_handles()
         main = database.get_connection()
         actor.connection = main
+        # The startup API gate uses a separate Main-thread connection.
+        database._tight_connection(deadline=deadline)
         actor._adopt_database_handles()
         actor._database_initializing = False
         registry_root, receipts = root / 'registry', root / 'worker-receipts'
@@ -499,12 +553,17 @@ def provision_original_trend_sim_actor(*, runtime_root, registration_request_id,
         actor.owner_journal_capability = owner
         from trading import original_trend_worker_capture as capture
         actor.capture = capture
-        actor.settings = capture.configure_dev_trend_worker_capture(actor._host, connection=main,
+        configure_capture = (capture.configure_dev_spot_worker_capture if bot == 'SPOT'
+                             else capture.configure_dev_trend_worker_capture)
+        actor.settings = configure_capture(actor._host, connection=main,
             journal_capability=registered.capability, owner_journal_capability=owner,
             registry_connection=registry, workspace=source, fixture_root=root,
             registry_root=registry_root, receipt_root=receipts, pass_seconds=pass_seconds,
             cleanup_seconds=cleanup_seconds, closed_source_audit=True)
-        actor._host._dev_trend_worker_capture = actor.settings
+        if bot == 'SPOT':
+            actor._host._dev_spot_worker_capture = actor.settings
+        else:
+            actor._host._dev_trend_worker_capture = actor.settings
         _budget(deadline)
         return actor
     except BaseException as primary:

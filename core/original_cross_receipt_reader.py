@@ -447,6 +447,26 @@ def _rebalance_sizing_join(completed, entries):
 def read_original_cross_basket(connection, *, observation_receipts, expected_scope,
         basket_operation_id, cutoff_ms=None, deadline):
     """Structural basket/leg/state assembly only; terminal cash closure is open."""
+    value = _read_original_cross_basket(connection, observation_receipts=observation_receipts,
+        expected_scope=expected_scope, basket_operation_id=basket_operation_id,
+        cutoff_ms=cutoff_ms, deadline=deadline)
+    return _project_original_cross_basket(value, cutoff_ms)
+
+
+def _project_original_cross_basket(value, cutoff_ms):
+    unavailable = {'receipt_missing', 'original_opaque_observation_unavailable',
+        'original_receipt_commit_ack_unavailable', 'original_availability_unknown_or_future'}
+    if cutoff_ms is None or unavailable.isdisjoint(value['unavailable_reason_codes']):
+        return value
+    return dict(value, basket_observations=[], entry_observations=[], state_observations=[],
+        shared_apply_policy_verified=False,
+        apply_policy_source_status='LEGACY_UNCOVERED' if value['apply_policy_source_status']=='LEGACY_UNCOVERED'
+            else 'DECLARED_UNVERIFIED')
+
+
+def _read_original_cross_basket(connection, *, observation_receipts, expected_scope,
+        basket_operation_id, cutoff_ms, deadline):
+    """Verify the entire receipt roster before applying the historical projection."""
     from trading.native_finance_receipt_contract import _hex
     _domain(expected_scope); _hex(basket_operation_id, 32)
     results = []; missing = []
@@ -642,11 +662,13 @@ def read_original_cross_preentry_context(connection, *, observation_receipts, ex
             unavailable.append('original_admission_not_allowed')
     available=[result['available_by_ms'] for result in results]
     ready=not unavailable and feature is not None and entry is not None
+    visible=cutoff_ms is None or ready
     if time.monotonic()>=deadline:
         raise TimeoutError('original CROSS pre-entry reader deadline elapsed')
     value=dict(kind='original_cross_preentry_read_v1',state='RECORDED' if ready else 'UNREADY',
         scope=expected_scope,basket_operation_id=basket_operation_id,entry_id=entry_id,symbol=symbol,direction=direction,
-        feature=feature,admission=admission,entry=entry,receipt_record_ids=[r['record']['record_id'] for r in results],
+        feature=feature if visible else None,admission=admission if visible else None,
+        entry=entry if visible else None,receipt_record_ids=[r['record']['record_id'] for r in results],
         unavailable_reason_codes=sorted(set(unavailable)),
         available_by_ms=max(available) if ready and available and all(v is not None for v in available) else None,
         original_caller_map_chain_verified=bool(ready),candidate_commit_verified=False,
@@ -783,23 +805,26 @@ candidate_time/created_at are not availability clocks. No SQL mutation occurs.
     native_first=bool(native_commit and candidate['original_first_insert_ack_verified'] is True)
     native_existing=bool(native_commit and candidate['insert_outcome']=='existing_exact')
     ready=bool(candidate is not None and feature is not None and not unavailable)
+    visible=cutoff_ms is None or ready
     bounds=[r['available_by_ms']for r in used]
     available=max(bounds) if ready and bounds and all(v is not None for v in bounds) else None
     if time.monotonic()>=deadline:
         raise TimeoutError('original CROSS candidate reader deadline elapsed')
     value=dict(kind='original_cross_candidate_read_v1',state='RECORDED' if ready else 'UNREADY',
         scope=expected_scope,basket_operation_id=basket_operation_id,entry_id=entry_id,symbol=symbol,direction=direction,
-        candidate_observation_id=candidate_observation_id,feature=feature,candidate=candidate,
+        candidate_observation_id=candidate_observation_id,feature=feature if visible else None,
+        candidate=candidate if visible else None,
         receipt_record_ids=[r['record']['record_id']for r in used],
         unavailable_reason_codes=sorted(set(unavailable)),available_by_ms=available,
         available_at_cutoff=available is not None and (cutoff_ms is None or available<=cutoff_ms),
-        caller_map_feature_count=None if feature is None else len(feature['features']),
-        persisted_feature_schema_version=schema,
-        persisted_features=selected,persisted_feature_count=None if selected is None else len(selected),
-        omitted_persisted_field_names=omitted,normalization_links=links,
-        native_current_call_commit_return_verified=native_commit,
-        native_first_insert_commit_ack_verified=native_first,
-        native_existing_row_read_verified=native_existing,
+        caller_map_feature_count=len(feature['features']) if visible and feature is not None else None,
+        persisted_feature_schema_version=schema if visible else None,
+        persisted_features=selected if visible else None,
+        persisted_feature_count=len(selected) if visible and selected is not None else None,
+        omitted_persisted_field_names=omitted if visible else None,normalization_links=links if visible else [],
+        native_current_call_commit_return_verified=visible and native_commit,
+        native_first_insert_commit_ack_verified=visible and native_first,
+        native_existing_row_read_verified=visible and native_existing,
         candidate_commit_verified=bool(ready and native_first),
         candidate_existing_read_at_cutoff_verified=bool(ready and native_existing),
         original_caller_candidate_map_link_verified=bool(ready),

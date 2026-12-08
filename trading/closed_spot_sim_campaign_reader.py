@@ -26,6 +26,8 @@ _PERSISTENCE_KINDS = {
     'witness_commit_observation': 'native_receipt_witness_commit_return_v1',
     'readback_observation': 'native_receipt_delivery_readback_v1',
 }
+_SPOT_WORKER_CORPUS_DOMAIN = 'original_spot_sim_worker_corpus_v1'
+_SPOT_WORKER_OWNER_BASIS = 'original_spot_sim_worker_corpus_owner_basis_v1'
 
 
 def _hex_digest(value):
@@ -92,7 +94,7 @@ def _read_campaign_records(sqls, campaign, seen, finance_seen, deadline, owner_c
         previous = record_id
         index = item['receipt_index'] if worker else 0
         if type(index) is not int or not 0 <= index < len(sqls):
-            raise ValueError('original TREND SIM receipt partition differs')
+            raise ValueError(f"original {campaign['scope']['bot']} SIM receipt partition differs")
         spans = item['persistence_upper_ms']
         if (type(spans) is not dict or spans.keys() != _PERSISTENCE_KINDS.keys()
                 or any(type(value) is not int or not 0 < value <= bound for value in spans.values())):
@@ -107,7 +109,7 @@ def _read_campaign_records(sqls, campaign, seen, finance_seen, deadline, owner_c
             raise ValueError('original SPOT campaign receipt unavailable')
         if worker and any(_receipt_rows(other_sql, record_id) for other, other_sql in enumerate(sqls)
                           if other != index):
-            raise ValueError('original TREND SIM receipt appears in another partition')
+            raise ValueError(f"original {campaign['scope']['bot']} SIM receipt appears in another partition")
         raw, stored_sha, size, declared, witness_raw, stored_witness_sha, witness_id = rows[0]
         if (type(raw) is not bytes or size != declared or len(raw) != size or sha256(raw).hexdigest() != record_sha
                 or stored_sha != record_sha or type(witness_raw) is not bytes
@@ -184,9 +186,13 @@ def _check_capture_coverage(writer, operations, entry_operations, *, worker=Fals
             raise ValueError('original SIM campaign entry capture audit is unready')
 
 
-def _check_closed_writer(writer, *, worker, partitions):
-    kind = ('original_spot_sim_closed_worker_owner_basis_v1' if worker
-            else 'original_spot_sim_closed_same_actor_owner_basis_v1')
+def _check_closed_writer(writer, *, worker, partitions, spot_worker=False):
+    if spot_worker:
+        kind = _SPOT_WORKER_OWNER_BASIS
+    elif worker:
+        kind = 'original_spot_sim_closed_worker_owner_basis_v1'
+    else:
+        kind = 'original_spot_sim_closed_same_actor_owner_basis_v1'
     if type(writer) is not dict or writer.get('kind') != kind:
         raise ValueError('recorded SIM closed owner basis required')
     services = writer.get('services')
@@ -203,27 +209,29 @@ def _check_closed_writer(writer, *, worker, partitions):
             raise ValueError('recorded SIM writer was not closed cleanly')
 
 
-def _check_worker_writer_coverage(writer, coverages, receipt_roles):
+def _check_worker_writer_coverage(writer, coverages, receipt_roles, *, spot_worker=False):
     audit_pins = writer.get('closed_source_audit_sha256')
     roles = writer.get('selected_original_worker_roles')
-    if (writer.get('actor_policy') != 'original_spot_sim_closed_worker_v1'
+    actor_policy = _SPOT_WORKER_CORPUS_DOMAIN if spot_worker else 'original_spot_sim_closed_worker_v1'
+    bot = 'SPOT' if spot_worker else 'TREND'
+    if (writer.get('actor_policy') != actor_policy
             or writer.get('worker_closed_audit_qualified') is not True
             or writer.get('same_actor_SIM_only') is not False
             or writer.get('durable_cross_process_qualified') is not False
             or type(audit_pins) is not list or len(audit_pins) != len(coverages)
             or not all(_hex_digest(pin) for pin in audit_pins) or len(set(audit_pins)) != len(audit_pins)):
-        raise ValueError('recorded TREND SIM closed worker coverage differs')
+        raise ValueError(f'recorded {bot} SIM closed worker coverage differs')
     writers = set()
     selected_roles = set()
     for service, coverage, role in zip(writer['services'], coverages, receipt_roles, strict=True):
         selected = coverage['writers']
         if len(selected) > 1 or writers & selected or len(coverage['receipts']) > service['stored']:
-            raise ValueError('original TREND SIM writer receipt coverage differs')
+            raise ValueError(f'original {bot} SIM writer receipt coverage differs')
         writers.update(selected)
         if selected:
             selected_roles.add(role)
     if roles != sorted(selected_roles):
-        raise ValueError('original TREND SIM selected worker roster differs')
+        raise ValueError(f'original {bot} SIM selected worker roster differs')
     _check_capture_coverage(writer, set().union(*(item['operations'] for item in coverages)),
                             set().union(*(item['entry_operations'] for item in coverages)), worker=True)
 
@@ -539,6 +547,17 @@ def read_closed_spot_sim_campaign_export(output, *, receipt_path, expected_scope
     return result
 
 
+def read_closed_spot_sim_worker_campaign_export(output, *, receipt_paths, expected_scope,
+                                                expected_export_sha256, as_of_ms, deadline):
+    """Read a closed-worker SPOT SIM corpus with its original receipt partitions."""
+    result, _, _, _, _ = _read_pinned_spot_sim_campaign_export(
+        output, receipt_paths=receipt_paths, expected_scope=expected_scope,
+        expected_export_sha256=expected_export_sha256, as_of_ms=as_of_ms,
+        deadline=deadline, spot_worker=True,
+    )
+    return result
+
+
 def read_closed_trend_sim_campaign_export(output, *, receipt_paths, expected_scope,
                                           expected_export_sha256, as_of_ms, deadline):
     """Read a TREND SIM DATA export with its original receipt partitions."""
@@ -552,7 +571,8 @@ def read_closed_trend_sim_campaign_export(output, *, receipt_paths, expected_sco
 
 
 def _read_pinned_spot_sim_campaign_export(output, *, receipt_paths, expected_scope,
-                                           expected_export_sha256, as_of_ms, deadline, require_observations=False):
+                                           expected_export_sha256, as_of_ms, deadline,
+                                           require_observations=False, spot_worker=False):
     from sqlite_safety import remaining_sqlite_timeout
     from core.native_finance_receipt_reader import _snapshot
     from tools.original_futrend_train import _export_digest
@@ -567,7 +587,11 @@ def _read_pinned_spot_sim_campaign_export(output, *, receipt_paths, expected_sco
             or expected_scope.get('mode') != 'SIM'):
         raise ValueError('explicit pinned original SIM campaign export and cutoff required')
     trend = expected_scope['bot'] == 'TREND'
-    if type(receipt_paths) is not tuple or not 1 <= len(receipt_paths) <= (6 if trend else 1):
+    if spot_worker and trend:
+        raise ValueError('SPOT worker export requires SPOT SIM scope')
+    minimum = 2 if spot_worker else 1
+    maximum = 6 if trend else 2 if spot_worker else 1
+    if type(receipt_paths) is not tuple or not minimum <= len(receipt_paths) <= maximum:
         raise ValueError('explicit original SIM receipt partition roster required')
     output = checked_path(output, label='original SIM campaign export')
     paths = tuple(checked_path(path, label='original SIM receipt') for path in receipt_paths)
@@ -577,8 +601,9 @@ def _read_pinned_spot_sim_campaign_export(output, *, receipt_paths, expected_sco
         raise ValueError('original SPOT SIM export digest differs')
     report = json.loads(exports[report_name])
     batch = json.loads(exports[batch_name])
-    prefix = 'closed_trend_sim_campaign' if trend else 'closed_spot_sim_campaign'
-    versions = (2, 3) if trend else (1, 2)
+    bot = expected_scope['bot']
+    prefix = f'closed_{bot.lower()}_sim_campaign'
+    versions = (2, 3) if trend else (3,) if spot_worker else (1, 2)
     if (type(batch) is not dict or set(batch) != {'kind', 'schema_version', 'report_sha256', 'source_pins', 'campaigns'}
             or type(batch['schema_version']) is not int or batch['schema_version'] not in versions
             or batch['kind'] != f"{prefix}_batch_data_v{batch['schema_version']}"
@@ -599,6 +624,12 @@ def _read_pinned_spot_sim_campaign_export(output, *, receipt_paths, expected_sco
     if (report['state'] != 'corpus_only' or report['same_actor_SIM_only'] is not (not worker)
             or corpus['scope'] != expected_scope):
         raise ValueError('original SPOT SIM corpus scope differs')
+    if spot_worker and (report['kind'] != _SPOT_WORKER_CORPUS_DOMAIN
+                        or report['training_domain'] != _SPOT_WORKER_CORPUS_DOMAIN
+                        or report['fit_requested'] is not False
+                        or report['worker_closed_audit_qualified'] is not False
+                        or report['durable_cross_process_qualified'] is not False):
+        raise ValueError('original SPOT worker report must be corpus-only')
     projections = {item['entry_id']: item for item in corpus['campaign_projections']}
     raw_rows = {row['entry_id']: row for row in corpus['raw_rows']}
     entries = set(projections)
@@ -610,7 +641,7 @@ def _read_pinned_spot_sim_campaign_export(output, *, receipt_paths, expected_sco
     if worker:
         first = campaigns[0]
         if type(first) is not dict:
-            raise ValueError('original TREND SIM receipt partition roster differs')
+            raise ValueError(f'original {bot} SIM receipt partition roster differs')
         expected_identities = first.get('receipt_identities')
         receipt_roles = first.get('receipt_roles')
         locations = {digest(identity): (identity, path) for identity, path in zip(receipt_identities, paths, strict=True)}
@@ -620,12 +651,12 @@ def _read_pinned_spot_sim_campaign_export(output, *, receipt_paths, expected_sco
                 or any(role != 'emergency' for role in receipt_roles[2:])
                 or len(locations) != len(paths)
                 or len({(item['volume_id'], item['file_id']) for item in receipt_identities}) != len(paths)):
-            raise ValueError('original TREND SIM receipt partition roster differs')
+            raise ValueError(f'original {bot} SIM receipt partition roster differs')
         ordered_paths = []
         for identity in expected_identities:
             actual, path = locations.pop(digest(identity), (None, None))
             if type(identity) is not dict or identity != actual:
-                raise ValueError('original TREND SIM receipt partition differs')
+                raise ValueError(f'original {bot} SIM receipt partition differs')
             ordered_paths.append(path)
         receipt_identities = expected_identities
         paths = tuple(ordered_paths)
@@ -667,7 +698,7 @@ def _read_pinned_spot_sim_campaign_export(output, *, receipt_paths, expected_sco
                 raise ValueError('original SIM raw row refers to a different feature receipt')
             writer = campaign['writer']
             if closed_writer is None:
-                _check_closed_writer(writer, worker=worker, partitions=len(paths))
+                _check_closed_writer(writer, worker=worker, partitions=len(paths), spot_worker=spot_worker)
                 closed_writer = writer
             elif writer != closed_writer:
                 raise ValueError('recorded SPOT SIM writer differs between campaigns')
@@ -684,7 +715,7 @@ def _read_pinned_spot_sim_campaign_export(output, *, receipt_paths, expected_sco
     with _private_receipts(paths, deadline, {'connections': [], 'job': None, 'pending': None}) as connections:
         read_snapshots(connections)
     if worker:
-        _check_worker_writer_coverage(closed_writer, owner_coverage, receipt_roles)
+        _check_worker_writer_coverage(closed_writer, owner_coverage, receipt_roles, spot_worker=spot_worker)
     elif owner_coverage is not None:
         _check_writer_coverage(closed_writer, owner_coverage[0])
     remaining_sqlite_timeout(deadline)
@@ -722,7 +753,6 @@ def _read_closed_sim_campaign_corpus(exports, *, bot, expected_scope, as_of_ms, 
         raise ValueError(f'explicit {bot} SIM corpus scope required')
     if type(exports) is not tuple or not 1 <= len(exports) <= 128:
         raise ValueError(f'bounded explicit original {bot} SIM exports required')
-    partition_field = 'receipt_paths' if bot == 'TREND' else 'receipt_path'
     export_digests = set()
     entries = set()
     finance_subjects = set()
@@ -731,17 +761,19 @@ def _read_closed_sim_campaign_corpus(exports, *, bot, expected_scope, as_of_ms, 
     raw_policy_sha256 = None
     for export in exports:
         remaining_sqlite_timeout(deadline)
+        spot_worker = bot == 'SPOT' and type(export) is dict and 'receipt_paths' in export
+        partition_field = 'receipt_paths' if bot == 'TREND' or spot_worker else 'receipt_path'
         if type(export) is not dict or set(export) != {'output', partition_field, 'export_sha256'}:
             raise ValueError(f'closed original {bot} SIM export reference required')
         export_sha = export['export_sha256']
         if not _hex_digest(export_sha) or export_sha in export_digests:
             raise ValueError(f'original {bot} SIM export digest invalid or repeated')
         export_digests.add(export_sha)
-        paths = export[partition_field] if bot == 'TREND' else (export[partition_field],)
+        paths = export[partition_field] if partition_field == 'receipt_paths' else (export[partition_field],)
         readback, selected_entries, selected_finance, selected_policy, selected_raw = _read_pinned_spot_sim_campaign_export(
             export['output'], receipt_paths=paths, expected_scope=expected_scope,
             expected_export_sha256=export_sha, as_of_ms=as_of_ms, deadline=deadline,
-            require_observations=require_observations,
+            require_observations=require_observations, spot_worker=spot_worker,
         )
         if entries & selected_entries or finance_subjects & selected_finance:
             raise ValueError(f'original {bot} SIM entry or finance effect repeats across exports')

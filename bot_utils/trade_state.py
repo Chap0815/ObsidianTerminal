@@ -13,7 +13,9 @@ Design contract:
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
+import json
 import sys
 from _thread import LockType
 from types import ModuleType
@@ -80,6 +82,7 @@ _CLAIM_EXTRA_FIELDS = frozenset((
     "futures_entry_client_order_id", "futures_entry_order_id",
     "futures_entry_observed_amount", "futures_entry_requested_amount",
     "entry_position_identity_v1", "entry_position_submission_v1",
+    "mexc_entry_position_observation_v1",
     "verified_flat_pending_accounting", "verified_flat_reason", "verified_flat_time", "verified_flat_at",
     "accounting_pending", "accounting_already_booked", "accounting_pending_mode_is_sim",
     "accounting_booked_sell_time", "accounting_booked_exchange_order_id", "accounting_booked_reason",
@@ -90,12 +93,15 @@ _CLAIM_EXTRA_FIELDS = frozenset((
     "accounting_pending_fees_usdt", "accounting_pending_reason",
     "accounting_pending_funding_paid",
     "accounting_pending_funding_evidence", "funding_close_time",
+    "accounting_pending_mexc_close_cid",
+    "mexc_terminal_close_orders_v1",
+    "mexc_terminal_partial_fill_v1",
     "funding_partial_close_time",
     "accounting_pending_cooldown_until",
     "accounting_pending_blacklist_decision", "accounting_pending_blacklist_checked",
     "pending_close_filled_amount", "pending_close_notional_sum", "pending_close_price",
     "pending_close_fee", "pending_close_order_id", "pending_close_reason",
-    "cross_terminal_close_v1",
+    "cross_terminal_close_v1", "verified_flat_full_exit_v1",
     "full_exit_client_order_id", "full_exit_requested_amount", "full_exit_position_side",
     "full_exit_mode", "full_exit_created_at", "full_exit_base_filled_amount",
     "full_exit_base_notional_sum", "full_exit_base_fee", "full_exit_outcome_uncertain",
@@ -703,6 +709,20 @@ def same_position_generation(current: Any, expected: Any) -> bool:
     return _same_position_generation(current, expected)
 
 
+_CROSS_SIM_MARGIN_STOP = "cross_sim_margin_stop_v1"
+
+
+def _cross_sim_margin_stop_subject(row: dict) -> list | None:
+    if not _valid_buy_time(row.get("buy_time")) or _position_generation_key(row) is None:
+        return None
+    return [row.get("entry_id"), row["buy_time"]]
+
+
+def cross_sim_margin_stop_pending(row: dict) -> bool:
+    subject = _cross_sim_margin_stop_subject(row)
+    return subject is not None and row.get(_CROSS_SIM_MARGIN_STOP) == subject
+
+
 def normalize_pending_accounting_items(value) -> List[Dict[str, Any]]:
     """Return valid pending accounting items from legacy/corrupt state shapes."""
     if value is None:
@@ -842,15 +862,20 @@ def remove_with_restore_fields(
     fields: Dict[str, Any],
     *,
     expected_row: Optional[dict] = None,
+    expected_fields: Optional[dict] = None,
 ) -> bool:
     """Remove state while supporting older/fake state objects in tests/tools."""
     getter = getattr(state, "get", None)
     current = getter(sym) if callable(getter) else None
+    if expected_fields is not None and (expected_row is None or (current is not None and (
+            not _same_position_generation(current, expected_row)
+            or not _update_still_current(current, current, expected_fields)))):
+        return False
     if (isinstance(current, dict)
             and (expected_row is None or _same_position_generation(current, expected_row))
             and (current.get("accounting_pending_partials")
                  or _unaccounted_entry_basis_closes(current, fields))):
-        update_many_if_current(state, sym, fields, current)
+        update_many_if_current(state, sym, fields, current, expected_fields=expected_fields)
         return False
     remove = state.remove
     try:
@@ -867,6 +892,9 @@ def remove_with_restore_fields(
         )
     )
     if expected_row is not None and supports_expected:
+        if expected_fields is not None and "expected_fields" in params:
+            result = remove(sym, fields, expected_row=expected_row, expected_fields=expected_fields)
+            return result is None or result is True
         result = remove(sym, fields, expected_row=expected_row)
         return result is None or result is True
     if expected_row is not None:
@@ -891,11 +919,22 @@ def remove_with_restore_fields(
     return result is None or result is True
 
 
+def trade_state_book_sha256(rows: dict) -> str:
+    encoded = json.dumps(
+        rows, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False,
+    ).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def update_many_if_current(
     state,
     sym: str,
     fields: Dict[str, Any],
     expected_row: dict,
+    *,
+    expected_fields: Optional[dict] = None,
+    require_unchanged_row: bool = False,
+    expected_book_sha256: str | None = None,
 ) -> bool:
     """Update only the position generation represented by ``expected_row``.
 
@@ -914,8 +953,25 @@ def update_many_if_current(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
     )
+    guards = {}
+    if expected_fields is not None and "expected_fields" in params:
+        guards["expected_fields"] = expected_fields
+    if require_unchanged_row and "require_unchanged_row" in params:
+        guards["require_unchanged_row"] = True
+    if expected_book_sha256 is not None:
+        if "expected_book_sha256" not in params:
+            return False
+        guards["expected_book_sha256"] = expected_book_sha256
+    check_fields = expected_fields is not None and "expected_fields" not in guards
+    check_row = require_unchanged_row and "require_unchanged_row" not in guards
+    if check_fields or check_row:
+        getter = getattr(state, "get", None)
+        current = getter(sym) if callable(getter) else None
+        if (check_fields and not _update_still_current(current, current, expected_fields)
+                or check_row and current != expected_row):
+            return False
     if supports_expected:
-        result = update_many(sym, fields, expected_row=expected_row)
+        result = update_many(sym, fields, expected_row=expected_row, **guards)
         return result is None or result is True
 
     getter = getattr(state, "get", None)
@@ -1132,6 +1188,12 @@ def _merge_final_entry_fields(current: dict, fields: dict) -> dict:
         # healer. Late entry completion cannot declare that ledger resolved.
         for key in ("entry_price_unverified", "provisional", "entry_fee_finalization_pending"):
             merged.pop(key, None)
+    if "mexc_entry_position_observation_v1" in merged and (
+            active or reduced or closed or basis_recovery
+            or current.get("mexc_entry_position_observation_v1") is not None
+            or current.get("full_exit_client_order_id") is not None
+            or current.get("partial_exit_client_order_id") is not None):
+        merged.pop("mexc_entry_position_observation_v1", None)
     if current.get("buy_time"):
         merged.pop("buy_time", None)
     return merged
@@ -1920,6 +1982,7 @@ class TradeState:
         sym: str,
         *,
         expected_entry_id: Optional[str] = None,
+        expected_buy_time: Optional[str] = None,
     ) -> bool:
         if not self._bot_name:
             return True
@@ -1928,11 +1991,10 @@ class TradeState:
             if expected_entry_id is None:
                 ok = remove_open_position(self._bot_name, sym)
             else:
-                ok = remove_open_position(
-                    self._bot_name,
-                    sym,
-                    expected_entry_id=expected_entry_id,
-                )
+                guards = {"expected_entry_id": expected_entry_id}
+                if expected_buy_time is not None:
+                    guards["expected_buy_time"] = expected_buy_time
+                ok = remove_open_position(self._bot_name, sym, **guards)
             if ok is not True:
                 self._log_registry_warning(
                     f"remove failed for {self._bot_name}:{sym}"
@@ -1958,15 +2020,14 @@ class TradeState:
             params = inspect.signature(remove).parameters
         except (TypeError, ValueError):
             params = {}
-        supports_expected = (
-            "expected_entry_id" in params
-            or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in params.values()
-            )
-        )
-        if supports_expected:
-            return bool(remove(sym, expected_entry_id=entry_id.strip()))
+        supports_keywords = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "expected_entry_id" in params or supports_keywords:
+            guards = {"expected_entry_id": entry_id.strip()}
+            buy_time = expected_row.get("buy_time")
+            if (self._bot_name in {"CROSS", "FUTURES"} and isinstance(buy_time, str) and buy_time
+                    and ("expected_buy_time" in params or supports_keywords)):
+                guards["expected_buy_time"] = buy_time
+            return bool(remove(sym, **guards))
         return bool(remove(sym))
 
     def _log_registry_warning(self, msg: str) -> None:
@@ -2603,6 +2664,21 @@ class TradeState:
         self.retry_registry_pending(force=False)
         with self._lock:
             return list(self._trades.keys())
+
+    def arm_cross_sim_margin_stop(self, observed: dict) -> bool:
+        """Persist the entire observed paper basket before initiating any close."""
+        if not self._is_futures or self._bot_name is not None or not observed:
+            return False
+        subjects = {base: _cross_sim_margin_stop_subject(row) for base, row in observed.items()}
+        if any(subject is None for subject in subjects.values()):
+            return False
+        with self._lock:
+            if self._trades != observed:
+                return False
+            for base, subject in subjects.items():
+                self._trades[base][_CROSS_SIM_MARGIN_STOP] = subject
+            rev, snapshot = self._snapshot_locked()
+        return self._persist_snapshot(rev, snapshot) in ("persisted", "stale")
 
     #  Writes (snapshot under lock, save outside) 
 
@@ -3548,6 +3624,9 @@ class TradeState:
         fields: dict,
         *,
         expected_row: Optional[dict] = None,
+        expected_fields: Optional[dict] = None,
+        require_unchanged_row: bool = False,
+        expected_book_sha256: str | None = None,
         finalize_entry: bool = False,
         expected_carrier_revision: Optional[int] = None,
         require_carrier_absent: bool = False,
@@ -3556,7 +3635,11 @@ class TradeState:
 
         When ``expected_row`` is supplied, an absent or replaced position makes
         the stale operation an idempotent no-op instead of modifying the new
-        generation.
+        generation. ``expected_fields`` additionally requires exact current
+        field values under the mutation lock before writing.
+        ``require_unchanged_row`` compares the full expected snapshot.
+        ``expected_book_sha256`` fences a paper futures write against the
+        entire book under the same mutation lock.
         """
         with self._allocation_io_scope(sym) as admitted:
             if not admitted:return False
@@ -3577,6 +3660,21 @@ class TradeState:
             if any(key in safe_fields for key in ('futrend_zero_terminal_checkpoint_v1', 'futrend_cash_retired_batch_v1', 'futrend_locally_unsent_full_checkpoint_v1', 'futrend_open_funding_checkpoint_v1', 'futrend_open_funding_observation_v1', 'futrend_open_source_body_ref_v1', 'futrend_open_source_recovery_unverified_v1', 'futrend_cash_claim_restore_v1')):
                 return False
             safe_expected_row = None
+            required_fields = None
+            if expected_book_sha256 is not None and (
+                not self._is_futures or self._bot_name is not None or expected_row is None
+                or type(expected_book_sha256) is not str or len(expected_book_sha256) != 64
+            ):
+                return False
+            if type(require_unchanged_row) is not bool or (require_unchanged_row and type(expected_row) is not dict):
+                return False
+            if expected_fields is not None:
+                if expected_row is None or type(expected_fields) is not dict or not expected_fields:
+                    return False
+                try:
+                    required_fields = copy.deepcopy(expected_fields)
+                except Exception:
+                    return False
             if expected_row is not None:
                 try:
                     safe_expected_row = copy.deepcopy(expected_row)
@@ -3634,12 +3732,23 @@ class TradeState:
                     cash_candidate = copy.deepcopy(cash_before)
                     cash_candidate.update(safe_fields)
                     if _new_cash_ready(cash_before, cash_candidate):
-                        if (expected_carrier_revision != cash_before.get('futures_physical_close_pending_v1', {}).get('revision')
+                        if (required_fields is not None or require_unchanged_row
+                                or expected_carrier_revision != cash_before.get('futures_physical_close_pending_v1', {}).get('revision')
                                 or safe_expected_row != cash_before):
                             return False
                         return _restore_cash_wal(self, sym, cash_candidate)
             with self._lock:
                 current_row = self._trades.get(sym)
+                if expected_book_sha256 is not None:
+                    try:
+                        if trade_state_book_sha256(self._trades) != expected_book_sha256:
+                            return False
+                    except (TypeError, ValueError):
+                        return False
+                if require_unchanged_row and current_row != safe_expected_row:
+                    return False
+                if required_fields is not None and not _update_still_current(current_row, current_row, required_fields):
+                    return False
                 if sym in self._allocation_write_inflight:
                     return False
                 if (isinstance(current_row, dict) and 'futrend_open_funding_checkpoint_v1' in current_row

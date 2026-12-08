@@ -262,13 +262,14 @@ class TrainingStatusPanel(ctk.CTkFrame):
 
     def __init__(self, parent, *, compact=False, on_research_start=None,
                  on_research_evaluate=None, on_research_finish=None,
-                 on_research_cancel=None):
+                 on_research_cancel=None, on_spot_research_start=None):
         super().__init__(parent, fg_color=COLORS["panel" if compact else "panel_alt"],
                          corner_radius=14 if compact else 12,
                          border_width=1, border_color=COLORS["border"])
         self._compact = compact
         self._cards = ()
         self._on_research_start = on_research_start
+        self._on_spot_research_start = on_spot_research_start
         self._on_research_evaluate = on_research_evaluate
         self._on_research_finish = on_research_finish
         self._on_research_cancel = on_research_cancel
@@ -317,7 +318,7 @@ class TrainingStatusPanel(ctk.CTkFrame):
         self.body.bind("<Configure>", self._resize, add="+")
         self.research_actions = None
         if any(callback is not None for callback in (
-                on_research_start, on_research_evaluate, on_research_cancel)):
+                on_research_start, on_spot_research_start, on_research_evaluate, on_research_cancel)):
             self.research_actions = ctk.CTkFrame(self, fg_color="transparent")
             self.research_actions.grid(row=2, column=0, columnspan=2,
                                        sticky="ew", padx=12, pady=(0, 8))
@@ -325,9 +326,15 @@ class TrainingStatusPanel(ctk.CTkFrame):
                              else {"side": "left", "padx": (0, 6)})
             if on_research_start is not None:
                 self.research_start_button = keyboard_button(
-                    self.research_actions, text="Start SIM Research",
+                    self.research_actions,
+                    text="Start TREND SIM Research" if on_spot_research_start is not None else "Start SIM Research",
                     command=on_research_start, **action_style)
                 self.research_start_button.pack(**action_layout)
+            if on_spot_research_start is not None:
+                self.spot_research_start_button = keyboard_button(
+                    self.research_actions, text="Start SPOT SIM Research",
+                    command=on_spot_research_start, **action_style)
+                self.spot_research_start_button.pack(**action_layout)
             if on_research_evaluate is not None:
                 self.research_evaluate_button = keyboard_button(
                     self.research_actions, text="Finish Capture & Evaluate",
@@ -360,8 +367,12 @@ class TrainingStatusPanel(ctk.CTkFrame):
         active = self._research_state["active"]
         if self._on_research_start is not None:
             self.research_start_button.configure(state="disabled" if active else "normal")
+        if self._on_spot_research_start is not None:
+            self.spot_research_start_button.configure(state="disabled" if active else "normal")
         if self._on_research_evaluate is not None:
             self.research_evaluate_button.configure(
+                text=("Finish Capture & Export Corpus" if active and value.get("bot") == "SPOT"
+                      else "Finish Capture & Evaluate"),
                 state="normal" if active and state == "ready" else "disabled")
         if self._on_research_cancel is not None:
             self.research_cancel_button.configure(state="normal" if active else "disabled")

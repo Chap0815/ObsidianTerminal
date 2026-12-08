@@ -67,7 +67,16 @@ def close_notification_view(role, args, kwargs):
     return tuple(items), kwargs
 
 
-def invoke_native_close_leaf(role, native_function, args, kwargs=None, *, before_native=None):
+NATIVE_CALL_NOT_DISPATCHED = object()
+
+
+def invoke_native_close_leaf(
+    role, native_function, args, kwargs=None, *, before_native=None, admit_native=None,
+):
+    if admit_native is not None and (
+        role != 'exchange.create_order' or before_native is not None or _active() is not None
+    ):
+        raise ValueError('dispatch admission requires a standalone native order')
     options = {} if kwargs is None else kwargs
     journal = sys.modules.get('trading.cross_rebalance_journal')
     if journal is not None:
@@ -187,6 +196,17 @@ def invoke_native_close_leaf(role, native_function, args, kwargs=None, *, before
         if ticket is not None:
             futures_ticket = None  # Never choose a second owner for one native call.
             ftr_ticket = None
+        if admit_native is not None:
+            admitted = False
+            try:
+                admitted = admit_native() is True
+            finally:
+                if not admitted and ticket is not None:
+                    from trading.original_cross_runtime_capture import cancel_original_cross_private_call
+
+                    cancel_original_cross_private_call(ticket)
+            if not admitted:
+                return NATIVE_CALL_NOT_DISPATCHED
         try:
             if before_native is not None:
                 before_native()
@@ -288,6 +308,23 @@ def replay_protective_create_clock():
         return None
 
     return _active().protective_create_clock()
+
+
+def uses_recorded_mexc_close_wire() -> bool:
+    """Select the native wire for LIVE and the exact recorded wire for replay."""
+    session = _active()
+    return (session is None or session.replay_mode is not True
+            or getattr(session, 'mexc_native_close_replay', False) is True)
+
+
+def observes_mexc_close_recovery_budget() -> bool:
+    session = _active()
+    if session is None:
+        return False
+    if session.family == 'physical_partial_recovery':
+        return (session.replay_mode is not True
+                or getattr(session, 'mexc_recovery_budget_replay', False) is True)
+    return session.family == 'physical_partial' and getattr(session, 'mexc_close_submit_seen', False) is True
 
 
 
@@ -690,7 +727,7 @@ class _MexcExternalOrderBinding:
         if session.replay_mode is True:
             module = sys.modules.get('tools.original_close_graph_replay')
             return (type(module) is ModuleType
-                    and type(session) is module._PhysicalPartialRecoverySession
+                    and type(session) in (module._PhysicalPartialRecoverySession, module._PhysicalPartialSubmitSession)
                     and session.current())
         return session.invocation.current()
 
@@ -812,6 +849,8 @@ class NativeCloseSession:
         self.records = []
         self._last_funding_interval = None
         self._last_bitget_rate = None
+        self._mexc_close_mode = None
+        self.mexc_close_submit_seen = False
         self.failures = 0
         self.root_request_id = None
         self.protective_deadline = None
@@ -998,7 +1037,7 @@ class NativeCloseSession:
               binding=None):
         from trading.loaded_code_identity import freeze_function
         from trading.original_close_graph_contract import (build_close_graph_request,
-            validate_close_graph_event, CLOSE_GRAPH_KIND, PROTECTIVE_CLOSE_CLOCKS)
+            validate_close_graph_event, CLOSE_GRAPH_KIND, MEXC_CLOSE_SERVICES, PROTECTIVE_CLOSE_CLOCKS)
         if self.family=='monitor_row':
             from trading.original_recovery_graph_contract import monitor_row_family,validate_monitor_row_graph_event
             family=monitor_row_family()
@@ -1036,6 +1075,32 @@ class NativeCloseSession:
         from trading.original_service_port_capture import _PortActivation, current_port, _observation, _submit, _count
         if not self.current():
             raise ValueError('native close observer left its invocation')
+        if service in MEXC_CLOSE_SERVICES:
+            import ccxt
+            from bot_utils.funding_schedule import _native_receiver
+            from config.native_tls_policy import _PinnedSession
+
+            receiver, _, _ = _native_receiver(self.host.ex)
+            if (self.family not in ('close', 'physical_partial') or type(function) is not MethodType
+                    or type(receiver) is not ccxt.mexc or function.__self__ is not receiver
+                    or function.__func__ is not ccxt.mexc.fetch2 or type(receiver.session) is not _PinnedSession
+                    or 'scope_version' not in self.invocation.recorder.scope):
+                raise ValueError('MEXC close requires its current owned SDK receiver and credential scope')
+            prior = self._mexc_close_mode
+            self._mexc_close_mode = None
+            if service == 'exchange.mexc_close_market_order':
+                if (prior is None or prior[0] is not receiver or prior[1] is not receiver.session
+                        or prior[2] != args[3].get('positionMode')):
+                    raise ValueError('MEXC close order lacks its own authenticated position mode')
+                if self.family == 'physical_partial':
+                    base = self.binding['caller_facts']['symbol'].split('/')[0]
+                    row = self.host.state.get(base)
+                    if (type(row) is not dict or row.get('entry_id') != self.generation
+                            or row.get('partial_exit_client_order_id') != args[3].get('externalOid')
+                            or row.get('partial_exit_requested_amount') != args[3].get('vol')
+                            or self.host.state._registry_order_inflight.get(base) != 1):
+                        raise ValueError('MEXC native order lacks its durable partial intent and order guard')
+                    self.mexc_close_submit_seen = True
         monitor_sdk_snapshot=None
         if self.family=='monitor_row':
             from trading.original_runtime_capture import qualify_monitor_row_target
@@ -1361,6 +1426,16 @@ class NativeCloseSession:
             from trading.original_close_graph_contract import validate_bitget_public_funding_rate_completion
             validate_bitget_public_funding_rate_completion(*port.bitget_predecessor,request_event,validated)
         accepted=_submit(self.invocation.recorder, validated)
+        if accepted and event['request']['service'] == 'exchange.mexc_close_position_mode' and status == 'returned':
+            from bot_utils.funding_schedule import _native_receiver
+            from config.exchange_config import _mexc_admin_acknowledged
+
+            receiver, _, _ = _native_receiver(self.host.ex)
+            mode = result.get('data') if _mexc_admin_acknowledged(result) else None
+            if type(mode) is str and mode in ('1', '2'):
+                mode = int(mode)
+            if port.target.function.__self__ is receiver and type(mode) is int and mode in (1, 2):
+                self._mexc_close_mode = (receiver, receiver.session, mode)
         if (open_funding_guard is not None and status=='returned' and accepted):
             open_funding_guard.complete(result)
         if event['request']['service'] == 'exchange.fetch_funding_interval' and status == 'returned':

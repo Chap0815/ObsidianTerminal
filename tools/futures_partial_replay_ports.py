@@ -23,6 +23,7 @@ _OPERATIONS = {
     "bot_utils.close_fragments": ("pending_close_values",),
     "bot_utils.futures_exits": (
         "_check_min_notional", "_extract_fill_from_order", "_resolve_fill_price",
+        "_trade_order_ids", "_trade_as_order_snapshot",
     ),
     "bot_utils.futures_funding": (
         "fetch_realized_funding", "freeze_funding_close_time", "sim_fragment_funding",
@@ -31,6 +32,9 @@ _OPERATIONS = {
         "_exchange_id", "_find_order_by_client_id", "_order_confirmed_terminal_zero_fill",
         "_order_landed", "_order_refresh_conflicts", "_requested_position_side",
         "_position_contracts_abs", "futures_contract_size_or_none",
+        "_explicit_order_ids", "_explicit_client_order_ids", "_order_request_conflicts",
+        "_order_from_recovery_trades", "_finite_order_telemetry_value",
+        "strict_order_snapshot_equal",
     ),
     "bot_utils.trade_state": (
         "normalize_pending_accounting_items", "update_many_if_current",
@@ -51,25 +55,34 @@ _GLOBAL_OPERATIONS = {
 }
 
 
+class ReplayTradeRecoveryOrder(dict):
+    """Typed trade aggregate supplied by an offline replay owner."""
+
+
 class PartialReplayServices:
     """Closed original-import mapping, supplied entirely by the replay owner.
 
     Factories construct callables; only invoking those callables consumes a
     recorded response. The context factory retains enter/exit around the real
     order call. References are opaque labels rather than account credentials.
+    The recovery type must match the aggregates returned by the replay owner.
     """
 
     def __init__(self, operation_factory, *, context_factory, reference_factory,
-                 api_reservation_type):
+                 api_reservation_type, trade_recovery_type=ReplayTradeRecoveryOrder):
         for factory in (operation_factory, context_factory, reference_factory):
             if not callable(factory):
                 raise TypeError("partial replay factories must be callable")
         if not isinstance(api_reservation_type, type):
             raise TypeError("partial replay reservation must be a native type")
+        if (not isinstance(trade_recovery_type, type) or trade_recovery_type is dict
+                or not issubclass(trade_recovery_type, dict)):
+            raise TypeError("partial replay recovery order must have a distinct dict type")
         self._exports = {}
         for module, names in _OPERATIONS.items():
             for name in names:
                 self._exports[module, name] = self._operation(operation_factory, name)
+        self._exports["bot_utils.futures_order", "_TradeRecoveryOrder"] = trade_recovery_type
         self._exports["bot_utils.fee_math", "taker_fee_rate"] = fee_math.taker_fee_rate
         guard = context_factory("service.registry_order_guard")
         if not callable(guard):

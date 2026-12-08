@@ -43,6 +43,7 @@ from concurrent.futures import (
 )
 from core.logger import log_event
 from core.paths import INDICATOR_FAILURES_STR as _FAIL_CACHE_FILE
+from bot_utils.deadline_executor import NOT_ENQUEUED, submit_before_deadline, try_signal_executor_shutdown
 from bot_utils.order_utils import explicit_trade_symbol_matches
 from bot_utils.safe_numeric import safe_positive_float
 from bot_utils.state_persist import atomic_save_json
@@ -433,7 +434,7 @@ def _flush_fail_cache_from_pool() -> bool:
         return True
 
 
-def _queue_fail_cache_flush(pool, deadline_monotonic: float) -> bool:
+def _queue_fail_cache_flush(pool, deadline_monotonic: float, *, bounded_executor=False) -> bool:
     """Transfer one dirty-cache write to the scan's existing executor."""
     global _fail_cache_flush_future
     if not _fail_cache_lock.acquire(blocking=False):
@@ -443,7 +444,16 @@ def _queue_fail_cache_flush(pool, deadline_monotonic: float) -> bool:
                 or (_fail_cache_flush_future is not None and not _fail_cache_flush_future.done())):
             return False
         try:
-            _fail_cache_flush_future = pool.submit(_flush_fail_cache_from_pool)
+            if bounded_executor:
+                future = submit_before_deadline(
+                    pool, deadline_monotonic, time.monotonic, _flush_fail_cache_from_pool,
+                    wait_for_locks=False,
+                )
+                if future is NOT_ENQUEUED:
+                    return False
+            else:
+                future = pool.submit(_flush_fail_cache_from_pool)
+            _fail_cache_flush_future = future
         except RuntimeError:
             return False
         return True
@@ -1395,7 +1405,7 @@ def _complete_executor_retirement(retirement: object) -> None:
             return
         drain["running"] = True
     try:
-        drain["executor"].shutdown(wait=True, cancel_futures=True)
+        drain["executor"].shutdown(wait=True, cancel_futures=drain["cancel_futures"])
         while drain["clones"]:
             _close_clone_or_queue(drain["clones"][-1])
             drain["clones"].pop()
@@ -1409,15 +1419,18 @@ def _complete_executor_retirement(retirement: object) -> None:
         _finish_clone_retirement(retirement)
 
 
-def _retire_clones_after_executor(clones: list, executor) -> None:
+def _retire_clones_after_executor(clones: list, executor, *, cancel_futures=True, handoff=None) -> None:
     """Drain an executor which may own a submission absent from the Future map."""
-    if not clones:
+    if not clones and handoff is None:
         return
     retirement = object()
-    drain = {"executor": executor, "clones": list(clones), "worker": None, "running": False}
+    drain = {"executor": executor, "clones": list(clones), "worker": None, "running": False,
+             "cancel_futures": cancel_futures}
     with _CLONE_POOL_LOCK:
         _CLONE_RETIREMENTS.add(retirement)
         _CLONE_EXECUTOR_DRAINS[retirement] = drain
+        if handoff is not None:
+            handoff[0] = True
         try:
             worker = threading.Thread(target=_complete_executor_retirement, args=(retirement,),
                                       name="screener-executor-retirement", daemon=True)
@@ -2124,14 +2137,21 @@ def _get_top_momentum_coins_impl(
         max_workers=n_workers, thread_name_prefix="screener-worker"
     )
     future_map = {}
+    bounded_futures = deadline_monotonic is not None and bot_name == "FUTURES"
     clones_retired = False
     flush_queued = False
+    executor_handoff = [False] if bounded_futures else None
     try:
         for sym, tf in tasks:
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 break
             from trading.original_futures_market_capture import original_futures_pool_submit
-            future=original_futures_pool_submit(pool,_fetch_with_clone,sym,tf)
+            if bounded_futures:
+                future = original_futures_pool_submit(
+                    pool, _fetch_with_clone, sym, tf, deadline_monotonic, time.monotonic,
+                )
+            else:
+                future = original_futures_pool_submit(pool, _fetch_with_clone, sym, tf)
             if future is None:
                 break
             future_map[future]=(sym,tf)
@@ -2212,14 +2232,16 @@ def _get_top_momentum_coins_impl(
             else:
                 # A Future that becomes terminal at the gather timeout runs
                 # add_done_callback inline. Keep clone closure off this scan.
-                _retire_clones_after_executor(retired, pool)
+                _retire_clones_after_executor(retired, pool, handoff=executor_handoff)
             clones_retired = True
         elif deadline_monotonic is not None:
-            flush_queued = _queue_fail_cache_flush(pool, deadline_monotonic)
+            flush_queued = _queue_fail_cache_flush(
+                pool, deadline_monotonic, bounded_executor=bounded_futures,
+            )
     except BaseException:
         # A submit/as_completed failure can happen after earlier workers have
         # started. They must not remain attached to the reusable clone pool.
-        if not clones_retired:
+        if not clones_retired and not (executor_handoff and executor_handoff[0]):
             checkout = getattr(_SCREENER_SCAN_LOCAL, "checkout", None)
             for future in future_map:
                 try:
@@ -2227,16 +2249,24 @@ def _get_top_momentum_coins_impl(
                 except Exception:
                     pass
             retired = _detach_clone_pool_generation(clones, exchange)
-            if checkout is not None and retired is checkout[1]:
-                _retire_clones_after_executor(retired, pool)
+            if bounded_futures or (checkout is not None and retired is checkout[1]):
+                _retire_clones_after_executor(retired, pool, handoff=executor_handoff)
             else:
                 _retire_clone_pool_after(retired, future_map)
         raise
     finally:
-        try:
-            pool.shutdown(wait=False, cancel_futures=not flush_queued)
-        except TypeError:
-            pool.shutdown(wait=False)
+        if not (executor_handoff and executor_handoff[0]):
+            handled = try_signal_executor_shutdown(pool) if bounded_futures else None
+            if handled is False:
+                retired = _detach_clone_pool_generation(clones, exchange)
+                _retire_clones_after_executor(
+                    retired, pool, cancel_futures=not flush_queued, handoff=executor_handoff,
+                )
+            elif handled is None:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=not flush_queued)
+                except TypeError:
+                    pool.shutdown(wait=False)
 
     # Bounded scans leave file I/O to the executor or the shutdown flush.
     if deadline_monotonic is None:

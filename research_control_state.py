@@ -49,9 +49,12 @@ class ChildSession:
     """
     def __init__(self, run_id: str, runtime_pid: int,
                  clock_ns: Callable[[], int] = monotonic_ns, *,
-                 expected_request_id: str | None = None):
+                 expected_request_id: str | None = None,
+                 allowed_modes: tuple[str, ...] = ('corpus', 'fit')):
+        if type(allowed_modes) is not tuple:
+            raise ValueError('immutable research modes required')
         encode_frame(dict(kind="ready", schema_version=1, run_id=run_id,
-                          runtime_pid=runtime_pid, allowed_modes=[]))
+                          runtime_pid=runtime_pid, allowed_modes=list(allowed_modes)))
         if expected_request_id is not None:
             encode_frame(dict(kind="cancel", schema_version=1, run_id=run_id,
                               target_pid=runtime_pid, request_id=expected_request_id))
@@ -65,6 +68,7 @@ class ChildSession:
         self._deadline: int | None = None
         self._parent_bound: int | None = None
         self._control_id = expected_request_id
+        self._allowed_modes = allowed_modes
 
     def _cancel(self, reason: str) -> bool:
         if self._cancelled:
@@ -115,6 +119,8 @@ class ChildSession:
                     self._deadline = min(self._deadline, bound)
                 self._expire(self._clock())
                 return True
+            if msg["mode"] not in self._allowed_modes:
+                return False
             now = self._clock()
             self._expire(now)
             if self._cancelled or self._request is not None:

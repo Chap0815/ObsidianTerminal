@@ -821,9 +821,11 @@ def load_config() -> dict:
     """
     defaults_cfg = effective_default_config()
     if not os.path.exists(CONFIG_FILE):
-        cfg = json.loads(json.dumps(defaults_cfg))
-        save_config(cfg)
-        return json.loads(json.dumps(cfg))
+        with _CONFIG_WRITE_LOCK, _config_process_lock():
+            if not os.path.exists(CONFIG_FILE):
+                cfg = json.loads(json.dumps(defaults_cfg))
+                _save_config_unlocked(cfg)
+                return json.loads(json.dumps(cfg))
     try:
         cfg = _read_launcher_config_json(CONFIG_FILE)
     except Exception as e:

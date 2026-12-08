@@ -246,7 +246,6 @@ def _fallback_remaining(now: float) -> int:
 
 
 def _try_fallback_admission(
-    now: float,
     *,
     expected_consumers: int,
     burst_scope: str,
@@ -256,6 +255,7 @@ def _try_fallback_admission(
 ) -> bool:
     """Atomically check and record one process-local fallback slot."""
     with _lock:
+        now = time.monotonic()
         minute_cutoff = now - 60.0
         _call_log_fallback[:] = [
             timestamp
@@ -533,14 +533,14 @@ def try_consume_api_call(endpoint: str = "", ok: int = 1,
             )
         return bool(allowed)
 
-    now_mono = time.monotonic()
-
     # Per-process fallback divisor: consumer count from
     # API_EXPECTED_BOT_COUNT. The default includes all five bot subprocesses
     # plus the launcher, which also performs budgeted exchange calls.
     expected_bot_count = _read_expected_bot_count()
 
     def _record_fallback_admission() -> None:
+        # The durable gate can consume the entire short burst window in a wait.
+        now_mono = time.monotonic()
         _fallback_record(now_mono)
         if burst_max is not None and burst_window is not None:
             _fallback_burst_record(
@@ -553,7 +553,6 @@ def try_consume_api_call(endpoint: str = "", ok: int = 1,
         # Process-local fallback. Conservative: each process enforces
         # its OWN budget so N bots at MAX/N each  MAX global.
         allowed = _try_fallback_admission(
-            now_mono,
             expected_consumers=expected_bot_count,
             burst_scope=ledger_endpoint,
             burst_max=burst_max,
@@ -611,7 +610,6 @@ def try_consume_api_call(endpoint: str = "", ok: int = 1,
         # On unexpected exception, prefer fail-open with a per-proc
         # cap so trading continues during transient DB issues.
         allowed = _try_fallback_admission(
-            now_mono,
             expected_consumers=expected_bot_count,
             burst_scope=ledger_endpoint,
             burst_max=burst_max,

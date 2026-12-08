@@ -3,7 +3,7 @@
 No historical DATA replay, external subjects, UI transport or authority grant.
 Unrecognized/ambiguous evidence fails the whole request, without an export.
 """
-def _select_original_subjects(receiver, *, owner_journal_capability, deadline):
+def _select_original_subjects(receiver, *, bot, owner_journal_capability, deadline):
     from trading.original_spot_runtime_capture import OriginalSpotObservation, inspect_original_spot_observation
     from trading.original_spot_entry_capture import OriginalSpotEntryObservation, inspect_original_spot_entry_observation
     from trading.original_spot_state_capture import OriginalSpotStateObservation, inspect_original_spot_state_observation
@@ -11,13 +11,17 @@ def _select_original_subjects(receiver, *, owner_journal_capability, deadline):
     from trading.native_owner_write_journal import NativeOwnerWriteObservation, inspect_native_owner_write_observation
     from trading.original_persistence_receipts import digest
     from trading.native_training_qualification import _origin
-    from trading.original_trend_worker_capture import _current_original_trend_sim_closed_read
+    from trading.original_trend_worker_capture import (
+        _current_original_spot_sim_closed_read, _current_original_trend_sim_closed_read)
     from sqlite_safety import remaining_sqlite_timeout
 
     remaining_sqlite_timeout(deadline)
-    current, current_binding = _origin('trading.original_trend_worker_capture',
-                                       '_current_original_trend_sim_closed_read')
-    if current is not _current_original_trend_sim_closed_read or current(refresh=True) is not receiver:
+    aliases = {'SPOT': _current_original_spot_sim_closed_read, 'TREND': _current_original_trend_sim_closed_read}
+    accessor = aliases[bot]
+    accessor_name = ('_current_original_spot_sim_closed_read' if bot == 'SPOT'
+                     else '_current_original_trend_sim_closed_read')
+    current, current_binding = _origin('trading.original_trend_worker_capture', accessor_name)
+    if current is not accessor or current(refresh=True) is not receiver:
         raise ValueError('actual active closed read required')
     connection = receiver.connection
     journal_capability = receiver.journal_capability
@@ -42,8 +46,8 @@ def _select_original_subjects(receiver, *, owner_journal_capability, deadline):
     scope = dict(sources[0][0].scope)
     if any(service.scope != scope for service, _ in sources):
         raise ValueError('closed source scope differs')
-    if scope.get('bot') != 'TREND' or scope.get('mode') != 'SIM' or scope.get('market_type') != 'spot':
-        raise ValueError('TREND SIM spot scope required')
+    if scope.get('bot') != bot or scope.get('mode') != 'SIM' or scope.get('market_type') != 'spot':
+        raise ValueError('original SIM spot scope required')
     grouped = {}
     all_ids = set()
     public = {}
@@ -109,9 +113,9 @@ def _select_original_subjects(receiver, *, owner_journal_capability, deadline):
                         if key != 'finance': raise ValueError('finance group mismatch')
                         group_row['finance'].append(ref)
                     else:
-                        if key != 'owners': raise ValueError('owner group mismatch')
+                        if key != 'owners' or bot != 'TREND': raise ValueError('owner group mismatch')
                         group_row['owners'].append(ref)
-    if not grouped: raise ValueError('no original closed subjects')
+    if not grouped and bot != 'SPOT': raise ValueError('no original closed subjects')
     subjects = []
     for entry, row in grouped.items():
         remaining_sqlite_timeout(deadline)
@@ -144,7 +148,7 @@ def _select_original_subjects(receiver, *, owner_journal_capability, deadline):
         actual, _ = _origin(module, name)
         if actual is not function or not binding.matches(actual):
             raise ValueError('original selector source changed')
-    actual, _ = _origin('trading.original_trend_worker_capture', '_current_original_trend_sim_closed_read')
+    actual, _ = _origin('trading.original_trend_worker_capture', accessor_name)
     if (actual is not current or not current_binding.matches(actual) or current(refresh=True) is not receiver
             or receiver.sources is not sources or any(service.scope != scope for service, _ in sources)):
         raise ValueError('original closed read changed')
@@ -184,7 +188,7 @@ def select_original_trend_sim_training_inputs(receiver, *, owner_journal_capabil
         if len(matches) != 1 or any(state is matches[0] for state in states):
             raise ValueError('original closed source roster is ambiguous')
         states.append(matches[0])
-    subjects = _select_original_subjects(receiver,
+    subjects = _select_original_subjects(receiver, bot='TREND',
         owner_journal_capability=owner_journal_capability, deadline=deadline)
     receipt_paths = tuple(state['receipt_path'] for state in states)
     services = tuple(service for service, _ in sources)
@@ -202,3 +206,40 @@ def select_original_trend_sim_training_inputs(receiver, *, owner_journal_capabil
         raise ValueError('original closed source changed')
     return dict(receipt_paths=receipt_paths, subjects=subjects, scope=dict(scope),
                 closed_owner_services=services)
+
+
+def select_original_spot_sim_corpus_inputs(receiver, *, deadline):
+    """Select receipts from the active, separately scoped SPOT Main read."""
+    from sqlite_safety import remaining_sqlite_timeout
+    from trading.native_training_qualification import _origin
+    from trading.original_trend_worker_capture import _current_original_spot_sim_closed_read
+
+    remaining_sqlite_timeout(deadline)
+    module = 'trading.original_trend_worker_capture'
+    name = '_current_original_spot_sim_closed_read'
+    current, binding = _origin(module, name)
+    if current is not _current_original_spot_sim_closed_read or current(refresh=True) is not receiver:
+        raise ValueError('actual active original SPOT SIM read required')
+    settings = receiver.host._dev_spot_worker_capture
+    states = tuple(settings.worker_states)
+    sources = receiver.sources
+    paths = tuple(state['receipt_path'] for state in states)
+    services = tuple(service for service, _ in sources)
+    scope = dict(services[0].scope)
+    select, select_binding = _origin(__name__, '_select_original_subjects')
+    if select is not _select_original_subjects:
+        raise ValueError('original SPOT SIM subject selector changed')
+    subjects = select(receiver, bot='SPOT', owner_journal_capability=None, deadline=deadline)
+    remaining_sqlite_timeout(deadline)
+    actual_current, _ = _origin(module, name)
+    actual_select, _ = _origin(__name__, '_select_original_subjects')
+    if (actual_current is not current or not binding.matches(actual_current)
+            or actual_select is not select or not select_binding.matches(actual_select)
+            or current(refresh=True) is not receiver or receiver.sources is not sources
+            or receiver.host._dev_spot_worker_capture is not settings
+            or len(states) != len(settings.worker_states)
+            or any(a is not b for a, b in zip(states, settings.worker_states, strict=True))
+            or tuple(state['receipt_path'] for state in states) != paths
+            or any(service.scope != scope for service in services)):
+        raise ValueError('original SPOT SIM corpus inputs changed')
+    return dict(receipt_paths=paths, subjects=subjects, scope=scope, closed_owner_services=services)

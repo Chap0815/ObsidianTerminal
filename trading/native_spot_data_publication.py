@@ -368,41 +368,60 @@ def collect_closed_same_actor_sim_campaigns_data(connections, *, service, subjec
 def collect_closed_trend_sim_campaigns_data(*, services, subjects, projections, scope, receipt_paths,
                                             deadline, checkpoint=None):
     """Project the active Main TREND SIM closed-worker selection as advisory DATA."""
+    return _collect_closed_sim_worker_campaigns(services=services, subjects=subjects, projections=projections,
+        scope=scope, receipt_paths=receipt_paths, deadline=deadline, checkpoint=checkpoint, bot='TREND')
+
+
+def collect_closed_spot_sim_worker_campaigns_data(*, services, subjects, projections, scope, receipt_paths,
+                                                  deadline, checkpoint=None):
+    """Project the two source-born SPOT worker partitions as corpus DATA."""
+    return _collect_closed_sim_worker_campaigns(services=services, subjects=subjects, projections=projections,
+        scope=scope, receipt_paths=receipt_paths, deadline=deadline, checkpoint=checkpoint, bot='SPOT')
+
+
+def _collect_closed_sim_worker_campaigns(*, services, subjects, projections, scope, receipt_paths,
+                                         deadline, checkpoint, bot):
     from sqlite_safety import remaining_sqlite_timeout
     from trading.native_finance_journal import _identity
-    from trading.original_spot_sim_training import _closed_worker_owner_basis
-    from trading.original_trend_worker_capture import _closed_audit_facts, _current_original_trend_sim_closed_read
+    from trading.original_spot_sim_training import _closed_spot_worker_corpus_owner_basis, _closed_worker_owner_basis
+    from trading.original_trend_worker_capture import (
+        _closed_audit_facts, _current_original_spot_sim_closed_read, _current_original_trend_sim_closed_read)
 
-    if type(services) is not tuple or type(receipt_paths) is not tuple or not 2 <= len(services) == len(receipt_paths) <= 6:
-        raise ValueError('bounded original TREND SIM worker partitions required')
+    spot = bot == 'SPOT'
+    if (scope.get('bot') != bot or type(services) is not tuple or type(receipt_paths) is not tuple
+            or not 2 <= len(services) == len(receipt_paths) <= (2 if spot else 6)):
+        raise ValueError('bounded original SIM worker partitions required')
     if (type(subjects) is not tuple or not 1 <= len(subjects) <= 4096
             or type(projections) not in (tuple, list) or len(projections) != len(subjects)):
-        raise ValueError('bounded explicit original TREND SIM subjects and projections required')
+        raise ValueError('bounded explicit original SIM worker subjects and projections required')
     selected_entries = {subject['entry_id'] for subject in subjects}
     by_entry = {projection['entry_id']: projection for projection in projections}
     if (len(by_entry) != len(subjects) or by_entry.keys() != selected_entries
             or any(projection['scope'] != scope for projection in projections)):
-        raise ValueError('complete original TREND SIM campaign projections required')
+        raise ValueError('complete original SIM worker campaign projections required')
     if any(subject['cash_options'].get('owner_receipt') is not None for subject in subjects):
-        raise ValueError('TREND SIM campaign DATA cannot include a LIVE owner receipt')
+        raise ValueError('SIM worker campaign DATA cannot include a LIVE owner receipt')
 
     if checkpoint is not None:
         checkpoint()
     remaining_sqlite_timeout(deadline)
-    owners = _closed_worker_owner_basis(services, subjects, scope)
-    current = _current_original_trend_sim_closed_read(refresh=True)
-    if current is None or tuple(service for service, _ in current.sources) != services:
-        raise ValueError('original TREND SIM closed worker roster changed')
-    audits = [_closed_audit_facts(audit) for _, audit in current.sources]
+    owner_basis = _closed_spot_worker_corpus_owner_basis if spot else _closed_worker_owner_basis
+    source_scope = _current_original_spot_sim_closed_read if spot else _current_original_trend_sim_closed_read
+    owners = owner_basis(services, subjects, scope)
+    current = source_scope(refresh=True)
+    if (current is None or len(current.sources) != len(services)
+            or any(source is not service for (source, _), service in zip(current.sources, services, strict=True))):
+        raise ValueError('original SIM closed worker roster changed')
+    audits = [audit.to_native() if spot else _closed_audit_facts(audit) for _, audit in current.sources]
     if [digest(audit) for audit in audits] != owners['closed_source_audit_sha256']:
-        raise ValueError('original TREND SIM worker partition audits changed')
+        raise ValueError('original SIM worker partition audits changed')
     roles = [audit['role'] for audit in audits]
     identities = []
     for service, path in zip(services, receipt_paths, strict=True):
         remaining_sqlite_timeout(deadline)
         identity = _identity(path, directory=False)
         if identity != service.backend._receipt_identity() or identity in identities:
-            raise ValueError('original TREND SIM worker receipt partition differs')
+            raise ValueError('original SIM worker receipt partition differs')
         identities.append(identity)
 
     campaigns = []
@@ -413,7 +432,7 @@ def collect_closed_trend_sim_campaigns_data(*, services, subjects, projections, 
             services, subject, by_entry[subject['entry_id']], owners, deadline,
             receipt_identities=identities, receipt_roles=roles))
     if identities != [_identity(path, directory=False) for path in receipt_paths]:
-        raise ValueError('original TREND SIM worker receipt partitions changed')
+        raise ValueError('original SIM worker receipt partitions changed')
     remaining_sqlite_timeout(deadline)
     return tuple(campaigns)
 
@@ -481,7 +500,7 @@ def _closed_sim_campaign_projection(services, subject, projection, owners, deadl
         else:
             index, = matches
             if identity != receipt_identities[index] or proof['source_record']['scope'] != scope:
-                raise ValueError('original TREND SIM campaign delivery partition or scope differs')
+                raise ValueError('original SIM campaign delivery partition or scope differs')
             record['receipt_index'] = index
         records.append(record)
 
@@ -490,7 +509,7 @@ def _closed_sim_campaign_projection(services, subject, projection, owners, deadl
         result = dict(kind=f"closed_{scope['bot'].lower()}_sim_campaign_data_v2", schema_version=2,
             scope=dict(scope), receipt_identity=receipt_identity)
     else:
-        result = dict(kind='closed_trend_sim_campaign_data_v3', schema_version=3,
+        result = dict(kind=f"closed_{scope['bot'].lower()}_sim_campaign_data_v3", schema_version=3,
             scope=dict(scope), receipt_identities=receipt_identities, receipt_roles=receipt_roles)
     result.update(records=records, writer=owners,
         projection=projection, available_by_ms=available_by_ms, training_qualified=False,

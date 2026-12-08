@@ -116,9 +116,9 @@ def _issuer(settings, host):
             or getattr(host,'BOT_NAME',None)!=('SPOT'if type(settings)is DevSpotWorkerCaptureSettings else'TREND')
             or (settings.pid, settings.issuer_thread) != (os.getpid(), threading.get_ident())):
         raise ValueError('genuine issuer-thread DEV settings required')
-    if(type(settings.closed_source_audit)is not bool or (settings.closed_source_audit and
-            (type(settings)is not DevTrendWorkerCaptureSettings or host.simulation is not True))):
-        raise ValueError('explicit original TREND SIM closed-source audit opt-in required')
+    if (type(settings.closed_source_audit) is not bool
+            or (settings.closed_source_audit and host.simulation is not True)):
+        raise ValueError('explicit original SIM closed-source audit opt-in required')
     if(type(settings.raw_probe)is not bool or type(settings.raw_probe_seconds)not in(int,float)
             or not 0<settings.raw_probe_seconds<=10.):raise ValueError('bounded original raw probe DATA required')
     if settings.raw_probe and getattr(host,'_entry_model_pin_session',None)is not None:
@@ -167,6 +167,10 @@ def _start_bindings(settings=None):
             ('trading.original_trend_worker_capture','_handoff_source_bindings')])
     if type(settings)is DevTrendWorkerCaptureSettings and settings.host.simulation is True and settings.closed_source_audit:
         roles.append(('trading.original_trend_worker_capture','_seal_original_trend_sim_worker'))
+    if type(settings) is DevSpotWorkerCaptureSettings and settings.host.simulation is True and settings.closed_source_audit:
+        roles.append(('trading.original_trend_worker_capture', '_seal_original_spot_sim_worker'))
+    if settings is not None and settings.host.simulation is True and settings.closed_source_audit:
+        roles.append(('trading.original_trend_worker_capture', '_collect_sim_worker_closure'))
     return {module+'.'+name: _origin(module, name) for module, name in roles}
 
 
@@ -200,6 +204,8 @@ def start_original_trend_capture_workers(host, function, threads, shutdown_event
         if type(settings)is DevTrendWorkerCaptureSettings:
             if settings.native_run:raise ValueError('one actual original run per DEV settings')
             native_roster=_TrendNativeRoster(host,os.getpid())
+        elif settings.worker_states:
+            raise ValueError('one actual original run per SPOT worker settings')
         attached = []
         for role, thread in (('monitor', host._monitor_thread), ('scan', host._scan_thread)):
             original = thread._target
@@ -227,6 +233,17 @@ def start_original_trend_capture_workers(host, function, threads, shutdown_event
             bind_run(settings.journal_capability,connection=settings.connection,host=host,roster=native_roster)
             for state in attached:
                 if state['role']=='scan':bindings[__name__+'._bind_original_trend_scan_model_recipient'][0](state)
+        else:
+            if settings.closed_source_audit:
+                from weakref import ref
+                from trading.native_finance_journal import _cap
+                context = _cap(settings.journal_capability, settings.connection)
+                if ('original_spot_sim_closure' in context
+                        or prepared['registration']['generation_id'] != context['generation']['generation_id']):
+                    raise ValueError('one original SPOT SIM generation required')
+                context['original_spot_sim_closure'] = (
+                    ref(host), ref(settings), tuple(ref(state['thread']) for state in attached), {})
+            settings.worker_states.extend(attached)
     except Exception:
         # Optional capture setup cannot skip/replace the original lifecycle.
         # Restore only wrappers installed by this exact attempt before start.
@@ -500,10 +517,11 @@ def _worker(state):
                     cleanup_control.add_note('Additional export control: '+type(export_error).__name__)
                     raise cleanup_control
                 raise
-        if(type(settings)is DevTrendWorkerCaptureSettings and state['host'].simulation is True
-                and settings.closed_source_audit):
+        if state['host'].simulation is True and settings.closed_source_audit:
             try:
-                state['start_bindings'][__name__+'._seal_original_trend_sim_worker'][0](state)
+                seal_name = ('_seal_original_spot_sim_worker' if type(settings) is DevSpotWorkerCaptureSettings
+                             else '_seal_original_trend_sim_worker')
+                state['start_bindings'][__name__ + '.' + seal_name][0](state)
             except BaseException as audit_error:
                 # Optional qualification loss is unready, not a new capture/Writer failure.
                 state['SIM_source_closed_unready_type']=type(audit_error).__name__
@@ -612,12 +630,13 @@ _SPOT_PASSES={
 @dataclass(frozen=True)
 class DevSpotWorkerCaptureSettings(DevTrendWorkerCaptureSettings):
     private_cash_limits:object=None
+    worker_states: list = field(default_factory=list, compare=False, repr=False)
 
 
 def configure_dev_spot_worker_capture(host,*,connection,journal_capability,
         owner_journal_capability,registry_connection,workspace,fixture_root,
         registry_root,receipt_root,private_cash_limits=None,pass_seconds=180.,cleanup_seconds=60.,
-        raw_probe=False,raw_probe_seconds=5.):
+        raw_probe=False,raw_probe_seconds=5.,closed_source_audit=False):
     """Settings only; original issuer caps/namespace are rechecked at run/start."""
     if (getattr(host,'BOT_NAME',None)!='SPOT'or type(getattr(host,'simulation',None))is not bool
             or type(pass_seconds)not in(int,float)or not 1<=pass_seconds<=180
@@ -633,12 +652,15 @@ def configure_dev_spot_worker_capture(host,*,connection,journal_capability,
         owner_journal_capability,registry_connection,Path(workspace).resolve(),
         Path(fixture_root).resolve(),Path(registry_root).resolve(),Path(receipt_root).resolve(),
         os.getpid(),threading.get_ident(),float(pass_seconds),float(cleanup_seconds),
-        private_cash_limits=private_cash_limits,raw_probe=raw_probe,raw_probe_seconds=float(raw_probe_seconds))
+        private_cash_limits=private_cash_limits,raw_probe=raw_probe,raw_probe_seconds=float(raw_probe_seconds),
+        closed_source_audit=closed_source_audit)
     _issuer(settings,host)
     return settings
 
 
 def _invoke_spot(host,function,*,stage,args=(),kwargs=None):
+    from contextlib import ExitStack
+
     state=_WORKER.get();kwargs={}if kwargs is None else kwargs
     if state is None or type(state['settings'])is not DevSpotWorkerCaptureSettings:
         return function(*args,**kwargs)
@@ -662,12 +684,17 @@ def _invoke_spot(host,function,*,stage,args=(),kwargs=None):
             raise ValueError('original SPOT worker actor differs')
         _bound(host,function,*target)
         if len(state['operations'])>=64:raise ValueError('bounded SPOT operations exceeded')
+        source = None
+        if stage == 'entry' and state['settings'].closed_source_audit:
+            prepare, _ = _origin('trading.spot_upstream_capture', 'prepare_original_spot_worker_entry_source')
+            source = prepare(state, host, function, args, frame)
     except Exception as error:
         _failure(state,error)
         return function(*args,**kwargs)
     finally:del frame,adapter_frame
     service=state['service'];manager=service.observe_operation(
         deadline=time.monotonic()+state['settings'].pass_seconds)
+    sources = ExitStack()
     entered=False;primary=None
     def finish(error,*,setup=False):
         try:
@@ -683,14 +710,17 @@ def _invoke_spot(host,function,*,stage,args=(),kwargs=None):
         operation=manager.__enter__();entered=True
         capture=service._runtime_capture(operation)if stage=='entry'else None
         if capture is not None:operation.feature_capture=capture
+        if source is not None:
+            sources.enter_context(source)
     except BaseException as error:
         _failure(state,error)
         if entered:finish(error,setup=True)
         if not isinstance(error,Exception):raise
         return function(*args,**kwargs)
     try:
-        if capture is None:return function(*args,**kwargs)
-        return capture.invoke_entry(function,args=args,kwargs=kwargs)
+        with sources:
+            if capture is None:return function(*args,**kwargs)
+            return capture.invoke_entry(function,args=args,kwargs=kwargs)
     except BaseException as error:
         primary=error;raise
     finally:
@@ -749,6 +779,7 @@ def _handoff_source_bindings():
         '_read_received_owner','_adopt_scan_owner_epochs','_worker_target_binding','_emergency_target',
         '_read_worker_accounting','start_original_trend_emergency_worker',
         'invoke_original_trend_worker_emergency','original_trend_capture_resources_closed',
+        '_capture_worker_states_closed',
         'original_trend_residual_references')
     cache={};out={}
     for name in names:
@@ -861,7 +892,7 @@ def publish_original_trend_entry_progress(service):
 
 
 def inspect_original_trend_received_observation(module_name,observation,row):
-    if _SIM_CLOSED_READ.get()is not None:
+    if _SIM_CLOSED_READ.get() is not None or _SPOT_SIM_CLOSED_READ.get() is not None:
         return _inspect_original_trend_sim_closed_observation(module_name,observation,row)
     state=_WORKER.get()
     if type(state) is not dict:raise ValueError('no actual original recipient worker')
@@ -1248,20 +1279,38 @@ def _read_worker_accounting(state):
             primary.add_note('Original acquisition reader cleanup: '+type(cleanup).__name__)
 
 
-def original_trend_capture_resources_closed(host):
-    settings=getattr(host,'_dev_trend_worker_capture',None)
-    if settings is None:return True
-    if type(settings) is not DevTrendWorkerCaptureSettings or settings.host is not host or settings.pid!=os.getpid():return False
+def _capture_worker_states_closed(states):
     from trading.native_training_qualification import _origin
-    never_started,binding=_origin('bot_utils.runtime_threads','thread_definitely_never_started')
-    for roster in settings.native_run:
-        for state in roster.states:
-            if state.get('worker_closed') is True and not state['thread'].is_alive():continue
-            if (never_started(state['thread']) and state['target_calls']==0 and state['service'] is None
-                    and state['connection'] is None and state['registry'] is None):continue
-            return False
-    actual,_=_origin('bot_utils.runtime_threads','thread_definitely_never_started')
+
+    never_started, binding = _origin('bot_utils.runtime_threads', 'thread_definitely_never_started')
+    for state in states:
+        thread = state['thread']
+        if state.get('worker_closed') is True and not thread.is_alive():
+            continue
+        if (never_started(thread) and state['target_calls'] == 0 and state['service'] is None
+                and state['connection'] is None and state['registry'] is None):
+            continue
+        return False
+    actual, _ = _origin('bot_utils.runtime_threads', 'thread_definitely_never_started')
     return actual is never_started and binding.matches(actual)
+
+
+def original_trend_capture_resources_closed(host):
+    settings = getattr(host, '_dev_trend_worker_capture', None)
+    if settings is None:
+        return True
+    if type(settings) is not DevTrendWorkerCaptureSettings or settings.host is not host or settings.pid != os.getpid():
+        return False
+    return _capture_worker_states_closed(state for roster in settings.native_run for state in roster.states)
+
+
+def original_spot_capture_resources_closed(host):
+    settings = getattr(host, '_dev_spot_worker_capture', None)
+    if settings is None:
+        return True
+    if type(settings) is not DevSpotWorkerCaptureSettings or settings.host is not host or settings.pid != os.getpid():
+        return False
+    return _capture_worker_states_closed(settings.worker_states)
 
 
 # Additive DATA recipient path. No finance/capture token is transferred.
@@ -1603,6 +1652,11 @@ class TrendSimSourceClosedAudit:
         return json.loads(self.canonical_bytes)
 
 
+class SpotSimSourceClosedAudit(TrendSimSourceClosedAudit):
+    """SPOT worker evidence with no TREND receiver or training authority."""
+    __slots__ = ()
+
+
 def _sim_closed_source_bindings():
     from trading.native_training_qualification import _origin as native
     roles=(('trading.original_trend_worker_capture','_sim_closed_source_bindings'),
@@ -1613,12 +1667,20 @@ def _sim_closed_source_bindings():
         ('trading.original_trend_worker_capture','OriginalTrendSimClosedSourceRead._check'),
         ('trading.original_trend_worker_capture','OriginalTrendSimClosedSourceRead.__exit__'),
         ('trading.original_trend_worker_capture','_current_original_trend_sim_closed_read'),
+        ('trading.original_trend_worker_capture', 'OriginalSpotSimClosedSourceRead.__enter__'),
+        ('trading.original_trend_worker_capture', 'OriginalSpotSimClosedSourceRead.__exit__'),
+        ('trading.original_trend_worker_capture', '_current_original_spot_sim_closed_read'),
         ('trading.original_trend_worker_capture','_inspect_original_trend_sim_closed_observation'),
         ('trading.original_trend_worker_capture','inspect_original_trend_received_observation'),
         ('trading.original_trend_worker_capture','_handoff_specs'),
         ('trading.original_trend_worker_capture','_worker'),
         ('trading.original_trend_worker_capture','_seal_original_trend_sim_worker'),
+        ('trading.original_trend_worker_capture', '_seal_original_spot_sim_worker'),
+        ('trading.original_trend_worker_capture', '_collect_sim_worker_closure'),
+        ('trading.original_trend_worker_capture', '_spot_closed_receipt_identity'),
         ('trading.original_trend_worker_capture','read_original_trend_sim_closed_source'),
+        ('trading.original_trend_worker_capture', 'read_original_spot_sim_closed_source'),
+        ('trading.original_trend_worker_capture', '_read_final_sim_worker_sources'),
         ('trading.original_trend_worker_capture','_worker_target_binding'),
         ('core.original_spot_capture_service','OriginalSpotCaptureService._actor'),
         ('core.original_spot_capture_service','OriginalSpotCaptureService.health'),
@@ -1639,7 +1701,7 @@ def _sim_closed_source_bindings():
     return heads
 
 
-def _seal_original_trend_sim_worker(state):
+def _collect_sim_worker_closure(state, frame, *, bot):
     """Own-worker source/health completion AFTER existing cleanup/POST/export."""
     from weakref import ref
     from core.original_spot_capture_service import OriginalSpotCaptureService,SpotCapturedOperation
@@ -1648,20 +1710,17 @@ def _seal_original_trend_sim_worker(state):
     binder,binder_manifest=native(__name__,'_sim_closed_source_bindings')
     heads=binder();canonical_fn=heads['trading.original_persistence_receipts.canonical'][0]
     worker=heads[__name__+'._worker'][0]
-    frame=inspect.currentframe().f_back
-    try:
-        if(frame is None or frame.f_code is not worker.__code__ or frame.f_globals is not worker.__globals__
+    if(frame is None or frame.f_code is not worker.__code__ or frame.f_globals is not worker.__globals__
                 or frame.f_locals.get('state') is not state or frame.f_locals.get('primary') is not None
                 or frame.f_locals.get('cleanup_control') is not None
                 or state['thread'] is not threading.current_thread()
                 or state['worker_closed'] is not True or state.get('failure_count',0)!=0
-                or state['host'].BOT_NAME!='TREND' or state['host'].simulation is not True
+                or state['host'].BOT_NAME!=bot or state['host'].simulation is not True
                 or state['settings'].closed_source_audit is not True
                 or state['service'] is None or state['connection'] is None
                 or state['registry'] is not None or state.get('read_connection') is not None
                 or state['cleanup_retained'] or not state['start_verified'] or state['target_calls']!=1):
-            raise ValueError('normal fully closed original TREND SIM worker required')
-    finally:del frame
+        raise ValueError('normal fully closed original SIM worker required')
     service=state['service']
     if type(service)is not OriginalSpotCaptureService or service.host is not state['host']:
         raise ValueError('actual source worker service required')
@@ -1727,7 +1786,7 @@ def _seal_original_trend_sim_worker(state):
         if actual is not function or not manifest.matches(actual):raise ValueError('closed worker source POST changed')
     current,_=native(__name__,'_sim_closed_source_bindings')
     if current is not binder or not binder_manifest.matches(current):raise ValueError('closed worker binder changed')
-    facts=dict(kind='original_trend_SIM_source_closed_audit_v1',schema_version=1,role=state['role'],
+    facts=dict(kind=f'original_{bot.lower()}_SIM_source_closed_audit_v1',schema_version=1,role=state['role'],
         scope=service.scope,writer=writer,service_capture_failures=health['capture_failures'],
         operation_count=len(completed),entry_capture_health=[None if row is None else json.loads(row)for row in capture_health],
         closure_clock=clock,source_POST_verified=True,
@@ -1743,6 +1802,70 @@ def _seal_original_trend_sim_worker(state):
             or not heads['trading.original_persistence_receipts.canonical'][1].matches(current_canonical)):
         raise ValueError('original closed-source canonical alias changed')
     values=(raw,tuple(completed),tuple(references),tuple(public_refs),ref(service._exchange),ref(service._state))
+    return heads, values
+
+
+def _spot_closed_receipt_identity(path, audit):
+    from trading.expectancy_artifact_store import _plain_path_chain
+
+    try:
+        return _plain_path_chain(path, directory=False)
+    except FileNotFoundError:
+        # Receipt storage is lazy. No file is expected for a worker that made no writes.
+        if audit.public_references or any(refs for group in audit.operation_references for _, refs in group):
+            raise
+        parent, _, chain = _plain_path_chain(path.parent, directory=True)
+        return parent / path.name, None, chain
+
+
+def _seal_original_spot_sim_worker(state):
+    from hashlib import sha256
+    from weakref import ref
+    from trading.native_finance_journal import _CAPS
+
+    settings = state['settings']
+    if (type(settings) is not DevSpotWorkerCaptureSettings
+            or not any(item is state for item in settings.worker_states)):
+        raise ValueError('retained original SPOT worker required')
+    start = state['start_bindings'][__name__ + '._collect_sim_worker_closure']
+    collect = _collect_sim_worker_closure
+    if collect is not start[0] or _origin(__name__, '_collect_sim_worker_closure') != start:
+        raise ValueError('original SPOT closed-source collector changed')
+    heads, values = collect(state, inspect.currentframe().f_back, bot='SPOT')
+    if collect is not _collect_sim_worker_closure or _origin(__name__, '_collect_sim_worker_closure') != start:
+        raise ValueError('original SPOT closed-source collector POST changed')
+    audit = SpotSimSourceClosedAudit(*values)
+    names = ('canonical_bytes', 'completed_operations', 'operation_references',
+             'public_references', 'exchange_reference', 'state_reference')
+    if (type(audit) is not SpotSimSourceClosedAudit
+            or any(getattr(audit, name) is not value for name, value in zip(names, values, strict=True))):
+        raise ValueError('original SPOT source audit constructor changed operands')
+    context = _CAPS.get(settings.journal_capability)
+    anchored = None if context is None else context.get('original_spot_sim_closure')
+    thread = state['thread']
+    if (anchored is None or anchored[0]() is not state['host'] or anchored[1]() is not settings
+            or not any(original() is thread for original in anchored[2])
+            or context['generation']['generation_id'] != state['prepared']['registration']['generation_id']):
+        raise ValueError('original SPOT SIM closure roster absent')
+    receipt_identity = heads[__name__ + '._spot_closed_receipt_identity'][0]
+    receipt = receipt_identity(state['receipt_path'], audit)
+    with settings.export_lock:
+        sealed = anchored[3]
+        if id(thread) in sealed:
+            raise ValueError('original SPOT worker closure already anchored')
+        sealed[id(thread)] = (ref(audit), ref(state['service']), sha256(audit.canonical_bytes).hexdigest(), receipt)
+        state['SIM_source_closed_audit'] = audit
+
+
+def _seal_original_trend_sim_worker(state):
+    start = state['start_bindings'][__name__ + '._collect_sim_worker_closure']
+    collect = _collect_sim_worker_closure
+    if collect is not start[0] or _origin(__name__, '_collect_sim_worker_closure') != start:
+        raise ValueError('original TREND closed-source collector changed')
+    heads, values = collect(state, inspect.currentframe().f_back, bot='TREND')
+    if collect is not _collect_sim_worker_closure or _origin(__name__, '_collect_sim_worker_closure') != start:
+        raise ValueError('original TREND closed-source collector POST changed')
+    raw = values[0]
     audit=TrendSimSourceClosedAudit(*values)
     names=('canonical_bytes','completed_operations','operation_references','public_references','exchange_reference','state_reference')
     if type(audit)is not TrendSimSourceClosedAudit or any(getattr(audit,key)is not value for key,value in zip(names,values,strict=True)):
@@ -1769,25 +1892,108 @@ def read_original_trend_sim_closed_source(host,*,connection,journal_capability,a
             or len(settings.native_run)!=1):raise ValueError('one original opted-in registered SIM run required')
     roster=settings.native_run[0]
     binder,binder_manifest=native(__name__,'_sim_closed_source_bindings');heads=binder()
-    canonical_fn=heads['trading.original_persistence_receipts.canonical'][0]
     inspect_roster=heads['trading.native_finance_journal._inspect_original_trend_sim_closed_roster'][0]
     generation=inspect_roster(settings.journal_capability,host=host,roster=roster,
         connection=connection,recipient_capability=journal_capability)
+    read = heads[__name__ + '._read_final_sim_worker_sources'][0]
+    return read(host, states=roster.states, generation=generation, bot='TREND',
+                audit_type=TrendSimSourceClosedAudit, as_of_ms=as_of_ms,
+                binder=binder, binder_manifest=binder_manifest, heads=heads)
+
+
+def read_original_spot_sim_closed_source(host, *, connection, journal_capability, as_of_ms):
+    """Read retained same-process SPOT worker DATA through a fresh Main handle."""
+    from hashlib import sha256
+    from trading.native_finance_journal import _CAPS, _cap, inspect_native_finance_journal
+    from trading.native_training_qualification import _origin as native
+
+    if (threading.current_thread() is not threading.main_thread() or host.BOT_NAME != 'SPOT'
+            or host.simulation is not True or type(as_of_ms) is not int or not 0 < as_of_ms < 2**63):
+        raise ValueError('actual Main SPOT SIM closed-source receiver required')
+    settings = getattr(host, '_dev_spot_worker_capture', None)
+    if (type(settings) is not DevSpotWorkerCaptureSettings or settings.host is not host
+            or (settings.pid, settings.issuer_thread) != (os.getpid(), threading.get_ident())
+            or settings.closed_source_audit is not True or settings.native_run
+            or connection is settings.connection or journal_capability is settings.journal_capability):
+        raise ValueError('fresh Main and original SPOT SIM settings required')
+    original = _CAPS.get(settings.journal_capability)
+    anchored = None if original is None else original.get('original_spot_sim_closure')
+    if anchored is None or anchored[0]() is not host or anchored[1]() is not settings:
+        raise ValueError('original SPOT SIM closure roster absent')
+    recipient = _cap(journal_capability, connection)
+    if any(recipient[key] != original[key] for key in ('generation', 'main_identity', 'registry_identity')):
+        raise ValueError('fresh same physical SPOT SIM native generation required')
+    cursor = connection.execute('PRAGMA query_only')
+    try:
+        if cursor.fetchone() != (1,):
+            raise ValueError('original SPOT SIM Main must be query-only')
+    finally:
+        cursor.close()
+    generation = inspect_native_finance_journal(journal_capability, connection=connection).to_native()['generation_id']
+    if generation != original['generation']['generation_id']:
+        raise ValueError('original SPOT SIM read generation changed')
+    states = tuple(settings.worker_states)
+    if (tuple(state['role'] for state in states) != ('monitor', 'scan')
+            or len(anchored[2]) != len(states)
+            or any(state['settings'] is not settings or state['thread'] is not thread()
+                   or state['thread'].is_alive() for state, thread in zip(states, anchored[2], strict=True))):
+        raise ValueError('actual joined SPOT SIM worker roster required')
+    with settings.export_lock:
+        sealed = anchored[3].copy()
+    if len(sealed) != len(states):
+        raise ValueError('complete original SPOT SIM audit anchors required')
+    binder, binder_manifest = native(__name__, '_sim_closed_source_bindings')
+    heads = binder()
+    receipt_identity = heads[__name__ + '._spot_closed_receipt_identity'][0]
+    expected = []
+    for state in states:
+        audit = state.get('SIM_source_closed_audit')
+        service = state['service']
+        anchor = sealed.get(id(state['thread']))
+        if (type(audit) is not SpotSimSourceClosedAudit or anchor is None or anchor[0]() is not audit
+                or anchor[1]() is not service
+                or sha256(audit.canonical_bytes).hexdigest() != anchor[2]
+                or receipt_identity(state['receipt_path'], audit) != anchor[3]):
+            raise ValueError('original SPOT SIM worker audit anchor differs')
+        expected.append((service, audit))
+    read = heads[__name__ + '._read_final_sim_worker_sources'][0]
+    sources = read(host, states=states, generation=generation, bot='SPOT',
+                   audit_type=SpotSimSourceClosedAudit, as_of_ms=as_of_ms,
+                   binder=binder, binder_manifest=binder_manifest, heads=heads)
+    current_states = tuple(settings.worker_states)
+    if (len(current_states) != len(states)
+            or any(actual is not state for actual, state in zip(current_states, states, strict=True))
+            or len(sources) != len(expected)):
+        raise ValueError('original SPOT SIM source roster changed during read')
+    for state, (service, audit), (original_service, original_audit) in zip(states, sources, expected, strict=True):
+        if (service is not original_service or audit is not original_audit
+                or state['service'] is not service or state.get('SIM_source_closed_audit') is not audit
+                or receipt_identity(state['receipt_path'], audit) != sealed[id(state['thread'])][3]):
+            raise ValueError('original SPOT SIM source changed during read')
+    return sources
+
+
+def _read_final_sim_worker_sources(host, *, states, generation, bot, audit_type,
+                                   as_of_ms, binder, binder_manifest, heads):
+    from trading.native_training_qualification import _origin as native
+
+    canonical_fn = heads['trading.original_persistence_receipts.canonical'][0]
     clock=heads['trading.original_raw_training.sample_native_fit_clock'][0]()
     if clock['interval']is None or as_of_ms>clock['interval'][0]:
         raise ValueError('original Main receiver cutoff is unknown or future')
     result=[]
-    for state in roster.states:
+    for state in states:
         audit=state.get('SIM_source_closed_audit');service=state['service']
         if(state['thread'].is_alive() or state.get('worker_closed')is not True
                 or state.get('failure_count',0)!=0 or state['cleanup_retained']
-                or state['native_roster']is not roster or state['host']is not host
+                or state['host']is not host
                 or state['prepared']['registration']['generation_id']!=generation
-                or type(audit)is not TrendSimSourceClosedAudit or service is None):
+                or type(audit)is not audit_type or service is None):
             raise ValueError('actual final joined original SIM source unready')
         facts=heads[__name__+'.TrendSimSourceClosedAudit.to_native'][0](audit)
         expected_bindings=[dict(role=role,sha256=manifest.sha256)for role,(_,manifest)in heads.items()]
-        if canonical_fn(facts['source_bindings'])!=canonical_fn(expected_bindings):
+        if (facts['role'] != state['role']
+                or canonical_fn(facts['source_bindings']) != canonical_fn(expected_bindings)):
             raise ValueError('original worker closure source profile changed')
         if facts['closure_clock']['interval'][1]>as_of_ms:
             raise ValueError('closed source audit was unavailable at requested cutoff')
@@ -1795,7 +2001,7 @@ def read_original_trend_sim_closed_source(host,*,connection,journal_capability,a
         # immutable ownership links and genuine health counters are rechecked
         # after thread join against the own-worker source-sampled audit.
         if(service.host is not host or canonical_fn(service.scope)!=canonical_fn(facts['scope'])
-                or facts['scope']['bot']!='TREND' or facts['scope']['mode']!='SIM'
+                or facts['scope']['bot']!=bot or facts['scope']['mode']!='SIM'
                 or facts['scope']['market_type']!='spot'
                 or service._exchange is not audit.exchange_reference() or service._exchange is not host.ex
                 or service._state is not audit.state_reference() or service._state is not host.state
@@ -1847,6 +2053,7 @@ def _closed_audit_facts(audit):
 
 
 _SIM_CLOSED_READ=ContextVar('original_TREND_SIM_closed_source_read',default=None)
+_SPOT_SIM_CLOSED_READ=ContextVar('original_SPOT_SIM_closed_source_read', default=None)
 
 
 class OriginalTrendSimClosedSourceRead:
@@ -1861,7 +2068,8 @@ class OriginalTrendSimClosedSourceRead:
         self.as_of_ms=as_of_ms;self.sources=();self.token=None;self.active=False
 
     def __enter__(self):
-        if _SIM_CLOSED_READ.get()is not None or self.active or self.token is not None:
+        if (_SIM_CLOSED_READ.get() is not None or _SPOT_SIM_CLOSED_READ.get() is not None
+                or self.active or self.token is not None):
             raise ValueError('one genuine original SIM closed-source read scope required')
         from trading.native_training_qualification import _origin as native
         binder,binder_manifest=native(__name__,'_sim_closed_source_bindings')
@@ -1935,14 +2143,95 @@ def _current_original_trend_sim_closed_read(*,refresh=False):
     return current
 
 
+class OriginalSpotSimClosedSourceRead:
+    """Bound same-process SPOT read scope for genuine original receipts."""
+
+    def __init__(self, host, *, connection, journal_capability, as_of_ms):
+        self.host = host
+        self.connection = connection
+        self.journal_capability = journal_capability
+        self.as_of_ms = as_of_ms
+        self.sources = ()
+        self._token = None
+
+    def __enter__(self):
+        from trading.native_training_qualification import _origin as native
+
+        if (type(self) is not OriginalSpotSimClosedSourceRead or self._token is not None
+                or _SPOT_SIM_CLOSED_READ.get() is not None or _SIM_CLOSED_READ.get() is not None):
+            raise ValueError('one original SPOT SIM closed-source read scope required')
+        binder, manifest = native(__name__, '_sim_closed_source_bindings')
+        heads = binder()
+        for name in ('__enter__', '__exit__'):
+            if getattr(type(self), name) is not heads[__name__ + '.OriginalSpotSimClosedSourceRead.' + name][0]:
+                raise ValueError('original SPOT SIM context method changed')
+        read = heads[__name__ + '.read_original_spot_sim_closed_source'][0]
+        self.sources = read(self.host, connection=self.connection,
+                            journal_capability=self.journal_capability, as_of_ms=self.as_of_ms)
+        actual, _ = native(__name__, '_sim_closed_source_bindings')
+        if actual is not binder or not manifest.matches(actual):
+            raise ValueError('original SPOT SIM receiver binder changed')
+        self._token = _SPOT_SIM_CLOSED_READ.set(
+            (self, self.host, self.connection, self.journal_capability, self.as_of_ms, self.sources))
+        return self
+
+    def __exit__(self, error_type, error, traceback):
+        from trading.native_training_qualification import _origin as native
+
+        try:
+            try:
+                current, binding = native(__name__, '_current_original_spot_sim_closed_read')
+                if current(refresh=True) is not self or not binding.matches(current):
+                    raise ValueError('original SPOT SIM receiver changed')
+            finally:
+                _SPOT_SIM_CLOSED_READ.reset(self._token)
+                self._token = None
+        except BaseException as cleanup:
+            if error is None:
+                raise
+            try:
+                BaseException.add_note(error, 'Original SPOT closed-source read cleanup: ' + type(cleanup).__name__)
+            except BaseException:
+                pass
+        return False
+
+
+def _current_original_spot_sim_closed_read(*, refresh=False):
+    scope = _SPOT_SIM_CLOSED_READ.get()
+    if scope is None:
+        return None
+    receiver, host, connection, capability, as_of_ms, sources = scope
+    if (type(receiver) is not OriginalSpotSimClosedSourceRead or receiver._token is None
+            or _SIM_CLOSED_READ.get() is not None or threading.current_thread() is not threading.main_thread()
+            or receiver.host is not host or receiver.connection is not connection
+            or receiver.journal_capability is not capability or receiver.as_of_ms != as_of_ms
+            or receiver.sources is not sources):
+        raise ValueError('actual active original SPOT SIM Main read required')
+    if refresh:
+        from trading.native_training_qualification import _origin as native
+
+        read, binding = native(__name__, 'read_original_spot_sim_closed_source')
+        current = read(host, connection=connection, journal_capability=capability, as_of_ms=as_of_ms)
+        actual, _ = native(__name__, 'read_original_spot_sim_closed_source')
+        if (actual is not read or not binding.matches(actual) or _SPOT_SIM_CLOSED_READ.get() is not scope
+                or receiver.sources is not sources or len(current) != len(sources)
+                or any(s is not t or a is not b for (s, a), (t, b) in zip(current, sources, strict=True))):
+            raise ValueError('original SPOT SIM source changed during read')
+    return receiver
+
+
 def _inspect_original_trend_sim_closed_observation(module_name,observation,row):
     """Only the actual native inspector and an exact retained source reference."""
     from trading.native_training_qualification import _origin as native
     from trading import original_spot_runtime_capture as runtime
     binder,binder_manifest=native(__name__,'_sim_closed_source_bindings')
     heads=binder()
-    current=heads[__name__+'._current_original_trend_sim_closed_read'][0]()
+    spot = _SPOT_SIM_CLOSED_READ.get() is not None
+    accessor = '_current_original_spot_sim_closed_read' if spot else '_current_original_trend_sim_closed_read'
+    current = heads[__name__ + '.' + accessor][0]()
     if current is None:raise ValueError('no genuine Main SIM closed-source read scope')
+    if spot and module_name == 'trading.native_owner_write_journal':
+        raise ValueError('SPOT SIM closed-source owner observations are unsupported')
     specs=(*heads[__name__+'._handoff_specs'][0](),(runtime,runtime.OriginalSpotObservation,runtime._OBSERVATIONS,
         'inspect_original_spot_observation',3))
     spec=next((value for value in specs if value[0].__name__==module_name and type(observation)is value[1]),None)
@@ -1968,7 +2257,7 @@ def _inspect_original_trend_sim_closed_observation(module_name,observation,row):
             if(any(ref.delivery is None or service.backend.delivery_for(ref.record_id)is not ref.delivery for ref in refs)
                     or service._thread!=row[1]):raise ValueError('genuine source original delivery/thread changed')
             if any(dict(ref.context.scope)!=service.scope for ref in refs):
-                raise ValueError('same immutable original TREND SIM receipt context scope required')
+                raise ValueError('same immutable original SIM receipt context scope required')
             matches.append((service,audit,tuple(refs)))
     if len(matches)!=1:raise ValueError('observation has no unique actual closed source owner')
     service,audit,matched_refs=matches[0]
@@ -1981,10 +2270,10 @@ def _inspect_original_trend_sim_closed_observation(module_name,observation,row):
     if type(scope)is not dict or any(key not in scope or(scope[key]!=value and not(
             native_finance and key in('venue','market_type','account_scope')and scope[key]is None))
             for key,value in service.scope.items()):
-        raise ValueError('same immutable original TREND SIM source scope required')
+        raise ValueError('same immutable original SIM source scope required')
     entry_id=facts.get('entry_id',scope.get('entry_id'))
     if any(ref.context.generation is not None and ref.context.generation!=entry_id for ref in matched_refs):
-        raise ValueError('same immutable original TREND SIM receipt generation required')
+        raise ValueError('same immutable original SIM receipt generation required')
     actual,_=native(module_name,inspector);actual_dispatch,_=native(__name__,'inspect_original_trend_received_observation')
     if(actual is not inspect_fn or not inspect_manifest.matches(actual)
             or actual_dispatch is not dispatch or not dispatch_manifest.matches(actual_dispatch)):
@@ -1994,6 +2283,8 @@ def _inspect_original_trend_sim_closed_observation(module_name,observation,row):
         if actual is not function or not manifest.matches(actual):raise ValueError('closed receipt helper POST changed')
     actual_binder,_=native(__name__,'_sim_closed_source_bindings')
     if actual_binder is not binder or not binder_manifest.matches(actual_binder):raise ValueError('closed receipt binder changed')
+    if spot and heads[__name__ + '.' + accessor][0]() is not current:
+        raise ValueError('original SPOT SIM receipt context changed')
     return row[2]
 
 

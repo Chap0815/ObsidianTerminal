@@ -28,8 +28,7 @@ from trading.execution_cost_model import (
     execution_cost_volatility_bps,
     normalize_execution_cost_minimum_samples,
     resolve_execution_cost_notional,
-    validate_execution_cost_arrival,
-    validate_execution_cost_fill,
+    validate_execution_cost_pair,
 )
 
 
@@ -1151,8 +1150,7 @@ def collect_sim_cost_evidence(
                 contract_rejected["noncausal_candidate_anchor"] += 1
             continue
         try:
-            validate_execution_cost_arrival(arrival)
-            validate_execution_cost_fill(fill)
+            validate_execution_cost_pair(arrival, fill)
             observation = ExecutionCostObservation(
                 symbol=symbol,
                 total_cost_bps=fill["total_cost_bps"],

@@ -12,7 +12,9 @@ import math
 import time
 
 from trading.position_funding import _allowed, _decimal, _decimal_text, _integer, _raw, _sha
-from trading.original_position_identity import normalize_entry_position_identity
+from trading.original_position_identity import (
+    MEXC_OBSERVATION_FIELD, normalize_entry_position_identity, normalize_mexc_entry_position_observation,
+)
 
 LEAF_ROLE = 'exchange.request_position_activity'
 DEALS_PATH = 'order/list/order_deals/v3'
@@ -20,6 +22,8 @@ ORDER_PATH = 'order/get/{order_id}'
 OPEN_PATH = 'position/open_positions'
 HISTORY_PATH = 'position/list/history_positions'
 ARRAY_CONTRACT = 'native_array_short_page_v1'
+MEXC_TERMINAL_REDUCTIONS = 'mexc_terminal_close_orders_v1'
+MEXC_TERMINAL_PARTIAL_FILL = 'mexc_terminal_partial_fill_v1'
 
 
 class _Unavailable(Exception):
@@ -44,6 +48,55 @@ def _quantity(value, *, positive=False):
 
 def _same(a, b):
     return abs(a - b) <= max(abs(a), abs(b)) * Decimal('1e-9')
+
+
+def validate_mexc_terminal_reductions(value):
+    """Validate the local terminal order inventory before any private reads."""
+    if type(value) is not list or not 1 <= len(value) <= 64:
+        raise ValueError('invalid MEXC terminal reduction inventory')
+    reductions, order_ids, client_ids = [], set(), set()
+    for item in value:
+        if type(item) is not dict or set(item) != {'order_id', 'client_order_id', 'filled_contracts'}:
+            raise ValueError('invalid MEXC terminal reduction')
+        oid, cid = _text(item['order_id']), _text(item['client_order_id'])
+        filled = item['filled_contracts']
+        if type(filled) not in (int, float) or not math.isfinite(filled):
+            raise ValueError('invalid MEXC terminal fill size')
+        _quantity(filled, positive=True)
+        if oid in order_ids or cid in client_ids:
+            raise ValueError('duplicate MEXC terminal order identity')
+        order_ids.add(oid)
+        client_ids.add(cid)
+        reductions.append(dict(order_id=oid, client_order_id=cid, filled_contracts=filled))
+    return reductions
+
+
+def record_mexc_terminal_reduction(row, *, order_id, client_order_id, filled_contracts, cumulative_contracts):
+    previous = row.get(MEXC_TERMINAL_REDUCTIONS)
+    orders = [] if previous is None else validate_mexc_terminal_reductions(previous)
+    observed = dict(order_id=order_id, client_order_id=client_order_id, filled_contracts=filled_contracts)
+    if not orders or orders[-1] != observed:
+        orders = validate_mexc_terminal_reductions([*orders, observed])
+    total = sum((_quantity(item['filled_contracts']) for item in orders), Decimal(0))
+    if not _same(total, _quantity(cumulative_contracts, positive=True)):
+        raise ValueError('terminal reductions do not cover the durable close fills')
+    return orders
+
+
+def validate_mexc_terminal_partial_fill(row):
+    fill = row.get(MEXC_TERMINAL_PARTIAL_FILL)
+    if type(fill) is not dict or set(fill) != {'order_id', 'client_order_id', 'contracts', 'price', 'fee'}:
+        raise ValueError('invalid MEXC terminal partial checkpoint')
+    last = validate_mexc_terminal_reductions(row.get(MEXC_TERMINAL_REDUCTIONS))[-1]
+    if (fill['order_id'] != last['order_id'] or fill['client_order_id'] != last['client_order_id']
+            or fill['client_order_id'] != row.get('partial_exit_client_order_id')
+            or not _same(_quantity(fill['contracts'], positive=True), _quantity(last['filled_contracts'], positive=True))
+            or not _same(_quantity(fill['contracts'], positive=True),
+                         _quantity(row.get('partial_exit_observed_filled'), positive=True))):
+        raise ValueError('MEXC terminal partial checkpoint does not match its intent')
+    _quantity(fill['price'], positive=True)
+    _decimal(fill['fee'])
+    return fill
 
 
 class _Reads:
@@ -179,6 +232,53 @@ def collect_position_activity(exchange, identity, *, until_ms, expected_remainin
     or current-time fallback is introduced here.
     """
     binding = normalize_entry_position_identity(identity)
+    return _collect_position_activity(exchange, binding, until_ms=until_ms,
+        expected_remaining_contracts=expected_remaining_contracts, own_close_orders=own_close_orders,
+        consume_call=consume_call, record_error=record_error, invoke_leaf=invoke_leaf, max_pages=max_pages,
+        page_size=page_size, max_requests=max_requests, max_bytes=max_bytes, max_seconds=max_seconds,
+        pagination_contract=pagination_contract)
+
+
+def collect_mexc_whole_close_activity(exchange, row, symbol, *, until_ms, close_order_id,
+        close_client_order_id, closed_contracts, consume_call, record_error, invoke_leaf,
+        max_pages=10, page_size=50, max_requests=128, max_bytes=8 * 1024 * 1024, max_seconds=30.,
+        expected_remaining_contracts=0.):
+    """Match the original entry, all terminal reductions and the native remainder."""
+    try:
+        if row.get('accounting_pending_partials'):
+            return None
+        observation = normalize_mexc_entry_position_observation(row.get(MEXC_OBSERVATION_FIELD), row=row, symbol=symbol)
+        close_oid, close_cid = _text(close_order_id), _text(close_client_order_id)
+        if (close_cid == observation['client_order_id'] or close_oid == observation['order_id']
+                or not _same(_quantity(closed_contracts, positive=True) + _quantity(expected_remaining_contracts),
+                             _quantity(row.get('amount'), positive=True))):
+            return None
+        reductions = row.get(MEXC_TERMINAL_REDUCTIONS)
+        if reductions is None:
+            reductions = [dict(order_id=close_oid, client_order_id=close_cid, filled_contracts=closed_contracts)]
+        reductions = validate_mexc_terminal_reductions(reductions)
+        if (reductions[-1]['order_id'], reductions[-1]['client_order_id']) != (close_oid, close_cid):
+            return None
+        close_client_ids = {item['order_id']: item['client_order_id'] for item in reductions}
+        if observation['client_order_id'] in close_client_ids.values():
+            return None
+        own_close_orders = [dict(order_id=item['order_id'], filled_contracts=item['filled_contracts']) for item in reductions]
+        binding = {**observation, 'entry_id': _text(row.get('entry_id')),
+                   'identity_sha256': observation['observation_sha256'],
+                   'submission_lower_ms': observation['execution_lower_ms'],
+                   'fill_observed_upper_ms': observation['execution_upper_ms']}
+        return _collect_position_activity(exchange, binding, until_ms=until_ms,
+            expected_remaining_contracts=expected_remaining_contracts, own_close_orders=own_close_orders,
+            close_client_ids=close_client_ids, consume_call=consume_call, record_error=record_error,
+            invoke_leaf=invoke_leaf, max_pages=max_pages, page_size=page_size, max_requests=max_requests,
+            max_bytes=max_bytes, max_seconds=max_seconds, pagination_contract=ARRAY_CONTRACT)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _collect_position_activity(exchange, binding, *, until_ms, expected_remaining_contracts, own_close_orders,
+        consume_call, record_error, invoke_leaf, max_pages, page_size, max_requests, max_bytes, max_seconds,
+        pagination_contract, close_client_ids=None):
     end = _integer(until_ms, positive=True)
     if (type(expected_remaining_contracts) not in (int, float)
             or type(own_close_orders) not in (list, tuple) or len(own_close_orders) > 1000
@@ -206,6 +306,8 @@ def collect_position_activity(exchange, identity, *, until_ms, expected_remainin
             or not _same(sum(closes.values(), Decimal(0)) + remaining, own_entry)):
         return None
     start, pid, native_symbol = binding['submission_lower_ms'], binding['position_id'], binding['native_symbol']
+    position_side = binding['position_side']
+    open_action, close_action, native_position_type = (1, 4, 1) if position_side == 'LONG' else (3, 2, 2)
     reads = _Reads(exchange, consume_call, record_error, invoke_leaf,
         pages=max_pages, size=page_size, requests=max_requests, byte_limit=max_bytes,
         seconds=max_seconds, contract=pagination_contract)
@@ -228,6 +330,10 @@ def collect_position_activity(exchange, identity, *, until_ms, expected_remainin
                 raise ValueError('native activity fill symbol/shape conflicts')
             timestamp = _integer(item.get('timestamp'), positive=True)
             if not start <= timestamp <= end:
+                if close_client_ids is not None:
+                    order_id = _text(item.get('orderId'))
+                    if order_id == binding['order_id'] or order_id in closes:
+                        raise ValueError('owned order has a native fill outside the observed interval')
                 excluded += 1
                 continue
             fid, oid = str(_integer(item.get('id'), positive=True)), _text(item.get('orderId'))
@@ -250,21 +356,33 @@ def collect_position_activity(exchange, identity, *, until_ms, expected_remainin
         orders, owned, foreign_count = [], [], 0
         totals = {}
         for oid in sorted(by_order):
-            detail = _order(reads.request(ORDER_PATH, {'order_id': oid}), oid, native_symbol)
+            raw_order = reads.request(ORDER_PATH, {'order_id': oid})
+            detail = _order(raw_order, oid, native_symbol)
             observed_fills = by_order[oid]
             if any(row['side'] != detail['side'] for row in observed_fills):
                 raise ValueError('native activity order/fill side differs')
             if detail['position_id'] != pid:
                 foreign_count += len(observed_fills)
                 continue
-            expected = own_entry if oid == binding['order_id'] else closes.get(oid)
-            if (expected is None or detail['side'] != (1 if oid == binding['order_id'] else 4)
+            is_entry = oid == binding['order_id']
+            expected = own_entry if is_entry else closes.get(oid)
+            expected_cid = binding['client_order_id'] if is_entry else (close_client_ids or {}).get(oid)
+            if close_client_ids is not None:
+                created_at = _integer(raw_order.get('createTime'), positive=True)
+                updated_at = _integer(raw_order.get('updateTime'), positive=True)
+                if (not start <= created_at <= updated_at <= end
+                        or is_entry and (created_at, updated_at) != (start, binding['fill_observed_upper_ms'])
+                        or raw_order.get('positionType') is not None
+                           and _integer(raw_order['positionType'], positive=True) != native_position_type
+                        or any(not created_at <= row['timestamp_ms'] <= updated_at for row in observed_fills)):
+                    raise ValueError('filled activity differs from native order side or execution interval')
+            if (expected is None or detail['side'] != (open_action if is_entry else close_action)
                     or detail['state'] not in (3, 4)
                     or detail['filled_contracts'] > detail['requested_contracts']
                     or detail['state'] == 3 and not _same(detail['filled_contracts'], detail['requested_contracts'])
                     or not _same(detail['filled_contracts'], expected)
                     or not _same(sum((_quantity(r['contracts']) for r in observed_fills), Decimal(0)), expected)
-                    or oid == binding['order_id'] and detail['client_order_id'] != binding['client_order_id']):
+                    or expected_cid is not None and detail['client_order_id'] != expected_cid):
                 raise ValueError('native activity includes another open/close order or incomplete own fills')
             totals[oid] = expected
             orders.append({**detail, 'filled_contracts': _decimal_text(detail['filled_contracts']),
@@ -275,14 +393,21 @@ def collect_position_activity(exchange, identity, *, until_ms, expected_remainin
         entry_fills = [row for row in owned if row['order_id'] == binding['order_id']]
         last_entry_fill = max(row['timestamp_ms'] for row in entry_fills)
         if (last_entry_fill > binding['fill_observed_upper_ms']
-                or any(row['side'] == 4 and row['timestamp_ms'] < last_entry_fill for row in owned)):
+                or any(row['side'] == close_action and row['timestamp_ms'] < last_entry_fill for row in owned)):
             raise ValueError('native activity entry/reduction times contradict final original entry observation')
+        if close_client_ids is not None:
+            previous_fill = last_entry_fill
+            for oid in close_client_ids:
+                times = [row['timestamp_ms'] for row in by_order[oid]]
+                if min(times) < previous_fill:
+                    raise ValueError('MEXC reductions contradict the terminal order sequence')
+                previous_fill = max(times)
         if remaining:
             positions = reads.request(OPEN_PATH, dict(symbol=native_symbol, positionId=pid))
             if type(positions) is not list or len(positions) > 1000:
                 raise ValueError('native current position response is not a bounded array')
         else:
-            positions = reads.paged(HISTORY_PATH, dict(symbol=native_symbol, position_type=1,
+            positions = reads.paged(HISTORY_PATH, dict(symbol=native_symbol, position_type=native_position_type,
                 start_time=start, end_time=end))
         matches = []
         for item in positions:
@@ -298,22 +423,30 @@ def collect_position_activity(exchange, identity, *, until_ms, expected_remainin
         created = _integer(position.get('createTime'), positive=True)
         hold, closed = _quantity(position.get('holdVol')), _quantity(position.get('closeVol'))
         state = _integer(position.get('state'), positive=True)
-        if (position.get('symbol') != native_symbol or _integer(position.get('positionType'), positive=True) != 1
+        if (position.get('symbol') != native_symbol or _integer(position.get('positionType'), positive=True) != native_position_type
                 or not start <= created <= binding['fill_observed_upper_ms']
                 or created > min(row['timestamp_ms'] for row in entry_fills)
                 or not _same(hold, remaining) or not _same(closed, own_entry - remaining)
                 or state != (1 if remaining else 3) or position.get('positionDrop') is True):
             raise ValueError('native position lifetime or quantities contradict original campaign membership')
+        last_close_fill = max((r['timestamp_ms'] for r in owned if r['side'] == close_action), default=None)
+        if close_client_ids is not None:
+            final_order_id = next(reversed(close_client_ids))
+            if (not last_close_fill <= _integer(position.get('updateTime'), positive=True) <= end
+                    or not any(r['order_id'] == final_order_id and r['timestamp_ms'] == last_close_fill for r in owned)):
+                raise ValueError('terminal position update differs from the observed close window')
         snapshot = dict(position_id=pid, native_symbol=native_symbol, state=state, created_ms=created,
             hold_contracts=_decimal_text(hold), close_contracts=_decimal_text(closed),
             native_row_sha256=_sha(_raw(position, 256 * 1024)))
+        if close_client_ids is not None:
+            snapshot['funding_cost_usdt'] = _decimal_text(_decimal(position.get('holdFee')).copy_negate())
         result = dict(schema_version=1, kind='position_lifetime_activity_v1', status='complete',
             verdict='own_entry_and_known_reductions_only', identity_sha256=binding['identity_sha256'],
             entry_id=binding['entry_id'], position_id=pid, symbol=binding['symbol'], native_symbol=native_symbol,
-            position_type='LONG', since_ms=start, until_ms=end, pagination_contract=pagination_contract,
+            position_type=position_side, since_ms=start, until_ms=end, pagination_contract=pagination_contract,
             entry_order_id=binding['order_id'], entry_filled_contracts=float(own_entry),
             remaining_contracts=float(remaining), closed_contracts=float(own_entry - remaining),
-            last_close_fill_ms=max((r['timestamp_ms'] for r in owned if r['side'] == 4), default=None),
+            last_close_fill_ms=last_close_fill,
             position_created_ms=created,
             own_close_orders=[dict(order_id=oid, filled_contracts=_decimal_text(q)) for oid, q in sorted(closes.items())],
             fills=sorted(owned, key=lambda row: (row['timestamp_ms'], row['fill_id'])),

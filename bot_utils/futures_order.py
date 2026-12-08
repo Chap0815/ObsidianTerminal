@@ -15,7 +15,9 @@ Extracted from main_bot_futures.py:
 from __future__ import annotations
 
 from trading.original_close_capture import (
-    invoke_native_close_leaf, observe_native_close_call, replay_protective_create_clock,
+    NATIVE_CALL_NOT_DISPATCHED, invoke_native_close_leaf, observe_native_close_call,
+    observes_mexc_close_recovery_budget,
+    replay_protective_create_clock, uses_recorded_mexc_close_wire,
 )
 import json
 import math
@@ -172,6 +174,15 @@ def _mexc_contract_action(side) -> tuple[str, str, bool] | None:
         "3": ("sell", "short", False),
         "4": ("sell", "long", True),
     }.get(_order_id_text(side))
+
+
+def _mexc_close_mode_conflicts(order, expected_mode: str) -> bool:
+    info = order.get('info') if isinstance(order, dict) else None
+    mode = info.get('positionMode') if type(info) is dict else None
+    # Historical order rows can omit the field or report zero (unknown).
+    if mode is None or (type(mode) is str and mode in ('', '0')) or (type(mode) is int and mode == 0):
+        return False
+    return _order_id_text(mode) != expected_mode
 
 
 def _trade_info_for_order_evidence(
@@ -653,6 +664,18 @@ def _order_request_conflicts(
             mexc_action = _mexc_contract_action(venue_side)
     if exchange_id == "mexc" and mexc_action is None:
         mexc_action = _mexc_contract_action(raw_side)
+    if exchange_id == "mexc":
+        position_type = info.get("positionType")
+        if position_type not in (None, ""):
+            position_type_leg = {"1": "long", "2": "short"}.get(
+                _order_id_text(position_type)
+            )
+            if position_type_leg is None:
+                return True
+            if expected_leg and position_type_leg != expected_leg:
+                return True
+            if mexc_action is not None and position_type_leg != mexc_action[1]:
+                return True
     if mexc_action is not None:
         observed_side, observed_leg, observed_reduce_only = mexc_action
         if observed_side != expected_side:
@@ -770,6 +793,12 @@ def _order_refresh_conflicts(
         return True
     if refreshed_ids and refreshed_ids != original_ids:
         return True
+    if exchange_id == 'mexc':
+        original_info = original_order.get('info')
+        if type(original_info) is dict:
+            mode = _order_id_text(original_info.get('positionMode'))
+            if mode in ('1', '2') and _mexc_close_mode_conflicts(refreshed_order, mode):
+                return True
     request = (
         expected_symbol,
         expected_side,
@@ -1195,28 +1224,32 @@ def _find_order_by_client_id(
         lookup_since_ms = None
 
     source_requests: dict[str, tuple[str, object]] = {}
-    source_request_errors: set[str] = set()
+    observe_budget = exchange_id == 'mexc' and observes_mexc_close_recovery_budget()
 
     def _record_source_error(source: str) -> None:
-        request = source_requests.get(source)
-        if request is None or source in source_request_errors:
+        # Consume this request's reservation once. A retry registers a new one.
+        request = source_requests.pop(source, None)
+        if request is None:
             return
         endpoint, reservation = request
         if not isinstance(reservation, ApiCallReservation):
             return
-        source_request_errors.add(source)
         try:
-            record_api_error(endpoint, reservation)
+            if observe_budget:
+                observe_native_close_call('service.record_api_error', record_api_error, (endpoint, reservation))
+            else:
+                record_api_error(endpoint, reservation)
         except Exception:
             pass
 
     def _budgeted(endpoint: str, source: str, fn):
         try:
-            reservation = try_consume_api_call(
-                endpoint,
-                critical=True,
-                return_reservation=True,
-            )
+            options = dict(critical=True, return_reservation=True)
+            if observe_budget:
+                reservation = observe_native_close_call('service.try_consume_api_call', try_consume_api_call,
+                                                        (endpoint,), options)
+            else:
+                reservation = try_consume_api_call(endpoint, **options)
         except Exception:
             _mark_unavailable(source)
             return None
@@ -1342,6 +1375,12 @@ def _find_order_by_client_id(
                         if exact_attempt == 2:
                             raise
                         time.sleep(2.0)
+                # CCXT can return contradictory success/code combinations.
+                # Such a response proves neither a fill nor a missing order.
+                code = raw.get("code") if isinstance(raw, dict) else None
+                code_ok = (type(code) is int and code == 0) or (type(code) is str and code == "0")
+                valid_envelope = (isinstance(raw, dict) and raw.get("success") is True
+                                  and ("code" not in raw or code_ok) and "data" in raw)
                 data = raw.get("data") if isinstance(raw, dict) else None
                 if isinstance(data, dict):
                     expected_cid = _order_id_text(cid)
@@ -1382,7 +1421,8 @@ def _find_order_by_client_id(
                         _order_id_text(symbol_full),
                     }
                     malformed = (
-                        status is None
+                        not valid_envelope
+                        or status is None
                         or external_ids != {expected_cid}
                         or len(order_ids) != 1
                         or (
@@ -1434,20 +1474,13 @@ def _find_order_by_client_id(
                         )
                         _set_source("mexc_exact", state)
                         _set_result(state)
-                        if (type(lookup_status) is dict and expected_side == "buy"
+                        if (type(lookup_status) is dict and expected_side in ("buy", "sell")
                                 and expected_reduce_only is False and state == "found"
-                                and type(raw) is dict and raw.get("success") is True):
-                            code = raw.get("code")
-                            lookup_status["mexc_exact_entry_envelope"] = (
-                                (type(code) is int and code == 0) or (type(code) is str and code == "0")
-                            )
+                                and type(raw) is dict):
+                            lookup_status["mexc_exact_entry_envelope"] = code_ok
                         return selected
                     _set_source("mexc_exact", "found")
-                elif (
-                    isinstance(raw, dict)
-                    and raw.get("success") is True
-                    and raw.get("data") in (None, [])
-                ):
+                elif valid_envelope and data in (None, []):
                     _set_source("mexc_exact", "empty")
                     source_complete["mexc_exact"] = True
                 elif source_status.get("mexc_exact") != "unavailable":
@@ -1643,6 +1676,86 @@ def _find_order_by_client_id(
     return None
 
 
+def _mexc_market_close_receiver(ex):
+    """Select the SDK receiver used by the ordinary create path, including clones."""
+    import ccxt
+    from bot_utils.thread_exchange import ThreadLocalExchange
+
+    base = ex.base if type(ex) is ThreadLocalExchange else ex
+    if type(base) is not ccxt.mexc:
+        return None
+    receiver = ex.create_order.__self__
+    from config.native_tls_policy import _PinnedSession
+
+    if (ccxt.__version__ != "4.5.64" or type(receiver) is not ccxt.mexc
+            or type(receiver.session) is not _PinnedSession):
+        raise FuturesOrderNotSubmitted("MEXC close requires the pinned native SDK transport")
+    return receiver
+
+
+def _prepare_native_mexc_close(receiver, symbol, side, amount, params, deadline):
+    import ccxt
+    from config.exchange_config import _mexc_admin_acknowledged
+    from config.native_tls_policy import bound_public_read_transport
+
+    leg = _requested_position_side(params)
+    if leg != ("long" if side == "sell" else "short"):
+        raise FuturesOrderNotSubmitted("MEXC close side and position leg disagree")
+    market = receiver.markets.get(symbol)
+    margin = params.get("marginMode")
+    cid = params.get("clientOrderId")
+    leverage = params.get("leverage")
+    if (not market or market.get("swap") is not True or market.get("linear") is not True
+            or not _normalize_order_symbol(market.get("id")) or margin not in ("isolated", "cross")
+            or not _order_id_text(cid) or params.get("externalOid", cid) != cid
+            or (margin == "isolated" and (type(leverage) is not int or leverage <= 0))):
+        raise FuturesOrderNotSubmitted("MEXC close request is missing required market or margin data")
+    quantity = float(receiver.amount_to_precision(symbol, amount))
+    if not 0 < quantity <= amount:
+        raise FuturesOrderNotSubmitted("MEXC close amount is unavailable at market precision")
+    endpoint = "mexc_contract_close_position_mode"
+    reservation = None
+    try:
+        reservation = observe_native_close_call(
+            'service.try_consume_api_call', try_consume_api_call, (endpoint,),
+            dict(critical=True, return_reservation=True, deadline_monotonic=deadline),
+        )
+        if not reservation:
+            raise FuturesOrderNotSubmitted("MEXC close position mode budget unavailable")
+        fetch = ccxt.mexc.fetch2.__get__(receiver, type(receiver))
+        with bound_public_read_transport(receiver, deadline):
+            reply = invoke_native_close_leaf(
+                'exchange.mexc_close_position_mode', fetch,
+                ("position/position_mode", ["contract", "private"], "GET", {"maxRetriesOnFailure": 0}),
+            )
+        mode = reply.get("data") if _mexc_admin_acknowledged(reply) else None
+        if type(mode) is str and mode in ("1", "2"):
+            mode = int(mode)
+        if type(mode) is not int or mode not in (1, 2):
+            raise FuturesOrderNotSubmitted("MEXC did not confirm the close position mode")
+    except Exception as error:
+        if isinstance(reservation, ApiCallReservation):
+            try:
+                observe_native_close_call('service.record_api_error', record_api_error, (endpoint, reservation))
+            except Exception:
+                pass
+        if time.monotonic() >= deadline:
+            raise FuturesOrderDeadlineExpired("MEXC close expired while confirming position mode") from error
+        if isinstance(error, FuturesOrderNotSubmitted):
+            raise
+        raise FuturesOrderNotSubmitted("MEXC close could not confirm position mode") from error
+    request = dict(
+        symbol=market['id'], price=0, vol=quantity, type=5,
+        side=4 if side == "sell" else 2, openType=1 if margin == "isolated" else 2,
+        externalOid=cid, positionMode=mode, maxRetriesOnFailure=0,
+    )
+    if mode == 2:
+        request['reduceOnly'] = True
+    if type(leverage) is int and leverage > 0:
+        request['leverage'] = leverage
+    return fetch, request
+
+
 def create_order_with_retry(ex,
                               symbol_full: str,
                               side: str,
@@ -1656,13 +1769,17 @@ def create_order_with_retry(ex,
                               abort_on_shutdown: bool = True, *,
                               submission_deadline: float | None = None,
                               entry_deadline_monotonic: float | None = None,
-                              return_terminal_zero_fill: bool = False) -> dict:
+                              return_terminal_zero_fill: bool = False,
+                              admit_reduce_submission=None) -> dict | None:
     """Place a market order without blindly re-firing ambiguous entries.
 
     Reduce-only orders may retry with bounded exponential backoff because they
     cannot increase or reverse the venue position. A non-reduce-only create
     exception is reconciled once by client id and otherwise surfaced as
     ``FuturesOrderOutcomeUnknown``.
+
+    An optional reduce-only admission check runs before each SDK submission.
+    A first veto returns None; a veto after a prior attempt leaves its CID unresolved.
     """
     last_err = None
     t_start = time.monotonic()
@@ -1705,6 +1822,11 @@ def create_order_with_retry(ex,
             or (return_terminal_zero_fill and (not reduce_only or attempts_limit != 1
                                                or not supplied_client_id))):
         raise ValueError("terminal zero-fill response requires one reduce-only attempt with clientOrderId")
+    if admit_reduce_submission is not None and (
+        not callable(admit_reduce_submission) or not reduce_only
+        or not supplied_client_id or submission_deadline is not None
+    ):
+        raise ValueError("submission admission requires reduce-only with clientOrderId and no deadline mode")
     budget_options = {}
     if submission_deadline is not None:
         if (type(submission_deadline) is not float or not math.isfinite(submission_deadline)
@@ -1720,6 +1842,9 @@ def create_order_with_retry(ex,
         budget_options["deadline_monotonic"] = entry_deadline_monotonic
         entry_veto = FuturesOrderNotSubmitted("entry scan deadline expired before order dispatch")
     endpoint = f"create_order:{action_label or 'order'}"
+    mexc_receiver = (_mexc_market_close_receiver(ex)
+                     if reduce_only and _is_mexc_swap_symbol(ex, order_symbol)
+                     and uses_recorded_mexc_close_wire() else None)
     submission_attempted = False
     for attempt in range(1, attempts_limit + 1):
         if entry_veto is not None and time.monotonic() >= entry_deadline_monotonic:
@@ -1730,7 +1855,7 @@ def create_order_with_retry(ex,
                 raise FuturesOrderDeadlineExpired("protective close expired before API reservation")
         try:
             options = dict(critical=reduce_only, return_reservation=True, **budget_options)
-            if submission_deadline is None:
+            if submission_deadline is None and mexc_receiver is None:
                 reservation = try_consume_api_call(endpoint, **options)
             else:
                 reservation = observe_native_close_call(
@@ -1758,7 +1883,7 @@ def create_order_with_retry(ex,
         def _record_create_error() -> None:
             if isinstance(reservation, ApiCallReservation):
                 try:
-                    if submission_deadline is None:
+                    if submission_deadline is None and mexc_receiver is None:
                         record_api_error(endpoint, reservation)
                     else:
                         observe_native_close_call('service.record_api_error', record_api_error, (endpoint, reservation))
@@ -1805,16 +1930,85 @@ def create_order_with_retry(ex,
             submission_attempted = True
             return observed, submission_deadline
 
+        admission_rejected = False
+        admission_error = None
+
+        def approve_reduce_submission():
+            nonlocal submission_attempted, admission_rejected, admission_error
+            try:
+                admitted = (
+                    order_params.get("clientOrderId") == supplied_client_id
+                    and admit_reduce_submission() is True
+                )
+            except Exception as error:
+                admission_error = error
+                admitted = False
+            admission_rejected = not admitted
+            if admitted:
+                submission_attempted = True
+            return admitted
+
         try:
             try:
                 order_args = (order_symbol, "market", order_side, order_amount)
-                if entry_veto is not None:
+                if mexc_receiver is not None:
+                    from config.exchange_config import _mexc_admin_acknowledged
+                    from config.native_tls_policy import bound_entry_order_transport, bound_public_read_transport
+
+                    deadline = submission_deadline
+                    if deadline is None:
+                        deadline = time.monotonic() + mexc_receiver.timeout / 1000
+                    fetch, request = _prepare_native_mexc_close(
+                        mexc_receiver, order_symbol, order_side, order_amount, order_params, deadline,
+                    )
+                    # This owner guard checks the logical order, independently
+                    # of how the final exchange request is encoded.
+                    from trading.cross_rebalance_journal import before_mutation
+
+                    try:
+                        before_mutation('exchange.create_order', order_args, {'params': order_params})
+                    except Exception as error:
+                        raise FuturesOrderNotSubmitted("MEXC close ownership admission failed") from error
+                    if time.monotonic() >= deadline:
+                        raise FuturesOrderDeadlineExpired("MEXC close expired before order dispatch")
+                    if submission_deadline is not None:
+                        approve_native()
+                    if admit_reduce_submission is not None and not approve_reduce_submission():
+                        order = NATIVE_CALL_NOT_DISPATCHED
+                    else:
+                        prewrite = FuturesOrderNotSubmitted("MEXC close expired before TLS dispatch")
+                        unknown = FuturesOrderOutcomeUnknown(request['externalOid'])
+                        try:
+                            with (bound_entry_order_transport(fetch, deadline, prewrite, unknown),
+                                  bound_public_read_transport(mexc_receiver, deadline, method='POST')):
+                                reply = invoke_native_close_leaf(
+                                    'exchange.mexc_close_market_order', fetch,
+                                    ("order/create", ["contract", "private"], "POST", request),
+                                )
+                        except FuturesOrderNotSubmitted:
+                            raise
+                        except Exception:
+                            # A native POST has at most one dispatch. Unclear
+                            # acknowledgements enter the common CID lookup below.
+                            reply = None
+                        data = reply.get('data') if _mexc_admin_acknowledged(reply) else None
+                        oid = _order_id_text(data.get('orderId')) if type(data) is dict else ''
+                        stamp = _order_id_text(data.get('ts')) if type(data) is dict else ''
+                        order = None
+                        if oid.isascii() and oid.isdigit() and stamp.isascii() and stamp.isdigit() and int(stamp) > 0:
+                            order = dict(id=oid, info={'positionMode': request['positionMode']})
+                elif entry_veto is not None:
                     from config.native_tls_policy import bound_entry_order_transport
 
                     unknown = FuturesOrderOutcomeUnknown(order_params.get("clientOrderId"))
                     with bound_entry_order_transport(create, entry_deadline_monotonic, entry_veto, unknown):
                         order = invoke_native_close_leaf('exchange.create_order', create, order_args,
                                                          {'params': order_params}, before_native=approve_entry)
+                elif admit_reduce_submission is not None:
+                    order = invoke_native_close_leaf(
+                        'exchange.create_order', ex.create_order, order_args, {'params': order_params},
+                        admit_native=approve_reduce_submission,
+                    )
                 elif submission_deadline is None:
                     submission_attempted = True
                     order = invoke_native_close_leaf('exchange.create_order', ex.create_order, order_args,
@@ -1829,19 +2023,32 @@ def create_order_with_retry(ex,
                 _record_create_error()
                 raise
             except Exception as create_error:
-                if create_error is entry_veto:
+                if admission_rejected:
+                    admission_error = create_error
+                    order = NATIVE_CALL_NOT_DISPATCHED
+                else:
+                    if create_error is entry_veto:
+                        raise
+                    if (admit_reduce_submission is not None and not submission_attempted
+                            and isinstance(create_error, FuturesOrderNotSubmitted)):
+                        raise
+                    _record_create_error()
+                    if (
+                        not reduce_only
+                        and _is_mexc_opening_restriction(exchange_id, create_error)
+                    ):
+                        raise FuturesOpeningRestricted(
+                            "MEXC 8950: regional opening restriction; "
+                            "closing remains allowed"
+                        ) from create_error
                     raise
-                _record_create_error()
-                if (
-                    not reduce_only
-                    and _is_mexc_opening_restriction(exchange_id, create_error)
-                ):
-                    raise FuturesOpeningRestricted(
-                        "MEXC 8950: regional opening restriction; "
-                        "closing remains allowed"
-                    ) from create_error
-                raise
-            cid = order_params.get("clientOrderId")
+            if admit_reduce_submission is not None and order is NATIVE_CALL_NOT_DISPATCHED:
+                if submission_attempted:
+                    raise FuturesOrderOutcomeUnknown(supplied_client_id) from last_err
+                if admission_error is not None:
+                    raise FuturesOrderNotSubmitted("reduce-only dispatch admission unavailable") from admission_error
+                return None
+            cid = supplied_client_id if admit_reduce_submission is not None else order_params.get("clientOrderId")
             client_id_conflict = _order_client_id_conflicts(order, cid)
             request_conflict = _order_request_conflicts(
                 order,
@@ -1882,6 +2089,8 @@ def create_order_with_retry(ex,
                     expected_client_id=cid,
                     expected_amount=order_amount,
                 )
+                if mexc_receiver is not None:
+                    recovered_request_conflict |= _mexc_close_mode_conflicts(existing, str(request['positionMode']))
                 if (
                     existing is not None
                     and _order_landed(existing)
@@ -1895,10 +2104,13 @@ def create_order_with_retry(ex,
                                 "WARN")
                         except Exception:
                             pass
+                    if exchange_id == "mexc" and not reduce_only:
+                        return {**existing, "_bot_mexc_exact_entry_envelope":
+                                lookup_status.get("mexc_exact_entry_envelope") is True}
                     return existing
                 if request_conflict or recovered_request_conflict:
                     raise FuturesOrderOutcomeUnknown(cid)
-                if not reduce_only:
+                if not reduce_only or mexc_receiver is not None:
                     raise FuturesOrderOutcomeUnknown(cid)
                 detail = (
                     "conflicting clientOrderId evidence"
@@ -2010,7 +2222,7 @@ def create_order_with_retry(ex,
             # absence: an instant MARKET fill is already closed. Therefore an
             # unresolved entry is never re-fired; only reduce-only work may use
             # the bounded retry loop below.
-            cid = order_params.get("clientOrderId")
+            cid = supplied_client_id if admit_reduce_submission is not None else order_params.get("clientOrderId")
             if cid:
                 lookup_status = {}
                 existing = _find_order_by_client_id(
@@ -2049,6 +2261,9 @@ def create_order_with_retry(ex,
                                 "WARN")
                         except Exception:
                             pass
+                    if exchange_id == "mexc" and not reduce_only:
+                        return {**existing, "_bot_mexc_exact_entry_envelope":
+                                lookup_status.get("mexc_exact_entry_envelope") is True}
                     return existing
                 if recovered_request_conflict:
                     raise FuturesOrderOutcomeUnknown(cid) from e
@@ -2599,7 +2814,9 @@ def extract_or_estimate_futures_fee(ex,
                                       contract_size: Optional[float] = None,
                                       max_attempts: int = 2,
                                       retry_delay: float = 0.4,
-                                      shutdown_event: Optional[threading.Event] = None
+                                      shutdown_event: Optional[threading.Event] = None,
+                                      *,
+                                      confirmed_filled: Optional[float] = None,
                                       ) -> float:
     """Futures equivalent of spot's `extract_or_estimate_with_refetch`.
 
@@ -2614,7 +2831,18 @@ def extract_or_estimate_futures_fee(ex,
           market-order response (the fill settles a few hundred ms later).
     ``contract_size`` is auto-derived from ``ex`` when not provided, so even
           callers that don't pass it are correct.
+    When accounting already has a confirmed cumulative fill, a later order
+    snapshot can price its fee only if its quantity and execution price match
+    the confirmed fill. The estimate also uses the confirmed quantity.
     """
+    match_confirmed_fill = confirmed_filled is not None
+    confirmed_fill_price = None
+    if match_confirmed_fill:
+        confirmed_filled = _finite_order_telemetry_value(confirmed_filled, positive=True)
+        confirmed_fill_price = _finite_order_telemetry_value(fill_price, positive=True)
+        if confirmed_filled is None:
+            raise ValueError("invalid confirmed fee fill")
+
     attempts_limit = (
         min(max_attempts, _MAX_ORDER_ATTEMPTS)
         if (
@@ -2688,13 +2916,33 @@ def extract_or_estimate_futures_fee(ex,
                     raise ValueError(
                         "futures fee refetch changed order symbol"
                     )
+                if match_confirmed_fill:
+                    refreshed_filled = _finite_order_telemetry_value(refreshed.get("filled"), positive=True)
+                    if (
+                        refreshed_order_ids != {str(order_id)}
+                        or raw_refreshed_symbol in (None, "")
+                        or refreshed_filled is None
+                        or not math.isclose(refreshed_filled, confirmed_filled, rel_tol=1e-9)
+                    ):
+                        continue
+                    from bot_utils.futures_exits import _extract_fill_from_order, _mexc_close_catalog_size
+
+                    refreshed_price = _extract_fill_from_order(
+                        refreshed,
+                        contract_size=contract_size,
+                        mexc_catalog_size=_mexc_close_catalog_size(ex, symbol_full),
+                    )
+                    if confirmed_fill_price is None or refreshed_price is None or not math.isclose(
+                        refreshed_price, confirmed_fill_price, rel_tol=1e-8, abs_tol=1e-12
+                    ):
+                        continue
                 refreshed_payload = _order_with_fee_context(
                     refreshed,
                     ex=ex,
                     symbol_full=symbol_full,
                     contract_size=contract_size,
                 )
-                if _first_positive_float(
+                if not match_confirmed_fill and _first_positive_float(
                     refreshed_payload.get("filled"),
                     refreshed_payload.get("amount"),
                 ) > 0:
@@ -2741,6 +2989,8 @@ def extract_or_estimate_futures_fee(ex,
             filled = float(amount)
         except Exception:
             filled = 0.0
+    if match_confirmed_fill:
+        filled = confirmed_filled
     if not math.isfinite(filled):
         filled = 0.0
     if contract_size is None:

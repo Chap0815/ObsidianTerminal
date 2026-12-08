@@ -478,6 +478,13 @@ def observe_public_call(enabled, exchange, method):
         if not root.get('active') or owner in root['calls']:
             raise ValueError('one actual public call per thread required')
         base, venue = _trace_base(exchange)
+        mexc_spot_timeframes = None
+        if venue == 'mexc' and method == 'fetch_ohlcv':
+            mexc_spot_timeframes = inspect.getattr_static(base, 'options', {}).get('timeframes', {}).get('spot')
+            if type(mexc_spot_timeframes) is not dict or any(
+                    type(key) is not str or type(value) is not str for key, value in mexc_spot_timeframes.items()):
+                raise ValueError('original MEXC spot timeframe options unavailable')
+            mexc_spot_timeframes = dict(mexc_spot_timeframes)
         from trading.spot_cash_native_collect import _native_bindings
         before_origins,_,native_roles,_ = _native_bindings(base)
         raw_source=_native('ccxt.base.exchange','Exchange.fetch')
@@ -557,14 +564,25 @@ def observe_public_call(enabled, exchange, method):
                             or actual.__func__ is not function or not binding.matches(function)):
                         raise ValueError('actual native public source changed')
                     loaded.append(_loaded(function, binding))
-                if method=='fetch_ohlcv' and call['returns']==1:
-                    timeframe_code=receiver.timeframes.get(call['arguments'].get('timeframe'))
-                    if type(call['native_market_id']) is not str or not call['raw_responses']:
-                        raise ValueError('actual native market route unavailable')
-                    for raw in call['raw_responses']:
-                        public=raw['route']['public_params']
-                        if public.get('symbol')!=call['native_market_id'] or public.get('interval')!=timeframe_code or public.get('limit')!=str(call['arguments'].get('limit')):
-                            raise ValueError('actual native request operands differ')
+                timeframe_code = None
+                if method == 'fetch_ohlcv':
+                    timeframes = receiver.timeframes
+                    if venue == 'mexc':
+                        # MEXC fetch_ohlcv takes its wire code from the spot
+                        # options map. Its unified 1h is sent as 60m.
+                        timeframes = options.get('timeframes', {}).get('spot')
+                        if type(timeframes) is not dict or timeframes != mexc_spot_timeframes:
+                            raise ValueError('original MEXC spot timeframe options changed')
+                    timeframe_code = timeframes.get(call['arguments'].get('timeframe'))
+                    if call['returns'] == 1:
+                        if type(call['native_market_id']) is not str or not call['raw_responses']:
+                            raise ValueError('actual native market route unavailable')
+                        for raw in call['raw_responses']:
+                            public = raw['route']['public_params']
+                            if (public.get('symbol') != call['native_market_id']
+                                    or public.get('interval') != timeframe_code
+                                    or public.get('limit') != str(call['arguments'].get('limit'))):
+                                raise ValueError('actual native request operands differ')
                 if method=='fetch_ticker':
                     if type(call['native_market_id'])is not str or any(
                             raw['route']['public_params'].get('symbol')!=call['native_market_id']for raw in call['raw_responses']):
@@ -592,8 +610,7 @@ def observe_public_call(enabled, exchange, method):
                     native_method_state='RETURNED' if call['returns'] == 1 else 'UNWOUND_AFTER_RAW_RETURN',
                     actual_public_routes=[dict(item['route'], monotonic_return_ns=item['monotonic_return_ns'])
                         for item in call['raw_responses']],
-                    actual_timeframe_code=None if method != 'fetch_ohlcv' else
-                        receiver.timeframes.get(call['arguments'].get('timeframe')),
+                    actual_timeframe_code=timeframe_code,
                     caller_exception_type=None if primary is None else type(primary).__name__,
                     effective_public_policy=public_policy,
                     source_authority_verified=False, account_truth_verified=False)
@@ -862,7 +879,33 @@ def record_spot_ticker_selection(root, symbol, ticker, row):
         reasons = []
         native_pct=info.get('priceChangePercent')
         try:
-            if type(native_pct) not in (int,float,str) or type(native_pct) is bool or not math.isfinite(float(native_pct)) or float(native_pct)!=float(ticker.get('percentage')):
+            if type(native_pct) not in (int, float, str):
+                raise ValueError('native ticker percentage unavailable')
+            facts = root['ticker_call']
+            venue = root['scope']['venue']
+            if venue == 'mexc':
+                from decimal import Decimal, InvalidOperation
+
+                parser, parser_binding = _native('ccxt.mexc', 'mexc.parse_ticker')
+                if (facts['venue'] != venue or facts['method'] != 'fetch_tickers'
+                        or facts['native_method_state'] != 'RETURNED'
+                        or facts['effective_public_policy']['defaultType'] != 'spot'
+                        or _loaded(parser, parser_binding) not in facts['loaded_prepost']):
+                    raise ValueError('original MEXC spot percentage parser unavailable')
+                # The native MEXC spot API reports a ratio. CCXT converts it
+                # to percentage points before emitting the unified ticker.
+                try:
+                    sign, digits, exponent = Decimal(str(native_pct)).as_tuple()
+                    if type(exponent) is not int:
+                        raise ValueError('finite native MEXC percentage ratio required')
+                    expected_pct = float(Decimal((sign, digits, exponent + 2)))
+                except InvalidOperation as error:
+                    raise ValueError('native MEXC percentage ratio is invalid') from error
+            else:
+                expected_pct = float(native_pct)
+            unified_pct = ticker.get('percentage')
+            if (type(unified_pct) not in (int, float) or not math.isfinite(expected_pct)
+                    or expected_pct != unified_pct or unified_pct != row['change_percent']):
                 raise ValueError('native ticker percentage differs')
         except (ValueError,TypeError,OverflowError):
             reasons.append('native_ticker_percentage_unknown')
@@ -1321,11 +1364,12 @@ def begin_spot_computation(host, kind):
                     .get(str(frame.f_locals.get('sym')).upper(), {}).get('winrate')))
         elif frame.f_locals.get('assess_spot_entry_signal') is not policy:
             raise ValueError('actual original confidence alias required')
-        if kind=='quality' and _original_main_scan_root(root):
+        slot = _original_spot_source_slot(root) if kind == 'quality' else None
+        if slot is not None:
             from trading.original_spot_runtime_capture import _CURRENT
-            invocation=_CURRENT.get();slot=_MAIN_SCAN.get();entry=slot.get('entry_source')
+            invocation=_CURRENT.get();entry=slot.get('entry_source')
             if invocation is None or entry is None or entry['host']is not host:
-                raise ValueError('actual Main entry quality generation required')
+                raise ValueError('actual SPOT entry quality generation required')
             slot['quality_source']=dict(frame_id=id(frame),function=function,binding=binding,
                 entry=entry,invocation_id=invocation['identity'])
         call = dict(active=True, method='spot_' + kind, starts=0, returns=0,
@@ -2373,6 +2417,26 @@ def _original_main_scan_root(root):
         and root['scope']['bot']=='SPOT'and root['scope']['mode']=='SIM')
 
 
+def _original_spot_source_slot(root):
+    if root is None or not root['active'] or _SCAN.get() is not root:
+        return None
+    if _original_main_scan_root(root):
+        return _MAIN_SCAN.get()
+    from trading.original_trend_worker_capture import _WORKER, DevSpotWorkerCaptureSettings
+
+    worker = _WORKER.get()
+    if (worker is None or worker.get('upstream_scope') is not root or worker['role'] != 'scan'
+            or worker['thread'] is not threading.current_thread()
+            or root['parent_thread_id'] != threading.get_ident()
+            or root['host_id'] != id(worker['host']) or worker['host'].simulation is not True
+            or type(worker['settings']) is not DevSpotWorkerCaptureSettings
+            or worker['settings'].closed_source_audit is not True
+            or worker['service'].scope != root['scope']
+            or root['scope']['bot'] != 'SPOT' or root['scope']['mode'] != 'SIM'):
+        return None
+    return root.setdefault('worker_source_slot', {})
+
+
 @contextmanager
 def original_spot_main_scan_data(service,*,deadline):
     frame=inspect.currentframe().f_back.f_back
@@ -2412,21 +2476,53 @@ def invoke_original_spot_scan_entry(host,function,args):
                 or args[2]!=frame.f_locals.get('balance')or len(_MAIN_SCAN.get()['operations'])>=64):
             raise ValueError('actual original Main SPOT scan entry operands required')
         slot=_MAIN_SCAN.get();service=slot['service']
-        matches=[row for row in root.get('original_regime_consumptions',())
-            if row['result']is args[1]and row['raw']==canonical(args[1])]
-        if slot.get('entry_source')is not None:raise ValueError('one Main entry consumer generation required')
-        source=dict(host=host,row=args[0],regime=args[1],regime_source=matches[0]if len(matches)==1 else None,
-            entry_function=entry,entry_binding=binding,history_request=None)
-        slot['entry_source']=source
-        try:
+        with _original_spot_entry_source(slot, root, host, args, entry, binding):
             result,operation=service.invoke_entry(function,args=args,deadline=slot['deadline'])
             slot['operations'].append(operation)
             if not binding.matches(entry):raise ValueError('original Main SPOT entry changed')
             return result
-        finally:
-            slot.pop('quality_source',None)
-            if slot.get('entry_source')is source:slot.pop('entry_source')
     finally:del frame
+
+
+@contextmanager
+def _original_spot_entry_source(slot, root, host, args, entry, binding):
+    matches = [row for row in root.get('original_regime_consumptions', ())
+               if row['result'] is args[1] and row['raw'] == canonical(args[1])]
+    if slot.get('entry_source') is not None:
+        raise ValueError('one SPOT entry consumer generation required')
+    source = dict(host=host, row=args[0], regime=args[1],
+                  regime_source=matches[0] if len(matches) == 1 else None,
+                  entry_function=entry, entry_binding=binding, history_request=None)
+    slot['entry_source'] = source
+    try:
+        yield
+    finally:
+        slot.pop('quality_source', None)
+        if slot.get('entry_source') is source:
+            slot.pop('entry_source')
+
+
+def prepare_original_spot_worker_entry_source(state, host, function, args, scan_frame):
+    """Bind the consumed scan operands before entering the captured operation."""
+    root = _SCAN.get()
+    slot = _original_spot_source_slot(root)
+    if slot is None:
+        return None
+    frame = inspect.currentframe().f_back
+    try:
+        _site(frame, 'trading.original_trend_worker_capture', '_invoke_spot')
+        _site(scan_frame, 'core.spot_bot_scan', 'ScanMixin._scan_tick', host)
+        entry, binding = _native('core.spot_bot_scan', 'ScanMixin._try_open_trade')
+        if (frame.f_locals.get('state') is not state or frame.f_locals.get('function') is not function
+                or state.get('upstream_scope') is not root or _current_host(root) is not host
+                or getattr(function, '__self__', None) is not host
+                or getattr(function, '__func__', None) is not entry or type(args) is not tuple or len(args) != 3
+                or args[0] is not scan_frame.f_locals.get('r') or args[1] is not scan_frame.f_locals.get('regime')
+                or args[2] != scan_frame.f_locals.get('balance')):
+            raise ValueError('actual original SPOT worker scan entry operands required')
+        return _original_spot_entry_source(slot, root, host, args, entry, binding)
+    finally:
+        del frame
 
 
 def _original_spot_source_heads(roles):
@@ -2447,7 +2543,8 @@ def _original_spot_source_post(heads):
 
 def begin_original_spot_regime(exchange):
     root=_SCAN.get()
-    if not _original_main_scan_root(root):return None
+    slot = _original_spot_source_slot(root)
+    if slot is None:return None
     frame=inspect.currentframe().f_back
     try:
         _site(frame,'trading.market_filters','get_market_regime')
@@ -2456,7 +2553,7 @@ def begin_original_spot_regime(exchange):
         roles=tuple(('trading.market_filters',name)for name in('get_market_regime','get_fear_greed',
             '_closed_daily_bars','_cached_for_exchange','_cached','_cached_locked','_btc_symbol_for','_normalized_fear_greed'))
         heads=_original_spot_source_heads(roles)
-        return dict(root=root,exchange=exchange,before=_sample(),heads=heads)
+        return dict(root=root,slot=slot,exchange=exchange,before=_sample(),heads=heads)
     except Exception:
         root['losses'].add('spot_regime_source_setup_unavailable');return None
     finally:del frame
@@ -2498,7 +2595,7 @@ def record_original_spot_regime_fetch(pending,result):
             decoder_heads=traces[1].get('decoder_heads'))
         if raw_reasons:raise ValueError('original SPOT regime candle representation unavailable')
         profiles=_original_spot_source_post(pending['heads'])
-        fg_use=_MAIN_SCAN.get().get('fg_use')
+        fg_use=pending['slot'].get('fg_use')
         if fg_use is None or fg_use['value']!=local['fg']:
             raise ValueError('same scan original F&G read/cache generation required')
         if _original_spot_fg_cache(fg_use['cache'])is not fg_use['entry'] or canonical(_fg_entry_data(fg_use['entry']))!=fg_use['entry_bytes']:
@@ -2535,12 +2632,13 @@ def consume_original_spot_regime(pending,result):
 
 def begin_original_spot_history_read():
     root=_SCAN.get()
-    if not _original_main_scan_root(root):return None
+    slot = _original_spot_source_slot(root)
+    if slot is None:return None
     frame=inspect.currentframe().f_back
     try:
         _site(frame,'core.database','get_historical_winrate_for_setup')
         roles=tuple(('core.database',name)for name in('get_historical_winrate_for_setup','_complete_trade_positions','get_connection','_validated_metric_bot_db'))
-        request=_MAIN_SCAN.get().get('entry_source',{}).get('history_request')
+        request=slot.get('entry_source',{}).get('history_request')
         caller=frame.f_back
         if(request is None or caller is None or id(caller)!=request['consumer_frame_id']):
             raise ValueError('actual original history consumer request required')
@@ -2575,12 +2673,13 @@ def publish_original_spot_history_read(pending,result):
 
 def record_original_spot_history_use(host,symbol,result):
     root=_SCAN.get()
-    if not _original_main_scan_root(root):return
+    slot = _original_spot_source_slot(root)
+    if slot is None:return
     frame=inspect.currentframe().f_back
     try:
         function,binding=_site(frame,'core.spot_bot_scan','ScanMixin._remember_spot_setup_history',host)
         from trading.original_spot_runtime_capture import _CURRENT
-        invocation=_CURRENT.get();entry=_MAIN_SCAN.get().get('entry_source')
+        invocation=_CURRENT.get();entry=slot.get('entry_source')
         request=None if entry is None else entry.get('history_request')
         full=str(symbol).upper()+'/USDT';uses=root.setdefault('original_history_uses',{})
         uses.pop(full,None)
@@ -2624,7 +2723,8 @@ def _fg_entry_data(entry):
 
 def begin_original_spot_fear_greed():
     root=_SCAN.get()
-    if not _original_main_scan_root(root):return None
+    slot = _original_spot_source_slot(root)
+    if slot is None:return None
     frame=inspect.currentframe().f_back
     try:
         _site(frame,'trading.market_filters','get_fear_greed')
@@ -2632,14 +2732,15 @@ def begin_original_spot_fear_greed():
         cache=market_filters._lru
         _original_spot_fg_cache(cache)
         roles=tuple(('trading.market_filters',n)for n in('get_fear_greed','_cached','_cached_locked','_cache_key_lock'))
-        return dict(root=root,cache=cache,frame_id=id(frame),heads=_original_spot_source_heads(roles))
+        return dict(root=root,slot=slot,cache=cache,frame_id=id(frame),heads=_original_spot_source_heads(roles))
     except Exception:root['losses'].add('spot_fg_original_source_setup_unavailable');return None
     finally:del frame
 
 
 def begin_original_spot_fg_read():
     root=_SCAN.get()
-    if not _original_main_scan_root(root):return None
+    slot = _original_spot_source_slot(root)
+    if slot is None:return None
     frame=inspect.currentframe().f_back;cursor=None
     try:
         _site(frame,'core.database','get_cached_fear_greed')
@@ -2651,7 +2752,7 @@ def begin_original_spot_fg_read():
             cursor=cursor.f_back
         if outer is None or not fg_binding.matches(fg):raise ValueError('actual original F&G producer read required')
         heads=_original_spot_source_heads(tuple(('core.database',n)for n in('get_cached_fear_greed','get_connection','_utcnow')))
-        return dict(root=root,frame_id=outer,heads=heads,before=_sample())
+        return dict(root=root,slot=slot,frame_id=outer,heads=heads,before=_sample())
     except Exception:root['losses'].add('spot_fg_original_read_setup_unavailable');return None
     finally:del frame,cursor
 
@@ -2668,7 +2769,7 @@ def publish_original_spot_fg_read(pending,value):
                 or type(local.get('original_spot_fg_connection'))is not sqlite3.Connection
                 or not 0<=local['age']<=290):raise ValueError('actual successful fresh original F&G DB read required')
         profiles=_original_spot_source_post(pending['heads'])
-        rows=_MAIN_SCAN.get().setdefault('fg_reads',[])
+        rows=pending['slot'].setdefault('fg_reads',[])
         if len(rows)>=32:raise ValueError('bounded original F&G reads required')
         rows.append(dict(frame_id=pending['frame_id'],value=value,facts=dict(value=value,
             timestamp=str(local['row']['timestamp']),max_age_sec=290,read_succeeded=True,
@@ -2688,7 +2789,7 @@ def consume_original_spot_fear_greed(pending,value):
         entry=_original_spot_fg_cache(pending['cache']);entry_bytes=canonical(_fg_entry_data(entry))
         if entry['value']is not value or entry['expires']<=time.monotonic():
             raise ValueError('actual current original F&G cache value required')
-        slot=_MAIN_SCAN.get();matches=[r for r in slot.get('fg_reads',())if r['frame_id']==id(frame)and r['value']==value]
+        slot=pending['slot'];matches=[r for r in slot.get('fg_reads',())if r['frame_id']==id(frame)and r['value']==value]
         if len(matches)==1:
             slot['fg_use']=dict(value=value,cache=pending['cache'],entry=entry,entry_bytes=entry_bytes,facts=matches[0]['facts'])
         else:
@@ -2732,12 +2833,13 @@ def _original_spot_fg_storage(cache):
 
 def begin_original_spot_history_consumer(host,symbol):
     root=_SCAN.get()
-    if not _original_main_scan_root(root):return
+    slot = _original_spot_source_slot(root)
+    if slot is None:return
     frame=inspect.currentframe().f_back
     try:
         _site(frame,'core.spot_bot_scan','ScanMixin._quality_filters',host)
         from trading.original_spot_runtime_capture import _CURRENT
-        invocation=_CURRENT.get();entry=_MAIN_SCAN.get().get('entry_source')
+        invocation=_CURRENT.get();entry=slot.get('entry_source')
         full=str(symbol).upper()+'/USDT'
         root.setdefault('original_history_uses',{}).pop(full,None)
         if(invocation is None or entry is None or entry['host']is not host
@@ -2746,15 +2848,16 @@ def begin_original_spot_history_consumer(host,symbol):
         entry['history_request']=dict(invocation_id=invocation['identity'],symbol=full,
             consumer_frame_id=id(frame),request_id=uuid4().hex)
     except Exception:
-        if _MAIN_SCAN.get().get('entry_source')is not None:_MAIN_SCAN.get()['entry_source']['history_request']=None
+        if slot.get('entry_source')is not None:slot['entry_source']['history_request']=None
         root['losses'].add('spot_history_original_consumer_unavailable')
     finally:del frame
 
 
 def _original_spot_quality_sources(root,frame):
-    if not _original_main_scan_root(root):return None
+    slot = _original_spot_source_slot(root)
+    if slot is None:return None
     from trading.original_spot_runtime_capture import _CURRENT
-    slot=_MAIN_SCAN.get();proof=slot.get('quality_source');entry=slot.get('entry_source');invocation=_CURRENT.get()
+    proof=slot.get('quality_source');entry=slot.get('entry_source');invocation=_CURRENT.get()
     if(proof is None or entry is None or proof['entry']is not entry or invocation is None
             or proof['invocation_id']!=invocation['identity']or id(frame)!=proof['frame_id']
             or frame.f_code is not proof['function'].__code__ or frame.f_globals is not proof['function'].__globals__

@@ -43,6 +43,7 @@ except UpdateInProgressError as exc:
 
 from core.constants import LAUNCHER_STDIO_MAX_BYTES  # noqa: E402 - barrier above
 from launcher.config.settings import (  # noqa: E402 - barrier above
+    DB_PATH,
     PROJECT_ROOT,
     _get_python_exe,
 )
@@ -365,7 +366,34 @@ def _initialize_database_for_launcher() -> None:
     from core.database import init_db as _init_db  # type: ignore
     _init_db(start_background_workers=False)
     from core.runtime_status import cleanup_runtime_status_temps
-    cleanup_runtime_status_temps()
+    try:
+        cleanup_runtime_status_temps()
+    except Exception as exc:
+        print(f"[launcher] runtime status temp cleanup failed: {exc}")
+
+
+def _arm_fresh_database_retry(app) -> None:
+    """Let a later card start recover a failed first-time database bootstrap."""
+    retry_lock = threading.Lock()
+
+    def retry(cancelled=None) -> None:
+        from core.database import close_thread_local_conn
+
+        with retry_lock:
+            if app._retry_database_init is None:
+                return
+            with process_start_guard(PROJECT_ROOT):
+                if cancelled is not None and cancelled.is_set():
+                    return
+                try:
+                    _initialize_database_for_launcher()
+                    app._retry_database_init = None
+                finally:
+                    closed = close_thread_local_conn()
+                if not closed:
+                    raise RuntimeError("launcher database retry connection did not close")
+
+    app._retry_database_init = retry
 
 
 def _setup_wizard_is_running(wizard_path: str, *, process_iter=None) -> bool:
@@ -547,11 +575,14 @@ def main() -> None:
     # and the dashboard read bot_open_positions / trades / daily_pnl; if no
     # bot has started yet AND the DB doesn't exist those reads return empty.
     # init_db() is idempotent + schema-locked, safe to call at startup.
+    new_database = not os.path.lexists(DB_PATH)
+    retry_fresh_database = False
     try:
         _initialize_database_for_launcher()
     except Exception as _e:
-        # Non-fatal  launcher can still show the UI, individual bot
-        # starts will re-trigger init_db() and may succeed there.
+        # The launcher stays available while a fresh bootstrap can be retried
+        # before the ordinary read-only check on the next card start.
+        retry_fresh_database = new_database
         print(f"[launcher] init_db at startup failed (non-fatal): {_e}")
 
     # Import the app last  it transitively imports customtkinter, which
@@ -560,6 +591,8 @@ def main() -> None:
     from launcher.ui.app import ObsidianApp
 
     app = ObsidianApp()
+    if retry_fresh_database:
+        _arm_fresh_database_retry(app)
     app.mainloop()
     if not bool(getattr(app, "_clean_shutdown_completed", False)):
         raise SystemExit(

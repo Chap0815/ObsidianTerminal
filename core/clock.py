@@ -133,18 +133,28 @@ def availability_upper_bound_ms() -> int | None:
         return math.ceil(value) if value is not None else None
 
 
-def availability_time_interval_ms() -> tuple[int, int] | None:
+def availability_time_interval_ms(*, deadline_monotonic: float | None = None) -> tuple[int, int] | None:
     """Conservative exchange UTC interval for a predecision causal witness.
 
     A lower bound may limit a historical fitting cutoff; the upper bound may
     attest data availability. Neither is a replacement for the trading clock.
     Both originate in the same measured request and share rollback invalidation.
+    A caller with an expired deadline receives an unknown interval.
     """
-    with _lock:
+    if deadline_monotonic is None:
+        _lock.acquire()
+    else:
+        remaining = deadline_monotonic - time.monotonic()
+        if (not math.isfinite(remaining) or remaining <= 0
+                or not _lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))):
+            return None
+    try:
         try:
             observed = float(time.monotonic())
         except Exception:
             _clear_availability_bound_locked()
+            return None
+        if deadline_monotonic is not None and observed >= deadline_monotonic:
             return None
         upper, _continuous = _availability_bound_at_locked(observed)
         if (upper is None or _availability_lower_epoch_ms is None
@@ -156,6 +166,8 @@ def availability_time_interval_ms() -> tuple[int, int] | None:
             _clear_availability_bound_locked()
             return None
         return math.floor(lower), math.ceil(upper)
+    finally:
+        _lock.release()
 
 
 def set_exchange_offset_ms(offset_ms: float) -> None:

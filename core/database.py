@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import threading
 import time as _time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from time import monotonic as _steady_monotonic
 from typing import Optional
@@ -2310,6 +2310,14 @@ def _run_migrations(conn) -> None:
     )""")
     c.execute("CREATE INDEX IF NOT EXISTS idx_api_rate_time ON api_rate_global(called_at)")
     c.execute("""
+    CREATE TABLE IF NOT EXISTS mexc_contract_send_slots (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        route       TEXT NOT NULL CHECK (route IN ('order', 'position_mode')),
+        pid         INTEGER NOT NULL,
+        created     REAL NOT NULL,
+        completed_ns INTEGER
+    ) STRICT""")
+    c.execute("""
     CREATE TABLE IF NOT EXISTS bot_open_positions (
         bot_name        TEXT NOT NULL,
         symbol          TEXT NOT NULL,
@@ -3916,7 +3924,7 @@ _TRADE_DEDUP_PAYLOAD_COLUMNS = """
 """
 
 
-def read_position_cash_bookings_db(symbol, entry_id, identity):
+def read_position_cash_bookings_db(symbol, entry_id, identity, *, expected_buy_time=None):
     """Read the original private partials in one bounded, read-only snapshot.
 
     A successful read proves the current journal contents, not an earlier
@@ -3924,16 +3932,23 @@ def read_position_cash_bookings_db(symbol, entry_id, identity):
     become private PID bookings through retained state flags.
     """
     from hashlib import sha256
-    from trading.original_position_identity import normalize_entry_position_identity
-    from trading.position_cash_evidence import MAX_BOOKINGS, build_position_bookings_read
+    from trading.original_position_identity import normalize_entry_position_identity, normalize_mexc_position_cash_identity
+    from trading.position_cash_evidence import BASIS, MAX_BOOKINGS, MEXC_DELTA_BASIS, build_position_bookings_read
     from trading.funding_evidence import decode_funding_evidence, serialize_funding_evidence
 
     conn, own_snapshot = None, False
     try:
-        identity = normalize_entry_position_identity(identity, entry_id=entry_id,
-            symbol=symbol + '/USDT:USDT')
-        if identity['submission_lower_ms'] is None:
-            return None
+        if type(identity) is dict and identity.get('bot_name') in ('FUTURES', 'CROSS'):
+            scoped = normalize_mexc_position_cash_identity(identity, entry_id=entry_id, symbol=symbol + '/USDT:USDT')
+            identity = {**scoped['observation'], **scoped}
+            bot_name, cash_basis = scoped['bot_name'], MEXC_DELTA_BASIS
+            if type(expected_buy_time) is not str:
+                return None
+        else:
+            identity = normalize_entry_position_identity(identity, entry_id=entry_id, symbol=symbol + '/USDT:USDT')
+            if identity['submission_lower_ms'] is None:
+                return None
+            bot_name, cash_basis = 'FUTREND', BASIS
         conn = get_connection()
         if conn.in_transaction:
             return None
@@ -3954,16 +3969,17 @@ def read_position_cash_bookings_db(symbol, entry_id, identity):
         bookings, entry_basis = [], None
         for original_row in rows:
             row = dict(zip(columns, original_row))
-            if (row['bot_name'] != 'FUTREND' or row['symbol'] != symbol
+            if (row['bot_name'] != bot_name or row['symbol'] != symbol
                     or type(row['is_sim']) is not int or row['is_sim'] != 0
                     or type(row['is_futures']) is not int or row['is_futures'] != 1
                     or type(row['is_partial']) is not int or row['is_partial'] != 1
-                    or row['position_type'] != 'LONG' or row['entry_id'] != entry_id):
+                    or row['position_type'] != identity['position_side'] or row['entry_id'] != entry_id
+                    or expected_buy_time is not None and row['buy_time'] != expected_buy_time):
                 return None
             evidence = decode_funding_evidence(row['funding_evidence_json'])
-            if evidence is None or evidence['schema_version'] != 2:
+            if evidence is None or evidence['schema_version'] != 2 or evidence['model_basis'] != cash_basis:
                 return None
-            encoded = serialize_funding_evidence(evidence, bot_name='FUTREND',
+            encoded = serialize_funding_evidence(evidence, bot_name=bot_name,
                 mode_is_sim=False, symbol=symbol, entry_id=entry_id,
                 buy_time=row['buy_time'], sell_time=row['sell_time'], is_futures=True,
                 is_partial=True, exchange_order_id=row['exchange_order_id'],
@@ -3990,7 +4006,7 @@ def read_position_cash_bookings_db(symbol, entry_id, identity):
             bookings.append(dict(trade_id=row['id'], order_id=row['exchange_order_id'],
                 closed_contracts=quantity, cost_usdt_decimal=position['fragment_cost_decimal'],
                 evidence_sha256=sha256(encoded.encode('utf-8')).hexdigest()))
-        return build_position_bookings_read(symbol=symbol, entry_id=entry_id,
+        return build_position_bookings_read(symbol=symbol, entry_id=entry_id, bot_name=bot_name,
             identity_sha256=identity['identity_sha256'], bookings=bookings)
     except Exception:
         return None
@@ -4535,7 +4551,31 @@ def save_trade_db(
                 return matches and _spot_acquisition_committed_readback_db(
                     conn,existing_partial[-1],spot_record_json)
         if not is_partial:
-            if exchange_order_id is not None:
+            if bot_name == "CROSS (SIM)" and trade_is_sim == 1 and is_futures_db == 1 and entry_id is not None:
+                # The paper position generation owns its terminal booking.
+                # A legacy WAL can carry a close order ID, so search across
+                # order IDs and compare that ID only when verifying a replay.
+                # Keep malformed mode flags in the lookup: the SIM namespace
+                # owns the ID, and the existing payload comparison checks is_sim.
+                same_generation = conn.execute(f"""
+                SELECT {_TRADE_DEDUP_PAYLOAD_COLUMNS},id,symbol,buy_time,sell_time,
+                       COALESCE(exchange_order_id, '')
+                  FROM trades
+                 WHERE bot_name = ? AND entry_id = ?
+                   AND COALESCE(is_futures, 0) = 1
+                   AND COALESCE(is_partial, 0) = 0
+                 LIMIT 2
+                """, (bot_name, entry_id)).fetchmany(2)
+                expected_identity = (symbol, buy_time, sell_time, exchange_order_id or '')
+                if same_generation and (len(same_generation) != 1
+                        or tuple(same_generation[0][-4:]) != expected_identity):
+                    conn.rollback()
+                    _log_trade_dedup_conflict(bot_name, symbol, is_partial)
+                    return False
+                existing_final = same_generation[0][:-4] if same_generation else None
+                lookup_kind = 'final_entry_id'
+            elif exchange_order_id is not None:
+                lookup_kind = 'final_exchange_order'
                 existing_final = conn.execute(f"""
                 SELECT {_TRADE_DEDUP_PAYLOAD_COLUMNS},id FROM trades
                  WHERE bot_name = ?
@@ -4551,6 +4591,7 @@ def save_trade_db(
                     str(exchange_order_id),
                 )).fetchone()
             elif entry_id is not None:
+                lookup_kind = 'final_entry_id'
                 existing_final = conn.execute(f"""
                 SELECT {_TRADE_DEDUP_PAYLOAD_COLUMNS},id FROM trades
                  WHERE bot_name = ?
@@ -4566,6 +4607,7 @@ def save_trade_db(
                     entry_id,
                 )).fetchone()
             else:
+                lookup_kind = 'final_buy_time'
                 existing_final = conn.execute(f"""
                 SELECT {_TRADE_DEDUP_PAYLOAD_COLUMNS},id FROM trades
                  WHERE bot_name = ?
@@ -4593,8 +4635,7 @@ def save_trade_db(
                         from trading.original_persistence_receipts import prepare_accounting_recovery_read
                         accounting_recovery_read_prepared = prepare_accounting_recovery_read(
                             conn, existing_final[-1], existing_final[:-1], dedup_payload,
-                            'final_exchange_order' if exchange_order_id is not None else
-                            'final_entry_id' if entry_id is not None else 'final_buy_time')
+                            lookup_kind)
                     except Exception:
                         pass
                 conn.commit() if matches else conn.rollback()
@@ -4610,6 +4651,38 @@ def save_trade_db(
                     _log_trade_dedup_conflict(bot_name, symbol, is_partial)
                 return matches and _spot_acquisition_committed_readback_db(
                     conn,existing_final[-1],spot_record_json)
+
+        if type(funding_evidence) is dict and funding_evidence.get('schema_version') == 2:
+            from hashlib import sha256
+            from trading.position_cash_evidence import MEXC_DELTA_BASIS
+
+            if funding_evidence.get('model_basis') == MEXC_DELTA_BASIS:
+                prior = funding_evidence['position']['prior_bookings']
+                existing = conn.execute('''SELECT id, exchange_order_id, funding_evidence_json,
+                    bot_name, symbol, buy_time, is_sim, is_futures, is_partial, position_type, funding_paid FROM trades
+                    WHERE entry_id=? ORDER BY id LIMIT ?''', (entry_id, len(prior) + 1)).fetchall()
+                prior_scope = (bot_name, symbol, buy_time, 0, 1, 1, position_type)
+                prefix_matches = len(existing) == len(prior)
+                for (trade_id, oid, raw, *stored_scope, stored_cost), expected in zip(existing, prior):
+                    if (trade_id != expected['trade_id'] or oid != expected['order_id']
+                            or not isinstance(raw, str) or sha256(raw.encode('utf-8')).hexdigest() != expected['evidence_sha256']
+                            or tuple(stored_scope) != prior_scope or stored_cost != float(expected['cost_usdt_decimal'])):
+                        prefix_matches = False
+                        break
+                    from trading.funding_evidence import decode_funding_evidence
+
+                    previous = decode_funding_evidence(raw)
+                    if (previous is None or previous.get('model_basis') != MEXC_DELTA_BASIS
+                            or previous['position']['entry_identity_sha256'] != funding_evidence['position']['entry_identity_sha256']
+                            or previous['position']['fragment_cost_decimal'] != expected['cost_usdt_decimal']
+                            or previous['allocation']['fragment_base_quantity'] / previous['position']['contract_size']
+                               != expected['closed_contracts']):
+                        prefix_matches = False
+                        break
+                if not prefix_matches:
+                    conn.rollback()
+                    _log_trade_dedup_conflict(bot_name, symbol, is_partial)
+                    return False
 
         # This exact tuple is both the native request and the actual INSERT
         # input. No observer reconstructs or renormalizes the financial values.
@@ -6831,11 +6904,12 @@ def _live_futures_claim_owns_entry_db(
     bot_name: str,
     symbol: str,
     entry_id: str,
+    opened_at: str,
 ) -> bool:
     """Whether exactly one active futures claim owns this entry generation."""
     base = _base_symbol(symbol)
     rows = conn.execute(
-        """SELECT extra_json FROM bot_open_positions
+        """SELECT extra_json, buy_time FROM bot_open_positions
              WHERE bot_name=?
                AND UPPER(TRIM(COALESCE(state, '')))
                    NOT IN ('CLOSED', 'FLAT')
@@ -6854,20 +6928,32 @@ def _live_futures_claim_owns_entry_db(
         claim_entry_id = _causal_entry_id_db(
             extra.get("entry_id"), required=True
         )
+        claim_buy_time, _ = _trade_timestamp_db(rows[0]["buy_time"], "claim buy_time")
     except (TypeError, ValueError):
         return False
-    return claim_entry_id == entry_id
+    return claim_entry_id == entry_id and claim_buy_time == opened_at
 
 
 def upsert_futures_state(symbol, bot_name, position_type, entry_price,
                           current_price, leverage, margin_usdt,
                           position_size_usdt, unrealized_pnl, unrealized_pct,
                           liquidation_price, liq_distance_pct, funding_paid,
-                          opened_at, mode_is_sim=None, *, entry_id=None) -> bool:
+                          opened_at, mode_is_sim=None, *, entry_id=None, expected_mirror=None) -> bool:
+    """Publish a dashboard row, optionally guarding the CROSS SIM mirror.
+
+    The observed mirror is identified by its entry ID, opening time, entry
+    price and side. An empty tuple expects absence, and None disables the check.
+    """
     validated_symbol = _required_text_db(symbol, "symbol", max_length=64)
     namespaced_bot = _validated_futures_state_bot_db(bot_name, mode_is_sim)
     canonical_bot = _canonical_bot_name_db(bot_name)
     parsed_mode = _coerce_mode_is_sim(mode_is_sim)
+    cross_sim = namespaced_bot == "CROSS (SIM)"
+    if expected_mirror is not None and (
+        not cross_sim or type(expected_mirror) is not tuple or len(expected_mirror) not in (0, 4)
+    ):
+        raise ValueError("expected mirror must identify an existing or absent CROSS SIM mirror")
+    mirror_entry_id, mirror_opened_at, mirror_entry_price, mirror_side = expected_mirror or (None,) * 4
     normalized_entry_id = _causal_entry_id_db(entry_id, required=False)
     validated_position_type = _required_text_db(
         position_type, "position_type", max_length=5
@@ -6929,17 +7015,34 @@ def upsert_futures_state(symbol, bot_name, position_type, entry_price,
                 canonical_bot,
                 validated_symbol,
                 normalized_entry_id,
+                normalized_opened_at,
             ):
                 conn.commit()
                 return False
-        conn.execute("""
+        # Paper closes commit their terminal trade before removing the mirror.
+        # A late monitor must check that same generation in the upsert itself.
+        # For legacy rows without an entry ID, also compare the entry price and known side.
+        # A monitor supplying a prior mirror must also compare it atomically.
+        # Openings in the same second can carry different entry identities.
+        cursor = conn.execute("""
         INSERT INTO futures_state
             (symbol, bot_name, entry_id, position_type, entry_price, current_price,
              leverage, margin_usdt, position_size_usdt,
              unrealized_pnl, unrealized_pct,
              liquidation_price, liq_distance_pct, funding_paid,
              opened_at, last_update)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+        WHERE (NOT ? OR NOT EXISTS (
+            SELECT 1 FROM trades
+            WHERE bot_name=? AND symbol=? AND buy_time=? AND entry_id IS ?
+              AND COALESCE(is_partial, 0)=0 AND COALESCE(is_futures, 0)=1
+              AND (entry_id IS NOT NULL OR
+                   (buy_price=? AND (position_type IS NULL OR UPPER(position_type)=?)))
+        ))
+        AND (NOT ? OR (?, ?, ?, ?, ?) IS (
+            SELECT 1, entry_id, opened_at, entry_price, position_type
+            FROM futures_state WHERE symbol=? AND bot_name=?
+        ))
         ON CONFLICT(symbol, bot_name) DO UPDATE SET
             entry_id           = excluded.entry_id,
             position_type      = excluded.position_type,
@@ -6962,9 +7065,16 @@ def upsert_futures_state(symbol, bot_name, position_type, entry_price,
             normalized_unrealized_pnl, normalized_unrealized_pct,
             normalized_liquidation_price, normalized_liq_distance,
             normalized_funding, normalized_opened_at, now,
+            cross_sim, namespaced_bot, validated_symbol,
+            normalized_opened_at, normalized_entry_id,
+            normalized_entry_price, validated_position_type,
+            expected_mirror is not None, 1 if expected_mirror else None, mirror_entry_id,
+            mirror_opened_at, mirror_entry_price, mirror_side, validated_symbol, namespaced_bot,
         ))
+        written = cursor.rowcount == 1
+        cursor.close()
         conn.commit()
-        return True
+        return written
     except BaseException as exc:
         try:
             conn.rollback()
@@ -6986,6 +7096,7 @@ def remove_futures_state(
     *,
     expected_opened_at=None,
     expected_entry_id=None,
+    expected_mirror=None,
 ) -> bool:
     """Delete the live-state row for ONE bot's position.
 
@@ -6996,9 +7107,17 @@ def remove_futures_state(
     call site now scopes, and we refuse an empty bot_name as a tripwire so the
     dangerous unscoped path can never be reintroduced by accident. Skipping a
     delete (stale row, healed next tick) is far safer than wiping a live row.
+
+    Startup cleanup can compare the observed mirror atomically using its
+    entry ID (including SQL NULL), opening timestamp, entry price and side.
     """
     validated_symbol = _required_text_db(symbol, "symbol", max_length=64)
     namespaced_bot = _validated_futures_state_bot_db(bot_name, mode_is_sim)
+    if expected_mirror is not None and (
+        type(expected_mirror) is not tuple or len(expected_mirror) != 4
+        or expected_opened_at is not None or expected_entry_id is not None
+    ):
+        raise ValueError("expected mirror must identify one observed futures state row")
     normalized_opened_at = None
     if expected_opened_at is not None:
         normalized_opened_at, _opened_at_dt = _trade_timestamp_db(
@@ -7012,7 +7131,21 @@ def remove_futures_state(
         )
     conn = get_connection()
     try:
-        if normalized_entry_id is not None and normalized_opened_at is not None:
+        if expected_mirror is not None:
+            cursor = conn.execute(
+                "DELETE FROM futures_state WHERE symbol=? AND bot_name=? "
+                "AND entry_id IS ? AND opened_at IS ? AND entry_price IS ? AND position_type IS ?",
+                (validated_symbol, namespaced_bot, *expected_mirror),
+            )
+        elif (namespaced_bot in {"CROSS", "CROSS (SIM)", "FUTURES", "FUTURES (SIM)"} and normalized_entry_id is not None
+                and normalized_opened_at is not None):
+            # A restored position can reuse an entry ID from an older close.
+            cursor = conn.execute(
+                "DELETE FROM futures_state WHERE symbol=? AND bot_name=? "
+                "AND opened_at=? AND (entry_id=? OR entry_id IS NULL)",
+                (validated_symbol, namespaced_bot, normalized_opened_at, normalized_entry_id),
+            )
+        elif normalized_entry_id is not None and normalized_opened_at is not None:
             cursor = conn.execute(
                 "DELETE FROM futures_state "
                 "WHERE symbol=? AND bot_name=? "
@@ -8447,6 +8580,101 @@ def check_and_consume_global_api(bot_name: str, endpoint: str = "",
     return result
 
 
+_mexc_finished_send_slots: set[tuple[str, int]] = set()
+_mexc_finished_send_slots_lock = threading.Lock()
+
+
+@contextmanager
+def _mexc_send_slot_transaction(deadline):
+    conn = _tight_connection(deadline=deadline, retry_busy=True)
+    retry_sqlite_busy_before_deadline(
+        conn, deadline, lambda: conn.execute("BEGIN IMMEDIATE"), in_transaction=False,
+    )
+    try:
+        yield conn
+        retry_sqlite_busy_before_deadline(conn, deadline, conn.commit, in_transaction=True)
+    except BaseException as primary:
+        try:
+            _rollback_api_gate(conn)
+        except BaseException as cleanup:
+            primary.add_note('MEXC send-slot rollback: ' + type(cleanup).__name__)
+        raise
+
+
+def reserve_mexc_contract_send_slot(route: str, deadline: float) -> int | None:
+    """Reserve shared wire capacity before a MEXC private HTTP request."""
+    import psutil
+
+    limit = {"order": 4, "position_mode": 20}[route]
+    pid = os.getpid()
+    owner_created = psutil.Process(pid).create_time()
+    with _mexc_finished_send_slots_lock:
+        finished = tuple(key for key in _mexc_finished_send_slots if key[0] == DB_PATH)
+    with _mexc_send_slot_transaction(deadline) as conn:
+        now = _time.monotonic_ns()
+        if finished:
+            conn.executemany(
+                "UPDATE mexc_contract_send_slots SET completed_ns=? "
+                "WHERE id=? AND pid=? AND completed_ns IS NULL",
+                ((now, slot, pid) for _, slot in finished),
+            )
+        # Future samples can survive a reboot. Start a fresh conservative
+        # cooldown in this boot's monotonic time domain for those rows.
+        conn.execute(
+            "UPDATE mexc_contract_send_slots SET completed_ns=? "
+            "WHERE route=? AND completed_ns>?", (now, route, now),
+        )
+        conn.execute(
+            "DELETE FROM mexc_contract_send_slots WHERE route=? AND completed_ns<=?",
+            (route, now - 2_000_000_000),
+        )
+        rows = conn.execute(
+            "SELECT id, pid, created, completed_ns FROM mexc_contract_send_slots WHERE route=?",
+            (route,),
+        ).fetchall()
+        for slot, owner_pid, created, completed in rows:
+            if completed is not None or (owner_pid, created) == (pid, owner_created):
+                continue
+            try:
+                owner_ended = psutil.Process(owner_pid).create_time() != created
+            except psutil.NoSuchProcess:
+                owner_ended = True
+            except psutil.AccessDenied:
+                owner_ended = False
+            if owner_ended:
+                conn.execute(
+                    "UPDATE mexc_contract_send_slots SET completed_ns=? WHERE id=?",
+                    (_time.monotonic_ns(), slot),
+                )
+        slot = None
+        if len(rows) < limit:
+            remaining_sqlite_timeout(deadline)
+            slot = int(conn.execute(
+                "INSERT INTO mexc_contract_send_slots (route, pid, created) VALUES (?, ?, ?)",
+                (route, pid, owner_created),
+            ).lastrowid)
+    if finished:
+        with _mexc_finished_send_slots_lock:
+            _mexc_finished_send_slots.difference_update(finished)
+    return slot
+
+
+def complete_mexc_contract_send_slot(slot: int, deadline: float) -> None:
+    """Keep the reservation for two seconds after the physical call ends."""
+    try:
+        with _mexc_send_slot_transaction(deadline) as conn:
+            conn.execute(
+                "UPDATE mexc_contract_send_slots SET completed_ns=? "
+                "WHERE id=? AND pid=? AND completed_ns IS NULL",
+                (_time.monotonic_ns(), slot, os.getpid()),
+            )
+    except Exception:
+        # The pending row remains counted. A later successful lease retries
+        # this completion and starts its cooldown from that observation.
+        with _mexc_finished_send_slots_lock:
+            _mexc_finished_send_slots.add((DB_PATH, slot))
+
+
 def mark_global_api_call_error(
     reservation_id: int,
     bot_name: str,
@@ -8720,6 +8948,11 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
                 amount=safe_amount, invested_usdt=safe_invested, leverage=safe_leverage,
                 position_type=normalized_position_type), state=state_norm,
             physical_carrier_runtime_scope=physical_carrier_runtime_scope)
+        preserve_opening = (normalized_bot in {'CROSS', 'FUTURES'} and state_norm == 'OPEN'
+            and preserve_existing_generation and incoming_entry_id is not None and bool(buy_time))
+        if preserve_opening:
+            buy_time, _ = _trade_timestamp_db(buy_time, 'buy_time')
+        advance_opening = False
         if state_norm not in {"CLOSED", "FLAT"}:
             base = _base_symbol(normalized_symbol)
             class_clause = (
@@ -8754,7 +8987,7 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
                 )
                 return False
             own_rows = conn.execute(
-                    """SELECT symbol, extra_json FROM bot_open_positions
+                    """SELECT symbol, extra_json, buy_time FROM bot_open_positions
                          WHERE bot_name=? AND symbol=?
                            AND UPPER(TRIM(COALESCE(state, '')))
                                NOT IN ('CLOSED', 'FLAT')""",
@@ -8765,6 +8998,14 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
                 if previous_extra is None:
                     conn.execute('ROLLBACK'); transaction_maybe_active = False
                     return False
+                previous_buy_time = own_row['buy_time']
+                if (preserve_opening and previous_buy_time and previous_buy_time != buy_time
+                        and _causal_entry_id_db(previous_extra.get('entry_id'), required=False) == incoming_entry_id):
+                    previous_buy_time, _ = _trade_timestamp_db(previous_buy_time, 'claim buy_time')
+                    if buy_time < previous_buy_time:
+                        conn.execute('ROLLBACK'); transaction_maybe_active = False
+                        return False
+                    advance_opening = True
                 if 'futrend_original_order_coverage_v1' in previous_extra:
                     try:
                         if normalized_position_type not in ('LONG', 'SHORT'):
@@ -8812,7 +9053,8 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
             -- a later partial/reconcile upsert from clobbering a real value with 0.
             buy_price     = CASE WHEN excluded.buy_price > 0
                                  THEN excluded.buy_price ELSE buy_price END,
-            buy_time      = CASE WHEN buy_time IS NULL OR buy_time = ''
+            buy_time      = CASE WHEN buy_time IS NULL OR buy_time = '' OR ?
+                                 OR (? AND UPPER(TRIM(COALESCE(bot_open_positions.state, ''))) IN ('CLOSED', 'FLAT'))
                                  THEN excluded.buy_time ELSE buy_time END,
             position_type = excluded.position_type,
             leverage      = excluded.leverage,
@@ -8825,7 +9067,7 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
             normalized_bot, normalized_symbol, safe_buy, buy_time,
             safe_amount, safe_invested,
             normalized_position_type, safe_leverage, state_norm,
-            *safe_metrics, extra_json, opened_at,
+            *safe_metrics, extra_json, opened_at, advance_opening, preserve_opening,
         ))
         _observe_no_send_db('prepare_commit', conn, no_send_ticket)
         conn.commit()
@@ -8929,6 +9171,7 @@ def remove_open_position(
     *,
     expected_entry_id: str | None = None,
     expected_legacy_row: dict | None = None,
+    expected_buy_time: str | None = None,
 ) -> bool:
     conn = None
     try:
@@ -8941,7 +9184,12 @@ def remove_open_position(
         if not bot_name or not base:
             return False
         validated_entry_id = None
+        normalized_buy_time = None
         legacy_generation = None
+        if expected_buy_time is not None:
+            if expected_entry_id is None:
+                return False
+            normalized_buy_time, _ = _trade_timestamp_db(expected_buy_time, "expected_buy_time")
         if expected_legacy_row is not None:
             from bot_utils.trade_state import _position_generation_key
 
@@ -8960,7 +9208,7 @@ def remove_open_position(
         if validated_entry_id is not None or legacy_generation is not None:
             conn.execute("BEGIN IMMEDIATE")
             _assert_no_physical_claim_delete_db(conn, bot_name, base, aliases=True)
-            if validated_entry_id is not None and not _release_active_reservation_for_claim_db(
+            if validated_entry_id is not None and normalized_buy_time is None and not _release_active_reservation_for_claim_db(
                 conn,
                 bot_name=bot_name,
                 symbol=base,
@@ -8996,7 +9244,9 @@ def remove_open_position(
                     conn.rollback()
                     return False
                 if legacy_generation is None:
-                    matches = stored_entry_id == validated_entry_id
+                    matches = stored_entry_id == validated_entry_id and (
+                        normalized_buy_time is None or row["buy_time"] == normalized_buy_time
+                    )
                 else:
                     matches = stored_entry_id is None and _position_generation_key({
                         "buy_time": row["buy_time"], "buy_price": row["buy_price"],
@@ -9016,6 +9266,11 @@ def remove_open_position(
             if len(matching_rowids) != len(rows):
                 # Mixed generations for one bot/base are inconsistent.  Never
                 # partially delete through that ambiguity.
+                conn.rollback()
+                return False
+            if normalized_buy_time is not None and not _release_active_reservation_for_claim_db(
+                conn, bot_name=bot_name, symbol=base, entry_id=validated_entry_id,
+            ):
                 conn.rollback()
                 return False
             placeholders = ",".join("?" for _ in matching_rowids)
@@ -11638,6 +11893,7 @@ _ORDER_ZERO_FILL_REQUIRED_SOURCES = frozenset({
 _ORDER_ZERO_FILL_HISTORY_SOURCES = frozenset({"orders", "closed_orders"})
 _ORDER_ZERO_FILL_KNOWN_SOURCES = (
     _ORDER_ZERO_FILL_REQUIRED_SOURCES | _ORDER_ZERO_FILL_HISTORY_SOURCES
+    | {"canceled_orders"}
 )
 
 
@@ -13076,14 +13332,29 @@ def _sim_swap_markout_venue_filter_db(venue: str | None) -> tuple[str, tuple[str
     if venue is None:
         return "", ()
     return ("""
-        AND EXISTS (
+        AND (EXISTS (
             SELECT 1 FROM sim_execution_availability AS origin
             JOIN expectancy_candidates AS parent ON parent.entry_id=origin.entry_id
             WHERE origin.entry_id=sim_execution_markouts.entry_id
               AND origin.fact_key='entry_pair' AND origin.state IN ('PENDING', 'ACKED')
               AND origin.bot_name=parent.bot_name AND origin.mode='SIM' AND parent.mode='SIM'
               AND origin.market_type='swap' AND origin.venue=?
-        )""", (venue,))
+        ) OR EXISTS (
+            SELECT 1 FROM candidate_microstructure AS origin
+            JOIN expectancy_candidates AS parent ON parent.entry_id=origin.entry_id
+            WHERE origin.entry_id=sim_execution_markouts.entry_id
+              AND origin.stage='arrival_book_unavailable'
+              AND origin.source='sim_tca_capture' AND origin.sequence_status='capture_failed'
+              AND origin.bot_name=parent.bot_name AND origin.mode='SIM' AND parent.mode='SIM'
+              AND origin.bot_name IN ('FUTURES', 'CROSS', 'FUTREND')
+              AND origin.symbol=sim_execution_markouts.symbol
+              AND CASE WHEN json_valid(origin.payload_json)
+                       THEN json_extract(origin.payload_json, '$.markout_swap_venue') END = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM sim_execution_tca AS measured
+                  WHERE measured.entry_id=origin.entry_id AND measured.stage IN ('arrival', 'fill')
+              )
+        ))""", (venue, venue))
 
 
 def list_due_execution_markouts(
@@ -15939,6 +16210,7 @@ def persist_simulated_entry_tca_unavailable_bundle(
     reason: str,
     error_type: str,
     horizons: tuple[int, ...] = (1, 10, 60, 300, 900),
+    markout_swap_venue: str | None = None,
 ) -> None:
     """Atomically persist honest missing-book evidence and causal markouts."""
     validated_entry_id = _causal_entry_id_db(entry_id, required=True)
@@ -15947,6 +16219,15 @@ def persist_simulated_entry_tca_unavailable_bundle(
     ).upper()
     if normalized_bot not in _SIM_TCA_BOTS:
         raise ValueError("simulated TCA bot is unsupported")
+    routing = {}
+    if markout_swap_venue is not None:
+        if (
+            normalized_bot not in {"FUTURES", "CROSS", "FUTREND"}
+            or not isinstance(markout_swap_venue, str)
+            or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", markout_swap_venue) is None
+        ):
+            raise ValueError("SIM markout swap venue is invalid")
+        routing["markout_swap_venue"] = markout_swap_venue
     normalized_symbol = _required_text_db(symbol, "symbol", max_length=64)
     normalized_side = str(side).strip().lower()
     reference = _optional_finite_db(reference_price)
@@ -15971,6 +16252,7 @@ def persist_simulated_entry_tca_unavailable_bundle(
                 "mode": "SIM",
                 "reason": normalized_reason,
                 "research_simulated": True,
+                **routing,
             },
             sort_keys=True,
             separators=(",", ":"),

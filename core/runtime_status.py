@@ -50,6 +50,7 @@ _SPOT_HEALTH_SOURCES = (
 _DEGRADATION_SOURCES = (
     "clock_health", *dict.fromkeys((*_FUTURES_HEALTH_SOURCES, *_SPOT_HEALTH_SOURCES)), "runtime_health",
 )
+_CROSS_REBALANCE_OUTCOMES = ("applied", "deferred", "incomplete")
 _BUILD_ID_CHARS = 16
 _BUILD_CREATED_AT_MAX_CHARS = 128
 _BUILD_SOURCE_MAX_CHARS = 64
@@ -623,7 +624,7 @@ def _degradation_reason(value: Any) -> str | None:
     return None
 
 
-def _degradation_event(record: Any, run_id: str) -> dict | None:
+def _degradation_event(record: Any, run_id: str, bot: str) -> dict | None:
     if not isinstance(record, dict):
         return None
     source = record.get("source")
@@ -634,10 +635,21 @@ def _degradation_event(record: Any, run_id: str) -> dict | None:
         or type(observed_at) is not str or not 0 < len(observed_at) <= 32
     ):
         return None
-    return {"source": source, "reason": reason, "observed_at": observed_at, "run_id": run_id}
+    event = {"source": source, "reason": reason, "observed_at": observed_at, "run_id": run_id}
+    _add_cross_rebalance_outcome(event, record, bot, source)
+    return event
 
 
-def _normalize_runtime_extra(extra: Mapping[str, Any]) -> dict:
+def _add_cross_rebalance_outcome(target: dict, fields: Mapping[str, Any], bot: str, source: str) -> None:
+    outcome = fields.get("rebalance_outcome")
+    if (
+        bot == "CROSS" and source == "strategy_health"
+        and type(outcome) is str and outcome in _CROSS_REBALANCE_OUTCOMES
+    ):
+        target["rebalance_outcome"] = outcome
+
+
+def _normalize_runtime_extra(extra: Mapping[str, Any], bot: str) -> dict:
     """Reserve the shared JSON budget for health decisions before diagnostics."""
     evidence = {}
     if "runtime_health_snapshot" in extra:
@@ -656,6 +668,7 @@ def _normalize_runtime_extra(extra: Mapping[str, Any]) -> dict:
                 value = health[name]
                 expected_type = bool if name in {"ok", "runtime_ok"} else str
                 fields[name] = value if type(value) is expected_type else None
+        _add_cross_rebalance_outcome(fields, health, bot, source)
         evidence[source] = fields or ({"ok": None} if health else {})
 
     budget = [_STATUS_NORMALIZATION_MAX_NODES]
@@ -700,12 +713,14 @@ def _runtime_health_observations(payload: Mapping[str, Any]) -> dict[str, dict]:
             else health.get("ok")
         )
         if type(ok) is bool:
-            observations[source] = {
+            observation = {
                 "ok": ok,
                 "reason": _degradation_reason(health.get("reason"))
                 or _degradation_reason(health.get("error_type"))
                 or f"{source}_unavailable",
             }
+            _add_cross_rebalance_outcome(observation, health, bot, source)
+            observations[source] = observation
     observations.setdefault("clock_health", {"ok": False, "reason": "clock_health_unavailable"})
     threads = payload["threads"]
     if isinstance(threads, dict) and any(value is False for value in threads.values()):
@@ -721,17 +736,18 @@ def _runtime_health_observations(payload: Mapping[str, Any]) -> dict[str, dict]:
 
 def _merge_runtime_degradations(payload: dict, previous: dict) -> None:
     run_id = payload["run_id"]
+    bot = payload["bot"]
     now = payload["monotonic_ts"]
     same_run = payload["pid"] > 0 and all(
         previous.get(key) == payload[key] for key in ("bot", "pid", "run_id", "simulation", "degradation_run_token")
     )
-    last_degraded = _degradation_event(previous.get("last_degraded"), run_id) if same_run else None
+    last_degraded = _degradation_event(previous.get("last_degraded"), run_id, bot) if same_run else None
     previous_active = previous.get("active_degradations") if same_run else None
     active = {}
     if isinstance(previous_active, dict):
         for source in _DEGRADATION_SOURCES:
             record = previous_active.get(source)
-            event = _degradation_event(record, run_id)
+            event = _degradation_event(record, run_id, bot)
             if event is None or event["source"] != source:
                 continue
             last_seen = _positive_finite_timestamp(record.get("last_seen_monotonic"))
@@ -743,11 +759,15 @@ def _merge_runtime_degradations(payload: dict, previous: dict) -> None:
                 active.pop(source, None)
                 continue
             event = active.get(source)
-            if event is None or event["reason"] != health["reason"]:
+            if (
+                event is None or event["reason"] != health["reason"]
+                or event.get("rebalance_outcome") != health.get("rebalance_outcome")
+            ):
                 event = {
                     "source": source, "reason": health["reason"],
                     "observed_at": payload["updated_at"], "run_id": run_id,
                 }
+                _add_cross_rebalance_outcome(event, health, bot, source)
                 last_degraded = event
             active[source] = {**event, "last_seen_monotonic": now}
         if payload["status"].lower() == "ready" and active:
@@ -839,7 +859,7 @@ def write_runtime_status(log_dir: str | os.PathLike[str],
             "last_degraded": None,
         }
         if extra is not None:
-            for key, value in _normalize_runtime_extra(extra).items():
+            for key, value in _normalize_runtime_extra(extra, status_bot_name).items():
                 if key not in payload:
                     payload[key] = value
 
