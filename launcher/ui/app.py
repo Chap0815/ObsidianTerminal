@@ -619,6 +619,7 @@ from launcher.ui.components.widgets import (
     TrainingStatusPanel,
     attach_tooltip,
     enable_keyboard_activation,
+    wrap_label_to_width,
 )
 from launcher.ui.cadence import PeriodicGate
 from launcher.ui.dialogs.prompt_editor import PromptEditor
@@ -2575,7 +2576,9 @@ class ObsidianApp(ctk.CTk):
         window = ctk.CTkToplevel(self)
         self._parameter_editor = (name, window)
         window.title(f"{name} Parameters")
-        safe_geometry(window, 820, 740, parent=self)
+        window.configure(fg_color=COLORS["bg_alt"])
+        width, height = safe_geometry(window, 690, 740, parent=self)
+        window.minsize(min(width, 420), min(height, 320))
         force_dark_titlebar(window)
         window.transient(self)
         close = lambda: self._close_parameter_editor(window, name)
@@ -2585,24 +2588,28 @@ class ObsidianApp(ctk.CTk):
         header.pack(fill="x", padx=12, pady=(12, 4))
         ctk.CTkLabel(header, text=f"{name} Parameters", font=ctk.CTkFont(FONT_BODY, 16, "bold")
                      ).pack(side="left")
-        keyboard_button(header, text="Close", width=72, command=close).pack(side="right")
+        keyboard_button(header, text="Close", width=72, command=close,
+                        fg_color=COLORS["panel_hover"], hover_color=COLORS["border"]).pack(side="right")
         footer = ctk.CTkFrame(window, fg_color="transparent")
         footer.pack(side="bottom", fill="x", padx=12, pady=(4, 12))
         accent = BOT_META[name]["accent"]
-        save = keyboard_button(footer, text=" Save", width=82, state="disabled",
+        footer.grid_columnconfigure(0, weight=1)
+        save = keyboard_button(footer, text="Save", width=82, state="disabled",
             fg_color="transparent", border_width=2, border_color=accent,
             text_color=COLORS["accent_text"], command=lambda: self._save_params(name))
-        save.pack(side="right")
+        save.grid(row=0, column=2)
         reset = keyboard_button(footer, text="Defaults", width=82, state="disabled",
+                                fg_color=COLORS["panel_hover"], hover_color=COLORS["border"],
                                 command=lambda: self._reset_params(name))
-        reset.pack(side="right", padx=(0, 8))
+        reset.grid(row=0, column=1, padx=(0, 8))
         self.cards[name]["save_btn"] = save
-        status = ctk.CTkLabel(footer, text="")
-        status.pack(side="left", padx=4)
+        status = ctk.CTkLabel(footer, text="", width=0, anchor="w", justify="left")
+        status.grid(row=0, column=0, sticky="ew", padx=(4, 8))
+        wrap_label_to_width(status)
         self.cards[name]["param_status"] = status
         if name in self._parameter_writes:
             status.configure(text="Saving parameters…")
-        loading = ctk.CTkLabel(window, text="Loading parameters?")
+        loading = ctk.CTkLabel(window, text="Loading parameters…")
         loading.pack(padx=12, pady=12)
 
         def build():
@@ -2612,8 +2619,10 @@ class ObsidianApp(ctk.CTk):
             scroll = tk.Frame(window, bg=COLORS["panel_alt"])
             scroll.pack(fill="both", expand=True, padx=12, pady=4)
             canvas = tk.Canvas(scroll, bg=COLORS["panel_alt"], highlightthickness=0,
-                               borderwidth=0, yscrollincrement=16)
-            scrollbar = tk.Scrollbar(scroll, orient="vertical", command=canvas.yview)
+                               borderwidth=0, yscrollincrement=1)
+            scrollbar = ctk.CTkScrollbar(scroll, orientation="vertical", width=14, command=canvas.yview,
+                                         fg_color=COLORS["panel_alt"], button_color=COLORS["border"],
+                                         button_hover_color=COLORS["text_subtle"])
             canvas.configure(yscrollcommand=scrollbar.set)
             scrollbar.pack(side="right", fill="y")
             canvas.pack(side="left", fill="both", expand=True)
@@ -2624,27 +2633,29 @@ class ObsidianApp(ctk.CTk):
 
             def wheel(event):
                 if event.delta:
-                    canvas.yview_scroll(-int(event.delta / abs(event.delta)) * 3, "units")
+                    canvas.yview_scroll(-int(event.delta / abs(event.delta)) * 48, "units")
 
             def reveal(event):
-                widget = event.widget
+                widget = target = event.widget
                 while widget is not None and widget is not params:
+                    if isinstance(widget, ParamRow):
+                        target = widget
                     widget = getattr(widget, "master", None)
                 if widget is None:
                     return
                 content_height = params.winfo_height()
-                top = event.widget.winfo_rooty() - params.winfo_rooty()
-                bottom = top + event.widget.winfo_height()
+                top = target.winfo_rooty() - params.winfo_rooty()
+                bottom = top + target.winfo_height()
                 viewport_top = canvas.canvasy(0)
                 height = canvas.winfo_height()
                 if top < viewport_top:
-                    canvas.yview_moveto(top / max(1, content_height))
+                    canvas.yview_moveto(max(0, top - 8) / max(1, content_height))
                 elif bottom > viewport_top + height:
-                    canvas.yview_moveto((bottom - height + 16) / max(1, content_height))
+                    canvas.yview_moveto((bottom - height + 8) / max(1, content_height))
 
             window.bind("<MouseWheel>", wheel)
-            window.bind("<Button-4>", lambda _event: canvas.yview_scroll(-3, "units"))
-            window.bind("<Button-5>", lambda _event: canvas.yview_scroll(3, "units"))
+            window.bind("<Button-4>", lambda _event: canvas.yview_scroll(-48, "units"))
+            window.bind("<Button-5>", lambda _event: canvas.yview_scroll(48, "units"))
             window.bind("<FocusIn>", reveal, add="+")
             fields = self._build_parameter_fields(params, name, accent)
 
@@ -2673,13 +2684,7 @@ class ObsidianApp(ctk.CTk):
 
     def _build_parameter_fields(self, params_box, name: str, accent: str):
         drafts = self._param_drafts.get(name, {})
-        params_box.grid_columnconfigure(0, weight=1, uniform="params")
-        params_box.grid_columnconfigure(1, weight=1, uniform="params")
-
-        col_left = ctk.CTkFrame(params_box, fg_color="transparent")
-        col_right = ctk.CTkFrame(params_box, fg_color="transparent")
-        col_left.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-        col_right.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        params_box.grid_columnconfigure(0, weight=1)
 
         # Param-Set abhngig von Bot-Typ. TREND ist jetzt der "Trend"-Bot
         # (eigene Parameter), SPOT bleibt der Momentum-Spot-Bot.
@@ -2693,34 +2698,64 @@ class ObsidianApp(ctk.CTk):
             params = PARAM_DEFS_TREND
         else:
             params = PARAM_DEFS_SPOT
-        split = (len(params) + 1) // 2
-
-        for i, param_def in enumerate(params):
-            # Defs sind 8-tuple (mit tooltip)  7-tuple fallback for safety
-            if len(param_def) == 8:
-                key, label, step, vmin, vmax, fmt, unit, tip = param_def
-            else:
-                key, label, step, vmin, vmax, fmt, unit = param_def
-                tip = ""
-            default_val = DEFAULT_CONFIG[name].get(key, 0)
-            current = drafts.get(key, self.config[name].get(key, default_val))
-            target = col_left if i < split else col_right
-            row = ParamRow(
-                target, self.mono_font,
-                key, label, current, step, vmin, vmax, fmt, unit, accent,
-                on_change=lambda k, v, n=name: self._on_param_change(n, k, v),
-                tooltip=tip
+        sections = (
+            ("Entry & signals", (
+                "NEW_ENTRIES_ENABLED", "MIN_PUMP", "RSI_MAX", "TREND_VOTE_MIN",
+                "TREND_SMA_FAST", "TREND_SMA_SLOW", "TREND_CROSS_FAST", "TREND_CROSS_SLOW",
+                "TREND_UNIVERSE_SIZE", "XSEC_K", "XSEC_LOOKBACK_HOURS", "XSEC_UNIVERSE_SIZE",
+                "MIN_VOLUME", "XSEC_MAX_SPREAD_PCT", "ENTRY_QUALITY_FILTER_ENABLED",
+                "ENTRY_QUALITY_MIN_SCORE",
+            )),
+            ("Position sizing", (
+                "BASE_CAPITAL_USDT", "POSITION_SIZE", "POSITION_SIZE_MAX", "LEVERAGE",
+                "MAX_GROSS_EXPOSURE_PCT", "MAX_OPEN_TRADES", "MAX_NEW_TRADES_PER_TICK",
+                "TREND_VOL_TARGET", "TREND_VOL_TARGET_LOOKBACK",
+            )),
+            ("Stops & exits", (
+                "INITIAL_STOP_LOSS", "PER_LEG_DISASTER_STOP", "LIQ_SAFETY_PCT",
+                "ACTIVATION_PROFIT", "PARTIAL_SELL_PCT", "BREAKEVEN_TRIGGER",
+                "TRAILING_DISTANCE", "POST_PARTIAL_TRAILING_DISTANCE",
+                "PRE_ACTIVATION_GIVEBACK_STOP_ENABLED", "PRE_ACTIVATION_MIN_MFE_PCT",
+                "PRE_ACTIVATION_GIVEBACK_PCT", "MFE_FALLBACK_STOP_ENABLED",
+                "MFE_FALLBACK_MIN_AGE_MINUTES", "MFE_FALLBACK_MIN_MFE_PCT", "MFE_FALLBACK_EXIT_MOVE_PCT",
+                "FAILED_ENTRY_STOP_ENABLED", "FAILED_ENTRY_MAX_AGE_MIN", "FAILED_ENTRY_MIN_MFE_PCT",
+                "FAILED_ENTRY_LOSS_PCT", "TREND_EXIT_VOTE", "TREND_EXIT_STALE_LIMIT",
+            )),
+            ("Risk limits", (
+                "MAX_DAILY_LOSS", "MAX_DAILY_LOSS_HARD_MULT", "CRASH_FILTER",
+                "OWN_MOMENTUM_WINDOW", "OWN_MOMENTUM_MIN_LOSS_PCT",
+            )),
+            ("Timing", (
+                "SCAN_INTERVAL", "MONITOR_INTERVAL", "COOLDOWN_AFTER_SL", "XSEC_REBALANCE_HOURS",
+                "TREND_CHECK_HOURS", "TREND_CHECK_MINUTES",
+            )),
+        )
+        definitions = {param[0]: param for param in params}
+        grouped_keys = {key for _, keys in sections for key in keys}
+        sections += (("Other settings", tuple(key for key in definitions if key not in grouped_keys)),)
+        index = 0
+        for title, keys in sections:
+            group = [definitions[key] for key in keys if key in definitions]
+            if not group:
+                continue
+            ctk.CTkLabel(params_box, text=title, anchor="w", text_color=COLORS["accent_text"],
+                         font=ctk.CTkFont(FONT_BODY, 13, "bold")).grid(
+                row=index, column=0, sticky="ew", padx=16, pady=(10, 2),
             )
-            row.pack(fill="x", pady=1)
-            self.param_rows[name][key] = row
-            if (i + 1) % 6 == 0:
-                yield
-
-        #  Blocked Hours (UTC)  full-width text entry 
-        # Thin divider so the row is visually separated from the numeric params
-        ctk.CTkFrame(params_box, fg_color=COLORS["border_soft"], height=1
-                     ).grid(row=1, column=0, columnspan=2, sticky="ew",
-                            padx=0, pady=(6, 4))
+            index += 1
+            for key, label, step, vmin, vmax, fmt, unit, *help_text in group:
+                default_val = DEFAULT_CONFIG[name].get(key, 0)
+                current = drafts.get(key, self.config[name].get(key, default_val))
+                row = ParamRow(
+                    params_box, self.mono_font, key, label, current, step, vmin, vmax, fmt, unit, accent,
+                    on_change=lambda k, v, n=name: self._on_param_change(n, k, v),
+                    tooltip=help_text[0] if help_text else "",
+                )
+                row.grid(row=index, column=0, sticky="ew", padx=6, pady=1)
+                self.param_rows[name][key] = row
+                index += 1
+                if len(self.param_rows[name]) % 6 == 0:
+                    yield
 
         from launcher.core.bot_controller import parameter_lifecycle_blocker
 
@@ -2729,18 +2764,23 @@ class ObsidianApp(ctk.CTk):
             post_ui=self.post_ui_lifecycle, critical_workers=self.critical_workers,
             write_blocker=lambda: parameter_lifecycle_blocker(self, name),
         )
-        bhr.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        bhr.grid(row=index, column=0, sticky="ew", padx=10, pady=(10, 4))
         self.bad_hours_rows[name] = bhr
         if name == 'FUTREND':
             # Blank is deliberate; an ordinary parameter save never chooses lag.
             policy_box = ctk.CTkFrame(params_box, fg_color='transparent')
-            policy_box.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(4, 6))
-            ctk.CTkLabel(policy_box, text='Maximaler Rückstand bestätigter Tagesdaten (Sekunden)').pack(anchor='w')
+            policy_box.grid(row=index + 1, column=0, sticky='ew', padx=10, pady=(4, 10))
+            policy_label = ctk.CTkLabel(policy_box, width=0, anchor='w', justify='left',
+                text='Maximaler Rückstand bestätigter Tagesdaten (Sekunden)')
+            policy_label.pack(fill='x')
+            wrap_label_to_width(policy_label)
             policy_value = ctk.CTkEntry(policy_box, placeholder_text='Ganze Sekunden eingeben')
             policy_value.pack(fill='x', pady=3)
-            policy_status = ctk.CTkLabel(policy_box, text='Keine neue Auswahl. Bestehende Einstellung bleibt unverändert.', wraplength=600)
-            policy_status.pack(anchor='w')
-            keyboard_button(policy_box, text='Für aktuelles LIVE-Konto übernehmen',
+            policy_status = ctk.CTkLabel(policy_box, width=0, anchor='w', justify='left',
+                text='Keine neue Auswahl. Bestehende Einstellung bleibt unverändert.')
+            policy_status.pack(fill='x')
+            wrap_label_to_width(policy_status)
+            keyboard_button(policy_box, text='Für LIVE-Konto übernehmen',
                 command=lambda: self._apply_futrend_coverage_policy_setup(policy_value, policy_status)).pack(anchor='w', pady=3)
 
     def _toggle_visibility(self, bot: str):
