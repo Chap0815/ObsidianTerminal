@@ -6467,9 +6467,24 @@ class ObsidianApp(ctk.CTk):
     def _shutdown_clean(self, *, tools_stopped: bool = False):
         """Clean shutdown after every owned process tree is proven stopped."""
         from launcher.core.bot_controller import parameter_write_pending
-        if parameter_write_pending(self):
-            self.status_text.set("Parameter werden noch gespeichert. Danach erneut schließen.")
+
+        def leave_open(reason: str) -> bool:
+            # A failed quit is terminal for this confirmation. Never replay it
+            # after the operator or a bot has changed the approved scope.
+            try:
+                self.status_text.set(reason)
+            except Exception:
+                pass
+            if not tools_stopped and isinstance(self, tk.Misc):
+                from tkinter import messagebox
+                try:
+                    messagebox.showwarning("Launcher bleibt geöffnet", reason, parent=self)
+                except tk.TclError:
+                    pass
             return False
+
+        if parameter_write_pending(self):
+            return leave_open("Parameter werden noch gespeichert. Danach erneut schließen.")
         ObsidianApp._cancel_dashboard_open(self)
         if getattr(self, "_poller_shutdown_waiting", False):
             return False
@@ -6477,8 +6492,7 @@ class ObsidianApp(ctk.CTk):
         if current_binding() is not None and any(
                 getattr(bot, '_research_serving_run', None) is not None
                 for bot in self.bots.values()):
-            self.status_text.set('Research-Bot zuerst sauber stoppen; Prozessbesitz bleibt erhalten.')
-            return False  # No Background/destroy can discard the sole BotProcess owner.
+            return leave_open("Research-Bot zuerst sauber stoppen. Danach erneut schließen.")
         manager = getattr(self, "_research_manager", None)
         if manager is not None:
             try:
@@ -6489,12 +6503,7 @@ class ObsidianApp(ctk.CTk):
                 # This close attempt has ended. A later explicit close repeats
                 # the original bot/position decision; never schedule a stale
                 # close after the dialog's stop barriers have been released.
-                try:
-                    self.status_text.set(
-                        "SIM-Research wird beendet. Danach erneut schliessen.")
-                except Exception:
-                    pass
-                return False
+                return leave_open("SIM-Research wird beendet. Danach erneut schließen.")
         switch_lock = getattr(self, "_ollama_switch_lock", None)
         switch_prepared = False
         if switch_lock is not None:
@@ -6519,7 +6528,10 @@ class ObsidianApp(ctk.CTk):
                 if switch_unresolved:
                     self._ollama_switch_terminal = False
                     switch_prepared = False
-                    return False
+            # The modal dialog runs a nested Tk event loop. Release the lock
+            # before entering it so the model switch can actually finish.
+            if switch_unresolved:
+                return leave_open("Der Modellwechsel läuft noch. Danach erneut schließen.")
 
         worker_registry = getattr(self, "critical_workers", None)
         prepare_workers = getattr(worker_registry, "prepare_shutdown", None)
@@ -6571,7 +6583,7 @@ class ObsidianApp(ctk.CTk):
             return False
         if not ObsidianApp._stop_or_retain_failed_update_process(self):
             resume_critical_workers()
-            return False
+            return leave_open("Der Updater konnte nicht sicher beendet werden. Bitte erneut schließen.")
         dashboard = getattr(self, "streamlit", None)
         if dashboard is not None:
             try:
@@ -6695,7 +6707,7 @@ class ObsidianApp(ctk.CTk):
                 except Exception:
                     pass
             resume_critical_workers()
-            return False
+            return leave_open("Das Fenster konnte nicht geschlossen werden. Bitte erneut schließen.")
         return True
 
     def _show_quit_no_positions_dialog(self, *, previews):

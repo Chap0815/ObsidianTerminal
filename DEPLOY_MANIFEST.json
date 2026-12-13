@@ -1,6 +1,6 @@
 {
-  "build_id": "d2c0a83c92259050",
-  "created_at": "2026-12-13 16:47:27",
+  "build_id": "f873eaddf9f3c7e1",
+  "created_at": "2026-12-13 19:06:18",
   "source": "update_deploy_manifest.py",
   "file_count": 506,
   "files": [
@@ -786,8 +786,8 @@
     },
     {
       "path": "launcher/ui/app.py",
-      "sha256": "975d8a4fa3f208e53a1c6d87ababaa7c19905c5154d7d9abb8919472f8afe117",
-      "bytes": 313069
+      "sha256": "e3f7b658eec4f25cbe28157f56d84601161e351462bc7ea9419a40906d0814c5",
+      "bytes": 313844
     },
     {
       "path": "launcher/ui/cadence.py",
@@ -826,8 +826,8 @@
     },
     {
       "path": "launcher/ui/dialogs/shutdown.py",
-      "sha256": "8e5770f3ee4265e3ad268ad4103c6a35a9236b84e699eccd2c14f7a60188d31a",
-      "bytes": 58107
+      "sha256": "688993531baec4663c4ba788f811c1205eb1c0a2daaf76c27b25d70156a947b1",
+      "bytes": 61025
     },
     {
       "path": "launcher/ui/dialogs/tools.py",
