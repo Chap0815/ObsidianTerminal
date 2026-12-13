@@ -264,9 +264,14 @@ def _windows_process_name_snapshot() -> dict[int, str]:
 class _IncompleteBotProcessScan(RuntimeError):
     """A fresh inventory may resolve an otherwise ambiguous process scan."""
 
-    def __init__(self, message, *, can_close_idle_launcher=False):
+    def __init__(self, message, *, can_close_idle_launcher=False,
+                 inventory=None, bracketed_pids=frozenset()):
         super().__init__(message)
         self.can_close_idle_launcher = can_close_idle_launcher
+        self.inventory = inventory or {}
+        self.bracketed_pids = bracketed_pids
+        self.confirmed_bots = frozenset()
+        self.external = None
 
 
 def _scan_active_bot_processes(
@@ -544,14 +549,15 @@ def _scan_active_bot_processes(
     )
 
     if scan_incomplete or not saw_current or unresolved_identity or unreadable_pids:
-        # Retain partial evidence for a UI-only close. This is never an
-        # empty result for callers that intend to change trading/runtime state.
+        bracketed_unreadable_only = (
+            bool(unreadable_pids) and unreadable_pids_bracketed
+            and not scan_incomplete and not unresolved_identity and saw_current
+        )
         raise _IncompleteBotProcessScan(
             "bot process scan incomplete",
-            can_close_idle_launcher=(
-                bool(unreadable_pids) and unreadable_pids_bracketed
-                and not scan_incomplete and not unresolved_identity and saw_current and not found
-            ),
+            can_close_idle_launcher=bracketed_unreadable_only and not found,
+            inventory=found,
+            bracketed_pids=frozenset(unreadable_pids) if bracketed_unreadable_only else frozenset(),
         )
     return found
 
@@ -3429,10 +3435,6 @@ class ObsidianApp(ctk.CTk):
         from launcher.core.bot_controller import open_positions_for_stop
         return open_positions_for_stop(bot_name)
 
-    def _async_simple_stop(self, name, card, update):
-        from launcher.core.bot_controller import async_simple_stop
-        async_simple_stop(self, name, card, update)
-
     def _get_open_futures_positions(self, bot_name: str = None):
         if bot_name is None:
             from launcher.core.positions import get_open_futures_positions
@@ -5231,23 +5233,38 @@ class ObsidianApp(ctk.CTk):
         """
         if not telemetry:
             can_close_idle_launcher = True
+            unreadable = None
+            confirmed_bots = set(BOT_ORDER)
+            identified_pids = {}
+            incomplete = None
             for attempt in range(3):
                 try:
                     active = _scan_active_bot_processes(include_pids=True)
-                    break
                 except _IncompleteBotProcessScan as exc:
+                    active = exc.inventory
                     can_close_idle_launcher &= exc.can_close_idle_launcher
-                    if attempt == 2:
-                        exc.can_close_idle_launcher = can_close_idle_launcher
-                        raise
-                    time.sleep(0.1)
+                    unreadable = (exc.bracketed_pids if unreadable is None or
+                                  unreadable == exc.bracketed_pids else frozenset())
+                    incomplete = exc
+                else:
+                    incomplete = None
+                # Keep *all* positive sightings, even when a later retry is
+                # complete. A managed target must be visible in every pass.
+                confirmed_bots.intersection_update(
+                    name for name, evidence in active.items() if evidence.get("pids")
+                )
+                for name, evidence in active.items():
+                    identified_pids.setdefault(name, set()).update(evidence["pids"])
+                if incomplete is None or attempt == 2:
+                    break
+                time.sleep(0.1)
             external = {}
-            for bot_name, evidence in active.items():
+            for bot_name, pids in identified_pids.items():
                 bot = self.bots[bot_name]
                 proc = getattr(bot, "proc", None) if bot.is_running() else None
                 opener_pid = getattr(proc, "pid", None)
                 owns_runtime = getattr(bot, "owns_windows_runtime", None)
-                for pid in evidence["pids"]:
+                for pid in pids:
                     if pid == opener_pid:
                         continue
                     if (proc is not None and callable(owns_runtime)
@@ -5255,6 +5272,15 @@ class ObsidianApp(ctk.CTk):
                         continue
                     external[bot_name] = {"pid": pid}
                     break
+            if incomplete is not None:
+                # Never present a partial inventory as a complete scan.
+                # Only bounded native SIM shutdown may use the corroborated
+                # observations attached to this error.
+                incomplete.can_close_idle_launcher = can_close_idle_launcher and bool(unreadable)
+                incomplete.bracketed_pids = unreadable
+                incomplete.confirmed_bots = frozenset(confirmed_bots)
+                incomplete.external = external
+                raise incomplete
             return external
         out: dict[str, dict] = {}
         for bot in BOT_ORDER:

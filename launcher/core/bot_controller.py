@@ -931,45 +931,130 @@ def read_close_stop_preview(app, name: str) -> CloseStopPreview:
     )
 
 
-def _require_owned_close_target(app, name: str | None = None) -> None:
-    active = app._externally_active_bots()
+def _require_owned_close_target(app, name: str | None = None, *,
+                                managed_sim=frozenset(), stopped_sim=frozenset()) -> frozenset[int]:
+    """Return unresolved PIDs only for a bounded native SIM operation."""
+    unresolved = frozenset()
+    try:
+        active = app._externally_active_bots()
+    except RuntimeError as exc:
+        from launcher.ui.app import _IncompleteBotProcessScan
+
+        if not isinstance(exc, _IncompleteBotProcessScan) or not exc.bracketed_pids:
+            raise
+        if managed_sim:
+            if not managed_sim <= exc.confirmed_bots:
+                raise
+        elif stopped_sim != exc.bracketed_pids:
+            raise
+        unresolved = exc.bracketed_pids
+        active = exc.external
     if not isinstance(active, dict) or (active if name is None else name in active):
         raise RuntimeError("Launcher cannot verify exclusive process ownership")
+    return unresolved
 
 
-def _validate_close_stop_preview(app, name: str, preview: CloseStopPreview, *,
-                                 check_owner: bool = True) -> list[bool]:
-    if check_owner:
-        _require_owned_close_target(app, name)
-    current = read_close_stop_preview(app, name)
-    if (preview.bot_name != name or current.process is not preview.process
-            or current.run_id != preview.run_id
-            or current.live_runtime and not preview.live_runtime
-            or not current.live_positions <= preview.live_positions
-            or not current.sim_positions <= preview.sim_positions):
-        raise RuntimeError(f"{name}: close scope changed; confirm again")
-    modes = [mode for mode in (True, False) if current.positions(mode)]
-    return modes or [not current.live_runtime]
+def _managed_sim_runs(app, previews, running) -> dict[str, tuple[int, str]]:
+    """Require every affected position to belong to a confirmed SIM run."""
+    runs = {}
+    for name, preview in previews.items():
+        if preview.live_positions or preview.bot_name != name:
+            return {}
+        if name not in running:
+            if preview.process is not None or preview.sim_positions:
+                return {}
+            continue
+        bot = app.bots[name]
+        reader = getattr(bot, "current_running_identity", None)
+        identity = reader() if callable(reader) else None
+        if (preview.live_runtime or preview.process is None or bot.proc is not preview.process
+                or not preview.run_id or bot.run_id != preview.run_id
+                or not isinstance(identity, tuple) or len(identity) != 2
+                or type(identity[0]) is not int or identity[0] <= 0 or identity[1] != preview.run_id
+                or app._runtime_sim_for_running_bot(name) is not True):
+            return {}
+        runs[name] = identity
+    return runs
 
 
-def _approved_fallback_modes(app, name: str, preview: CloseStopPreview, *,
-                             check_owner: bool = True) -> list[bool]:
-    if check_owner:
-        _require_owned_close_target(app, name)
-    current = read_close_stop_preview(app, name)
-    if (not current.live_positions <= preview.live_positions
-            or not current.sim_positions <= preview.sim_positions):
-        raise RuntimeError(f"{name}: position inventory changed after close confirmation")
-    return [mode for mode in (True, False) if current.positions(mode)]
+def _check_managed_sim_claims(name, positions) -> None:
+    from bot_utils.shutdown_control import close_position_generation_key
+    from core.database import _base_symbol, _strict_claim_extra_object, get_open_positions_db
+
+    if get_open_positions_db(name):
+        raise RuntimeError(f"{name}: LIVE claim outside confirmed SIM scope")
+    for claim in get_open_positions_db(f"{name} (SIM)"):
+        extra = _strict_claim_extra_object(claim.get("extra_json"))
+        if extra is None:
+            raise RuntimeError(f"{name}: invalid SIM claim metadata")
+        opening = dict(claim, entry_id=extra.get("entry_id"),
+                       original_amount=extra.get("original_amount"))
+        key = (_base_symbol(claim["symbol"]), close_position_generation_key(opening))
+        if key not in positions:
+            raise RuntimeError(f"{name}: claim outside confirmed SIM scope")
+
+
+def _validate_close_stop_previews(app, previews, running, *, target=None) -> frozenset[int]:
+    """Check the whole confirmed action before sending its first shutdown request."""
+    runs = _managed_sim_runs(app, previews, running)
+    unresolved = _require_owned_close_target(app, target, managed_sim=frozenset(runs))
+    for name, preview in previews.items():
+        current = read_close_stop_preview(app, name)
+        if (preview.bot_name != name or current.process is not preview.process
+                or current.run_id != preview.run_id
+                or current.live_runtime and not preview.live_runtime
+                or not current.live_positions <= preview.live_positions
+                or not current.sim_positions <= preview.sim_positions):
+            raise RuntimeError(f"{name}: close scope changed; confirm again")
+        if unresolved:
+            _check_managed_sim_claims(name, current.sim_positions)
+    if unresolved and runs != _managed_sim_runs(app, previews, running):
+        raise RuntimeError("Managed SIM run changed during process verification")
+    return unresolved
+
+
+def _approved_fallback_modes(app, previews, unresolved, *, target=None) -> dict[str, list[bool]]:
+    """A partial scan can confirm an empty result, never authorize fallback."""
+    partial = _require_owned_close_target(app, target, stopped_sim=unresolved)
+    modes = {}
+    for name, preview in previews.items():
+        current = read_close_stop_preview(app, name)
+        if (not current.live_positions <= preview.live_positions
+                or not current.sim_positions <= preview.sim_positions):
+            raise RuntimeError(f"{name}: position inventory changed after close confirmation")
+        modes[name] = [mode for mode in (True, False) if current.positions(mode)]
+        if partial:
+            from core.database import get_open_positions_db
+
+            if (modes[name] or current.process is not None or app.bots[name].is_running()
+                    or get_open_positions_db(name) or get_open_positions_db(f"{name} (SIM)")):
+                raise RuntimeError(f"{name}: cannot verify empty inventory after SIM shutdown")
+    return modes
+
+
+@dataclass(frozen=True)
+class StopTarget:
+    """The exact launcher slot shown when the user initiated a stop."""
+    bot: object
+    process: object
+    run_id: str | None
+
+    @classmethod
+    def capture(cls, app, name):
+        bot = getattr(app, "bots", {}).get(name)
+        return cls(bot, getattr(bot, "proc", None), getattr(bot, "run_id", None))
+
+    def current(self, app, name) -> bool:
+        bot = app.bots[name]
+        return (bot is self.bot and getattr(bot, "proc", None) is self.process
+                and getattr(bot, "run_id", None) == self.run_id and bot.is_running())
 
 
 def stop_bot(app, name: str) -> None:
     """Stop ``name``'s subprocess.
 
-      No open positions  stop IMMEDIATELY without any modal dialog.
-        Uses terminate() not graceful  there's nothing to clean up.
-      Open positions  show a position-confirmation dialog; only
-        after the user confirms do we call graceful shutdown.
+    Without positions, request a preserving stop immediately. Otherwise
+    let the operator choose between preserving and closing positions.
 
     The instant-stop path runs off the UI thread (no grab_set busy-modal)
     so the other bot cards stay responsive.
@@ -991,6 +1076,7 @@ def stop_bot(app, name: str) -> None:
         log_to_card(card, "system", f"{name} not running")
         return
 
+    target = StopTarget.capture(app, name)
     #  Check for open positions 
     # CROSS is a futures-type bot (is_futures=True)  it stores positions in
     # futures_state, NOT spot trades.json. Branch on is_futures (not == FUTURES)
@@ -1005,7 +1091,7 @@ def stop_bot(app, name: str) -> None:
             return
         if open_positions:
             # Has positions  confirm dialog blocks until user decides
-            show_futures_stop_dialog(app, name, open_positions)
+            show_futures_stop_dialog(app, name, open_positions, target=target)
             return
     else:
         try:
@@ -1015,20 +1101,18 @@ def stop_bot(app, name: str) -> None:
             show_state_read_error_dialog(app, f"Stop {name}", str(exc))
             return
         if open_spot:
-            show_spot_stop_dialog(app, name, open_spot)
+            show_spot_stop_dialog(app, name, open_spot, target=target)
             return
 
     #  No open positions  instant stop 
-    # We run terminate() in a daemon thread so the UI never blocks even
-    # for the brief ~1s that subprocess.terminate() takes on Windows.
+    # Run the verified shutdown off the UI thread.
     log_to_card(card, "system", "Stopping bot")
 
     def _instant_stop_worker():
         try:
             with bot.exclusive_stop_operation():
-                # graceful_close=False uses terminate() without invoking the
-                # bot's emergency-close handler. Keep restart blocked until
-                # the old OS process is proven dead.
+                if not target.current(app, name):
+                    raise RuntimeError("Bot changed before stop. Confirm again.")
                 stopped_pid = _stop_bot_process_verified(
                     bot,
                     graceful_close=False,
@@ -1332,15 +1416,19 @@ def config_restart_required_reason(app, name: str) -> str:
 
 #  Async workers (run on background threads) 
 
-def async_simple_stop(app, name: str, card: dict, update) -> None:
-    """Keep restart blocked until the verified hard stop is complete."""
+def async_simple_stop(app, name: str, card: dict, update, *, target: StopTarget | None = None) -> None:
+    """Stop only the confirmed run and hold the restart barrier until verified."""
     with app.bots[name].exclusive_stop_operation():
+        if target is not None and not target.current(app, name):
+            update("Bot changed after confirmation. Open the stop dialog again.")
+            _post_ui(app, lambda: log_to_card(card, "warn", "Stop cancelled. Bot run changed."))
+            return
         _async_simple_stop_owned(app, name, card, update)
 
 
 def _async_simple_stop_owned(app, name: str, card: dict, update) -> None:
     """Cleanly stop the runtime WITHOUT closing exchange positions."""
-    update("Hard-stopping bot  positions stay OPEN on exchange")
+    update("Stopping bot. Positions stay open.")
     bot = app.bots[name]
     research_stop = getattr(bot, "_research_serving_run", None) is not None
     try:
@@ -1396,8 +1484,10 @@ def _async_close_and_stop_spot_owned(app, name: str, update, preview=None) -> No
         _post_ui(app, lambda: log_to_card(card, severity, msg))
 
     try:
-        close_modes = (_validate_close_stop_preview(app, name, preview) if preview is not None
-                       else _validated_close_modes_for_action(name))
+        if preview is not None:
+            unresolved = _validate_close_stop_previews(app, {name: preview}, [name], target=name)
+        else:
+            close_modes = _validated_close_modes_for_action(name)
     except Exception as e:
         _write_stderr_best_effort(
             f"[Stop] position mode verification failed: {e}\n"
@@ -1425,7 +1515,9 @@ def _async_close_and_stop_spot_owned(app, name: str, update, preview=None) -> No
     failed: list[str] = []
     try:
         if preview is not None:
-            close_modes = _approved_fallback_modes(app, name, preview)
+            if unresolved and (stopped_pid is None or stopped_pid[1] != preview.run_id):
+                raise RuntimeError("Managed SIM exit could not be verified")
+            close_modes = _approved_fallback_modes(app, {name: preview}, unresolved, target=name)[name]
         for sim_only in close_modes:
             scope = ({"authorized_inventory": preview.positions(sim_only)}
                      if preview is not None else {})
@@ -1466,8 +1558,10 @@ def _async_close_and_stop_futures_owned(
         _post_ui(app, lambda: log_to_card(card, severity, msg))
 
     try:
-        close_modes = (_validate_close_stop_preview(app, name, preview) if preview is not None
-                       else _validated_close_modes_for_action(name))
+        if preview is not None:
+            unresolved = _validate_close_stop_previews(app, {name: preview}, [name], target=name)
+        else:
+            close_modes = _validated_close_modes_for_action(name)
     except Exception as e:
         _write_stderr_best_effort(
             f"[Stop] position mode verification failed: {e}\n"
@@ -1495,7 +1589,9 @@ def _async_close_and_stop_futures_owned(
     failed: list[str] = []
     try:
         if preview is not None:
-            close_modes = _approved_fallback_modes(app, name, preview)
+            if unresolved and (stopped_pid is None or stopped_pid[1] != preview.run_id):
+                raise RuntimeError("Managed SIM exit could not be verified")
+            close_modes = _approved_fallback_modes(app, {name: preview}, unresolved, target=name)[name]
         for sim_only in close_modes:
             scope = ({"authorized_inventory": preview.positions(sim_only)}
                      if preview is not None else {})
