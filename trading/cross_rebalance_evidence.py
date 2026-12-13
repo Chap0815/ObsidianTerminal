@@ -19,6 +19,20 @@ _EARLY_CLOSE_REASONS = frozenset({
 })
 
 
+def configured_risk_scope(*, simulation: bool) -> str:
+    """Use the same CCXT venue identifier as the runtime, without a client."""
+    from config.exchange_config import _ccxt_exchange_class, _get, get_active_exchange_name, supports_futures
+    selected = get_active_exchange_name()
+    if not supports_futures(selected):
+        raise ValueError("unsupported CROSS venue")
+    try:
+        venue = _ccxt_exchange_class(selected).__name__
+    except AttributeError as exc:
+        raise ValueError("unknown CROSS venue") from exc
+    return risk_scope(simulation=simulation, exchange_id=venue,
+                      api_key_identifier=None if simulation else _get("API_KEY", "BITGET_API_KEY"))
+
+
 def risk_scope(*, simulation: bool, exchange_id: str,
                api_key_identifier: str | None = None) -> str:
     if not isinstance(simulation, bool):

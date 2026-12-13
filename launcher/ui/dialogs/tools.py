@@ -4,8 +4,8 @@ win/loss heatmap.
 
 Backtest + optimizer share the same generic "run a tool subprocess,
 stream its stdout into the dialog" engine implemented in
-:func:`run_tool_dialog`. The heatmap is a one-shot DB read with a
-custom-painted grid.
+:func:`run_tool_dialog`. The heatmap reads a snapshot off the Tk thread
+and updates a reusable grid.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from launcher.tool_processes import (
     tool_root_xoption,
 )
 from launcher.ui.components.widgets import (
-    safe_geometry, keyboard_button, AdaptiveActionRow,
+    safe_geometry, keyboard_button, AdaptiveActionRow, _action_columns,
 )
 from launcher.ui.logging_panel import classify_severity
 from launcher.ui.theme import force_dark_titlebar
@@ -673,9 +673,8 @@ def open_optimizer_dialog(app) -> None:
         title="Optimize Parameters",
         tool_name="optimizer",
         description=(
-            "Run the parameter optimizer with K-Fold cross-validation.\n"
-            "Tests many combinations and finds the most robust set.\n"
-            "Quick mode: ~5-15min. Full mode: 30-90min."
+            "Compare parameter combinations with cross-validation. "
+            "Quick mode searches a smaller set of combinations."
         ),
     )
 
@@ -694,14 +693,28 @@ def open_selftest_dialog(app) -> None:
     )
 
 
-def open_heatmap_dialog(app) -> None:
-    """Win/loss heatmap by hour-of-day  day-of-week."""
+def _read_heatmap(bot, result):
+    """The worker owns its SQLite connection and never holds a Tk object."""
     try:
-        from core.database import get_winloss_heatmap  # type: ignore
-    except Exception as e:
-        from tkinter import messagebox
-        messagebox.showerror("Heatmap", f"Database module error: {e}")
-        return
+        from core.database import close_thread_local_conn, get_winloss_heatmap
+
+        try:
+            data = get_winloss_heatmap(bot_name=None if bot == "ALL" else bot, days=30)
+            slots = data.get("by_hour_dow", {})
+        finally:
+            close_thread_local_conn()
+    except Exception:
+        slots = None
+    result.put(slots)
+
+
+def open_heatmap_dialog(app) -> None:
+    """Show a 30-day win/loss heatmap by hour and day of week."""
+    import queue
+    import tkinter as tk
+    from tkinter import font as tkfont
+
+    from launcher.ui.components.widgets import wrap_label_to_width
 
     dlg = ctk.CTkToplevel(app)
     dlg.title("Win/Loss Heatmap")
@@ -711,60 +724,61 @@ def open_heatmap_dialog(app) -> None:
     force_dark_titlebar(dlg)
     safe_geometry(dlg, 960, 620, parent=app)
 
-    # Header
-    ctk.CTkLabel(
-        dlg, text="  Win Rate by Hour  Day-of-Week",
-        font=ctk.CTkFont(FONT_BODY, 16, "bold"),
-        text_color=COLORS["text"]
-    ).pack(pady=(20, 4), padx=24, anchor="w")
+    dlg.bind("<Escape>", lambda _event: dlg.destroy())
 
-    ctk.CTkLabel(
-        dlg,
-        text="Last 30 days  Each cell shows win-rate% (sample size).\n"
-             "Greener = higher win rate  Red = avoid these times.\n"
-             "Empty cells = no trades in that slot.",
-        font=ctk.CTkFont(FONT_BODY, 10),
-        text_color=COLORS["text_dim"], justify="left"
-    ).pack(padx=24, anchor="w", pady=(0, 12))
-
-    # Bot selector
-    sel_frame = ctk.CTkFrame(dlg, fg_color="transparent")
-    sel_frame.pack(fill="x", padx=24, pady=(0, 8))
-
-    ctk.CTkLabel(sel_frame, text="Bot:",
-                  font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-                  text_color=COLORS["text_dim"]
-                  ).pack(side="left", padx=(0, 8))
-
-    bot_var = ctk.StringVar(value="ALL")
-    for label in ("ALL", *BOT_ORDER):
-        color = COLORS.get(label.lower(), COLORS["text"]) if label != "ALL" else COLORS["text"]
-        # Per-bot color when a specific bot is selected, else the neutral
-        # "balanced" emerald as the default checkbox accent. (COLORS has no
-        # "accent" key  use .get with a fallback.)
-        _radio_accent = COLORS.get(label.lower(), COLORS["balanced"])
-        ctk.CTkRadioButton(
-            sel_frame, text=label, variable=bot_var, value=label,
-            font=ctk.CTkFont(FONT_BODY, 10),
-            text_color=color,
-            fg_color=_radio_accent, hover_color=COLORS["panel_hover"]
-        ).pack(side="left", padx=4)
-
-    # Grid container
-    grid_outer = ctk.CTkFrame(dlg, fg_color=COLORS["bg"], corner_radius=8,
-                                 border_width=1, border_color=COLORS["border"])
-    grid_outer.pack(fill="both", expand=True, padx=24, pady=8)
-
-    # Stats label
+    # Reserve the controls before allocating the remaining area to the grid.
+    footer = ctk.CTkFrame(dlg, fg_color="transparent")
+    footer.pack(side="bottom", fill="x", padx=16, pady=10)
+    keyboard_button(footer, text="Close", height=32, width=86,
+                    fg_color=COLORS["panel_hover"], hover_color=COLORS["border"],
+                    command=dlg.destroy).pack(side="right")
+    keyboard_button(footer, text="Refresh", height=32, width=86,
+                    fg_color=COLORS["panel_hover"], hover_color=COLORS["border"],
+                    command=lambda: request()).pack(side="right", padx=8)
     stats_var = ctk.StringVar(value="")
-    ctk.CTkLabel(
-        dlg, textvariable=stats_var,
-        font=ctk.CTkFont(app.mono_font, 10),
-        text_color=COLORS["text_subtle"]
-    ).pack(pady=(0, 8), padx=24, anchor="w")
+    stats = ctk.CTkLabel(footer, textvariable=stats_var, width=0, height=48,
+                         font=ctk.CTkFont(app.mono_font, 11), anchor="w", justify="left",
+                         text_color=COLORS["text_subtle"])
+    stats.pack(side="left", fill="x", expand=True)
+    wrap_label_to_width(stats)
+
+    ctk.CTkLabel(dlg, text="Win rate by hour and weekday",
+                 font=ctk.CTkFont(FONT_BODY, 16, "bold"),
+                 text_color=COLORS["text"]).pack(padx=16, pady=(12, 0), anchor="w")
+    ctk.CTkLabel(dlg, text="Last 30 days · Win rate (%) above trade count · Blank cells have no trades",
+                 font=ctk.CTkFont(FONT_BODY, 11),
+                 text_color=COLORS["text_dim"]).pack(padx=16, anchor="w")
+
+    sel_frame = ctk.CTkFrame(dlg, fg_color="transparent")
+    sel_frame.pack(fill="x", padx=16, pady=8)
+    bot_var = ctk.StringVar(value="ALL")
+    for index, label in enumerate(("ALL", *BOT_ORDER)):
+        sel_frame.grid_columnconfigure(index, weight=1, uniform="bots")
+        ctk.CTkRadioButton(
+            sel_frame, text=label, variable=bot_var, value=label, width=76,
+            font=ctk.CTkFont(FONT_BODY, 11),
+            text_color=COLORS.get(label.lower(), COLORS["text"]),
+            fg_color=COLORS.get(label.lower(), COLORS["balanced"]),
+            hover_color=COLORS["panel_hover"],
+        ).grid(row=0, column=index, sticky="w")
+
+    legend = ctk.CTkFrame(dlg, fg_color="transparent")
+    legend.pack(side="bottom", pady=4)
+    for label, color in [("≤40%", "#dc2626"), ("40–55%", "#1f2937"),
+                         ("≥55%", "#0d7050")]:
+        ctk.CTkFrame(legend, fg_color=color, width=14, height=14).pack(side="left", padx=(8, 2))
+        ctk.CTkLabel(legend, text=label, font=ctk.CTkFont(FONT_BODY, 10),
+                     text_color=COLORS["text_dim"]).pack(side="left")
+
+    grid_outer = ctk.CTkFrame(dlg, fg_color=COLORS["bg"], corner_radius=0)
+    grid_outer.pack(fill="both", expand=True, padx=16, pady=4)
+    message = ctk.CTkLabel(grid_outer, text="", text_color=COLORS["text_dim"])
+    message.pack(fill="both", expand=True)
+    cells = {}
+    inner = None
 
     def _color_for(wr: float, n: int) -> str:
-        """Heat colour based on win-rate. Less saturated when sample size small."""
+        """Heat colour based on win rate."""
         if n == 0:
             return COLORS["bg"]
         if wr >= 0.55:
@@ -786,91 +800,68 @@ def open_heatmap_dialog(app) -> None:
 
     DOW_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
-    def _redraw():
-        for w in grid_outer.winfo_children():
-            w.destroy()
+    def build_grid():
+        # Native labels share a font and the available pixels. In particular,
+        # the 24 columns do not grow beyond the viewport at 125% widget scale.
+        frame = tk.Frame(grid_outer, bg=COLORS["bg"])
+        font = tkfont.Font(root=dlg, family=app.mono_font, size=-11, weight="bold")
 
-        bot_filter = None if bot_var.get() == "ALL" else bot_var.get()
-        try:
-            data = get_winloss_heatmap(bot_name=bot_filter, days=30)
-        except Exception as e:
-            ctk.CTkLabel(grid_outer, text=f"Error loading data: {e}",
-                          text_color=COLORS["danger"]).pack(pady=40)
+        def fit(event):
+            size = max(8, min(round(11 * grid_outer._get_widget_scaling()),
+                              event.width // 70, event.height // 22))
+            if font.cget("size") != -size:
+                font.configure(size=-size)
+
+        frame.bind("<Configure>", fit)
+        for col in range(25):
+            frame.grid_columnconfigure(col, weight=1, uniform="hours")
+        for row in range(8):
+            frame.grid_rowconfigure(row, weight=1, uniform="days")
+            for col in range(25):
+                if row == col == 0:
+                    continue
+                caption = ""
+                if row == 0:
+                    caption = f"{col - 1:02d}"
+                elif col == 0:
+                    caption = DOW_NAMES[row - 1]
+                label = tk.Label(frame, text=caption, font=font, bg=COLORS["bg"],
+                                 fg=COLORS["text_dim"] if caption else "#ffffff",
+                                 width=1, height=1, borderwidth=0, padx=0, pady=0)
+                label.grid(row=row, column=col, sticky="nsew", padx=1, pady=1)
+                if row and col:
+                    cells[row - 1, col - 1] = label
+        return frame
+
+    previous = {}
+
+    def render(hd):
+        nonlocal inner, previous
+        if hd is None:
+            message.configure(text="Error loading data. Select Refresh to try again.",
+                              text_color=COLORS["danger"])
             return
-
-        hd = data.get("by_hour_dow", {})
         if not hd:
-            ctk.CTkLabel(
-                grid_outer,
-                text="  No trade data yet.\n"
-                     "Run some bots and check back after a few trades.",
-                font=ctk.CTkFont(FONT_BODY, 13, "bold"),
-                text_color=COLORS["text_dim"], justify="center"
-            ).pack(pady=80)
-            stats_var.set("")
+            message.configure(text="No trade data for this selection.")
             return
-
-        inner = ctk.CTkFrame(grid_outer, fg_color="transparent")
-        inner.pack(padx=14, pady=14)
-
-        # Header row: hour labels
-        ctk.CTkLabel(inner, text="", width=42).grid(row=0, column=0)
-        for h in range(24):
-            ctk.CTkLabel(
-                inner, text=f"{h:02d}",
-                font=ctk.CTkFont(app.mono_font, 9, "bold"),
-                text_color=COLORS["text_dim"], width=32
-            ).grid(row=0, column=h+1, padx=1, pady=1)
-
-        # Data rows
+        if inner is None:
+            inner = build_grid()
         total_n = 0
         total_w = 0.0
-        for dow in range(7):
-            ctk.CTkLabel(
-                inner, text=DOW_NAMES[dow],
-                font=ctk.CTkFont(app.mono_font, 9, "bold"),
-                text_color=COLORS["text_dim"], width=42, anchor="w"
-            ).grid(row=dow+1, column=0, padx=(0, 4))
-
-            for h in range(24):
-                cell = hd.get((dow, h))
-                if cell:
-                    wr = cell["wr"]
-                    n  = cell["n"]
-                    bg = _color_for(wr, n)
-                    text = f"{int(wr*100)}\n{n}"
-                    total_n += n
-                    total_w += wr * n
-                else:
-                    bg = COLORS["bg"]
-                    text = ""
-
-                f = ctk.CTkFrame(
-                    inner, fg_color=bg, width=32, height=28,
-                    corner_radius=3
-                )
-                f.grid(row=dow+1, column=h+1, padx=1, pady=1)
-                f.grid_propagate(False)
-                if text:
-                    ctk.CTkLabel(
-                        f, text=text,
-                        font=ctk.CTkFont(app.mono_font, 8, "bold"),
-                        text_color="#ffffff"
-                    ).place(relx=0.5, rely=0.5, anchor="center")
-
-        # Legend
-        legend = ctk.CTkFrame(grid_outer, fg_color="transparent")
-        legend.pack(pady=(4, 14))
-        ctk.CTkLabel(legend, text="Win Rate: ",
-                      font=ctk.CTkFont(FONT_BODY, 10, "bold"),
-                      text_color=COLORS["text_dim"]).pack(side="left")
-        for label, color in [("<40%", "#dc2626"), ("40-55%", "#1f2937"),
-                              ("55-70%", "#0d7050"), (">70%", "#0d9b6c")]:
-            box = ctk.CTkFrame(legend, fg_color=color, width=14, height=14)
-            box.pack(side="left", padx=(6, 2))
-            ctk.CTkLabel(legend, text=label,
-                          font=ctk.CTkFont(FONT_BODY, 9),
-                          text_color=COLORS["text_dim"]).pack(side="left")
+        for key, label in cells.items():
+            cell = hd.get(key)
+            if not cell:
+                if key in previous:
+                    label.configure(bg=COLORS["bg"], text="")
+                continue
+            wr, n = cell["wr"], cell["n"]
+            total_n += n
+            total_w += wr * n
+            if cell != previous.get(key):
+                label.configure(bg=_color_for(wr, n), text=f"{int(wr*100)}\n{n}")
+        previous = hd
+        message.pack_forget()
+        inner.pack(fill="both", expand=True)
 
         # Best/worst slots
         sorted_slots = sorted(
@@ -889,32 +880,89 @@ def open_heatmap_dialog(app) -> None:
         if best:
             top = best[0]
             d, h = top[0]
-            stats_text += (f"  Best slot: {DOW_NAMES[d]} {h:02d}:00 "
+            stats_text += (f"\nBest slot: {DOW_NAMES[d]} {h:02d}:00 "
                             f"({top[1]['wr']*100:.0f}% in {top[1]['n']} trades)")
         if worst:
             bad = worst[0]
             d, h = bad[0]
-            stats_text += (f"  Worst slot: {DOW_NAMES[d]} {h:02d}:00 "
+            stats_text += (f"\nWorst slot: {DOW_NAMES[d]} {h:02d}:00 "
                             f"({bad[1]['wr']*100:.0f}% in {bad[1]['n']} trades)")
         stats_var.set(stats_text)
 
-    bot_var.trace_add("write", lambda *_: _redraw())
-    _redraw()
+    # Keep one read in flight. A newer selection supersedes the result without
+    # building a backlog. The dialog owns the timer, including during teardown.
+    generation = 0
+    timer = None
 
-    # Close button
-    btns = ctk.CTkFrame(dlg, fg_color="transparent")
-    btns.pack(side="bottom", fill="x", padx=20, pady=12)
-    keyboard_button(btns, text="Close",
-                   height=34, corner_radius=8, width=110,
-                   font=ctk.CTkFont(FONT_BODY, 12, "bold"),
-                   fg_color="transparent", hover_color=COLORS["panel_hover"],
-                   text_color=COLORS["text_dim"],
-                   border_width=1, border_color=COLORS["border"],
-                   command=dlg.destroy
-                   ).pack(side="right")
+    def poll(result, started):
+        nonlocal timer
+        try:
+            slots = result.get_nowait()
+        except queue.Empty:
+            timer = dlg.after(25, poll, result, started)
+            return
+        timer = None
+        if started != generation:
+            request()
+        else:
+            render(slots)
+
+    def request(*_):
+        nonlocal generation, timer
+        generation += 1
+        stats_var.set("")
+        if inner is not None:
+            inner.pack_forget()
+        message.configure(text="Loading…", text_color=COLORS["text_dim"])
+        message.pack(fill="both", expand=True)
+        if timer is not None:
+            return
+        result = queue.SimpleQueue()
+        worker = threading.Thread(target=_read_heatmap, args=(bot_var.get(), result),
+                                  name="heatmap-read", daemon=True)
+        try:
+            worker.start()
+        except Exception:
+            if thread_definitely_never_started(worker):
+                render(None)
+                return
+        timer = dlg.after(25, poll, result, generation)
+
+    def cancel_poll(event):
+        if event.widget is dlg and timer is not None:
+            dlg.after_cancel(timer)
+
+    dlg.bind("<Destroy>", cancel_poll, add="+")
+    bot_var.trace_add("write", request)
+    request()
 
 
 #  Generic tool runner (backtest + optimizer) 
+
+def _daily_validator(tool_name: str, bot: str) -> tuple[str, str, tuple[str, ...]] | None:
+    """Return the displayed check, module and flags for strategies with daily data."""
+    if tool_name == "selftest":
+        return None
+    if bot == "TREND":
+        if tool_name == "optimizer":
+            return "Trend robustness sweep", "tools.trend_check", ("--sweep",)
+        return "Trend check", "tools.trend_check", ()
+    if bot == "FUTREND":
+        return "Leverage scenarios", "tools.trend_leverage_check", ()
+    if bot == "CROSS":
+        return "Cross-sectional momentum check", "tools.xsec_momentum", ()
+    return None
+
+
+def _layout_tool_choices(row):
+    """Wrap the strategy and day selectors at the actual widget scale."""
+    buttons = row.winfo_children()
+    available = row.winfo_width() / row._get_widget_scaling()
+    columns = _action_columns(available, [button.cget("width") for button in buttons])
+    for index, button in enumerate(buttons):
+        button.grid(row=index // columns, column=index % columns,
+                    sticky="w", padx=(0, 8), pady=3)
+
 
 def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
     """Two-phase tool runner:
@@ -959,18 +1007,22 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
                   font=ctk.CTkFont(FONT_BODY, 16, "bold"),
                   text_color=COLORS["text"]
                   ).pack(pady=(20, 4), padx=24, anchor="w")
-    ctk.CTkLabel(config_frame, text=description,
-                  font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-                  text_color=COLORS["text_muted"], justify="left", wraplength=460
-                  ).pack(pady=(0, 16), padx=24, anchor="w")
+    introduction = ctk.CTkLabel(config_frame, text=description, anchor="w",
+                                font=ctk.CTkFont(FONT_BODY, 11, "bold"),
+                                text_color=COLORS["text_muted"], justify="left", wraplength=460)
+    introduction.pack(pady=(0, 16), padx=24, anchor="w", fill="x")
 
     # Always defined (used by _start_run); the pickers are only shown for
     # tools that actually need a strategy/timeframe. The self-test runs the
     # whole pytest suite and needs neither.
     bot_var = ctk.StringVar(value="TREND")
     days_var = ctk.StringVar(value="30")
+    quick_var = ctk.BooleanVar(value=True)
 
     if tool_name != "selftest":
+        from launcher.ui.components.widgets import wrap_label_to_width
+
+        wrap_label_to_width(introduction)
         # Bot selector
         ctk.CTkLabel(config_frame, text="Strategy",
                       font=ctk.CTkFont(FONT_BODY, 10, "bold"),
@@ -982,11 +1034,13 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
         for bot in BOT_ORDER:
             meta = BOT_META[bot]
             ctk.CTkRadioButton(
-                bot_row, text=bot, variable=bot_var, value=bot,
+                bot_row, text=bot, variable=bot_var, value=bot, width=92,
                 font=ctk.CTkFont(FONT_BODY, 11, "bold"),
                 fg_color=meta["accent"], hover_color=meta["accent_dim"],
                 text_color=COLORS["text_dim"]
-            ).pack(side="left", padx=(0, 12))
+            )
+        _layout_tool_choices(bot_row)
+        bot_row.bind("<Configure>", lambda _event: _layout_tool_choices(bot_row), add="+")
 
         # Days
         ctk.CTkLabel(config_frame, text="Historical days",
@@ -996,48 +1050,51 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
 
         days_row = ctk.CTkFrame(config_frame, fg_color="transparent")
         days_row.pack(fill="x")
+        days_row.bind("<Configure>", lambda _event: _layout_tool_choices(days_row), add="+")
+
+        if tool_name == "optimizer":
+            quick_switch = ctk.CTkSwitch(
+                config_frame, text="Quick mode", variable=quick_var,
+                font=ctk.CTkFont(FONT_BODY, 11, "bold"),
+                text_color=COLORS["text_dim"], progress_color=COLORS["aggressive"],
+            )
 
         # Window presets depend on the selected strategy's underlying tool:
         # FUTURES/SPOT run the hourly backtester (short windows are meaningful);
         # TREND/FUTREND/CROSS run daily validators (TREND's SMA200 needs ~200
         # daily bars), so 7-90d would just return "No data". Rebuild the buttons
         # whenever the strategy changes and snap days_var to a valid value.
-        _DAILY_TOOLS = {"TREND", "FUTREND", "CROSS"}
         _DAY_PRESETS = {"hourly": (["7", "14", "30", "60", "90"], "30"),
                         "daily":  (["365", "730", "1095"], "365")}
 
-        def _rebuild_days(*_):
+        def _select_strategy(*_):
+            bot = bot_var.get()
+            validator = _daily_validator(tool_name, bot)
+            if tool_name == "optimizer":
+                if validator:
+                    quick_switch.pack_forget()
+                else:
+                    quick_switch.pack(pady=(16, 8), anchor="w")
+            if validator:
+                introduction.configure(text=f"{bot} · {validator[0]} using daily data.")
+            else:
+                introduction.configure(text=description)
             for _w in days_row.winfo_children():
                 _w.destroy()
-            choices, default = _DAY_PRESETS[
-                "daily" if bot_var.get() in _DAILY_TOOLS else "hourly"]
+            choices, default = _DAY_PRESETS["daily" if validator else "hourly"]
             if days_var.get() not in choices:
                 days_var.set(default)
             for d in choices:
                 ctk.CTkRadioButton(
-                    days_row, text=f"{d}d", variable=days_var, value=d,
+                    days_row, text=f"{d}d", variable=days_var, value=d, width=76,
                     font=ctk.CTkFont(FONT_BODY, 11, "bold"),
                     fg_color=COLORS["purple"], hover_color=COLORS["purple_dim"],
                     text_color=COLORS["text_dim"]
-                ).pack(side="left", padx=(0, 12))
+                )
+            _layout_tool_choices(days_row)
 
-        _rebuild_days()
-        bot_var.trace_add("write", _rebuild_days)
-
-    # Optimizer: quick mode
-    quick_var = ctk.BooleanVar(value=True)
-    if tool_name == "optimizer":
-        ctk.CTkLabel(config_frame, text="Mode",
-                      font=ctk.CTkFont(FONT_BODY, 10, "bold"),
-                      text_color=COLORS["text_muted"]
-                      ).pack(pady=(16, 4), anchor="w")
-        ctk.CTkSwitch(
-            config_frame, text="Quick mode (faster, smaller search space)",
-            variable=quick_var,
-            font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-            text_color=COLORS["text_dim"],
-            progress_color=COLORS["aggressive"]
-        ).pack(pady=(0, 8), anchor="w")
+        _select_strategy()
+        bot_var.trace_add("write", _select_strategy)
 
     #  PHASE 2: output frame (initially hidden) 
     output_frame = ctk.CTkFrame(dlg, fg_color="transparent")
@@ -1748,11 +1805,13 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
         # Enlarge window so the log has room (clamped to usable screen)
         safe_geometry(dlg, 780, 680, parent=app)
 
-        mode_str = " (Quick)" if tool_name == "optimizer" and quick_var.get() else ""
+        validator = _daily_validator(tool_name, bot)
+        quick = tool_name == "optimizer" and not validator and quick_var.get()
         if tool_name == "selftest":
             run_label_var.set("Self-Test  invariant suite or package smoke")
         else:
-            run_label_var.set(f"{tool_name.title()}  {bot}  {days}d{mode_str}")
+            run_name = validator[0] if validator else tool_name.title()
+            run_label_var.set(f"{run_name}  {bot}  {days}d{' (Quick)' if quick else ''}")
 
         # Clear any previous log
         log_text.configure(state="normal")
@@ -1765,7 +1824,7 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
                 "otherwise package integrity smoke. Live output below:"
             )
         else:
-            _append_line(f"Starting {tool_name} for {bot} on {days} days of data...")
+            _append_line(f"Starting {run_name} for {bot} on {days} days of data...")
             _append_line("This may take a few minutes. Live output below:")
         _append_line("" * 60)
 
@@ -1792,16 +1851,6 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
             env["PYTHONUTF8"]       = "1"
             env["PYTHONUNBUFFERED"] = "1"  # required for live output
 
-            # TREND, CROSS and FUTREND are NOT the generic momentum strategy the
-            # backtester/optimizer model  route each to the validator that runs
-            # its ACTUAL live signal. TREND  trend_check (SMA-ensemble is_in_trend,
-            # closed candles only); CROSS  xsec_momentum; FUTREND  leverage curve.
-            # These validators take only [days]; the optimizer path adds --sweep so
-            # TREND shows its robustness sweep instead of the momentum grid.
-            _alt_tool = {"TREND":   "tools.trend_check",
-                         "FUTREND": "tools.trend_leverage_check",
-                         "CROSS":   "tools.xsec_momentum"}.get(bot)
-
             base_cmd = [
                 _get_python_exe(),
                 "-u",
@@ -1811,10 +1860,9 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
             ]
             if tool_name == "selftest":
                 cmd = [*base_cmd, "tools.selftest"]
-            elif _alt_tool:
-                cmd = [*base_cmd, _alt_tool, days]
-                if tool_name == "optimizer" and bot == "TREND":
-                    cmd.append("--sweep")
+            elif validator:
+                _, module, flags = validator
+                cmd = [*base_cmd, module, days, *flags]
             elif tool_name == "backtest":
                 cmd = [*base_cmd, "tools.backtester", bot, days]
                 # Read current parameters from bot_config.json and pass
@@ -1830,7 +1878,7 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
                     _append_line(f"[WARN] bot_config.json nicht gelesen: {_e}  nutze Defaults")
             else:
                 cmd = [*base_cmd, "tools.optimizer", bot, days]
-                if quick_var.get():
+                if quick:
                     cmd.append("--quick")
                 if bot == "FUTURES":
                     try:

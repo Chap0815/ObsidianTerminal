@@ -1068,6 +1068,11 @@ def mode_switch_blockers(bot_name: str) -> list[str]:
     try:
         from core.database import get_connection
         conn = get_connection()
+        if bot_name == "CROSS":
+            from trading.cross_rebalance_evidence import cross_epoch_local_blockers
+            # CROSS-only namespaces, including recovery artifacts in either mode.
+            blockers.extend(reason for reason in cross_epoch_local_blockers(conn, simulation=True)
+                            if reason in {"entry_recovery", "reservations", "cross_operation"})
         rows = conn.execute(
             """SELECT COUNT(*) AS n FROM bot_open_positions
                WHERE bot_name=?
@@ -1184,21 +1189,13 @@ def get_open_spot_positions(bot_name: str,
             positions.append(_invalid_spot_position_row(
                 sym, d, detail, bool(effective_sim)))
             continue
-        highest = (
-            _positive_finite(d.get("highest_price") or d.get("highest"))
-            or buy_price
-        )
-        # ``last_price`` is set by Monitor on every tick (V2)  the best
-        # "current" estimate when ticker fetch failed in the launcher.
-        last_price = _positive_finite(d.get("last_price"))
-        # Without a last_price snapshot, fall back to highest (more
-        # accurate than buy_price for the "Now" column).
-        current_price = last_price if last_price is not None else highest
-        # Compute unrealized PnL here so the spot stop dialog has it. Gross
-        # (fee-free) is fine for a quick pre-close estimate; uses the monitor's
-        # last_price snapshot (current_price).
-        unreal_pnl = amount * (current_price - buy_price)
-        unreal_pct = (current_price - buy_price) / buy_price * 100.0
+        # The high-water mark belongs to the trailing stop. Only a monitor
+        # quote or a successful ticker refresh supplies the current value.
+        current_price = _positive_finite(d.get("last_price"))
+        unreal_pnl = unreal_pct = None
+        if current_price is not None:
+            unreal_pnl = amount * (current_price - buy_price)
+            unreal_pct = (current_price - buy_price) / buy_price * 100.0
         unverified = ("entry_price_unverified" in d and
                       d["entry_price_unverified"] is not False)
         accounting_pending = ("verified_flat_pending_accounting" in d and
@@ -2517,8 +2514,11 @@ def _direct_close_remaining_futures(
                 pending_margin = _positive_finite(
                     p.get("margin_usdt") or p.get("invested_usdt"))
                 pending_leverage = _positive_finite(p.get("leverage", 1.0))
-                pending_liq = _non_negative_finite(
-                    p.get("liquidation_price", 0.0))
+                has_frozen_liq = (bot_name == "FUTURES" and sim_only
+                                  and "accounting_pending_liquidation_price" in pending_retry_state)
+                frozen_liq = pending_retry_state.get("accounting_pending_liquidation_price")
+                pending_liq = (_finite_float(frozen_liq) if has_frozen_liq
+                               else _non_negative_finite(p.get("liquidation_price", 0.0)))
                 pending_funding = _finite_float(
                     0.0 if p.get("accounting_pending_funding_paid") is None
                     else p.get("accounting_pending_funding_paid"))
@@ -2681,7 +2681,7 @@ def _direct_close_remaining_futures(
                     or pending_pnl is None
                     or pending_margin is None
                     or pending_leverage is None
-                    or pending_liq is None
+                    or (pending_liq is None and (not has_frozen_liq or frozen_liq is not None))
                     or pending_funding is None
                     or pending_fees is None
                 ):

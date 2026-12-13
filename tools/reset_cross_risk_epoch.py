@@ -31,7 +31,10 @@ from trading.cross_rebalance_evidence import (  # noqa: E402
 MAX_WINDOWS = 512
 MAX_PRIVATE_CALLS = MAX_WINDOWS + 16
 MAX_WINDOW_MS = 90 * 24 * 3600 * 1000
-TOTAL_TIMEOUT_SECONDS = 120.0
+# The administrative MEXC scan is sequential and covers every required plan
+# window. The final position/order reread and database freshness checks still
+# apply immediately before the epoch can commit.
+TOTAL_TIMEOUT_SECONDS = 240.0
 PRIVATE_CALL_SPACING_SECONDS = 0.125  # <=16 calls/2s, below venue's20/2s
 
 # Classic Bitget's pending APIs default to three months. Never treat that
@@ -701,7 +704,8 @@ def _local_snapshot(*, simulation):
 
 def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
     from bot_utils.sim_flag import read_simulation_flag
-    from config.exchange_config import get_active_exchange_name, get_futures_exchange_connection
+    from config.exchange_config import get_futures_exchange_connection
+    from trading.cross_rebalance_evidence import configured_risk_scope
     from core import database as db
     from core.clock import now_ms
     from core.cross_bot import CrossBot, _encode_rebalance_state
@@ -716,6 +720,8 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
                   or len(reason) > 400 or expected_old_sha256 is None):
         raise ResetVeto("explicit_epoch_reason_and_expected_hash_required")
     with update_lifecycle_lock(PROJECT_ROOT, fail_when_locked=True, timeout=0.0):
+        if read_simulation_flag("CROSS") is not simulation:
+            raise ResetVeto("configured_mode_mismatch")
         _require_processes_stopped()
         initial = _local_snapshot(simulation=simulation)
         if reset and expected_old_sha256 != initial["old_sha256"]:
@@ -725,7 +731,7 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
         outcome = None
         try:
             if simulation:
-                scope = risk_scope(simulation=True, exchange_id=get_active_exchange_name())
+                scope = configured_risk_scope(simulation=True)
             else:
                 exchange = get_futures_exchange_connection()
                 # Only this CLI-owned client is changed; never exchange settings.
@@ -739,6 +745,8 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
             final = _local_snapshot(simulation=simulation)
             if final != initial:
                 raise ResetVeto("local_evidence_changed")
+            if read_simulation_flag("CROSS") is not simulation:
+                raise ResetVeto("configured_mode_mismatch")
             if not reset:
                 outcome = {"status": "eligible_new_epoch", "mode": "SIM" if simulation else "LIVE",
                            "old_sha256": final["old_sha256"], "historical_returns_verified": False}

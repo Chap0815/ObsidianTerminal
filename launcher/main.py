@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections import deque
 import io
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -47,6 +48,7 @@ from launcher.config.settings import (  # noqa: E402 - barrier above
     PROJECT_ROOT,
     _get_python_exe,
 )
+from launcher.supervisor import _HIDDEN_CONSOLE_OPTION, launcher_command  # noqa: E402
 
 
 class _BoundedTextStream:
@@ -308,41 +310,47 @@ def _ensure_std_streams() -> None:
         except Exception:
             return _BoundedMemoryTextStream()
 
-    if sys.stderr is None or sys.stdout is None:
+    # Hidden python.exe exposes console handles, but no operator can see
+    # them. Keep the same bounded diagnostic stream as the pythonw entry.
+    hidden_console = sys._xoptions.get(_HIDDEN_CONSOLE_OPTION) is True
+    if hidden_console or sys.stderr is None or sys.stdout is None:
         # One shared handle avoids Windows rotation/truncation races between
         # independently opened stdout and stderr streams.
         fallback = _open_fallback()
-        if sys.stderr is None:
+        if hidden_console or sys.stderr is None:
             sys.stderr = fallback
-        if sys.stdout is None:
+        if hidden_console or sys.stdout is None:
             sys.stdout = fallback
 
 
 def _relaunch_windowless() -> bool:
-    """On Windows, if the launcher was started under console ``python.exe``,
-    relaunch it under ``pythonw.exe`` (no console) and return True so the caller
-    exits. Guarantees no CMD window stays open regardless of HOW it was started
-    (a .bat fallback, a broken ``.pyw`` file association, or ``python
-    launcher.pyw``). Set ``OBSIDIAN_NO_REEXEC=1`` to keep the console for
-    debugging."""
+    """Give direct Windows launches the same hidden console as the supervisor.
+
+    A supervised UI must remain the child observed by the supervisor.
+    OBSIDIAN_NO_REEXEC=1 keeps a direct debugging session attached.
+    """
+    supervised = os.environ.pop("OBSIDIAN_SUPERVISED", None) == "1"
     if sys.platform != "win32":
         return False
-    if os.environ.get("OBSIDIAN_NO_REEXEC") == "1":
+    if (
+        supervised
+        or sys._xoptions.get(_HIDDEN_CONSOLE_OPTION) is True
+        or os.environ.get("OBSIDIAN_NO_REEXEC") == "1"
+    ):
         return False
     exe = sys.executable or ""
-    if os.path.basename(exe).lower() != "python.exe":
-        return False  # already pythonw / frozen  leave it
-    pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
-    entry = os.path.join(PROJECT_ROOT, "launcher.pyw")
-    if not (os.path.isfile(pythonw) and os.path.isfile(entry)):
-        return False  # can't relaunch  run as-is
+    if os.path.basename(exe).lower() not in {"python.exe", "pythonw.exe"}:
+        return False
+    command = launcher_command(Path(PROJECT_ROOT))
+    if os.path.basename(command[0]).lower() != "python.exe" or not os.path.isfile(command[-1]):
+        return False  # No usable console interpreter or launcher entry point.
     spawned = None
     try:
         with process_start_guard(PROJECT_ROOT):
             spawned = subprocess.Popen(
-                [pythonw, entry], cwd=PROJECT_ROOT,
+                command, cwd=PROJECT_ROOT,
                 creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True,
-                env=dict(os.environ, OBSIDIAN_NO_REEXEC="1"))
+            )
         return True
     except UpdateInProgressError:
         # The updater can claim its lifecycle lock after the module-level
@@ -524,7 +532,7 @@ def _setup_wizard_is_running(wizard_path: str, *, process_iter=None) -> bool:
 
 
 def main() -> None:
-    # No console window, however we were launched (relaunch under pythonw).
+    # Direct starts may need to acquire the hidden console used by the supervisor.
     if _relaunch_windowless():
         return
 

@@ -520,7 +520,7 @@ class BoundedLogQueue:
             self._record_drop(dropped_priority)
             self._append_item(item, priority)
 
-    def get_nowait(self) -> str:
+    def get_nowait(self, *, prefer_error: bool = False) -> str:
         with self._lock:
             has_drops = bool(
                 self._dropped_routine or self._dropped_important
@@ -552,7 +552,10 @@ class BoundedLogQueue:
             if not self._items:
                 raise queue.Empty
             self._force_item_before_drop_summary = False
-            item_id = next(iter(self._items))
+            # One reserved read per display batch keeps failures visible even
+            # behind a long routine backlog. Other reads remain chronological.
+            important = self._priority_items[3]
+            item_id = next(iter(important if prefer_error and important else self._items))
             item, _priority = self._remove_item(item_id)
             return item
 

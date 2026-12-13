@@ -754,8 +754,11 @@ class ObsidianApp(ctk.CTk):
     def __init__(self):
         _set_windows_app_id()
         super().__init__()
+        # The launcher applies its own dark title bar. Avoid CTk hiding and
+        # remapping the entire populated window on entry to mainloop().
+        self._deactivate_windows_window_header_manipulation = True
         _set_window_icon(self)
-        self.bind_all("<Map>", _apply_mapped_window_icon, add="+")
+        self.bind_class("Toplevel", "<Map>", _apply_mapped_window_icon, add="+")
 
         self._ui_owner_thread = threading.get_ident()
         self._ui_dispatch_queue: queue.Queue[tuple[int, object]] = (
@@ -861,6 +864,9 @@ class ObsidianApp(ctk.CTk):
         ui_cfg = self.config.get("UI", {})
         self._visible = {bot: (bot in ui_cfg.get("VISIBLE_BOTS", list(BOT_ORDER)))
                           for bot in BOT_ORDER}
+        self._saved_visibility = self._visible
+        self._visibility_lock = threading.Lock()
+        self._visibility_pending = None
 
         if HAS_PSUTIL:
             with suppress(Exception):
@@ -875,7 +881,6 @@ class ObsidianApp(ctk.CTk):
         self._training_status_busy = False
         self._training_status_after_id = None
         self.after(100, self._refresh_training_status)
-        self._apply_initial_visibility()
         self._set_content_minsize()
         self._refresh_tick()
         self._pulse()
@@ -1573,11 +1578,28 @@ class ObsidianApp(ctk.CTk):
             scrollbar_button_hover_color=COLORS["text_muted"],
         )
         main.grid(row=0, column=0, sticky="nsew")
-        self._current_card_columns = self.MAX_CARD_COLUMNS
-        for i in range(self.MAX_CARD_COLUMNS):
-            main.grid_columnconfigure(i, weight=1)
         self.main_frame = main
         self._bind_card_area_mousewheel(main)
+
+        def reveal_tab_target(event):
+            # Tk sends TraverseIn only to the final keyboard target. Ordinary
+            # clicks and intermediate FocusIn events must not move the view.
+            target = event.widget
+            parent = getattr(target, "master", None)
+            while parent is not None:
+                if isinstance(parent, ctk.CTkScrollableFrame):
+                    canvas = parent._parent_canvas
+                    top = target.winfo_rooty() - canvas.winfo_rooty()
+                    bottom = top + target.winfo_height()
+                    height = canvas.winfo_height()
+                    if top < 0:
+                        canvas.yview_scroll(top - 8, "units")
+                    elif bottom > height:
+                        canvas.yview_scroll(bottom - height + 8, "units")
+                    target = canvas
+                parent = getattr(parent, "master", None)
+
+        self.bind("<<TraverseIn>>", reveal_tab_target, add="+")
 
         for col, bot in enumerate(BOT_ORDER):
             self.cards[bot] = self._build_bot_card(main, bot, col)
@@ -1588,6 +1610,9 @@ class ObsidianApp(ctk.CTk):
             on_research_finish=self._research_finished,
             on_research_cancel=self._cancel_research)
         self.training_panel.set_cards(training_status_cards(None))
+        # CTk scrollbars flush pending geometry during construction. Place
+        # cards only once the viewport and persisted visibility are known.
+        self._current_card_columns = self._card_columns_for_width(main._parent_canvas.winfo_width())
         main.bind("<Configure>", self._on_main_resize, add="+")
         self._refresh_visibility_layout()
 
@@ -1815,11 +1840,11 @@ class ObsidianApp(ctk.CTk):
         def _leave(_event=None):
             state["inside"] = False
 
-        # Bind immediately: users often start the wheel over a child widget,
-        # where the scroll frame itself may never receive the first Enter event.
-        self.bind_all("<MouseWheel>", _wheel, add="+")
-        self.bind_all("<Button-4>", _wheel, add="+")
-        self.bind_all("<Button-5>", _wheel, add="+")
+        # Handle main-window descendants before CTk's application-wide binding.
+        # Other toplevel windows keep their own wheel handling.
+        self.bind("<MouseWheel>", _wheel, add="+")
+        self.bind("<Button-4>", _wheel, add="+")
+        self.bind("<Button-5>", _wheel, add="+")
         frame.bind("<Enter>", _enter)
         frame.bind("<Leave>", _leave)
 
@@ -1876,24 +1901,16 @@ class ObsidianApp(ctk.CTk):
 
         card = ctk.CTkFrame(parent, fg_color=COLORS["panel"], corner_radius=14,
                              border_width=1, border_color=COLORS["border"])
-        # Initial placement is corrected by _refresh_visibility_layout after
-        # all cards exist and persisted visibility is known.
-        grid_col = col % self.MAX_CARD_COLUMNS
-        grid_row = col // self.MAX_CARD_COLUMNS
-        # Fill the grid row; the log absorbs differences in header height.
-        card.grid(row=grid_row, column=grid_col, sticky="nsew", padx=8, pady=(0, 14))
         card.grid_columnconfigure(0, weight=1)
-        # Row 3 (params) and row 9 (log) share vertical space. The cards area
-        # scrolls, so five expanded bot cards keep their natural height instead
-        # of clipping parameter rows on smaller displays.
+        # Transparent layout frames need no rounded-corner canvas shapes.
 
         #  ROW 0: Header 
-        head = ctk.CTkFrame(card, fg_color="transparent")
+        head = ctk.CTkFrame(card, fg_color="transparent", corner_radius=0)
         head.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 6))
         head.grid_columnconfigure(0, weight=1)
         head.grid_columnconfigure(1, weight=0)
 
-        name_block = ctk.CTkFrame(head, fg_color="transparent")
+        name_block = ctk.CTkFrame(head, fg_color="transparent", corner_radius=0)
         name_block.grid(row=0, column=0, rowspan=2, sticky="nw")
         ctk.CTkLabel(name_block, text=meta["label"],
                       font=ctk.CTkFont(self.display_font, 21, "bold"),
@@ -1904,7 +1921,7 @@ class ObsidianApp(ctk.CTk):
         ctk.CTkFrame(name_block, fg_color=COLORS["violet"], height=3, width=48,
                       corner_radius=2).pack(anchor="w", pady=(5, 2))
 
-        subtitle_row = ctk.CTkFrame(name_block, fg_color="transparent")
+        subtitle_row = ctk.CTkFrame(name_block, fg_color="transparent", corner_radius=0)
         subtitle_row.pack(anchor="w", pady=(2, 0))
         capture_label = capture_tooltip = None
         if name == "FUTURES":
@@ -1921,7 +1938,7 @@ class ObsidianApp(ctk.CTk):
                           text_color=COLORS["text_muted"], height=18
                           ).pack(side="left")
 
-        status_row = ctk.CTkFrame(head, fg_color="transparent")
+        status_row = ctk.CTkFrame(head, fg_color="transparent", corner_radius=0)
         status_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
         led = ctk.CTkLabel(status_row, text="●",
                             font=ctk.CTkFont(FONT_BODY, 14, "bold"),
@@ -1956,7 +1973,7 @@ class ObsidianApp(ctk.CTk):
         # Keep the shared scaled action-row footprint even for the mechanical
         # Trend card. Default empty CTk frames request 200px; 30 matches the
         # real buttons without a dummy control or a large empty header.
-        action_frame = ctk.CTkFrame(head, fg_color="transparent", width=1, height=30)
+        action_frame = ctk.CTkFrame(head, fg_color="transparent", corner_radius=0, width=1, height=30)
         action_frame.grid(row=1, column=1, sticky="ne", padx=(12, 0), pady=(8, 0))
 
         prompt_btn = None
@@ -2046,11 +2063,11 @@ class ObsidianApp(ctk.CTk):
                                     border_width=1, border_color=COLORS["border_soft"])
         hero_wrap.grid(row=2, column=0, sticky="ew", padx=18, pady=(4, 10))
 
-        hero = ctk.CTkFrame(hero_wrap, fg_color="transparent")
+        hero = ctk.CTkFrame(hero_wrap, fg_color="transparent", corner_radius=0)
         hero.pack(fill="x", padx=14, pady=10)
         hero.grid_columnconfigure(0, weight=1)
 
-        pnl_block = ctk.CTkFrame(hero, fg_color="transparent")
+        pnl_block = ctk.CTkFrame(hero, fg_color="transparent", corner_radius=0)
         pnl_block.grid(row=0, column=0, sticky="w")
         pnl_title_var = ctk.StringVar(value="REALIZED")
         ctk.CTkLabel(pnl_block, textvariable=pnl_title_var,
@@ -2059,7 +2076,7 @@ class ObsidianApp(ctk.CTk):
                       ).pack(fill="x", pady=(0, 3))
 
         # Profit inline mit USDT-Suffix daneben (statt darunter)
-        pnl_row = ctk.CTkFrame(pnl_block, fg_color="transparent")
+        pnl_row = ctk.CTkFrame(pnl_block, fg_color="transparent", corner_radius=0)
         pnl_row.pack(anchor="w")
         pnl_var = ctk.StringVar(value="+0.00")
         pnl_lbl = ctk.CTkLabel(pnl_row, textvariable=pnl_var,
@@ -2072,7 +2089,7 @@ class ObsidianApp(ctk.CTk):
                       ).pack(side="left", anchor="s", pady=(0, 6))
 
         #  Unrealized PnL (Live-Wert offener Positionen) 
-        unr_row = ctk.CTkFrame(pnl_block, fg_color="transparent")
+        unr_row = ctk.CTkFrame(pnl_block, fg_color="transparent", corner_radius=0)
         unr_row.pack(anchor="w", pady=(4, 0))
         unrealized_title = ctk.CTkLabel(unr_row, text="UNREALIZED",
                       font=ctk.CTkFont(FONT_BODY, 11, "bold"),
@@ -2098,7 +2115,7 @@ class ObsidianApp(ctk.CTk):
                         delay_ms=400)
 
         # 4 Mini-Stats  kompakter und ohne eigene Container
-        stats = ctk.CTkFrame(hero, fg_color="transparent")
+        stats = ctk.CTkFrame(hero, fg_color="transparent", corner_radius=0)
         stats.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         for column in range(5):
             stats.grid_columnconfigure(column, weight=1, uniform="metrics")
@@ -2114,7 +2131,7 @@ class ObsidianApp(ctk.CTk):
                        ("TODAY", today_var, COLORS["text"]),
                        ("WIN-%", wr_var, COLORS["text"])]
         for col_i, (label, var, col_color) in enumerate(cells_data):
-            cell = ctk.CTkFrame(stats, fg_color="transparent")
+            cell = ctk.CTkFrame(stats, fg_color="transparent", corner_radius=0)
             cell.grid(row=0, column=col_i, sticky="nsew", padx=3)
             stat_label = ctk.CTkLabel(cell, text=label,
                           font=ctk.CTkFont(self.display_font, 11, "bold"),
@@ -2138,7 +2155,7 @@ class ObsidianApp(ctk.CTk):
         #  PAYOFF-Zelle (-Win / |-Loss|)  die Edge-Kennzahl 
         payoff_var  = ctk.StringVar(value="")
         payoff_detail = ctk.StringVar(value="")
-        payoff_cell = ctk.CTkFrame(stats, fg_color="transparent")
+        payoff_cell = ctk.CTkFrame(stats, fg_color="transparent", corner_radius=0)
         payoff_cell.grid(row=0, column=len(cells_data), sticky="nsew", padx=3)
         ctk.CTkLabel(payoff_cell, text="PAYOFF",
                       font=ctk.CTkFont(FONT_BODY, 11, "bold"),
@@ -2168,7 +2185,7 @@ class ObsidianApp(ctk.CTk):
                           text_color=COLORS["text_muted"], height=34,
                           anchor="w", justify="left", width=1)
         else:
-            today_note = ctk.CTkFrame(hero, fg_color="transparent", width=1, height=34)
+            today_note = ctk.CTkFrame(hero, fg_color="transparent", corner_radius=0, width=1, height=34)
         today_note.grid(row=2, column=0, sticky="ew", pady=(4, 0))
         if today_observed_var is None:
             today_note.grid_remove()
@@ -2180,7 +2197,7 @@ class ObsidianApp(ctk.CTk):
         spark_wrap.grid(row=4, column=0, sticky="ew", padx=18, pady=(8, 2))
         spark_wrap.grid_columnconfigure(0, weight=1)
 
-        spark_head = ctk.CTkFrame(spark_wrap, fg_color="transparent")
+        spark_head = ctk.CTkFrame(spark_wrap, fg_color="transparent", corner_radius=0)
         spark_head.grid(row=0, column=0, sticky="ew", padx=12, pady=(4, 0))
         ctk.CTkLabel(spark_head, text="PNL TREND",
                       font=ctk.CTkFont(self.display_font, 10, "bold"),
@@ -2232,13 +2249,13 @@ class ObsidianApp(ctk.CTk):
 
         # Actions directly follow the bot identity and runtime state. The
         # original callbacks and refresh-controlled enabled states are retained.
-        actions = ctk.CTkFrame(card, fg_color="transparent", height=46)
+        actions = ctk.CTkFrame(card, fg_color="transparent", corner_radius=0, height=46)
         actions.grid(row=1, column=0, sticky="ew", padx=18, pady=(4, 10))
         actions.grid_propagate(False)
         actions.pack_propagate(False)
 
         # Container mit pack  die 3 Buttons teilen sich die Breite gleich auf
-        btn_row = ctk.CTkFrame(actions, fg_color="transparent")
+        btn_row = ctk.CTkFrame(actions, fg_color="transparent", corner_radius=0)
         btn_row.pack(fill="both", expand=True)
 
         start_btn = keyboard_button(
@@ -2283,13 +2300,13 @@ class ObsidianApp(ctk.CTk):
         # Log has weight=1 (half of params' weight=2) with a compact minimum, so
         # the log and the params section scale together instead of the log
         # taking a fixed slice and clipping the bottom parameter rows.
-        log_outer = ctk.CTkFrame(card, fg_color="transparent")
+        log_outer = ctk.CTkFrame(card, fg_color="transparent", corner_radius=0)
         log_outer.grid(row=9, column=0, sticky="nsew", padx=22, pady=(6, 12))
         card.grid_rowconfigure(9, weight=1, minsize=118)
         log_outer.grid_columnconfigure(0, weight=1)
         log_outer.grid_rowconfigure(1, weight=1)
 
-        log_head = ctk.CTkFrame(log_outer, fg_color="transparent")
+        log_head = ctk.CTkFrame(log_outer, fg_color="transparent", corner_radius=0)
         log_head.grid(row=0, column=0, sticky="ew", pady=(0, 6))
 
         ctk.CTkLabel(log_head, text="ACTIVITY LOG",
@@ -2530,15 +2547,6 @@ class ObsidianApp(ctk.CTk):
         bottom = 0 if row == last_row else 14
         return (left, right), (top, bottom)
 
-    #  Visibility
-
-    def _apply_initial_visibility(self):
-        """Apply config visibility and pill state on startup."""
-        for bot in BOT_ORDER:
-            self._update_pill_appearance(bot)
-        # Re-apply all together for consistent layout.
-        self._refresh_visibility_layout()
-
     def _close_parameter_editor(self, window, name: str, *, after_close=None) -> bool:
         if self._parameter_editor != (name, window):
             return True
@@ -2638,16 +2646,24 @@ class ObsidianApp(ctk.CTk):
             canvas.bind("<Configure>", lambda event: canvas.itemconfigure(pane, width=event.width))
 
             def wheel(event):
-                if event.delta:
-                    canvas.yview_scroll(-int(event.delta / abs(event.delta)) * 48, "units")
+                if event.num == 4 or event.delta > 0:
+                    canvas.yview_scroll(-48, "units")
+                elif event.num == 5 or event.delta < 0:
+                    canvas.yview_scroll(48, "units")
+                else:
+                    return None
+                return "break"
 
             def reveal(event):
-                widget = target = event.widget
-                while widget is not None and widget is not params:
-                    if isinstance(widget, ParamRow):
-                        target = widget
-                    widget = getattr(widget, "master", None)
-                if widget is None:
+                target = event.widget
+                # Tk emits intermediate FocusIn events for the entire parent
+                # chain. Only a control inside the parameter pane can scroll it.
+                while target is not None and target is not params:
+                    parent = getattr(target, "master", None)
+                    if parent is params:
+                        break
+                    target = parent
+                if target is None or target is params:
                     return
                 content_height = params.winfo_height()
                 top = target.winfo_rooty() - params.winfo_rooty()
@@ -2660,8 +2676,8 @@ class ObsidianApp(ctk.CTk):
                     canvas.yview_moveto((bottom - height + 8) / max(1, content_height))
 
             window.bind("<MouseWheel>", wheel)
-            window.bind("<Button-4>", lambda _event: canvas.yview_scroll(-48, "units"))
-            window.bind("<Button-5>", lambda _event: canvas.yview_scroll(48, "units"))
+            window.bind("<Button-4>", wheel)
+            window.bind("<Button-5>", wheel)
             window.bind("<FocusIn>", reveal, add="+")
             fields = self._build_parameter_fields(params, name, accent)
 
@@ -2790,23 +2806,11 @@ class ObsidianApp(ctk.CTk):
                 command=lambda: self._apply_futrend_coverage_policy_setup(policy_value, policy_status)).pack(anchor='w', pady=3)
 
     def _toggle_visibility(self, bot: str):
-        """Toggle visible/hidden."""
-        previous = self._visible.get(bot, True)
-        self._visible[bot] = not self._visible.get(bot, True)
+        """Publish a new snapshot so an older save cannot undo this click."""
+        self._visible = {**self._visible, bot: not self._visible.get(bot, True)}
         self._update_pill_appearance(bot)
         self._refresh_visibility_layout()
-        try:
-            self._persist_ui_prefs()
-        except Exception as exc:
-            self._visible[bot] = previous
-            self._update_pill_appearance(bot)
-            self._refresh_visibility_layout()
-            try:
-                self._log_to_card(
-                    self.cards[bot], "error",
-                    f"UI preference save failed: {exc}")
-            except Exception:
-                pass
+        self._persist_ui_prefs()
 
     def _update_pill_appearance(self, bot: str):
         pill = self.visibility_pills[bot]
@@ -2870,9 +2874,61 @@ class ObsidianApp(ctk.CTk):
             pass
 
     def _persist_ui_prefs(self):
-        self.config = save_config_merge({
-            "UI": {"VISIBLE_BOTS": [bot for bot in BOT_ORDER if self._visible[bot]]},
-        })
+        """Serialize filter changes without waiting for the config lock in Tk."""
+        with self._visibility_lock:
+            busy = self._visibility_pending is not None
+            self._visibility_pending = self._visible
+            if busy:
+                return
+
+        def visible_bots(snapshot):
+            return [bot for bot in BOT_ORDER if snapshot[bot]]
+
+        def finish(requested, saved, error):
+            if self._visible is not requested:
+                return
+            # A concurrent edit may have changed the rest of the in-memory config.
+            self.config.setdefault("UI", {})["VISIBLE_BOTS"] = visible_bots(saved)
+            if error is not None:
+                self._visible = saved
+                changed = [bot for bot in BOT_ORDER if requested[bot] != saved[bot]]
+                for bot in changed:
+                    self._update_pill_appearance(bot)
+                self._refresh_visibility_layout()
+                self._log_to_card(self.cards[changed[0] if changed else BOT_ORDER[0]],
+                                  "error", f"UI preference save failed: {error}")
+
+        entered = threading.Event()
+
+        def write():
+            entered.set()
+            while True:
+                with self._visibility_lock:
+                    requested = self._visibility_pending
+                try:
+                    save_config_merge({"UI": {"VISIBLE_BOTS": visible_bots(requested)}})
+                except Exception as exc:
+                    error = str(exc)
+                else:
+                    error = None
+                with self._visibility_lock:
+                    if error is None:
+                        self._saved_visibility = requested
+                    if self._visibility_pending is not requested:
+                        continue
+                    saved = self._saved_visibility
+                    self._visibility_pending = None
+                self.post_ui_lifecycle(lambda: finish(requested, saved, error))
+                return
+
+        name = "save-ui-visibility"
+        try:
+            self.critical_workers.start(write, name=name)
+        except Exception as exc:
+            if not entered.is_set() and name not in self.critical_workers.active_names():
+                with self._visibility_lock:
+                    self._visibility_pending = None
+                finish(self._visible, self._saved_visibility, str(exc))
 
     #  STATUSBAR 
 
@@ -2936,7 +2992,7 @@ class ObsidianApp(ctk.CTk):
                       text_color=COLORS["text_subtle"]
                       ).pack(side="right")
 
-    def _update_statusbar_state(self):
+    def _update_statusbar_state(self, cache=None):
         """
         Wird vom Refresh-Loop aufgerufen  zeigt Anzahl aktiver Bots und
         passt die Status-Pill an (grn=ready, orange=Live, cyan=Sim).
@@ -2959,7 +3015,7 @@ class ObsidianApp(ctk.CTk):
                     if rs is not None:
                         return (_runtime_simulation_flag(rs)
                                 if _runtime_status_is_fresh(rs) else None)
-                    return self._runtime_sim_for_running_bot(bot)
+                    return self._runtime_sim_for_running_bot(bot, cache) if cache is not None else self._runtime_sim_for_running_bot(bot)
 
                 runtime_modes = [_running_bot_is_sim(b) for b in active]
                 any_live = any(mode is False for mode in runtime_modes)
@@ -5167,12 +5223,12 @@ class ObsidianApp(ctk.CTk):
         except Exception:
             pass
 
-    def _runtime_sim_for_running_bot(self, bot: str) -> bool | None:
+    def _runtime_sim_for_running_bot(self, bot: str, cache=None) -> bool | None:
         """Return a running bot's own SIM/LIVE mode when the heartbeat is fresh."""
         try:
             if not self.bots[bot].is_running():
                 return None
-            cached = self.poller.get_all()
+            cached = self.poller.get_all() if cache is None else cache
             statuses = cached.get("runtime_status") or {}
             rs = statuses.get(bot) if isinstance(statuses, dict) else None
             if not isinstance(rs, dict):
@@ -5373,10 +5429,10 @@ class ObsidianApp(ctk.CTk):
         card["_capture_quality_signature"] = signature
 
     def _refresh(self):
-        def configure_button(button, **options):
+        def configure_changed(button, **options):
             # CTk can redraw even when configure receives the existing colors.
             changed = {key: value for key, value in options.items()
-                       if button.cget(key) != value}
+                       if not hasattr(button, "cget") or button.cget(key) != value}
             if changed:
                 button.configure(**changed)
 
@@ -5412,7 +5468,10 @@ class ObsidianApp(ctk.CTk):
             refresh_budget = 100 if backlog > 1000 else 25
             while count < refresh_budget and (not count or clock() < card_deadline):
                 try:
-                    line = q.get_nowait()
+                    if not count and backlog > 25 and isinstance(q, BoundedLogQueue):
+                        line = q.get_nowait(prefer_error=True)
+                    else:
+                        line = q.get_nowait()
                 except queue.Empty:
                     break
 
@@ -5533,12 +5592,12 @@ class ObsidianApp(ctk.CTk):
                     )
                 except Exception:
                     pass
-                configure_button(card["start_btn"], state="disabled",
+                configure_changed(card["start_btn"], state="disabled",
                                               fg_color=COLORS["border"],
                                               border_width=2,
                                               border_color="#4b4664",
                                               text_color=COLORS["text_muted"])
-                configure_button(card["stop_btn"], state="normal",
+                configure_changed(card["stop_btn"], state="normal",
                                            fg_color="transparent",
                                            hover_color="#3a1820",
                                            text_color=COLORS["danger"],
@@ -5564,12 +5623,12 @@ class ObsidianApp(ctk.CTk):
                     self._set_card_led_color(card, COLORS["warning"])
                 except Exception:
                     card["status"].set("External Active")
-                configure_button(card["start_btn"], state="disabled",
+                configure_changed(card["start_btn"], state="disabled",
                                               fg_color=COLORS["border"],
                                               border_width=2,
                                               border_color="#4b4664",
                                               text_color=COLORS["text_muted"])
-                configure_button(card["stop_btn"], state="normal" if checking_start else "disabled",
+                configure_changed(card["stop_btn"], state="normal" if checking_start else "disabled",
                                            fg_color="transparent",
                                            hover_color=COLORS["panel_hover"],
                                            text_color=COLORS["danger"] if checking_start else COLORS["text_muted"],
@@ -5581,13 +5640,13 @@ class ObsidianApp(ctk.CTk):
                     self._set_card_led_color(card, COLORS["danger"])
                 except Exception:
                     pass
-                configure_button(card["start_btn"], state="disabled" if checking_start else "normal",
+                configure_changed(card["start_btn"], state="disabled" if checking_start else "normal",
                                               fg_color=COLORS["border"] if checking_start else COLORS["success"],
                                               hover_color="#1ea350",
                                               border_width=2,
                                               border_color="#a7f3d0",
                                               text_color=COLORS["bg"])
-                configure_button(card["stop_btn"], state="normal" if checking_start else "disabled",
+                configure_changed(card["stop_btn"], state="normal" if checking_start else "disabled",
                                            fg_color="transparent",
                                            hover_color=COLORS["panel_hover"],
                                            text_color=COLORS["danger"] if checking_start else COLORS["text_muted"],
@@ -5618,7 +5677,7 @@ class ObsidianApp(ctk.CTk):
             rebalance_btn = card.get("rebalance_btn")
             if rebalance_btn is not None:
                 if running:
-                    configure_button(rebalance_btn,
+                    configure_changed(rebalance_btn,
                         state="normal",
                         fg_color="#6D28D9",
                         hover_color="#5b21b6",
@@ -5626,7 +5685,7 @@ class ObsidianApp(ctk.CTk):
                         border_width=0,
                     )
                 else:
-                    configure_button(rebalance_btn,
+                    configure_changed(rebalance_btn,
                         state="disabled",
                         fg_color="transparent",
                         hover_color=COLORS["panel_hover"],
@@ -5637,9 +5696,9 @@ class ObsidianApp(ctk.CTk):
 
             restart_reason = self._config_restart_required_reason(bot)
             if restart_reason:
-                card["restart_hint"].configure(text=f"! {restart_reason}")
+                configure_changed(card["restart_hint"], text=f"! {restart_reason}")
             else:
-                card["restart_hint"].configure(text="")
+                configure_changed(card["restart_hint"], text="")
 
             metrics_error = str(cache.get("metrics_error") or "").strip()
             if cache.get("metrics_error_scope") == "bot":
@@ -5653,7 +5712,7 @@ class ObsidianApp(ctk.CTk):
                     "STATE ERR" if cache.get("metrics_error_scope") == "bot"
                     else "DB ERR"
                 )
-                card["pnl_lbl"].configure(text_color=COLORS["warning"])
+                configure_changed(card["pnl_lbl"], text_color=COLORS["warning"])
                 card["total_var"].set("--")
                 card["today_var"].set("--")
                 if card.get("today_observed_var") is not None:
@@ -5666,7 +5725,7 @@ class ObsidianApp(ctk.CTk):
             else:
                 pnl_text, pnl_color = _ui_pnl_presentation(stats.get("pnl"))
                 card["pnl_var"].set(pnl_text)
-                card["pnl_lbl"].configure(text_color=pnl_color)
+                configure_changed(card["pnl_lbl"], text_color=pnl_color)
                 position_count = _ui_position_total([stats])
                 card["total_var"].set("OFFEN" if position_count is None else str(position_count))
                 today_text, _today_color = _ui_today_presentation(bot, stats, cache)
@@ -5699,18 +5758,18 @@ class ObsidianApp(ctk.CTk):
                 avg_loss = stats.get("avg_loss", 0.0)
                 if metrics_error:
                     card["payoff_var"].set("")
-                    card["payoff_lbl"].configure(text_color=COLORS["warning"])
+                    configure_changed(card["payoff_lbl"], text_color=COLORS["warning"])
                     card["payoff_detail"].set(
                         "State unverified" if cache.get("metrics_error_scope") == "bot"
                         else "DB read failed"
                     )
                 elif any(stats.get(key) is None for key in ("total", "wr", "payoff", "avg_win", "avg_loss")):
                     card["payoff_var"].set("OFFEN")
-                    card["payoff_lbl"].configure(text_color=COLORS["warning"])
+                    configure_changed(card["payoff_lbl"], text_color=COLORS["warning"])
                     card["payoff_detail"].set("Zuordnung offen")
                 elif stats["total"] > 0 and avg_loss == 0:
                     card["payoff_var"].set("N/A")
-                    card["payoff_lbl"].configure(text_color=COLORS["text_dim"])
+                    configure_changed(card["payoff_lbl"], text_color=COLORS["text_dim"])
                     card["payoff_detail"].set(
                         f"+{avg_win:.2f} (0 Loss)" if avg_win > 0
                         else "No loss sample")
@@ -5725,7 +5784,7 @@ class ObsidianApp(ctk.CTk):
                     else:
                         pcol = COLORS["danger"]
                     card["payoff_var"].set(f"{payoff:.2f}")
-                    card["payoff_lbl"].configure(text_color=pcol)
+                    configure_changed(card["payoff_lbl"], text_color=pcol)
                     # Detail-Zeile: nur die Seiten zeigen, die Daten haben
                     if avg_win > 0 and avg_loss < 0:
                         card["payoff_detail"].set(f"+{avg_win:.2f}/{avg_loss:.2f}")
@@ -5737,7 +5796,7 @@ class ObsidianApp(ctk.CTk):
                         card["payoff_detail"].set("")
                 else:
                     card["payoff_var"].set("")
-                    card["payoff_lbl"].configure(text_color=COLORS["text_dim"])
+                    configure_changed(card["payoff_lbl"], text_color=COLORS["text_dim"])
                     card["payoff_detail"].set("")
             except Exception:
                 pass
@@ -5747,17 +5806,17 @@ class ObsidianApp(ctk.CTk):
             open_count = _ui_nonnegative_int(cache.get("open", {}).get(bot))
             if metrics_error:
                 card["unr_var"].set("--")
-                card["unr_lbl"].configure(text_color=COLORS["warning"])
+                configure_changed(card["unr_lbl"], text_color=COLORS["warning"])
             elif open_count == 0:
                 card["unr_var"].set("")
-                card["unr_lbl"].configure(text_color=COLORS["text_muted"])
+                configure_changed(card["unr_lbl"], text_color=COLORS["text_muted"])
             else:
                 sign = "+" if unr_val >= 0 else ""
                 card["unr_var"].set(f"{sign}{unr_val:.2f}")
                 unr_color = (COLORS["success"] if unr_val > 0
                               else COLORS["danger"] if unr_val < 0
                               else COLORS["text_muted"])
-                card["unr_lbl"].configure(text_color=unr_color)
+                configure_changed(card["unr_lbl"], text_color=unr_color)
         m = cache.get("market")
         if m and m.get("regime") in {"BULL", "BEAR", "NEUTRAL"}:
             phase = m["regime"]
@@ -5765,16 +5824,16 @@ class ObsidianApp(ctk.CTk):
                             COLORS["danger"]  if phase == "BEAR" else
                             COLORS["warning"])
             self.sb_phase.set(phase)
-            self.sb_phase._lbl.configure(text_color=phase_color)
+            configure_changed(self.sb_phase._lbl, text_color=phase_color)
             btc_sign = "+" if m["btc_24h"] >= 0 else ""
             self.sb_btc.set(f"{btc_sign}{m['btc_24h']:.2f}%")
             btc_color = COLORS["success"] if m["btc_24h"] >= 0 else COLORS["danger"]
-            self.sb_btc._lbl.configure(text_color=btc_color)
+            configure_changed(self.sb_btc._lbl, text_color=btc_color)
         else:
             self.sb_phase.set("Unknown")
-            self.sb_phase._lbl.configure(text_color=COLORS["text_muted"])
+            configure_changed(self.sb_phase._lbl, text_color=COLORS["text_muted"])
             self.sb_btc.set("--")
-            self.sb_btc._lbl.configure(text_color=COLORS["text_muted"])
+            configure_changed(self.sb_btc._lbl, text_color=COLORS["text_muted"])
         fg = m.get("fg") if isinstance(m, dict) else None
         if type(fg) is int and 0 <= fg <= 100:
             fg_label = ("Extreme Fear" if fg <= 25 else
@@ -5783,10 +5842,10 @@ class ObsidianApp(ctk.CTk):
                          "Greed"         if m["fg"] <= 75 else
                          "Extreme Greed")
             self.sb_fg.set(f"{fg}  {fg_label}")
-            self.sb_fg._lbl.configure(text_color=COLORS["text"])
+            configure_changed(self.sb_fg._lbl, text_color=COLORS["text"])
         else:
             self.sb_fg.set("Unknown")
-            self.sb_fg._lbl.configure(text_color=COLORS["text_muted"])
+            configure_changed(self.sb_fg._lbl, text_color=COLORS["text_muted"])
 
         self._refresh_account_sidebar(cache)
         metrics_error = str(cache.get("metrics_error") or "").strip()
@@ -5836,29 +5895,29 @@ class ObsidianApp(ctk.CTk):
                 if name.startswith(prefix):
                     name = name[len(prefix):]
                     break
-            self.gpu_name_lbl.configure(text=f"  {name}")
+            configure_changed(self.gpu_name_lbl, text=f"  {name}")
         else:
-            self.gpu_name_lbl.configure(text="")
+            configure_changed(self.gpu_name_lbl, text="")
 
         # Connections
         if metrics_error and cache.get("metrics_error_scope") != "bot":
             self.sb_db.set("Read error")
-            self.sb_db._lbl.configure(text_color=COLORS["warning"])
+            configure_changed(self.sb_db._lbl, text_color=COLORS["warning"])
         elif os.path.exists(DB_PATH):
             self.sb_db.set("Connected")
-            self.sb_db._lbl.configure(text_color=COLORS["success"])
+            configure_changed(self.sb_db._lbl, text_color=COLORS["success"])
         else:
             self.sb_db.set("Not found")
-            self.sb_db._lbl.configure(text_color=COLORS["danger"])
+            configure_changed(self.sb_db._lbl, text_color=COLORS["danger"])
 
         ex = cache.get("exchange") or {"active": False, "label": ""}
         self.sb_exchange.set(ex["label"])
-        self.sb_exchange._lbl.configure(
+        configure_changed(self.sb_exchange._lbl,
             text_color=(COLORS["success"] if ex["active"] else
                         COLORS["warning"] if ex.get("unverified") else
                         COLORS["text_muted"])
         )
-        self.sb_exchange_details.configure(text=ex.get(
+        configure_changed(self.sb_exchange_details, text=ex.get(
             "details", "Public data: unverified\nPrivate API: unverified\nTrading: unverified"
         ))
 
@@ -5870,20 +5929,20 @@ class ObsidianApp(ctk.CTk):
         llm = cache.get("llm") or {"online": False, "model": None, "loaded": False}
         if not llm_enabled:
             self.sb_llm.set("Disabled")
-            self.sb_llm._lbl.configure(text_color=COLORS["text_muted"])
-            self.sb_llm_model.configure(text="  USE_LLM=false")
+            configure_changed(self.sb_llm._lbl, text_color=COLORS["text_muted"])
+            configure_changed(self.sb_llm_model, text="  USE_LLM=false")
         elif llm["online"]:
             if llm["loaded"]:
                 self.sb_llm.set("Active")
-                self.sb_llm._lbl.configure(text_color=COLORS["success"])
+                configure_changed(self.sb_llm._lbl, text_color=COLORS["success"])
             else:
                 self.sb_llm.set("Ready")
-                self.sb_llm._lbl.configure(text_color=COLORS["balanced"])
-            self.sb_llm_model.configure(text=f"  {llm['model']}")
+                configure_changed(self.sb_llm._lbl, text_color=COLORS["balanced"])
+            configure_changed(self.sb_llm_model, text=f"  {llm['model']}")
         else:
             self.sb_llm.set("Offline")
-            self.sb_llm._lbl.configure(text_color=COLORS["warning"])
-            self.sb_llm_model.configure(text="  Keyword fallback active")
+            configure_changed(self.sb_llm._lbl, text_color=COLORS["warning"])
+            configure_changed(self.sb_llm_model, text="  Keyword fallback active")
 
         self.sb_clk.set(datetime.now().strftime("%H:%M:%S"))
 
@@ -5891,14 +5950,14 @@ class ObsidianApp(ctk.CTk):
         runtime_summary = cache.get("runtime_summary") or {}
         degraded = runtime_summary.get("degraded", 0)
         unverified = runtime_summary.get("unverified", len(BOT_ORDER))
-        self.sb_errors_text.configure(
+        configure_changed(self.sb_errors_text,
             text=(f"Runtime: {degraded} degraded, {unverified} unverified.\n"
                   "Retained errors require review; history is not a recovery signal."),
             text_color=COLORS["warning"] if degraded or unverified else COLORS["text_subtle"],
         )
 
         # Statusbar mit Ready/Live Badge updaten
-        self._update_statusbar_state()
+        self._update_statusbar_state(cache)
 
         #  Blocked Hours display: refresh from DB every ~30 s 
         # The risk_manager auto-updates bad_hours after learning from trades.

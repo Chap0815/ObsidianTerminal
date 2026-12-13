@@ -130,6 +130,12 @@ def guard_pre_start(bot_name: str) -> bool | None:
 
     launcher_prechecked = os.environ.get("OBSIDIAN_LAUNCHER_PRESTART_OK") == "1"
     requested_mode = os.environ.get(LAUNCHER_SIMULATION_ENV) if launcher_prechecked else None
+    if requested_mode is None and bot_name == "CROSS":
+        from bot_utils.sim_flag import read_simulation_flag
+        mode = read_simulation_flag(bot_name)
+        if type(mode) is not bool:
+            raise SystemExit("CROSS: invalid SIM/LIVE start mode")
+        requested_mode = "1" if mode else "0"
     expected_simulation = None
     if requested_mode is None:
         issues = run_pre_start_checks(bot_name)
