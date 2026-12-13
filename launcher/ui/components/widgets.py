@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import customtkinter as ctk
 import tkinter as tk
-import tkinter.font as tkfont
 import threading
 from contextlib import suppress
 
@@ -777,85 +776,15 @@ class MiniBar(ctk.CTkFrame):
 
 #  ParamRow (one row of the bot's parameter editor)
 
-_PARAM_LABEL_OVERRIDES = {
-    "Pos. Size (USDT/coin)": "Pos Size",
-    "Pos. Size (USD)": "Pos Size",
-    "Margin (USDT)": "Margin",
-    "Margin / Trade": "Margin",
-    "Kelly Cap (USDT)": "Kelly Cap",
-    "Max Open Trades": "Max Open",
-    "Max Positions": "Max Pos",
-    "Activation TP": "Activation",
-    "Trailing Distance": "Trail Dist",
-    "Post-Partial Trail": "Post Trail",
-    "Breakeven At": "BE At",
-    "Partial Close": "Partial",
-    "Daily Loss Limit": "Daily Loss",
-    "Hard Loss Mult": "Hard Mult",
-    "Liq Safety Buffer": "Liq Safety",
-    "Scan Interval": "Scan",
-    "Monitor Interval": "Monitor",
-    "SL Cooldown": "SL Cooldown",
-    "Momentum Window": "Mom Window",
-    "Momentum Loss": "Mom Loss",
-    "Coins per side": "Coins/Side",
-    "Max Gross Exposure": "Gross Cap",
-    "Rebalance every": "Rebalance",
-    "Universe size": "Universe",
-    "Min Volume": "Min Vol",
-    "Base Capital": "Capital",
-    "Per-Leg Stop": "Leg Stop",
-    "Blocked Hours": "Blocked",
-    "Trend Sensitivity": "Sensitivity",
-    "Exit Threshold": "Exit Vote",
-    "Check Interval": "Check",
-    "Disaster Stop": "Disaster",
-    "Vol-Targeting (0/1)": "Vol Target",
-    "Vol Lookback": "Vol Look",
-    "Failed Entry Stop": "Fail Stop",
-    "Failed Entry Age": "Fail Age",
-    "Failed Entry MFE": "Fail MFE",
-    "Failed Entry Loss": "Fail Loss",
-    "Pre-Act Stop": "Pre Stop",
-    "Giveback %": "Giveback",
-    "Pre-Act MFE": "Pre MFE",
-    "Signal Check": "Signal",
-    "Vote to Enter": "Vote In",
-    "Stale Exit Limit": "Stale Exit",
-}
+def wrap_label_to_width(label):
+    """Wrap using the allocated width, in CustomTkinter widget units."""
 
+    def fit(event):
+        width = max(1, int(label._reverse_widget_scaling(event.width)))
+        if label.cget("wraplength") != width:
+            label.configure(wraplength=width)
 
-def _compact_param_label(label: str) -> str:
-    return _PARAM_LABEL_OVERRIDES.get(label, label)
-
-
-def _measure_text_px(family: str, size: int, weight: str, text: str) -> int:
-    try:
-        return int(tkfont.Font(family=family, size=size, weight=weight).measure(text))
-    except Exception:
-        return max(1, len(str(text)) * max(6, size // 2))
-
-
-def _ellipsize_text(text: str, max_px: int, family: str, size: int, weight: str) -> str:
-    if max_px <= 0:
-        return text
-    try:
-        measure = tkfont.Font(family=family, size=size, weight=weight).measure
-    except tk.TclError:
-        measure = lambda value: max(1, len(value) * max(6, size // 2))
-    if measure(text) <= max_px:
-        return text
-    ellipsis = "..."
-    available = max_px - measure(ellipsis)
-    if available <= 0:
-        return ellipsis
-    out = ""
-    for ch in text:
-        nxt = out + ch
-        if measure(nxt) > available:
-            break
-        out = nxt
-    return (out.rstrip() + ellipsis) if out else ellipsis
+    tk.Frame.bind(label, "<Configure>", fit, add="+")
 
 
 class ParamRow(ctk.CTkFrame):
@@ -882,12 +811,10 @@ class ParamRow(ctk.CTkFrame):
         on_change,
         tooltip: str = "",
     ):
-        super().__init__(parent, fg_color="transparent", height=32)
-        self.pack_propagate(False)
-        self.grid_propagate(False)
-        # Label takes the main space; controls fixed on the right
+        super().__init__(parent, fg_color=COLORS["panel"], corner_radius=5)
         self.grid_columnconfigure(0, weight=1)
         self.key = key
+        self.parameter_label = label
         self.value = value
         self.step = step
         self.vmin = vmin
@@ -897,70 +824,59 @@ class ParamRow(ctk.CTkFrame):
         self.on_change = on_change
         self.mono_font = mono_font
         self.accent = accent
-        self._label_display = _compact_param_label(label)
-        self._label_font_family = FONT_BODY
-        self._label_font_size = 12
-        self._label_font_weight = "bold"
-        display_label = self._label_display
-        tooltip_text = tooltip
-        if display_label != label:
-            tooltip_text = f"{label}\n{tooltip}" if tooltip else label
-
         self.label_widget = ctk.CTkLabel(
             self,
-            text=display_label,
+            text=label,
             font=ctk.CTkFont(FONT_BODY, 12, "bold"),
-            text_color=COLORS["text_dim"],
+            text_color=COLORS["text"],
             anchor="w",
             justify="left",
-            width=20,
-            cursor="question_arrow" if tooltip_text else "",
+            width=0,
+            height=28,
+            cursor="question_arrow" if tooltip else "",
         )
-        self.label_widget.grid(row=0, column=0, sticky="ew", padx=(0, 3))
-        self.label_widget.bind("<Configure>", self._update_label_ellipsis)
+        self.label_widget.grid(row=0, column=0, sticky="ew", padx=(10, 8), pady=3)
+        wrap_label_to_width(self.label_widget)
 
-        if tooltip_text:
-            attach_tooltip(self.label_widget, tooltip_text, delay_ms=600)
+        if tooltip:
+            attach_tooltip(self.label_widget, tooltip, delay_ms=600)
 
-        # Compact controls  buttons directly next to the value, NO
-        # container box.
-        # fmt: off - compact source form is guarded by the UI regression suite.
-        keyboard_button(self, text="-", width=18, height=24,
-                      font=ctk.CTkFont(FONT_BODY, 13, "bold"),
-                      fg_color=COLORS["bg"], hover_color=COLORS["panel_hover"],
-                      text_color=COLORS["text_dim"], corner_radius=4,
-                      command=self._decrement
-                      ).grid(row=0, column=1, padx=(0, 1))
-        # fmt: on
+        keyboard_button(
+            self, text="−", width=28, height=28,
+            font=ctk.CTkFont(FONT_BODY, 13, "bold"),
+            fg_color=COLORS["bg"], hover_color=COLORS["panel_hover"],
+            text_color=COLORS["text_dim"], corner_radius=4,
+            command=self._decrement,
+        ).grid(row=0, column=1, padx=(0, 4), pady=3)
 
         self.value_var = ctk.StringVar(value=self._format_value(value))
-        self.value_lbl = ctk.CTkLabel(
+        self.value_lbl = keyboard_button(
             self,
             textvariable=self.value_var,
             font=ctk.CTkFont(mono_font, 13, "bold"),
             text_color=COLORS["text"],
-            width=self._value_width(),
-            height=24,
+            width=90,
+            height=28,
             fg_color=COLORS["bg"],
+            hover_color=COLORS["panel_hover"],
             corner_radius=4,
-            cursor="hand2",
+            command=self._open_edit,
         )
-        self.value_lbl.grid(row=0, column=2, padx=0)
-        self.value_lbl.bind("<Button-1>", lambda e: self._open_edit())
-        attach_tooltip(self.value_lbl, "Click to enter exact value", delay_ms=800)
+        self.value_lbl.grid(row=0, column=2, pady=3)
+        attach_tooltip(self.value_lbl, "Enter an exact value", delay_ms=800)
 
         keyboard_button(
             self,
             text="+",
-            width=18,
-            height=24,
+            width=28,
+            height=28,
             font=ctk.CTkFont(FONT_BODY, 13, "bold"),
             fg_color=COLORS["bg"],
             hover_color=COLORS["panel_hover"],
             text_color=COLORS["text_dim"],
             corner_radius=4,
             command=self._increment,
-        ).grid(row=0, column=3, padx=(1, 0))
+        ).grid(row=0, column=3, padx=(4, 10), pady=3)
 
     def _format_value(self, v):
         try:
@@ -970,30 +886,6 @@ class ParamRow(ctk.CTkFrame):
         except (TypeError, ValueError):
             pass
         return f"{v:{self.fmt}}{self.unit}"
-
-    def _value_width(self) -> int:
-        values = [self.value, self.vmin, self.vmax]
-        samples = []
-        for val in values:
-            try:
-                samples.append(self._format_value(val))
-            except Exception:
-                pass
-        samples.extend(["-500$", "100M $", "1000d"])
-        measured = max(_measure_text_px(self.mono_font, 13, "bold", s) for s in samples)
-        return max(56, min(86, measured + 16))
-
-    def _update_label_ellipsis(self, event=None):
-        width = getattr(event, "width", 0) or self.label_widget.winfo_width()
-        text = _ellipsize_text(
-            self._label_display,
-            max(36, width - 2),
-            self._label_font_family,
-            self._label_font_size,
-            self._label_font_weight,
-        )
-        if self.label_widget.cget("text") != text:
-            self.label_widget.configure(text=text)
 
     def _increment(self):
         new_val = round(self.value + self.step, 4)
@@ -1029,32 +921,36 @@ class ParamRow(ctk.CTkFrame):
     def _open_edit(self):
         root = self.winfo_toplevel()
         dlg = ctk.CTkToplevel(root)
-        dlg.title("Edit value")
+        dlg.title("Edit parameter")
         dlg.configure(fg_color=COLORS["panel"])
         dlg.resizable(False, False)
-        dlg.grab_set()
         dlg.transient(root)
-        safe_geometry(dlg, 280, 180, parent=root)
+        safe_geometry(dlg, 370, 270, parent=root)
 
-        btns = AdaptiveActionRow(dlg, fg_color="transparent")
-        btns.pack(side="bottom", fill="x", padx=12, pady=8)
-        body = ctk.CTkScrollableFrame(dlg, fg_color="transparent",
-                                      scrollbar_button_color=COLORS["border"])
-        body.pack(fill="both", expand=True, padx=8, pady=4)
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(side="bottom", fill="x", padx=12, pady=(0, 12))
+        body = ctk.CTkFrame(dlg, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=12, pady=12)
 
-        ctk.CTkLabel(
+        heading = ctk.CTkLabel(
             body,
-            text="Enter value",
+            text=self.parameter_label,
+            width=0, height=0, anchor="w", justify="left",
             font=ctk.CTkFont(FONT_BODY, 13, "bold"),
             text_color=COLORS["text"],
-        ).pack(pady=(20, 4))
+        )
+        heading.pack(fill="x", pady=(0, 4))
+        wrap_label_to_width(heading)
 
-        ctk.CTkLabel(
+        bounds = ctk.CTkLabel(
             body,
-            text=f"Range: {self.vmin:{self.fmt}} - {self.vmax:{self.fmt}}{self.unit}",
+            text=f"Range: {self.vmin:{self.fmt}}{self.unit} to {self.vmax:{self.fmt}}{self.unit}",
+            width=0, height=0, anchor="w", justify="left",
             font=ctk.CTkFont(FONT_BODY, 11, "bold"),
             text_color=COLORS["text_muted"],
-        ).pack(pady=(0, 12))
+        )
+        bounds.pack(fill="x", pady=(0, 8))
+        wrap_label_to_width(bounds)
 
         entry = ctk.CTkEntry(
             body,
@@ -1067,10 +963,9 @@ class ParamRow(ctk.CTkFrame):
             text_color=COLORS["text"],
             justify="center",
         )
-        entry.pack(fill="x", padx=12)
+        entry.pack(fill="x")
         entry.insert(0, f"{self.value:{self.fmt}}")
         entry.select_range(0, "end")
-        entry.focus()
 
         err_lbl = ctk.CTkLabel(
             body,
@@ -1117,7 +1012,7 @@ class ParamRow(ctk.CTkFrame):
             hover_color=COLORS["panel_hover"],
             text_color="#ffffff",
             command=_apply,
-        ).pack(side="left", padx=4)
+        ).pack(side="right")
 
         keyboard_button(
             btns,
@@ -1132,10 +1027,12 @@ class ParamRow(ctk.CTkFrame):
             border_width=1,
             border_color=COLORS["border"],
             command=_cancel,
-        ).pack(side="left", padx=4)
+        ).pack(side="right", padx=(0, 8))
 
         entry.bind("<Return>", _apply)
-        entry.bind("<Escape>", _cancel)
+        entry.bind("<Map>", lambda _event: entry.after_idle(entry.focus_set), add="+")
+        dlg.bind("<Escape>", _cancel)
+        dlg.grab_set()
 
 
 #  BadHoursRow (risk-manager UTC hour blocklist)
@@ -1150,7 +1047,7 @@ class BadHoursRow(ctk.CTkFrame):
     "19" blocks 19:00 CST locally, not 19:00 UTC.
 
     The widget makes this explicit in three places:
-    1. The label says "Blocked Hours" + a "Local" badge with the TZ
+    1. The label says "Blocked hours" and shows the configured time zone
     2. Hover tooltip explains the local-time semantics
     3. Learning system writes local-tz hours back to this same field
     """
@@ -1205,9 +1102,7 @@ class BadHoursRow(ctk.CTkFrame):
 
     def __init__(self, parent, bot_name: str, accent: str, mono_font: str, *,
                  post_ui=None, critical_workers=None, write_blocker=None):
-        super().__init__(parent, fg_color="transparent", height=56 if post_ui else 30)
-        self.pack_propagate(False)
-        self.grid_propagate(False)
+        super().__init__(parent, fg_color="transparent")
         self.grid_columnconfigure(0, weight=1)
 
         self.bot_name = bot_name
@@ -1224,13 +1119,13 @@ class BadHoursRow(ctk.CTkFrame):
         self._close_prompt_open = False
         self._feedback_timer = None
 
-        #  Label (left)
+        # The local-time label stays above the controls at every width.
         lbl_frame = ctk.CTkFrame(self, fg_color="transparent")
-        lbl_frame.grid(row=0, column=0, sticky="w")
+        lbl_frame.grid(row=0, column=0, columnspan=2, sticky="w")
 
         self.label_widget = ctk.CTkLabel(
             lbl_frame,
-            text="Blocked",
+            text="Blocked hours",
             font=ctk.CTkFont(FONT_BODY, 12, "bold"),
             text_color=COLORS["text_dim"],
             anchor="w",
@@ -1256,7 +1151,6 @@ class BadHoursRow(ctk.CTkFrame):
         attach_tooltip(self.label_widget, self._TZ_TOOLTIP, delay_ms=400)
         attach_tooltip(utc_badge, self._TZ_TOOLTIP, delay_ms=400)
 
-        #  Entry (right)
         self._var = ctk.StringVar(value=self._read_from_db() if post_ui is None else "")
         self._entry = ctk.CTkEntry(
             self,
@@ -1271,7 +1165,7 @@ class BadHoursRow(ctk.CTkFrame):
             placeholder_text="e.g. 2,3,14",
             justify="center",
         )
-        self._entry.grid(row=0, column=1, padx=(4, 0))
+        self._entry.grid(row=1, column=0, sticky="ew")
         self._entry.bind("<Return>", self._commit)
         if post_ui is None:
             self._entry.bind("<FocusOut>", self._commit)
@@ -1280,9 +1174,10 @@ class BadHoursRow(ctk.CTkFrame):
             self._var.trace_add("write", self._record_edit)
             self._save_button = keyboard_button(
                 self, text="Save hours", width=90, height=24,
+                fg_color=COLORS["panel_hover"], hover_color=COLORS["border"],
                 state="disabled", command=self._commit,
             )
-            self._save_button.grid(row=0, column=2, padx=(6, 0))
+            self._save_button.grid(row=1, column=1, padx=(6, 0))
             save_hint = "Press Enter or choose Save hours (values in local time)"
         attach_tooltip(
             self._entry, save_hint, delay_ms=600,
@@ -1293,8 +1188,10 @@ class BadHoursRow(ctk.CTkFrame):
             text="",
             font=ctk.CTkFont(FONT_BODY, 9, "bold"),
             text_color=COLORS["danger"],
+            width=0, height=0, anchor="w", justify="left",
         )
-        self._err_lbl.grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 0))
+        self._err_lbl.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(1, 0))
+        wrap_label_to_width(self._err_lbl)
         if post_ui is not None:
             self._entry.configure(state="disabled")
             self._err_lbl.configure(text="Loading blocked hours…")
