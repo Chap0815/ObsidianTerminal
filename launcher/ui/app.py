@@ -264,6 +264,10 @@ def _windows_process_name_snapshot() -> dict[int, str]:
 class _IncompleteBotProcessScan(RuntimeError):
     """A fresh inventory may resolve an otherwise ambiguous process scan."""
 
+    def __init__(self, message, *, can_close_idle_launcher=False):
+        super().__init__(message)
+        self.can_close_idle_launcher = can_close_idle_launcher
+
 
 def _scan_active_bot_processes(
     *,
@@ -304,6 +308,7 @@ def _scan_active_bot_processes(
     scan_incomplete = False
     current_owner = ""
     incomplete_candidate_owners: list[str] = []
+    unreadable_python_candidates: list[tuple[int, str]] = []
     unknown_identity_candidates: list[tuple[int, str]] = []
     seen_pids: set[int] = set()
     found: dict[str, dict] = {}
@@ -383,9 +388,11 @@ def _scan_active_bot_processes(
                     continue
                 if not isinstance(raw_cmdline, (list, tuple)) or not raw_cmdline:
                     if python_like:
-                        incomplete_candidate_owners.append(
-                            normalized_owner(info.get("username"))
-                        )
+                        owner = normalized_owner(info.get("username"))
+                        if raw_cmdline is None:
+                            unreadable_python_candidates.append((pid, owner))
+                        else:
+                            incomplete_candidate_owners.append(owner)
                     continue
                 if not python_like:
                     continue
@@ -524,14 +531,28 @@ def _scan_active_bot_processes(
         ):
             scan_incomplete = True
 
-    if any(
-        not current_owner or not owner or owner == current_owner
-        for owner in incomplete_candidate_owners
-    ):
-        scan_incomplete = True
+    def possibly_owned(owner):
+        return not current_owner or not owner or owner == current_owner
 
-    if scan_incomplete or not saw_current:
-        raise _IncompleteBotProcessScan("bot process scan incomplete")
+    unresolved_identity = any(possibly_owned(owner) for owner in incomplete_candidate_owners)
+    unreadable_pids = [pid for pid, owner in unreadable_python_candidates if possibly_owned(owner)]
+    unreadable_pids_bracketed = snapshots_usable and all(
+        pid in before_names and pid in after_names
+        and before_names[pid] == after_names[pid]
+        and isinstance(after_names[pid], str) and python_name.fullmatch(after_names[pid].lower())
+        for pid in unreadable_pids
+    )
+
+    if scan_incomplete or not saw_current or unresolved_identity or unreadable_pids:
+        # Retain partial evidence for a UI-only close. This is never an
+        # empty result for callers that intend to change trading/runtime state.
+        raise _IncompleteBotProcessScan(
+            "bot process scan incomplete",
+            can_close_idle_launcher=(
+                bool(unreadable_pids) and unreadable_pids_bracketed
+                and not scan_incomplete and not unresolved_identity and saw_current and not found
+            ),
+        )
     return found
 
 
@@ -5169,12 +5190,15 @@ class ObsidianApp(ctk.CTk):
         unreadable status file cannot prove that no bot process exists.
         """
         if not telemetry:
+            can_close_idle_launcher = True
             for attempt in range(3):
                 try:
                     active = _scan_active_bot_processes(include_pids=True)
                     break
-                except _IncompleteBotProcessScan:
+                except _IncompleteBotProcessScan as exc:
+                    can_close_idle_launcher &= exc.can_close_idle_launcher
                     if attempt == 2:
+                        exc.can_close_idle_launcher = can_close_idle_launcher
                         raise
                     time.sleep(0.1)
             external = {}
@@ -6159,29 +6183,6 @@ class ObsidianApp(ctk.CTk):
             if not self._close_parameter_editor(window, name, after_close=self._on_close):
                 return
         running = [name for name, bot in self.bots.items() if bot.is_running()]
-        try:
-            external = self._externally_active_bots()
-        except Exception as exc:
-            from tkinter import messagebox
-            messagebox.showerror(
-                "Obsidian Shutdown",
-                "Der Launcher bleibt geoeffnet, weil der Bot-Prozessscan "
-                f"keine vollstaendige Windows-Prozessliste bestaetigen konnte.\n\n{exc}",
-            )
-            return
-        if external:
-            from tkinter import messagebox
-            names = ", ".join(external.keys())
-            messagebox.showwarning(
-                "External bots running",
-                "Der Launcher sieht laufende Bot-Prozesse, die nicht von "
-                f"diesem Fenster gestartet wurden: {names}.\n\n"
-                "Bitte diese Session zuerst sauber stoppen. Der Launcher "
-                "schliesst jetzt nicht, damit kein Live-Prozess unbeaufsichtigt "
-                "weiterlaeuft."
-            )
-            return
-
         from launcher.core.bot_controller import read_close_stop_preview
         from launcher.config.settings import BOT_ORDER as _ORDER
 
@@ -6204,12 +6205,76 @@ class ObsidianApp(ctk.CTk):
                 self, "Quit Application", "\n".join(state_read_errors))
             return
 
+        # Ask for the operator's intent before attempting any system-wide
+        # ownership check. The preserve action only uses owned process handles;
+        # the close-positions worker performs its own strict fresh scan.
         if open_summary:
             self._show_quit_with_positions_dialog(open_summary, previews=previews)
-        elif running:
-            self._show_quit_no_positions_dialog()
-        else:
-            self._shutdown_clean()
+            return
+        if running:
+            self._show_quit_no_positions_dialog(previews=previews)
+            return
+
+        idle_close_only = False
+        try:
+            external = self._externally_active_bots()
+        except Exception as exc:
+            idle_close_only = (
+                isinstance(exc, _IncompleteBotProcessScan) and exc.can_close_idle_launcher
+                and not getattr(self, "_restart_in_progress", ())
+            )
+            if not idle_close_only:
+                from tkinter import messagebox
+                messagebox.showerror(
+                    "Obsidian Shutdown",
+                    "Der Launcher bleibt geoeffnet, weil der Bot-Prozessscan "
+                    f"keine vollstaendige Windows-Prozessliste bestaetigen konnte.\n\n{exc}",
+                )
+                return
+            external = {}
+        if external:
+            from tkinter import messagebox
+            names = ", ".join(external.keys())
+            messagebox.showwarning(
+                "External bots running",
+                "Der Launcher sieht laufende Bot-Prozesse, die nicht von "
+                f"diesem Fenster gestartet wurden: {names}.\n\n"
+                "Bitte diese Session zuerst sauber stoppen. Der Launcher "
+                "schliesst jetzt nicht, damit kein Live-Prozess unbeaufsichtigt "
+                "weiterlaeuft."
+            )
+            return
+
+        if idle_close_only:
+            if getattr(self, "_restart_in_progress", ()) or any(
+                not bot.idle_for_launcher_close() or start_precheck_pending(self, name)
+                for name, bot in self.bots.items()
+            ):
+                from tkinter import messagebox
+                messagebox.showerror(
+                    "Obsidian Shutdown",
+                    "Der Bot-Prozessscan ist unvollstaendig und der Launcher "
+                    "konnte keinen leeren, gestoppten Botbestand bestaetigen.",
+                )
+                return
+            from core.database import get_open_positions_db
+            try:
+                has_claims = any(get_open_positions_db(claim_name)
+                                 for name in _ORDER for claim_name in (name, f"{name} (SIM)"))
+            except Exception:
+                has_claims = True
+            if has_claims:
+                from tkinter import messagebox
+                messagebox.showerror(
+                    "Obsidian Shutdown",
+                    "Der Bot-Prozessscan ist unvollstaendig und der Launcher "
+                    "konnte keine leere Positionszuordnung bestaetigen.",
+                )
+                return
+            # Closing the idle UI uses only launcher-owned cleanup. Do not
+            # interpret the incomplete scan as authority to act on any bot.
+
+        self._shutdown_clean()
 
     def _stop_registered_tools_for_shutdown(self) -> bool:
         """Fail closed unless every owned research tree and tool is stopped."""
@@ -6508,9 +6573,9 @@ class ObsidianApp(ctk.CTk):
             return False
         return True
 
-    def _show_quit_no_positions_dialog(self):
+    def _show_quit_no_positions_dialog(self, *, previews):
         from launcher.ui.dialogs.shutdown import show_quit_no_positions_dialog
-        show_quit_no_positions_dialog(self)
+        show_quit_no_positions_dialog(self, previews=previews)
 
     def _show_quit_with_positions_dialog(self, open_summary, *, previews):
         from launcher.ui.dialogs.shutdown import show_quit_with_positions_dialog

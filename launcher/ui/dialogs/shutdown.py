@@ -1345,7 +1345,7 @@ def emergency_close_futures(app) -> None:
 
 #  Quit dialogs 
 
-def show_quit_no_positions_dialog(app) -> None:
+def show_quit_no_positions_dialog(app, *, previews=None) -> None:
     """Quit dialog when bots are running but no open positions exist."""
     dlg = _ShutdownToplevel(app)
     dlg.title("Quit")
@@ -1369,7 +1369,7 @@ def show_quit_no_positions_dialog(app) -> None:
                   font=ctk.CTkFont(FONT_BODY, 14, "bold"),
                   text_color=COLORS["text"]
                   ).pack()
-    ctk.CTkLabel(body, text="No open positions. What do you want to do?",
+    ctk.CTkLabel(body, text="No open positions recorded locally.",
                   font=ctk.CTkFont(FONT_BODY, 12, "bold"),
                   text_color=COLORS["text_dim"]
                   ).pack(pady=(4, 16))
@@ -1381,10 +1381,23 @@ def show_quit_no_positions_dialog(app) -> None:
             app,
             "Quitting",
             "Stopping all bots and closing application",
-            lambda update: async_stop_all_and_quit(app, update, close_positions=False),
+            lambda update: async_stop_all_and_quit(
+                app, update, close_positions=False, previews=previews,
+            ),
         )
 
     def just_close():
+        from launcher.core.bot_controller import _require_owned_close_target
+        try:
+            _require_owned_close_target(app)
+        except Exception:
+            from tkinter import messagebox
+            messagebox.showerror(
+                "Quit Application",
+                "Could not verify process ownership. Choose Stop & Quit to stop only managed bots.",
+                parent=dlg,
+            )
+            return
         dlg.destroy()
         app._shutdown_clean()
 
@@ -1455,7 +1468,7 @@ def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) 
     any_live = any(preview.live_positions or preview.live_runtime and preview.process is not None
                    for preview in previews.values())
     warn_text = (
-        " LIVE orders possible. 'Close All' can place real market orders\n"
+        " LIVE orders possible. 'Close positions & quit' can place real market orders\n"
         "    on the exchange. Slippage applies."
         if any_live else
         "The current snapshot shows SIMULATION. Positions are checked\n"
@@ -1467,11 +1480,19 @@ def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) 
                   justify="left"
                   ).pack(padx=24, pady=(0, 16), anchor="w")
 
-    ctk.CTkLabel(body, text="What do you want to do?",
+    ctk.CTkLabel(body, text="Close the open positions before quitting?",
                   font=ctk.CTkFont(FONT_BODY, 12, "bold"),
                   text_color=COLORS["text_dim"]
                   ).pack(padx=24, pady=(0, 4), anchor="w")
 
+
+    ctk.CTkLabel(
+        body,
+        text="Either choice stops the bots managed here. Positions left open "
+             "will no longer be monitored by those bots.",
+        font=ctk.CTkFont(FONT_BODY, 11),
+        text_color=COLORS["text_subtle"], justify="left", wraplength=400,
+    ).pack(padx=24, pady=(0, 8), anchor="w")
 
     def close_all_and_quit():
         if any_live:
@@ -1498,21 +1519,23 @@ def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) 
             app,
             "Quitting",
             "Stopping bots (positions kept open)",
-            lambda update: async_stop_all_and_quit(app, update, close_positions=False),
+            lambda update: async_stop_all_and_quit(
+                app, update, close_positions=False, previews=previews,
+            ),
         )
 
     action_color = COLORS["danger"] if any_live else COLORS["warning"]
     keyboard_button(btns,
-        text=" Close All & Quit",
-        height=36, corner_radius=8, width=170,
+        text="Close positions & quit",
+        height=36, corner_radius=8, width=178,
         font=ctk.CTkFont(FONT_BODY, 12, "bold"),
         fg_color=action_color, hover_color=COLORS["panel_hover"],
         text_color="#ffffff",
         command=close_all_and_quit
     ).pack(side="right")
 
-    keyboard_button(btns, text=" Stop without closing",
-        height=36, corner_radius=8, width=170,
+    keyboard_button(btns, text="Keep positions open & quit",
+        height=36, corner_radius=8, width=202,
         font=ctk.CTkFont(FONT_BODY, 12, "bold"),
         fg_color="transparent", hover_color=COLORS["panel_hover"],
         text_color=COLORS["text_dim"],
@@ -1541,8 +1564,17 @@ def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None
             )
         running_bots = [b for b in BOT_ORDER if app.bots[b].is_running()]
 
+        if not close_positions and previews is not None:
+            for name in running_bots:
+                preview = previews.get(name)
+                bot = app.bots[name]
+                if (preview is None or preview.bot_name != name
+                        or bot.proc is not preview.process or bot.run_id != preview.run_id):
+                    update("A bot changed after confirmation. Open the quit dialog again.")
+                    return
+
         if not running_bots and not close_positions:
-            update("No bots running. Closing")
+            update("No managed bots running. Closing")
             shutdown_delay_ms = 300
         else:
             shutdown_ready = _async_stop_all_and_quit_owned(
@@ -1616,7 +1648,7 @@ def _async_stop_all_and_quit_owned(
     if close_positions:
         update("Sending graceful shutdown  bots will close positions")
     else:
-        update("Hard-stopping bots  positions will stay OPEN on exchange")
+        update("Stopping managed bots while keeping positions open")
 
     stop_workers: list[dict] = []
     stop_errors: list[str] = []
@@ -1790,7 +1822,7 @@ def _async_stop_all_and_quit_owned(
         update("Shutdown aborted - a bot process is still running")
         return False
 
-    msg = ("All bots stopped  positions preserved." if not close_positions
+    msg = ("Managed bots stopped. Positions kept open." if not close_positions
             else "All bots stopped and positions closed.")
     update(f"{msg} Closing application")
     return True

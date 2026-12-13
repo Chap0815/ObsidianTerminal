@@ -1798,6 +1798,24 @@ class BotProcess:
                 and self._stop_requested_mode == CLOSE_POSITIONS
             )
 
+    def idle_for_launcher_close(self) -> bool:
+        """Prove this controller owns no process or pending terminal cleanup."""
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return False
+        try:
+            reader = self._reader_state
+            return (
+                self.proc is None
+                and self._failed_start_owned_proc is None
+                and self._research_serving_run is None
+                and self._shutdown_control_path is None
+                and self._stop_requested_run_id is None
+                and not self._stop_close_operation_active
+                and (reader is None or reader["done"].is_set())
+            )
+        finally:
+            self._lifecycle_lock.release()
+
     #  Stdout reader 
 
     def _enqueue_log_line(
