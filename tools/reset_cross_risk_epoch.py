@@ -579,7 +579,7 @@ class _BitgetNativeProbe:
             raise ResetVeto('bitget_native_endpoint_or_retention_unverified') from error
 
 
-def _live_bitget_flat_evidence(exchange, *, epoch_ms, probe):
+def _live_bitget_flat_evidence(exchange, *, epoch_ms, probe, before_final_read=None):
     probe = _BitgetNativeProbe(exchange) if probe is None else probe
     if type(probe) is not _BitgetNativeProbe or probe.exchange is not exchange:
         raise ResetVeto('bitget_native_probe_unverified')
@@ -606,6 +606,8 @@ def _live_bitget_flat_evidence(exchange, *, epoch_ms, probe):
     for start, stop in _bitget_windows(0, end):
         orders(start, stop)
         last_start = start
+    if before_final_read is not None:
+        before_final_read()
     latest = current_epoch()
     if latest < end:
         raise ResetVeto('epoch_clock_rollback')
@@ -615,12 +617,13 @@ def _live_bitget_flat_evidence(exchange, *, epoch_ms, probe):
     return {'scope': probe.scope, 'observed_monotonic': probe._check()}
 
 
-def _live_flat_evidence(exchange, *, epoch_ms=None, probe=None):
+def _live_flat_evidence(exchange, *, epoch_ms=None, probe=None, before_final_read=None):
     from core.clock import now_ms
 
     epoch_ms = now_ms if epoch_ms is None else epoch_ms
     if _bitget_candidate(exchange):
-        return _live_bitget_flat_evidence(exchange, epoch_ms=epoch_ms, probe=probe)
+        return _live_bitget_flat_evidence(exchange, epoch_ms=epoch_ms, probe=probe,
+                                          before_final_read=before_final_read)
     probe = _NativeProbe(exchange) if probe is None else probe
 
     def current_epoch():
@@ -652,6 +655,8 @@ def _live_flat_evidence(exchange, *, epoch_ms=None, probe=None):
     for start, stop in _windows(0, end):
         plans(start, stop)
         last_start = start
+    if before_final_read is not None:
+        before_final_read()
     latest = current_epoch()
     if latest < end:
         raise ResetVeto("epoch_clock_rollback")
@@ -732,6 +737,7 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
         try:
             if simulation:
                 scope = configured_risk_scope(simulation=True)
+                _require_processes_stopped()
             else:
                 exchange = get_futures_exchange_connection()
                 # Only this CLI-owned client is changed; never exchange settings.
@@ -739,9 +745,12 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
                 if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
                     raise ResetVeto("invalid_native_timeout")
                 exchange.timeout = min(timeout, 5000)
-                native = _live_flat_evidence(exchange)
+                # The lifecycle lock excludes new launches until commit.
+                # A Windows process scan can outlast the 5 s freshness limit.
+                # Recheck processes before extending the last order window
+                # and rereading current orders and positions, never afterwards.
+                native = _live_flat_evidence(exchange, before_final_read=_require_processes_stopped)
                 scope = native["scope"]
-            _require_processes_stopped()
             final = _local_snapshot(simulation=simulation)
             if final != initial:
                 raise ResetVeto("local_evidence_changed")

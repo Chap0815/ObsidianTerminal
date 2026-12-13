@@ -1,6 +1,6 @@
 {
-  "build_id": "ebdb50e9411619a3",
-  "created_at": "2026-12-13 16:32:54",
+  "build_id": "d2c0a83c92259050",
+  "created_at": "2026-12-13 16:47:27",
   "source": "update_deploy_manifest.py",
   "file_count": 506,
   "files": [
@@ -1281,8 +1281,8 @@
     },
     {
       "path": "tools/reset_cross_risk_epoch.py",
-      "sha256": "a3b67a3a5d943c8932daed9ca9a6c4ad0711e83c9ec586a0dafeb91f4b9766c4",
-      "bytes": 41650
+      "sha256": "9b691a8d53c0035e62b194bff5815eb75802e1733ec74b4996823d6c0663f79d",
+      "bytes": 42274
     },
     {
       "path": "tools/selftest.py",
