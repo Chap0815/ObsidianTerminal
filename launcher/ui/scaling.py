@@ -86,7 +86,12 @@ def apply_scaling(window, config: dict | None = None) -> tuple[float, int, int]:
     else:
         widget_scale = compute_fit(logical_w, logical_h)
 
-    # CTk applies OS DPI itself. Pass only the additional fit/override factor.
-    ctk.set_widget_scaling(widget_scale)
+    # CTk 6 pins the current window dimensions for one second on every
+    # scaling broadcast, even if the factor is unchanged. During startup
+    # that would pin the empty window instead of the maximized workspace.
+    if ctk.ScalingTracker.widget_scaling != widget_scale:
+        ctk.set_widget_scaling(widget_scale)
+        if isinstance(window, ctk.CTk):
+            window._set_scaled_min_max()
 
     return widget_scale, int(logical_w), int(logical_h)

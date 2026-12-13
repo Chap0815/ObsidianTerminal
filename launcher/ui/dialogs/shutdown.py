@@ -389,21 +389,21 @@ def show_busy_dialog(
     dlg.transient(app)
     force_dark_titlebar(dlg)
     dlg.resizable(False, False)
-    safe_geometry(dlg, 440, 180, parent=app)
+    quitting = title == "Quitting"
+    safe_geometry(dlg, 480 if quitting else 440, 224 if quitting else 180, parent=app)
     # Stop the user closing it with X while the worker is running
     dlg.protocol("WM_DELETE_WINDOW", lambda: None)
 
-    ctk.CTkLabel(dlg, text=title,
-                  font=ctk.CTkFont(FONT_BODY, 14, "bold"),
-                  text_color=COLORS["text"]
-                  ).pack(pady=(20, 4))
+    heading = ctk.CTkLabel(dlg, text=title, font=ctk.CTkFont(FONT_BODY, 14, "bold"),
+                           text_color=COLORS["text"])
+    heading.pack(pady=(20, 4))
     ctk.CTkLabel(dlg, text=intro,
                   font=ctk.CTkFont(FONT_BODY, 11, "bold"),
                   text_color=COLORS["text_dim"]
                   ).pack(pady=(0, 12))
 
     status_var = ctk.StringVar(value="Starting")
-    ctk.CTkLabel(dlg, textvariable=status_var,
+    ctk.CTkLabel(dlg, textvariable=status_var, wraplength=390, justify="center",
                   font=ctk.CTkFont(app.mono_font, 11, "bold"),
                   text_color=COLORS["balanced"]
                   ).pack(pady=(0, 12))
@@ -414,28 +414,52 @@ def show_busy_dialog(
                                  fg_color=COLORS["bar_bg"])
     prog.pack(fill="x", padx=30)
     prog.start()
+    if quitting:
+        started = time.monotonic()
+
+        def tick():
+            elapsed = int(time.monotonic() - started)
+            heading.configure(text=f"Quitting · {elapsed} s")
+            dlg.after(1000, tick)
+
+        # Keep a single visible progress window throughout the parallel stop.
+        dlg.lift()
+        dlg.grab_set()
+        tick()
 
     def update_fn(msg: str) -> None:
         # The worker only enqueues; Tcl is entered by the UI owner thread.
         try:
-            _post_ui(app, lambda: status_var.set(msg))
+            post = _post_ui_lifecycle if quitting else _post_ui
+            post(app, lambda: status_var.set(msg))
         except Exception:
             pass
 
     def _run() -> None:
+        failed = False
         try:
-            worker(update_fn)
+            failed = worker(update_fn) is False
         except Exception as e:
+            failed = True
             detail = _dialog_exception_text(e)
             print(f"[BusyDialog] worker failed: {detail}")
             update_fn(f"Failed: {detail}")
         finally:
-            # Clean up on the main thread
-            _post_ui_lifecycle(
-                app,
-                lambda: (prog.stop(), dlg.destroy()),
-                delay_ms=400,
-            )
+            if quitting and failed:
+                def leave_open():
+                    from tkinter import messagebox
+                    prog.stop()
+                    detail = status_var.get()
+                    dlg.destroy()
+                    messagebox.showwarning("Shutdown incomplete", detail, parent=app)
+
+                _post_ui_lifecycle(app, leave_open)
+            else:
+                _post_ui_lifecycle(
+                    app,
+                    lambda: (prog.stop(), dlg.destroy()),
+                    delay_ms=400,
+                )
 
     try:
         _start_critical_worker(
@@ -462,29 +486,146 @@ def show_busy_dialog(
 
 #  Spot stop dialog 
 
+class _StopPositionView:
+    """Render one consistent inventory, including refreshes that change mode."""
+
+    def __init__(self, body, label, mono_font, *, futures):
+        self.label = label
+        self.futures = futures
+        self.summary = ctk.CTkLabel(body, text="", font=ctk.CTkFont(FONT_BODY, 12, "bold"),
+                                     justify="left", wraplength=440)
+        self.summary.pack(padx=24, pady=(0, 8), anchor="w")
+        self.warning = ctk.CTkLabel(body, text="", font=ctk.CTkFont(FONT_BODY, 11, "bold"),
+                                     justify="left", wraplength=440)
+        self.warning.pack(padx=24, pady=(0, 8), anchor="w")
+        self.table = ctk.CTkScrollableFrame(body, fg_color=COLORS["bg"], corner_radius=8,
+                                           border_width=1, border_color=COLORS["border"],
+                                           scrollbar_button_color=COLORS["border"])
+        self.table.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        self.font = ctk.CTkFont(mono_font, 10)
+        self.bold = ctk.CTkFont(mono_font, 11, "bold")
+        headings = [("Mode", 48), ("Symbol", 74)]
+        if futures:
+            headings.append(("Dir", 52))
+        headings.extend([("Entry" if futures else "Buy", 85), ("Now", 85),
+                         ("PnL %", 69), ("PnL $", 79)])
+        self.widths = [width for _, width in headings]
+        self._row([title for title, _ in headings], [COLORS["text_subtle"]] * len(headings))
+        self.rows = []
+        self.totals = ctk.CTkFrame(body, fg_color="transparent")
+        self.totals.pack(fill="x", padx=24, pady=(0, 6))
+        self.total_labels = {}
+
+    def _row(self, texts, colors):
+        frame = ctk.CTkFrame(self.table, fg_color="transparent")
+        frame.pack(fill="x", padx=6, pady=2)
+        labels = []
+        for text, color, width in zip(texts, colors, self.widths, strict=True):
+            cell = ctk.CTkLabel(frame, text=text, text_color=color, width=width,
+                                anchor="w", font=self.font)
+            cell.pack(side="left")
+            labels.append(cell)
+        return frame, labels
+
+    def _cells(self, row, mode, invalid):
+        text = COLORS["text"]
+        texts = [mode, row["symbol"]]
+        colors = [COLORS["warning"] if mode == "SIM" else COLORS["danger"], text]
+        if self.futures:
+            side = row["position_type"]
+            texts.append(side)
+            colors.append(COLORS["success"] if side == "LONG" else COLORS["danger"])
+        entry = row["entry_price" if self.futures else "buy_price"]
+        digits = 4 if self.futures else 6
+        entry_text = f"{entry:.{digits}f}" if entry > 0 else "Invalid"
+        if invalid:
+            current = "Unknown" if row["current_price"] <= 0 else "Invalid"
+            percentage = amount = "Unknown" if row.get("remaining_exposure_unknown") else "stale"
+            pnl_color = COLORS["warning"]
+        else:
+            current = f"{row['current_price']:.{digits}f}"
+            percentage = f"{row['unrealized_pct']:+.2f}%"
+            amount = f"{row['unrealized_pnl']:+.2f}"
+            pnl_color = COLORS["success"] if row["unrealized_pnl"] >= 0 else COLORS["danger"]
+        texts.extend([entry_text, current, percentage, amount])
+        colors.extend([COLORS["text_dim"], text, pnl_color, pnl_color])
+        return texts, colors
+
+    def render(self, positions, close_button, *, read_failed=False):
+        normalize = normalize_futures_position_view_row if self.futures else normalize_spot_position_view_row
+        totals = {}
+        for index, source in enumerate(positions):
+            row = normalize(source)
+            mode = str(row.get("mode") or "").upper()
+            if mode not in ("SIM", "LIVE"):
+                mode = "?"
+            invalid = bool(row.get("invalid_state") or row.get("remaining_exposure_unknown"))
+            total = totals.get(mode, 0.0)
+            totals[mode] = None if invalid or total is None else total + row["unrealized_pnl"]
+            texts, colors = self._cells(row, mode, invalid)
+            if index == len(self.rows):
+                self.rows.append(self._row(texts, colors))
+            else:
+                for cell, value, color in zip(self.rows[index][1], texts, colors, strict=True):
+                    cell.configure(text=value, text_color=color)
+        while len(self.rows) > len(positions):
+            frame, _ = self.rows.pop()
+            frame.destroy()
+
+        modes = sorted(totals)
+        simulation_only = modes == ["SIM"]
+        color = COLORS["warning"] if simulation_only else COLORS["danger"]
+        if read_failed:
+            summary = f"{self.label} inventory unavailable"
+            warning = "Refresh to verify LIVE and SIM positions before closing."
+        elif not modes:
+            summary = f"{self.label} has no open positions."
+            warning = "Stop only will stop the bot."
+        else:
+            summary = f"{self.label} · {len(positions)} open position(s) · {' / '.join(modes)}"
+            if "?" in modes:
+                warning = "Position mode unverified. Closing LIVE positions sends real orders."
+            elif simulation_only:
+                warning = "SIM positions are virtual. Closing records simulated PnL."
+            elif self.futures:
+                warning = "Closing LIVE positions sends reduce-only market orders. Slippage may apply."
+            else:
+                warning = "Closing LIVE positions sells holdings on the exchange. Slippage may apply."
+        self.summary.configure(text=summary, text_color=color)
+        self.warning.configure(text=warning, text_color=color)
+        for mode in list(self.total_labels):
+            if mode not in totals:
+                for cell in self.total_labels.pop(mode):
+                    cell.destroy()
+        for mode in modes:
+            if mode not in self.total_labels:
+                line = ctk.CTkFrame(self.totals, fg_color="transparent")
+                line.pack(fill="x")
+                ctk.CTkLabel(line, text=f"{mode} unrealized PnL", font=self.bold).pack(side="left")
+                value = ctk.CTkLabel(line, text="", font=self.bold)
+                value.pack(side="right")
+                self.total_labels[mode] = (line, value)
+            total = totals[mode]
+            value = self.total_labels[mode][1]
+            value.configure(text="stale" if total is None else f"{total:+.2f} USDT")
+        if len(modes) > 1:
+            suffix = " / ".join(modes)
+        elif modes:
+            total = totals[modes[0]]
+            suffix = "PnL stale" if total is None else f"{total:+.2f} USDT"
+        else:
+            suffix = "unavailable" if read_failed else "empty"
+        close_button.configure(text=f" Close All & Stop ({suffix})", fg_color=color,
+                               state="normal" if modes and "?" not in modes and not read_failed else "disabled")
+
+
 def show_spot_stop_dialog(app, name: str, positions: list, *, target=None) -> None:
-    """Confirm dialog for stopping a SPOT bot that has open positions.
-
-    Renders immediately with the cached prices from the poller (typically
-    30s old) rather than fetching live tickers on the Tk thread (which
-    would freeze the UI for ~400ms per position). A lightweight
-    " Refresh" button pulls live prices on demand without blocking.
-
-    Options: 'Close all & stop', 'Stop without closing', 'Cancel'.
-    """
-    import tkinter as tk
-
+    """Show stored quotes immediately and refresh off the UI thread on request."""
     from launcher.core.bot_controller import (
         StopTarget, async_close_and_stop_spot, async_simple_stop,
     )
     target = target or StopTarget.capture(app, name)
 
-    # No sync price refresh here  positions come from the poller cache
-    # (30s old), accurate enough for a stop/close decision and without
-    # blocking the Tk thread.
-
-    # Dynamic height: ~340px base + 32px per row (clamped to usable screen;
-    # the position list scrolls when it would otherwise exceed it).
     calc_height = 340 + (len(positions) * 32)
     dlg_height = max(500, calc_height)
 
@@ -494,7 +635,7 @@ def show_spot_stop_dialog(app, name: str, positions: list, *, target=None) -> No
     dlg.grab_set()
     dlg.transient(app)
     force_dark_titlebar(dlg)
-    safe_geometry(dlg, 620, dlg_height, parent=app)
+    safe_geometry(dlg, 720, dlg_height, parent=app)
 
     btns = AdaptiveActionRow(dlg, fg_color="transparent")
     btns.pack(side="bottom", fill="x", padx=12, pady=8)
@@ -502,116 +643,17 @@ def show_spot_stop_dialog(app, name: str, positions: list, *, target=None) -> No
                                   scrollbar_button_color=COLORS["border"])
     body.pack(fill="both", expand=True, padx=8, pady=4)
 
-    ctk.CTkLabel(body, text=" Open Positions Detected",
+    ctk.CTkLabel(body, text="Positions",
                   font=ctk.CTkFont(FONT_BODY, 16, "bold"),
                   text_color=COLORS["warning"]
                   ).pack(pady=(20, 4), padx=24, anchor="w")
 
-    modes = sorted({str(p.get("mode") or "").upper() for p in positions
-                    if isinstance(p, dict) and p.get("mode")})
-    if modes == ["LIVE"]:
-        mode_lbl = "LIVE"
-        mode_color = COLORS["danger"]
-    elif modes == ["SIM"]:
-        mode_lbl = "SIMULATION"
-        mode_color = COLORS["warning"]
-    elif modes:
-        mode_lbl = "/".join(modes)
-        mode_color = COLORS["danger"]
-    else:
-        sim_mode = app.config[name].get("SIMULATION", True)
-        mode_lbl = "SIMULATION" if sim_mode else "LIVE"
-        mode_color = COLORS["warning"] if sim_mode else COLORS["danger"]
-    sim_mode = (modes == ["SIM"]) if modes else bool(app.config[name].get("SIMULATION", True))
-
-    ctk.CTkLabel(
-        body,
-        text=f"The {name} bot has {len(positions)} open position(s) in {mode_lbl} mode.",
-        font=ctk.CTkFont(FONT_BODY, 12, "bold"),
-        text_color=mode_color, justify="left"
-    ).pack(pady=(0, 12), padx=24, anchor="w")
-
-    pos_frame = ctk.CTkScrollableFrame(body, fg_color=COLORS["bg"], corner_radius=8,
-                                border_width=1, border_color=COLORS["border"],
-                                scrollbar_button_color=COLORS["border"])
-    pos_frame.pack(fill="both", expand=True, padx=24, pady=(0, 12))
-
-    hdr = ctk.CTkFrame(pos_frame, fg_color="transparent")
-    hdr.pack(fill="x", padx=10, pady=(8, 4))
-    for col_name, w in [("Symbol", 80), ("Buy", 90),
-                          ("Now", 90), ("PnL %", 80), ("PnL $", 90)]:
-        ctk.CTkLabel(hdr, text=col_name,
-                      font=ctk.CTkFont(FONT_BODY, 10, "bold"),
-                      text_color=COLORS["text_subtle"], width=w, anchor="w"
-                      ).pack(side="left")
-
-    ctk.CTkFrame(pos_frame, fg_color=COLORS["border_soft"], height=1
-                  ).pack(fill="x", padx=10)
-
-    total_pnl = 0.0
-    invalid_total = False
-    for p in positions:
-        p = normalize_spot_position_view_row(p)
-        row = ctk.CTkFrame(pos_frame, fg_color="transparent")
-        row.pack(fill="x", padx=10, pady=2)
-
-        sym = p["symbol"]
-        buy = p["buy_price"]
-        curr = p["current_price"]
-        pnl_usdt = p["unrealized_pnl"]
-        pnl_pct = p["unrealized_pct"]
-        invalid = bool(p.get("invalid_state"))
-        if invalid:
-            invalid_total = True
-        else:
-            total_pnl += pnl_usdt
-
-        pnl_color = COLORS["warning"] if invalid else (
-            COLORS["success"] if pnl_usdt >= 0 else COLORS["danger"]
-        )
-        buy_text = "Invalid" if invalid else f"{buy:.6f}"
-        current_text = "Invalid" if invalid else f"{curr:.6f}"
-        pnl_pct_text = "stale" if invalid else f"{pnl_pct:+.2f}%"
-        pnl_usdt_text = "stale" if invalid else f"{pnl_usdt:+.2f}"
-
-        ctk.CTkLabel(row, text=sym, font=ctk.CTkFont(app.mono_font, 11, "bold"),
-                      text_color=COLORS["text"], width=80, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=buy_text,
-                      font=ctk.CTkFont(app.mono_font, 10),
-                      text_color=COLORS["text_dim"], width=90, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=current_text,
-                      font=ctk.CTkFont(app.mono_font, 10),
-                      text_color=COLORS["text"], width=90, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=pnl_pct_text,
-                      font=ctk.CTkFont(app.mono_font, 10, "bold"),
-                      text_color=pnl_color, width=80, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=pnl_usdt_text,
-                      font=ctk.CTkFont(app.mono_font, 10, "bold"),
-                      text_color=pnl_color, width=90, anchor="w").pack(side="left")
-
-    explanation = (
-        "In SIMULATION mode: closes virtual positions and writes "
-        "realized PnL to the database."
-        if sim_mode else
-        " LIVE MODE: market-sells your holdings on the exchange. "
-        "This is irreversible and may have slippage!"
-    )
-
-    ctk.CTkLabel(body, text=explanation,
-                  font=ctk.CTkFont(FONT_BODY, 10, "bold"),
-                  text_color=COLORS["text_subtle"],
-                  justify="left").pack(padx=24, pady=(0, 4), anchor="w")
-
-    # "Prices as of last poll" note + on-demand refresh button.
-    # The poller updates every 30s  these prices are never more than 30s old.
+    view = _StopPositionView(body, name, app.mono_font, futures=False)
     price_note = ctk.CTkLabel(
-        body,
-        text=" Prices from last poll  click Refresh to refresh live",
-        font=ctk.CTkFont(FONT_BODY, 9),
-        text_color=COLORS["text_subtle"],
+        body, text="Stored quotes where available. Refresh for current prices.",
+        font=ctk.CTkFont(FONT_BODY, 10), text_color=COLORS["text_subtle"], wraplength=440,
     )
     price_note.pack(padx=24, pady=(0, 8), anchor="w")
-
 
     def _close_all_and_stop():
         if not target.current(app, name):
@@ -650,103 +692,21 @@ def show_spot_stop_dialog(app, name: str, positions: list, *, target=None) -> No
 
         def _bg():
             try:
-                refreshed = refresh_spot_positions_with_live_prices(
-                    list(positions)
-                )
+                from launcher.core.bot_controller import open_positions_for_stop
+                current = open_positions_for_stop(name)
+                refreshed = refresh_spot_positions_with_live_prices(current)
             except Exception:
-                def _fail():
-                    if not refresh_gate.finish(generation):
-                        return
-                    try:
-                        if dlg.winfo_exists():
-                            price_note.configure(
-                                text=" Refresh failed  using last poll values"
-                            )
-                    except Exception:
-                        pass
-                try:
-                    if not _post_ui(app, _fail):
-                        refresh_gate.finish(generation)
-                except Exception:
-                    refresh_gate.finish(generation)
-                return
+                refreshed = None
 
             def _apply():
-                if not refresh_gate.finish(generation):
+                if not refresh_gate.finish(generation) or not dlg.winfo_exists():
                     return
-                try:
-                    if not dlg.winfo_exists():
-                        return
-                    price_note.configure(
-                        text=_price_refresh_note(refreshed)
-                    )
-                    # Re-render pos_frame with new data
-                    for widget in pos_frame.winfo_children():
-                        widget.destroy()
-                    hdr2 = ctk.CTkFrame(pos_frame, fg_color="transparent")
-                    hdr2.pack(fill="x", padx=10, pady=(8, 4))
-                    for col_name, w in [("Symbol", 80), ("Buy", 90),
-                                         ("Now", 90), ("PnL %", 80),
-                                         ("PnL $", 90)]:
-                        ctk.CTkLabel(
-                            hdr2, text=col_name,
-                            font=ctk.CTkFont(FONT_BODY, 10, "bold"),
-                            text_color=COLORS["text_subtle"],
-                            width=w, anchor="w"
-                        ).pack(side="left")
-                    ctk.CTkFrame(
-                        pos_frame, fg_color=COLORS["border_soft"], height=1
-                    ).pack(fill="x", padx=10)
-                    new_total = 0.0
-                    new_invalid_total = False
-                    for p in refreshed:
-                        p = normalize_spot_position_view_row(p)
-                        r = ctk.CTkFrame(pos_frame, fg_color="transparent")
-                        r.pack(fill="x", padx=10, pady=2)
-                        buy2 = p["buy_price"]
-                        curr2 = p.get("current_price", buy2)
-                        pnl_u = p.get("unrealized_pnl", 0.0)
-                        pnl_p = p.get("unrealized_pct", 0.0)
-                        invalid = bool(p.get("invalid_state"))
-                        if invalid:
-                            new_invalid_total = True
-                        else:
-                            new_total += pnl_u
-                        pc = COLORS["warning"] if invalid else (
-                            COLORS["success"] if pnl_u >= 0 else COLORS["danger"])
-                        buy_text = "Invalid" if invalid else f"{buy2:.6f}"
-                        curr_text = "Invalid" if invalid else f"{curr2:.6f}"
-                        pnl_pct_text = "stale" if invalid else f"{pnl_p:+.2f}%"
-                        pnl_usdt_text = "stale" if invalid else f"{pnl_u:+.2f}"
-                        ctk.CTkLabel(r, text=p["symbol"],
-                                      font=ctk.CTkFont(app.mono_font, 11, "bold"),
-                                      text_color=COLORS["text"],
-                                      width=80, anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=buy_text,
-                                      font=ctk.CTkFont(app.mono_font, 10),
-                                      text_color=COLORS["text_dim"],
-                                      width=90, anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=curr_text,
-                                      font=ctk.CTkFont(app.mono_font, 10),
-                                      text_color=COLORS["text"],
-                                      width=90, anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=pnl_pct_text,
-                                      font=ctk.CTkFont(app.mono_font, 10, "bold"),
-                                      text_color=pc,
-                                      width=80, anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=pnl_usdt_text,
-                                      font=ctk.CTkFont(app.mono_font, 10, "bold"),
-                                      text_color=pc,
-                                      width=90, anchor="w").pack(side="left")
-                    refreshed_button_pnl = (
-                        "PnL stale" if new_invalid_total
-                        else f"{new_total:+.2f} USDT"
-                    )
-                    close_button.configure(
-                        text=f" Close All & Stop ({refreshed_button_pnl})"
-                    )
-                except (tk.TclError, Exception):
-                    pass
+                if refreshed is None:
+                    view.render([], close_button, read_failed=True)
+                    price_note.configure(text="Refresh failed. Retry to reload positions.")
+                    return
+                view.render(refreshed, close_button)
+                price_note.configure(text=_price_refresh_note(refreshed))
 
             try:
                 if not _post_ui(app, _apply):
@@ -763,18 +723,13 @@ def show_spot_stop_dialog(app, name: str, positions: list, *, target=None) -> No
             refresh_gate.finish(generation)
             price_note.configure(text=" Refresh could not start")
 
-    action_color = COLORS["danger"] if not sim_mode else COLORS["warning"]
-    close_button_pnl = (
-        "PnL stale" if invalid_total else f"{total_pnl:+.2f} USDT"
-    )
-    close_button = keyboard_button(btns,
-        text=f" Close All & Stop ({close_button_pnl})",
+    close_button = keyboard_button(btns, text=" Close All & Stop",
         height=36, corner_radius=8, width=260,
         font=ctk.CTkFont(FONT_BODY, 12, "bold"),
-        fg_color=action_color, hover_color=COLORS["panel_hover"],
-        text_color="#ffffff",
-        command=_close_all_and_stop,
+        fg_color=COLORS["danger"], hover_color=COLORS["panel_hover"],
+        text_color="#ffffff", command=_close_all_and_stop,
     )
+    view.render(positions, close_button)
     close_button.pack(side="right")
 
     keyboard_button(btns, text=" Stop only",
@@ -808,21 +763,10 @@ def show_spot_stop_dialog(app, name: str, positions: list, *, target=None) -> No
 #  Futures stop dialog 
 
 def show_futures_stop_dialog(app, name: str, positions: list, *, target=None) -> None:
-    """Confirm dialog for stopping FUTURES when positions are open.
-
-    Renders immediately with cached poller prices rather than fetching
-    live tickers on the Tk thread (which would freeze the UI); a  button
-    provides on-demand live refresh.
-
-    Options: 'Close all & stop', 'Stop without closing', 'Cancel'.
-    """
-    import tkinter as tk
+    """Show stored quotes immediately and refresh off the UI thread on request."""
     from launcher.core.bot_controller import StopTarget, async_simple_stop
 
     target = target or StopTarget.capture(app, name)
-
-    # No sync price refresh here  cached poller values (30s old) are
-    # accurate enough for a stop decision and don't block the Tk thread.
 
     calc_height = 340 + (len(positions) * 32)
     dlg_height = max(540, calc_height)
@@ -834,7 +778,7 @@ def show_futures_stop_dialog(app, name: str, positions: list, *, target=None) ->
     dlg.grab_set()
     dlg.transient(app)
     force_dark_titlebar(dlg)
-    safe_geometry(dlg, 620, dlg_height, parent=app)
+    safe_geometry(dlg, 720, dlg_height, parent=app)
 
     btns = AdaptiveActionRow(dlg, fg_color="transparent")
     btns.pack(side="bottom", fill="x", padx=12, pady=8)
@@ -842,143 +786,17 @@ def show_futures_stop_dialog(app, name: str, positions: list, *, target=None) ->
                                   scrollbar_button_color=COLORS["border"])
     body.pack(fill="both", expand=True, padx=8, pady=4)
 
-    ctk.CTkLabel(body, text=" Open Positions Detected",
+    ctk.CTkLabel(body, text="Positions",
                   font=ctk.CTkFont(FONT_BODY, 16, "bold"),
                   text_color=COLORS["warning"]
                   ).pack(pady=(20, 4), padx=24, anchor="w")
 
-    modes = sorted({str(p.get("mode") or "").upper() for p in positions
-                    if isinstance(p, dict) and p.get("mode")})
-    if modes == ["LIVE"]:
-        sim_mode = False
-        mode_lbl = "LIVE"
-        mode_color = COLORS["danger"]
-    elif modes == ["SIM"]:
-        sim_mode = True
-        mode_lbl = "SIMULATION"
-        mode_color = COLORS["warning"]
-    elif modes:
-        sim_mode = False
-        mode_lbl = "/".join(modes)
-        mode_color = COLORS["danger"]
-    else:
-        sim_mode = bool(app.config.get(name, {}).get("SIMULATION", True))
-        mode_lbl = "SIMULATION" if sim_mode else "LIVE"
-        mode_color = COLORS["warning"] if sim_mode else COLORS["danger"]
-
-    ctk.CTkLabel(
-        body,
-        text=f"The {label} bot has {len(positions)} open position(s) in {mode_lbl} mode.",
-        font=ctk.CTkFont(FONT_BODY, 12, "bold"),
-        text_color=mode_color, justify="left"
-    ).pack(pady=(0, 12), padx=24, anchor="w")
-
-    pos_frame = ctk.CTkScrollableFrame(body, fg_color=COLORS["bg"], corner_radius=8,
-                                border_width=1, border_color=COLORS["border"],
-                                scrollbar_button_color=COLORS["border"])
-    pos_frame.pack(fill="both", expand=True, padx=24, pady=(0, 12))
-
-    hdr = ctk.CTkFrame(pos_frame, fg_color="transparent")
-    hdr.pack(fill="x", padx=10, pady=(8, 4))
-    for col_name, w in [("Symbol", 70), ("Dir", 50), ("Entry", 80),
-                          ("Now", 80), ("PnL %", 70), ("PnL $", 80)]:
-        ctk.CTkLabel(hdr, text=col_name,
-                      font=ctk.CTkFont(FONT_BODY, 10, "bold"),
-                      text_color=COLORS["text_subtle"], width=w, anchor="w"
-                      ).pack(side="left")
-
-    ctk.CTkFrame(pos_frame, fg_color=COLORS["border_soft"], height=1).pack(fill="x", padx=10)
-
-    total_pnl = 0.0
-    invalid_total = False
-    for raw_position in positions:
-        p = normalize_futures_position_view_row(raw_position)
-        row = ctk.CTkFrame(pos_frame, fg_color="transparent")
-        row.pack(fill="x", padx=10, pady=2)
-
-        sym = p["symbol"]
-        ptype = p["position_type"]
-        entry = p["entry_price"]
-        curr = p["current_price"]
-        pnl_usdt = p["unrealized_pnl"]
-        pnl_pct = p["unrealized_pct"]
-        invalid = bool(p.get("invalid_state"))
-        if invalid:
-            invalid_total = True
-        else:
-            total_pnl += pnl_usdt
-
-        ptype_color = COLORS["warning"] if invalid else (
-            COLORS["success"] if ptype == "LONG" else COLORS["danger"]
-        )
-        pnl_color = COLORS["warning"] if invalid else (
-            COLORS["success"] if pnl_usdt >= 0 else COLORS["danger"]
-        )
-        entry_text = "Invalid" if invalid else f"{entry:.4f}"
-        current_text = "Invalid" if invalid else f"{curr:.4f}"
-        pnl_pct_text = "stale" if invalid else f"{pnl_pct:+.2f}%"
-        pnl_usdt_text = "stale" if invalid else f"{pnl_usdt:+.2f}"
-        if p.get("remaining_exposure_unknown") is True:
-            pnl_pct_text = pnl_usdt_text = "Unknown"
-
-        ctk.CTkLabel(row, text=sym, font=ctk.CTkFont(app.mono_font, 11, "bold"),
-                      text_color=COLORS["text"], width=70, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=ptype, font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-                      text_color=ptype_color, width=50, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=entry_text,
-                      font=ctk.CTkFont(app.mono_font, 10),
-                      text_color=COLORS["text_dim"], width=80, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=current_text,
-                      font=ctk.CTkFont(app.mono_font, 10),
-                      text_color=COLORS["text_dim"], width=80, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=pnl_pct_text,
-                      font=ctk.CTkFont(app.mono_font, 10, "bold"),
-                      text_color=pnl_color, width=70, anchor="w").pack(side="left")
-        ctk.CTkLabel(row, text=pnl_usdt_text,
-                      font=ctk.CTkFont(app.mono_font, 10, "bold"),
-                      text_color=pnl_color, width=80, anchor="w").pack(side="left")
-
-    # Total row
-    ctk.CTkFrame(pos_frame, fg_color=COLORS["border_soft"], height=1).pack(
-        fill="x", padx=10, pady=(4, 0))
-    total_row = ctk.CTkFrame(pos_frame, fg_color="transparent")
-    total_row.pack(fill="x", padx=10, pady=(4, 8))
-    total_color = COLORS["warning"] if invalid_total else (
-        COLORS["success"] if total_pnl >= 0 else COLORS["danger"]
-    )
-    total_text = "stale" if invalid_total else f"{total_pnl:+.2f} USDT"
-    ctk.CTkLabel(total_row, text="TOTAL unrealized PnL:",
-                  font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-                  text_color=COLORS["text_muted"], anchor="w"
-                  ).pack(side="left")
-    ctk.CTkLabel(total_row, text=total_text,
-                  font=ctk.CTkFont(app.mono_font, 13, "bold"),
-                  text_color=total_color, anchor="e"
-                  ).pack(side="right")
-
-    if sim_mode:
-        explanation = (
-            "In SIMULATION mode: closing means the PnL is logged to your trade\n"
-            "history at the current market price. No real money is involved.")
-    else:
-        explanation = (
-            " LIVE MODE: closing will fire reduceOnly market orders on the\n"
-            "exchange and lock in the current PnL. Slippage may apply!")
-
-    ctk.CTkLabel(body, text=explanation,
-                  font=ctk.CTkFont(FONT_BODY, 10, "bold"),
-                  text_color=COLORS["text_subtle"],
-                  justify="left").pack(padx=24, pady=(0, 4), anchor="w")
-
-    # Price-age note + on-demand live-refresh button.
+    view = _StopPositionView(body, label, app.mono_font, futures=True)
     price_note_fut = ctk.CTkLabel(
-        body,
-        text=" Prices from last poll  click Refresh to refresh live",
-        font=ctk.CTkFont(FONT_BODY, 9),
-        text_color=COLORS["text_subtle"],
+        body, text="Stored quotes where available. Refresh for current prices.",
+        font=ctk.CTkFont(FONT_BODY, 10), text_color=COLORS["text_subtle"], wraplength=440,
     )
     price_note_fut.pack(padx=24, pady=(0, 8), anchor="w")
-
 
     def _close_all_and_stop():
         dlg.destroy()
@@ -1011,151 +829,21 @@ def show_futures_stop_dialog(app, name: str, positions: list, *, target=None) ->
 
         def _bg():
             try:
-                current = list(positions)
-                if name == "CROSS":
-                    from launcher.core.bot_controller import open_positions_for_stop
-                    from launcher.core.positions import _cross_live_position_view
-                    try:
-                        current = open_positions_for_stop(name)
-                    except RuntimeError:
-                        current = [_cross_live_position_view(row, None)
-                                   if row.get("mode") == "LIVE" else row for row in current]
+                from launcher.core.bot_controller import open_positions_for_stop
+                current = open_positions_for_stop(name)
                 refreshed = refresh_positions_with_live_prices(current)
             except Exception:
-                def _fail():
-                    if not refresh_gate.finish(generation):
-                        return
-                    try:
-                        if dlg.winfo_exists():
-                            price_note_fut.configure(
-                                text=" Refresh failed  using last poll values"
-                            )
-                    except Exception:
-                        pass
-                try:
-                    if not _post_ui(app, _fail):
-                        refresh_gate.finish(generation)
-                except Exception:
-                    refresh_gate.finish(generation)
-                return
+                refreshed = None
 
             def _apply():
-                if not refresh_gate.finish(generation):
+                if not refresh_gate.finish(generation) or not dlg.winfo_exists():
                     return
-                try:
-                    if not dlg.winfo_exists():
-                        return
-                    price_note_fut.configure(text=_price_refresh_note(refreshed))
-                    for widget in pos_frame.winfo_children():
-                        widget.destroy()
-                    h2 = ctk.CTkFrame(pos_frame, fg_color="transparent")
-                    h2.pack(fill="x", padx=10, pady=(8, 4))
-                    for col_name, w in [("Symbol", 70), ("Dir", 50),
-                                         ("Entry", 80), ("Now", 80),
-                                         ("PnL %", 70), ("PnL $", 80)]:
-                        ctk.CTkLabel(
-                            h2, text=col_name,
-                            font=ctk.CTkFont(FONT_BODY, 10, "bold"),
-                            text_color=COLORS["text_subtle"],
-                            width=w, anchor="w"
-                        ).pack(side="left")
-                    ctk.CTkFrame(
-                        pos_frame, fg_color=COLORS["border_soft"], height=1
-                    ).pack(fill="x", padx=10)
-                    new_total = 0.0
-                    new_invalid_total = False
-                    for p in refreshed:
-                        p = normalize_futures_position_view_row(p)
-                        r = ctk.CTkFrame(pos_frame, fg_color="transparent")
-                        r.pack(fill="x", padx=10, pady=2)
-                        pt = p.get("position_type", "?")
-                        en = p["entry_price"]
-                        cu = p["current_price"]
-                        pu = p["unrealized_pnl"]
-                        pp = p["unrealized_pct"]
-                        invalid = bool(p.get("invalid_state"))
-                        if invalid:
-                            new_invalid_total = True
-                        else:
-                            new_total += pu
-                        ptc = COLORS["warning"] if invalid else (
-                            COLORS["success"] if pt == "LONG" else COLORS["danger"]
-                        )
-                        pc = COLORS["warning"] if invalid else (
-                            COLORS["success"] if pu >= 0 else COLORS["danger"]
-                        )
-                        entry_text = "Invalid" if invalid else f"{en:.4f}"
-                        current_text = "Invalid" if invalid else f"{cu:.4f}"
-                        pnl_pct_text = "stale" if invalid else f"{pp:+.2f}%"
-                        pnl_usdt_text = "stale" if invalid else f"{pu:+.2f}"
-                        if p.get("remaining_exposure_unknown") is True:
-                            pnl_pct_text = pnl_usdt_text = "Unknown"
-                        ctk.CTkLabel(r, text=p.get("symbol", "?"),
-                                      font=ctk.CTkFont(app.mono_font, 11, "bold"),
-                                      text_color=COLORS["text"], width=70,
-                                      anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=pt,
-                                      font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-                                      text_color=ptc, width=50,
-                                      anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=entry_text,
-                                      font=ctk.CTkFont(app.mono_font, 10),
-                                      text_color=COLORS["text_dim"], width=80,
-                                      anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=current_text,
-                                      font=ctk.CTkFont(app.mono_font, 10),
-                                      text_color=COLORS["text_dim"], width=80,
-                                      anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=pnl_pct_text,
-                                      font=ctk.CTkFont(app.mono_font, 10, "bold"),
-                                      text_color=pc, width=70,
-                                      anchor="w").pack(side="left")
-                        ctk.CTkLabel(r, text=pnl_usdt_text,
-                                      font=ctk.CTkFont(app.mono_font, 10, "bold"),
-                                      text_color=pc, width=80,
-                                      anchor="w").pack(side="left")
-                    ctk.CTkFrame(
-                        pos_frame, fg_color=COLORS["border_soft"], height=1
-                    ).pack(fill="x", padx=10, pady=(4, 0))
-                    refreshed_total_row = ctk.CTkFrame(
-                        pos_frame, fg_color="transparent"
-                    )
-                    refreshed_total_row.pack(
-                        fill="x", padx=10, pady=(4, 8)
-                    )
-                    refreshed_total_color = (
-                        COLORS["warning"] if new_invalid_total else (
-                            COLORS["success"] if new_total >= 0
-                            else COLORS["danger"]
-                        )
-                    )
-                    refreshed_total_text = (
-                        "stale" if new_invalid_total
-                        else f"{new_total:+.2f} USDT"
-                    )
-                    ctk.CTkLabel(
-                        refreshed_total_row,
-                        text="TOTAL unrealized PnL:",
-                        font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-                        text_color=COLORS["text_muted"],
-                        anchor="w",
-                    ).pack(side="left")
-                    ctk.CTkLabel(
-                        refreshed_total_row,
-                        text=refreshed_total_text,
-                        font=ctk.CTkFont(app.mono_font, 13, "bold"),
-                        text_color=refreshed_total_color,
-                        anchor="e",
-                    ).pack(side="right")
-                    refreshed_button_pnl = (
-                        "PnL stale" if new_invalid_total
-                        else f"{new_total:+.2f} USDT"
-                    )
-                    close_button.configure(
-                        text=f" Close All & Stop ({refreshed_button_pnl})"
-                    )
-                except (tk.TclError, Exception):
-                    pass
+                if refreshed is None:
+                    view.render([], close_button, read_failed=True)
+                    price_note_fut.configure(text="Refresh failed. Retry to reload positions.")
+                    return
+                view.render(refreshed, close_button)
+                price_note_fut.configure(text=_price_refresh_note(refreshed))
 
             try:
                 if not _post_ui(app, _apply):
@@ -1172,18 +860,13 @@ def show_futures_stop_dialog(app, name: str, positions: list, *, target=None) ->
             refresh_gate.finish(generation)
             price_note_fut.configure(text=" Refresh could not start")
 
-    action_color = COLORS["danger"] if not sim_mode else COLORS["warning"]
-    close_button_pnl = (
-        "PnL stale" if invalid_total else f"{total_pnl:+.2f} USDT"
-    )
-    close_button = keyboard_button(btns,
-        text=f" Close All & Stop ({close_button_pnl})",
+    close_button = keyboard_button(btns, text=" Close All & Stop",
         height=36, corner_radius=8, width=260,
         font=ctk.CTkFont(FONT_BODY, 12, "bold"),
-        fg_color=action_color, hover_color=COLORS["panel_hover"],
-        text_color="#ffffff",
-        command=_close_all_and_stop,
+        fg_color=COLORS["danger"], hover_color=COLORS["panel_hover"],
+        text_color="#ffffff", command=_close_all_and_stop,
     )
+    view.render(positions, close_button)
     close_button.pack(side="right")
 
     keyboard_button(btns, text=" Stop only",
@@ -1564,7 +1247,7 @@ def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) 
     ).pack(side="right", padx=(0, 8))
 
 
-def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None) -> None:
+def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None) -> bool:
     """Keep every running bot restart-blocked through quit cleanup."""
     barriers = ExitStack()
     transferred_to_shutdown = False
@@ -1582,7 +1265,7 @@ def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None
                 if (preview is None or preview.bot_name != name
                         or bot.proc is not preview.process or bot.run_id != preview.run_id):
                     update("A bot changed after confirmation. Open the quit dialog again.")
-                    return
+                    return False
 
         if not running_bots and not close_positions:
             update("No managed bots running. Closing")
@@ -1596,7 +1279,7 @@ def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None
                 previews=previews,
             )
             if not shutdown_ready:
-                return
+                return False
             shutdown_delay_ms = 500
 
         def _shutdown_with_barrier_release() -> None:
@@ -1610,6 +1293,7 @@ def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None
             _shutdown_with_barrier_release,
             delay_ms=shutdown_delay_ms,
         )
+        return transferred_to_shutdown
     finally:
         if not transferred_to_shutdown:
             barriers.close()
@@ -1664,6 +1348,9 @@ def _async_stop_all_and_quit_owned(
     stop_errors: list[str] = []
     stop_errors_lock = threading.Lock()
     stop_fatal: BaseException | None = None
+    pending = dict.fromkeys(running_bots)
+    if pending:
+        update("Waiting for " + ", ".join(pending))
 
     def _stop_worker(bot_name: str, graceful: bool):
         try:
@@ -1675,6 +1362,11 @@ def _async_stop_all_and_quit_owned(
             if unresolved and (stopped_pid is None or stopped_pid[1] != previews[bot_name].run_id):
                 raise RuntimeError("Managed SIM exit could not be verified")
             _release_dead_process_close_locks(stopped_pid)
+            with stop_errors_lock:
+                pending.pop(bot_name, None)
+                if pending:
+                    update(f"{len(running_bots) - len(pending)}/{len(running_bots)} stopped. "
+                           f"Waiting for {', '.join(pending)}")
         except Exception as e:
             detail = _dialog_exception_text(e)
             with stop_errors_lock:
@@ -1714,7 +1406,8 @@ def _async_stop_all_and_quit_owned(
         raise drain_error
 
     if stop_errors:
-        update("Stop failed - bot is still running; application left open")
+        update("Stop failed - still running or unverified: " + ", ".join(pending or running_bots)
+               + ". Application left open.")
         return False
 
     # Fallback close path: ONLY when user WANTS positions closed.

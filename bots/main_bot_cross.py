@@ -24,7 +24,6 @@ require_portalocker(exit_on_missing=True)
 from core.cross_bot import CrossBot  # noqa: E402
 from core.paths import LOG_DIR_CROSS  # noqa: E402
 from config.exchange_config import get_futures_exchange_connection  # noqa: E402
-from bot_utils.sim_flag import read_simulation_flag  # noqa: E402
 
 
 class CrossMomentumBot(CrossBot):
@@ -84,16 +83,30 @@ class CrossMomentumBot(CrossBot):
         "DEPTH_GATE_MODE": "shadow",
     }
 
-    @staticmethod
-    def EXCHANGE_FACTORY():
-        return get_futures_exchange_connection()
+    def EXCHANGE_FACTORY(self):
+        exchange = get_futures_exchange_connection()
+        if self.simulation:
+            return exchange
+        try:
+            from core.pre_start_check import _check_cross_risk_start, has_errors
+            from trading.cross_rebalance_evidence import risk_scope
+            actual = risk_scope(simulation=False, exchange_id=exchange.id,
+                                api_key_identifier=exchange.apiKey)
+            # The entrypoint has checked whether recovery is needed. Recheck
+            # its durable account binding with the actual client before use.
+            if has_errors(_check_cross_risk_start(False, recovery=True, client_scope=actual)):
+                raise RuntimeError("CROSS LIVE account changed before reconciliation")
+            return exchange
+        except Exception:
+            exchange.close()
+            raise
 
 
 def run_bot():
     with bot_instance_guard("CROSS"):
         simulation = guard_pre_start("CROSS")
-        if simulation is None:
-            simulation = read_simulation_flag("CROSS")
+        if type(simulation) is not bool:
+            raise SystemExit("CROSS: startup mode was not verified")
         CrossMomentumBot(simulation=simulation).run()
 
 

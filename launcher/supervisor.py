@@ -1,6 +1,6 @@
 """Crash-only supervisor for the Windows launcher UI.
 
-The trading bots are separate processes.  If Tk terminates ``pythonw.exe``
+The trading bots are separate processes.  If Tk terminates the launcher
 abnormally, this supervisor restores only the UI; it never stops, starts, or
 restarts a bot.  A normal launcher close exits the supervisor immediately.
 """
@@ -81,12 +81,25 @@ def _emit_supervisor_event(
         pass
 
 
-def _pythonw_executable() -> Path:
-    executable = Path(sys.executable)
-    if executable.name.lower() == "pythonw.exe":
-        return executable
-    sibling = executable.with_name("pythonw.exe")
-    return sibling if sibling.is_file() else executable
+_HIDDEN_CONSOLE_OPTION = "obsidian_hidden_console"
+
+
+def launcher_command(root: Path, *, pythonw: str | os.PathLike[str] | None = None) -> list[str]:
+    """Use with CREATE_NO_WINDOW so ordinary console children inherit an invisible console.
+
+    pythonw.exe has no console at all. A dependency such as CCXT's vendored
+    Versioneer would then open a separate window for each Git metadata query.
+    The interpreter option is local to this launch and never reaches bot children.
+    """
+    executable = Path(pythonw or sys.executable)
+    if sys.platform == "win32":
+        if pythonw is None and executable.name.lower() == "pythonw.exe":
+            sibling = executable.with_name("python.exe")
+            if sibling.is_file():
+                executable = sibling
+        if executable.name.lower() == "python.exe":
+            return [str(executable), "-X", _HIDDEN_CONSOLE_OPTION, str(root / "launcher.pyw")]
+    return [str(executable), str(root / "launcher.pyw")]
 
 
 def _spawn_launcher(command: list[str], **kwargs):
@@ -192,8 +205,7 @@ def supervise_launcher(
 ) -> int:
     """Run the UI and recover boundedly from consecutive native crashes."""
     root = Path(project_root).resolve()
-    executable = Path(pythonw) if pythonw is not None else _pythonw_executable()
-    command = [str(executable), str(root / "launcher.pyw")]
+    command = launcher_command(root, pythonw=pythonw)
     delays = tuple(max(0.0, float(delay)) for delay in restart_delays)
     stable_after = max(0.0, float(stable_run_seconds))
     sink = event_sink or (lambda message: _append_supervisor_log(message, root=root))

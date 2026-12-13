@@ -1419,7 +1419,7 @@ def get_live_prices(symbols: tuple[str, ...] = ()) -> dict:
 @st.cache_data(ttl=30, show_spinner=False)
 def load_bot_params() -> pd.DataFrame:
     if not os.path.exists(DB_PATH):
-        return pd.DataFrame()
+        return _trade_snapshot_frame("missing")
     try:
         with closing(_ro_connect()) as conn:
             df = pd.read_sql_query(
@@ -1427,23 +1427,29 @@ def load_bot_params() -> pd.DataFrame:
                 "FROM bot_params ORDER BY updated_at DESC",
                 conn,
             )
-        return df
-    except Exception:
-        return pd.DataFrame()
+        return _trade_snapshot_frame("ok", frame=df)
+    except Exception as exc:
+        return _trade_snapshot_frame("error", error=exc)
 
 
 @st.cache_data(ttl=30, show_spinner=False)
-def load_learning_log() -> pd.DataFrame:
+def load_learning_log(bots: tuple[str, ...] | None = None) -> pd.DataFrame:
     if not os.path.exists(DB_PATH):
-        return pd.DataFrame()
+        return _trade_snapshot_frame("missing")
+    # Limit after filtering so a busy, hidden bot cannot displace the selected history.
+    names = [name for bot in (ALL_BOTS if bots is None else bots)
+             for name in (bot, f"{bot} (SIM)")]
+    placeholders = ", ".join("?" for _ in names)
     try:
         with closing(_ro_connect()) as conn:
             df = pd.read_sql_query(
-                "SELECT * FROM learning_log ORDER BY timestamp DESC LIMIT 200", conn
+                "SELECT timestamp, bot_name, action, param_name, old_value, new_value, reason "
+                f"FROM learning_log WHERE bot_name COLLATE NOCASE IN ({placeholders}) "
+                "ORDER BY timestamp DESC LIMIT 200", conn, params=names,
             )
-        return df
-    except Exception:
-        return pd.DataFrame()
+        return _trade_snapshot_frame("ok", frame=df)
+    except Exception as exc:
+        return _trade_snapshot_frame("error", error=exc)
 
 
 #  Risk-Metrics Berechnung
@@ -1851,6 +1857,7 @@ with st.sidebar:
     )
     bot_filter = st.multiselect("Bots", ALL_BOTS, default=ALL_BOTS)
     selected_bots = set(bot_filter)
+    visible_bots = [bot for bot in ALL_BOTS if bot in selected_bots]
 
     st.markdown(
         '<div style="margin-top:24px; padding:14px; background:rgba(15,20,29,0.6); '
@@ -1910,7 +1917,7 @@ with st.container(key="workspace_navigation"):
                       key="dashboard_view_" + view.lower(),
                       type="primary" if view == selected_view else "secondary",
                       on_click=_select_dashboard_view, args=(view,), use_container_width=True)
-needs_position_sources = selected_view in {"Overview", "Positions"}
+needs_position_sources = bool(visible_bots) and selected_view in {"Overview", "Positions"}
 view_titles = {
     "Overview": ("Portfolio overview", "Recorded performance and current position evidence, grouped by trading mode."),
     "Trades": ("Trade journal", "Inspect recorded executions, partial exits and position history."),
@@ -1924,9 +1931,12 @@ st.markdown(
     f'<div class="workspace-description">{html.escape(view_description)}</div>',
     unsafe_allow_html=True,
 )
-if selected_view in {"Overview", "Bots"}:
+if not visible_bots:
+    st.info("Select at least one bot in the sidebar.")
+elif selected_view in {"Overview", "Bots"}:
     _render_training_status(load_training_status())
-    _render_capture_quality(load_capture_runtime_status())
+    if "FUTURES" in selected_bots:
+        _render_capture_quality(load_capture_runtime_status())
 
 #  Separate LIVE (real money) from SIM (paper)
 # The headline number is LIVE-only (real money, matches the exchange); SIM
@@ -1953,6 +1963,12 @@ open_spot_active_all = [
 ]
 open_spot_live = [t for t in open_spot_active_all if t.get("mode", "SIM") == "LIVE"]
 open_fut_all = load_futures_live() if needs_position_sources else pd.DataFrame()
+if needs_position_sources and selected_bots.intersection({"FUTURES", "CROSS", "FUTREND"}):
+    if open_fut_all.attrs.get("snapshot_status") != "ok":
+        st.warning("Futures database snapshot unavailable. Local position records may be incomplete.")
+    for bot, mode, _error in open_fut_all.attrs.get("state_errors", []):
+        if bot in selected_bots:
+            st.warning(f"{bot} {mode} position source unavailable. Exposure is unconfirmed.")
 if not open_fut_all.empty:
     _overview_fut_col = (
         "base_bot" if "base_bot" in open_fut_all.columns else "bot_name"
@@ -2021,7 +2037,11 @@ live_price_missing = int(live_money.get("price_unavailable", 0) or 0)
 open_spot = open_spot_live
 open_fut = open_fut_live
 
-if selected_view == "Overview":
+live_history_complete = trade_snapshot_status == "ok" and live_money["realized"] is not None
+if trade_snapshot_status == "ok" and not live_history_complete:
+    st.warning("LIVE performance is unavailable because some trade modes are unverified.")
+
+if selected_view == "Overview" and visible_bots:
 
     st.caption("LIVE | Money completeness: " + ("complete" if live_money["net_complete"] else "incomplete | values marked Unknown are not zero"))
     if live_money["booked_plus_price_mtm"] is not None and not live_money["net_complete"]:
@@ -2072,10 +2092,8 @@ if selected_view == "Overview":
         )
 
     #  Per-Bot Summary
-    visible_bots = [bot for bot in ALL_BOTS if bot in selected_bots]
-    if visible_bots:
-        _section("Performance by bot & mode")
-    bot_cols = st.columns(min(3, len(visible_bots))) if visible_bots else ()
+    _section("Performance by bot & mode")
+    bot_cols = st.columns(min(3, len(visible_bots)))
     bot_trade_col = (
         "base_bot" if not trades.empty and "base_bot" in trades.columns else "bot_name"
     )
@@ -2114,13 +2132,14 @@ if selected_view == "Overview":
         bot_metrics = compute_metrics(bot_trades, trades_raw)
         accent = BOT_ACCENTS[bot]
         with bot_cols[idx % len(bot_cols)]:
-            n = bot_metrics.get("trades", 0)
             bot_money = mode_buckets.get(bot_mode, {}) or {}
             pnl = bot_money.get("realized")
             unr = bot_money.get("unrealized")
             net = bot_money.get("net")
             open_n = int(bot_money.get("open_count", 0))
-            wr_b = bot_metrics.get("win_rate", 0)
+            n = bot_metrics.get("trades", 0) if pnl is not None else "Unknown"
+            wr_b = f'{bot_metrics.get("win_rate", 0):.0f}%' if pnl is not None else "Unknown"
+            avg_b = _money_text(bot_metrics.get("avg_trade", 0) if pnl is not None else None)
 
             pnl_color = "#94a3b8" if net is None else "#22c55e" if net > 0 else "#ef4444" if net < 0 else "#94a3b8"
 
@@ -2138,15 +2157,17 @@ if selected_view == "Overview":
                 f'<div><span>Unrealized</span><b>{_money_text(unr)}</b></div>'
                 f'<div><span>Open positions</span><b>{open_n}</b></div>'
                 f'<div><span>Closed positions</span><b>{n}</b></div>'
-                f'<div><span>Win rate</span><b>{wr_b:.0f}%</b></div>'
-                f'<div><span>Avg trade</span><b>{bot_metrics.get("avg_trade", 0):+.2f}</b></div>'
+                f'<div><span>Win rate</span><b>{wr_b}</b></div>'
+                f'<div><span>Avg trade</span><b>{avg_b}</b></div>'
                 '</div></div>'
             )
             st.markdown(bot_card_html, unsafe_allow_html=True)
 
     #  Equity Curve + Drawdown
     _section("LIVE Realized PnL & Drawdown")
-    if live_trades.empty:
+    if not live_history_complete:
+        st.caption("The equity curve requires complete LIVE history.")
+    elif live_trades.empty:
         st.info("No LIVE fills in the selected period.")
     else:
         eq_df = live_trades.sort_values("sell_time").copy()
@@ -2183,7 +2204,7 @@ if selected_view == "Overview":
         )
 
         # Per-Bot Punkte
-        for bot in ALL_BOTS:
+        for bot in visible_bots:
             bot_eq = eq_df[eq_df[bot_trade_col] == bot]
             if not bot_eq.empty:
                 fig.add_trace(
@@ -2268,7 +2289,7 @@ if selected_view == "Overview":
 #
 # TAB: TRADES
 #
-if selected_view == "Trades":
+if selected_view == "Trades" and visible_bots and trade_snapshot_status == "ok":
     _section("Trade Journal")
 
     if trades.empty:
@@ -2696,6 +2717,8 @@ if selected_view == "Positions":
     # Separate tracked source records by bot/mode, not authenticated flatness.
     # SIM positions are shown only as paper positions.
     for _label, _bot in (("Trend", "TREND"), ("Spot", "SPOT")):
+        if _bot not in selected_bots:
+            continue
         _rows = [r for r in open_spot_active if r.get("bot") == _bot]
         _live_rows = [r for r in _rows if r.get("mode", "SIM") == "LIVE"]
         _sim_rows = [r for r in _rows if r.get("mode", "SIM") == "SIM"]
@@ -2735,6 +2758,8 @@ if selected_view == "Positions":
         ("Cross", "CROSS"),
         ("Future Trend", "FUTREND"),
     ):
+        if _bot not in selected_bots:
+            continue
         _fut_bot_col = (
             "base_bot" if "base_bot" in open_fut_active.columns else "bot_name"
         )
@@ -2784,7 +2809,7 @@ if selected_view == "Positions":
 # 
 # TAB: PERFORMANCE
 # 
-if selected_view == "Performance":
+if selected_view == "Performance" and visible_bots and live_history_complete:
     if trades.empty:
         st.info("No trades  performance metrics will appear once trades are recorded.")
     elif live_trades.empty:
@@ -3120,7 +3145,7 @@ if selected_view == "Performance":
 #
 # TAB: BOTS
 #
-if selected_view == "Bots":
+if selected_view == "Bots" and visible_bots and live_history_complete:
     _section("LIVE Bot Side-by-Side Comparison")
 
     comp_rows = []
@@ -3130,7 +3155,7 @@ if selected_view == "Bots":
         if not bot_scope.empty and "base_bot" in bot_scope.columns
         else "bot_name"
     )
-    for bot in ALL_BOTS:
+    for bot in visible_bots:
         bdf = (
             bot_scope[bot_scope[comp_bot_col] == bot]
             if not bot_scope.empty
@@ -3196,7 +3221,7 @@ if selected_view == "Bots":
     _section("LIVE Realized PnL by Bot")
     if not bot_scope.empty:
         fig_be = go.Figure()
-        for bot in ALL_BOTS:
+        for bot in visible_bots:
             bdf = bot_scope[bot_scope[comp_bot_col] == bot].sort_values("sell_time")
             if bdf.empty:
                 continue
@@ -3225,14 +3250,19 @@ if selected_view == "Bots":
         )
         st.plotly_chart(fig_be, use_container_width=True)
     else:
-        st.info("No LIVE trades yet.")
+        st.info("No LIVE trades in the selected period.")
 
+if selected_view == "Bots" and visible_bots:
     #  Active Parameters per Bot
     _section("Active Parameters")
     params_df = load_bot_params()
-    if not params_df.empty:
-        param_cols = st.columns(min(3, len(ALL_BOTS)))
-        for idx, bot in enumerate(ALL_BOTS):
+    if params_df.attrs.get("snapshot_status") != "ok":
+        st.warning("Bot parameters unavailable.")
+    elif params_df.empty:
+        st.info("No dynamic parameters yet.")
+    else:
+        param_cols = st.columns(min(3, len(visible_bots)))
+        for idx, bot in enumerate(visible_bots):
             with param_cols[idx % len(param_cols)]:
                 accent = BOT_ACCENTS[bot]
                 bot_params = params_df[params_df["bot_name"] == bot].head(20)
@@ -3276,9 +3306,11 @@ if selected_view == "Bots":
     #  Learning Log
     _section("Risk parameter adjustment history")
     st.caption("RiskManager adjustments recorded in learning_log. Offline model training is shown above.")
-    learning_df = load_learning_log()
-    if learning_df.empty:
-        st.info("No learning events yet  Risk Manager will adapt parameters over time.")
+    learning_df = load_learning_log(tuple(visible_bots))
+    if learning_df.attrs.get("snapshot_status") != "ok":
+        st.warning("Risk parameter adjustment history unavailable.")
+    elif learning_df.empty:
+        st.info("No adjustments recorded for the selected bots.")
     else:
         display_l = learning_df[
             [

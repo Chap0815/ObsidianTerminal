@@ -1096,6 +1096,79 @@ def _futures_state_payload_valid(row: dict) -> bool:
     )
 
 
+def _check_cross_risk_start(simulation: bool, *, recovery: bool,
+                            client_scope: str | None = None) -> list[CheckIssue]:
+    """Check the exact runtime scope without creating a client or seeding history."""
+    from contextlib import closing
+    from trading.cross_rebalance_evidence import configured_risk_scope
+    from trading.cross_rebalance_journal import _risk, read_operation
+
+    mode = "SIM" if simulation else "LIVE"
+    recovery_allowed = False
+    try:
+        expected = configured_risk_scope(simulation=simulation)
+        if client_scope is not None and expected != client_scope:
+            return [_issue("error", "cross_client_scope", "CROSS: connected account differs from configuration.")]
+        uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+        with closing(harden_sqlite_connection(sqlite3.connect(uri, uri=True, timeout=1))) as conn:
+            conn.execute("BEGIN")
+            active = conn.execute(
+                """SELECT operation_id FROM cross_rebalance_operations
+                   WHERE phase IN ('CLOSES','OPEN_READY','APPLYING','READY_COMMIT')
+                   LIMIT 2"""
+            ).fetchall()
+            if len(active) > 1 or (active and read_operation(conn, active[0][0])["scope"] != expected):
+                return [_issue("error", "cross_journal_scope",
+                               "CROSS: verify the active rebalance and its original account before startup.")]
+            recovery = recovery or bool(active) or bool(conn.execute(
+                """SELECT 1 FROM order_intents WHERE bot_name='CROSS'
+                   AND (UPPER(TRIM(mode))='SIM')=?
+                   AND COALESCE(status,'')!='FINALIZED'
+                   UNION ALL
+                   SELECT 1 FROM portfolio_reservations WHERE bot_name='CROSS' AND mode=?
+                   AND COALESCE(status,'') NOT IN ('CONSUMED','RELEASED','EXPIRED') LIMIT 1""",
+                (simulation, mode),
+            ).fetchone())
+            row = conn.execute(
+                """SELECT CASE WHEN length(CAST(param_value AS BLOB)) <= 2048
+                               THEN param_value END
+                   FROM bot_params WHERE bot_name='CROSS' AND param_name='REBALANCE_STATE_V2'"""
+            ).fetchone()
+            if row is None and simulation and not recovery and conn.execute(
+                """SELECT 1 FROM bot_params WHERE bot_name='CROSS'
+                   AND param_name='SIM_EPOCH_BOOTSTRAP_V1' AND param_value='1'"""
+            ).fetchone():
+                return []
+            # Local orders alone cannot identify a LIVE account. A verified
+            # journal or legacy binding can permit protection. The original
+            # risk loader still has to authorize any new rebalance.
+            recovery_allowed = recovery and (simulation or bool(active))
+            if row is not None:
+                from core.cross_bot import _decode_rebalance_state
+                _decode_rebalance_state(row[0])
+                payload = json.loads(row[0])
+                stored = payload.get("risk", {}).get("scope", "")
+                if stored.startswith("LIVE:") and not simulation and stored != expected:
+                    return [_issue("error", "cross_live_scope_changed",
+                                   "CROSS: LIVE credential binding changed. Verify the original account before recovery.")]
+                if stored == expected:
+                    recovery_allowed = recovery
+                    if payload["schema"] == 3:
+                        _risk(row[0])
+                        return []
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        pass
+
+    # Reconciliation and protection of an existing book must remain reachable.
+    # Original journal ownership still gates every rebalance and top-up.
+    if recovery_allowed:
+        return [_issue("warn", "cross_risk_recovery",
+                       f"CROSS {mode}: risk history unverified. Check recovery before rebalancing.")]
+    return [_issue("error", "cross_risk_epoch_required",
+                   f"CROSS {mode}: risk history missing or bound to another mode or account. "
+                   "Run the CROSS risk epoch check with the terminal stopped.")]
+
+
 def _check_state_and_claims(bot_name: str | None,
                             cfg: dict,
                             bot_meta: dict) -> list[CheckIssue]:
@@ -1163,6 +1236,14 @@ def _check_state_and_claims(bot_name: str | None,
         meta = bot_meta[name]
         section = cfg.get(name) if isinstance(cfg.get(name), dict) else {}
         sim = _to_bool(section.get("SIMULATION"))
+        if bot_name == name == "CROSS":
+            try:
+                sim = _parse_runtime_simulation(_find_simulation_value(_find_bot_section(cfg, name)))
+            except ValueError:
+                sim = None
+            if type(sim) is not bool:
+                issues.append(_issue("error", "cross_mode_unverified", "CROSS: verify the SIM/LIVE setting."))
+                continue
         if sim is None:
             sim = True
         state_path = _state_path(str(meta.get("log_dir")), sim)
@@ -1191,6 +1272,10 @@ def _check_state_and_claims(bot_name: str | None,
             and str(r.get("state") or "").strip().upper()
             not in {"CLOSED", "FLAT"}
         ]
+        if name == "CROSS" and bot_name == "CROSS":
+            has_mirror = any(row.get("bot_name") == ("CROSS (SIM)" if sim else "CROSS")
+                             for row in all_fstate)
+            issues.extend(_check_cross_risk_start(sim, recovery=bool(raw or claims or has_mirror)))
         try:
             from core.database import _strict_claim_extra_object
         except ImportError:
