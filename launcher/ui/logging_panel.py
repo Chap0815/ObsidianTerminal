@@ -5,7 +5,7 @@ Two responsibilities:
 
 * Classifying raw bot stdout lines into severity buckets so they get the
   right colour / badge in the UI (:func:`classify_severity`)
-* Rendering one log line into a per-card ``tk.Text`` widget with the
+* Rendering log lines into a per-card ``tk.Text`` widget with the
   appropriate timestamp + badge + tag (:func:`write_log_to_box` and the
   small helpers around it)
 * Tracking which AI mode (LLM vs keyword fallback) each bot is currently in
@@ -669,32 +669,35 @@ def _severity_to_badge(severity: str, msg: str = "") -> tuple[str, str, str]:
 #  Log writer 
 
 def write_log_to_box(box: tk.Text, auto_var, severity: str, msg: str) -> None:
-    """Append ``msg`` to a per-card log box with timestamp + badge.
+    """Append one message to a per-card log box."""
+    write_log_batch(box, auto_var, ((severity, msg),))
 
-    The log is capped at ~2200 lines; once exceeded, the oldest 200 are
-    trimmed to keep the Tk text widget from blowing up to hundreds of MB
-    during long bot runs.
-    """
-    ts = _source_timestamp(msg) or datetime.now().strftime("%H:%M:%S")
-    msg = normalize_log_message_for_display(msg)
-    badge_text, badge_tag, msg_tag = _severity_to_badge(severity, msg)
+
+def write_log_batch(box: tk.Text, auto_var, messages) -> None:
+    """Append one card's messages with a single tagged Tk insertion."""
+    segments = []
+    for severity, msg in messages:
+        ts = _source_timestamp(msg) or datetime.now().strftime("%H:%M:%S")
+        msg = normalize_log_message_for_display(msg)
+        badge_text, badge_tag, msg_tag = _severity_to_badge(severity, msg)
+        segments.extend((f"{ts}  ", "time", f" {badge_text} ", badge_tag,
+                         f"  {msg}\n", msg_tag))
+    if not segments:
+        return
 
     box.config(state="normal")
-    # Cap log size to prevent the Tk text widget from growing unbounded.
     try:
-        lines = int(box.index("end-1c").split(".")[0])
-        if lines > 2200:
-            box.delete("1.0", f"{lines - 2000}.0")
-    except (ValueError, tk.TclError):
-        pass
-    box.insert("end", f"{ts}  ", "time")
-    # Badge with surrounding padding spaces (Tk has no "real" padding for
-    # tags, so we simulate it with spaces).
-    box.insert("end", f" {badge_text} ", badge_tag)
-    box.insert("end", f"  {msg}\n", msg_tag)
-    if auto_var.get():
-        box.see("end")
-    box.config(state="disabled")
+        box.insert("end", *segments)
+        try:
+            lines = int(box.index("end-1c").split(".")[0])
+            if lines > 2200:
+                box.delete("1.0", f"{lines - 2000}.0")
+        except (ValueError, tk.TclError):
+            pass
+        if auto_var.get():
+            box.see("end")
+    finally:
+        box.config(state="disabled")
 
 
 def log_to_card(card: dict, severity: str, msg: str) -> None:

@@ -1,6 +1,6 @@
 {
-  "build_id": "888ea4eb5c24041a",
-  "created_at": "2026-12-09 00:03:57",
+  "build_id": "01d0133d26d3d1ef",
+  "created_at": "2026-12-13 10:34:43",
   "source": "update_deploy_manifest.py",
   "file_count": 506,
   "files": [
@@ -261,7 +261,7 @@
     },
     {
       "path": "config/dependency_advisory_policy.json",
-      "sha256": "8736bf726cd85f7d34fec1561b587d38146254d4e78e6cf55835b88b497ee1ac",
+      "sha256": "87120fe0bf95955dd7abe4eefaa5b84d0aa321955437f71f9b191db707dfc233",
       "bytes": 560
     },
     {
@@ -726,8 +726,8 @@
     },
     {
       "path": "launcher/core/bot_controller.py",
-      "sha256": "c61b4ba44f83d6146aaeae121fbad3e504a9b08225d4aea757629d019ae67749",
-      "bytes": 62632
+      "sha256": "fdbca9dab413f2f9a9b64bc303a1a57f9783befe7ba4dc38bae180016d2d0d37",
+      "bytes": 63867
     },
     {
       "path": "launcher/core/metrics_service.py",
@@ -786,8 +786,8 @@
     },
     {
       "path": "launcher/ui/app.py",
-      "sha256": "d228bdb1caf95b120207d0e965bf357d57d59e3145ab681e587a2c4792110f2b",
-      "bytes": 287758
+      "sha256": "e70ec3759462e8f99abe6d47aa3b5bd84c414de84634ab4d16972e1946bb31f6",
+      "bytes": 301710
     },
     {
       "path": "launcher/ui/cadence.py",
@@ -806,8 +806,8 @@
     },
     {
       "path": "launcher/ui/components/widgets.py",
-      "sha256": "0586a33fd62672b85db5d11fff7f4c0d65f12aa7414ab9ee30a3ed1c39f51c99",
-      "bytes": 51398
+      "sha256": "253afeb9d446da0a0ce2bc072c93da4a066d122f25479a477973badb7606fc08",
+      "bytes": 58768
     },
     {
       "path": "launcher/ui/concurrency.py",
@@ -831,13 +831,13 @@
     },
     {
       "path": "launcher/ui/dialogs/tools.py",
-      "sha256": "f6ea577c2c3e617bfa749ae2335cb1fc358db55489fc6a1d7a50cc24533ad18c",
-      "bytes": 74619
+      "sha256": "1f93974dd02998a1bab1d01709dac184221a4d4ed7f9c27faca842da63551c8a",
+      "bytes": 75241
     },
     {
       "path": "launcher/ui/logging_panel.py",
-      "sha256": "9585281869199649bd9d2816a349f782830b00a53c01f78a636d395249ac354a",
-      "bytes": 29955
+      "sha256": "40aca1ff29fd045f9928ca6357c0d0e96b141d3da6f160417d01b294017784ca",
+      "bytes": 29938
     },
     {
       "path": "launcher/ui/scaling.py",

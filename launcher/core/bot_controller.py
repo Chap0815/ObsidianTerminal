@@ -585,7 +585,27 @@ def _has_unsaved_params(app, name: str) -> bool:
         return False
 
 
+def dirty_parameter_updates(app, name: str, keys) -> dict:
+    rows = getattr(app, "param_rows", {}).get(name, {})
+    drafts = getattr(app, "_param_drafts", {}).get(name, {})
+    missing = sorted(key for key in keys if key not in rows and key not in drafts)
+    if missing:
+        raise ValueError("dirty parameter rows unavailable: " + ", ".join(missing))
+    return {key: rows[key].value if key in rows else drafts[key] for key in keys}
+
+
+def parameter_write_pending(app, name: str | None = None) -> bool:
+    numeric = getattr(app, "_parameter_writes", ())
+    hours = getattr(app, "bad_hours_rows", {})
+    if name is None:
+        return bool(numeric) or any(getattr(row, "write_pending", False) is True
+                                    for row in hours.values())
+    return name in numeric or getattr(hours.get(name), "write_pending", False) is True
+
+
 def _save_current_config(app, name: str) -> None:
+    if parameter_write_pending(app, name):
+        raise ValueError("Parameter save is still in progress")
     if not _has_unsaved_params(app, name):
         # Persist missing DEFAULT_CONFIG keys before starting. load_config()
         # fills them only in memory; without a write, a bot with older own
@@ -602,14 +622,7 @@ def _save_current_config(app, name: str) -> None:
         return
     dirty = getattr(app, "_dirty_param_keys", {}).get(name) or set()
     if dirty:
-        rows = getattr(app, "param_rows", {}).get(name, {})
-        missing_rows = sorted(k for k in dirty if k not in rows)
-        if missing_rows:
-            raise ValueError(
-                "dirty parameter rows unavailable: " + ", ".join(missing_rows)
-            )
-        updates = {k: rows[k].value for k in dirty}
-        app.config = save_config_merge({name: updates})
+        app.config = save_config_merge({name: dirty_parameter_updates(app, name, dirty)})
     else:
         raise ValueError("unsaved parameter label has no tracked dirty keys")
 
@@ -625,6 +638,14 @@ class _StartPrecheck:
 def start_precheck_pending(app, name: str) -> bool:
     request = getattr(app, "_start_prechecks", {}).get(name)
     return request is not None and not request.finished.is_set()
+
+
+def parameter_lifecycle_blocker(app, name: str) -> str | None:
+    if name in getattr(app, "_restart_in_progress", ()):
+        return "Bot restart is in progress"
+    if start_precheck_pending(app, name):
+        return "Bot start check is in progress"
+    return None
 
 
 def start_bot(app, name: str, *, background: bool = False, owned_restart: bool = False) -> None:
@@ -703,6 +724,7 @@ def _start_precheck_worker(app, name, bot, card, snapshot) -> None:
                                 or app.bots.get(name) is not bot or app.cards.get(name) is not card
                                 or getattr(bot, "run_id", None) != run_id
                                 or getattr(bot, "proc", None) is not proc or bot.is_running()
+                                or parameter_write_pending(app, name)
                                 or app.config.get(name, {}) != snapshot or _has_unsaved_params(app, name)):
                             log_to_card(card, "warn", "Start cancelled because its launcher context changed")
                             return
@@ -1210,6 +1232,10 @@ def restart_bot(app, name: str) -> None:
 def apply_simulation(app, bot_name: str, sim: bool, card: dict) -> None:
     """Persist the SIM/LIVE flag and re-style the pill button accordingly."""
 
+    blocker = parameter_lifecycle_blocker(app, bot_name)
+    if blocker or parameter_write_pending(app, bot_name):
+        log_to_card(card, "warn", blocker or "Parameter save is still in progress")
+        return
     bot = app.bots.get(bot_name)
     try:
         running = bot is not None and bot.is_running()
