@@ -1,6 +1,6 @@
 {
-  "build_id": "2d85f5ac5b7c29fc",
-  "created_at": "2026-12-13 12:53:25",
+  "build_id": "4346e1753d4ea656",
+  "created_at": "2026-12-13 14:53:15",
   "source": "update_deploy_manifest.py",
   "file_count": 506,
   "files": [
@@ -726,8 +726,8 @@
     },
     {
       "path": "launcher/core/bot_controller.py",
-      "sha256": "fdbca9dab413f2f9a9b64bc303a1a57f9783befe7ba4dc38bae180016d2d0d37",
-      "bytes": 63867
+      "sha256": "23995b02a5f4c222fdb89da118f86541aa4e9322dbe29f10c98de78939bc91a7",
+      "bytes": 68490
     },
     {
       "path": "launcher/core/metrics_service.py",
@@ -786,8 +786,8 @@
     },
     {
       "path": "launcher/ui/app.py",
-      "sha256": "b9abf449b3fe99d55a078024dbe229b84a88f7c4def46d119e2a64ef4f4ffb1c",
-      "bytes": 307920
+      "sha256": "cd3d77143fbfa374501dfcbad0c10e03796c060b4a888395aa7ff1770d80ac08",
+      "bytes": 309349
     },
     {
       "path": "launcher/ui/cadence.py",
@@ -826,8 +826,8 @@
     },
     {
       "path": "launcher/ui/dialogs/shutdown.py",
-      "sha256": "a08dc95a4d941469380de8bfb5dee667369974bd5c315b7fab4e04baf581a308",
-      "bytes": 71743
+      "sha256": "bd87d41114fd8e5f555b38dfb1ae565789183cd3ac95691194fc5a738b379e75",
+      "bytes": 72391
     },
     {
       "path": "launcher/ui/dialogs/tools.py",

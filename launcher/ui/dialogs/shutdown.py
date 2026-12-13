@@ -462,7 +462,7 @@ def show_busy_dialog(
 
 #  Spot stop dialog 
 
-def show_spot_stop_dialog(app, name: str, positions: list) -> None:
+def show_spot_stop_dialog(app, name: str, positions: list, *, target=None) -> None:
     """Confirm dialog for stopping a SPOT bot that has open positions.
 
     Renders immediately with the cached prices from the poller (typically
@@ -475,8 +475,9 @@ def show_spot_stop_dialog(app, name: str, positions: list) -> None:
     import tkinter as tk
 
     from launcher.core.bot_controller import (
-        async_close_and_stop_spot, async_simple_stop,
+        StopTarget, async_close_and_stop_spot, async_simple_stop,
     )
+    target = target or StopTarget.capture(app, name)
 
     # No sync price refresh here  positions come from the poller cache
     # (30s old), accurate enough for a stop/close decision and without
@@ -613,6 +614,10 @@ def show_spot_stop_dialog(app, name: str, positions: list) -> None:
 
 
     def _close_all_and_stop():
+        if not target.current(app, name):
+            dlg.destroy()
+            log_to_card(app.cards[name], "warn", "Close cancelled. Bot run changed.")
+            return
         preview = _confirmed_close_stop_preview(app, name)
         if preview is None:
             return
@@ -630,7 +635,7 @@ def show_spot_stop_dialog(app, name: str, positions: list) -> None:
             app,
             f"Stopping {name}",
             "Shutting down (positions kept open)",
-            lambda update: async_simple_stop(app, name, app.cards[name], update),
+            lambda update: async_simple_stop(app, name, app.cards[name], update, target=target),
         )
 
     refresh_gate = _DialogRefreshGate()
@@ -802,7 +807,7 @@ def show_spot_stop_dialog(app, name: str, positions: list) -> None:
 
 #  Futures stop dialog 
 
-def show_futures_stop_dialog(app, name: str, positions: list) -> None:
+def show_futures_stop_dialog(app, name: str, positions: list, *, target=None) -> None:
     """Confirm dialog for stopping FUTURES when positions are open.
 
     Renders immediately with cached poller prices rather than fetching
@@ -812,6 +817,9 @@ def show_futures_stop_dialog(app, name: str, positions: list) -> None:
     Options: 'Close all & stop', 'Stop without closing', 'Cancel'.
     """
     import tkinter as tk
+    from launcher.core.bot_controller import StopTarget, async_simple_stop
+
+    target = target or StopTarget.capture(app, name)
 
     # No sync price refresh here  cached poller values (30s old) are
     # accurate enough for a stop decision and don't block the Tk thread.
@@ -974,6 +982,9 @@ def show_futures_stop_dialog(app, name: str, positions: list) -> None:
 
     def _close_all_and_stop():
         dlg.destroy()
+        if not target.current(app, name):
+            log_to_card(app.cards[name], "warn", "Close cancelled. Bot run changed.")
+            return
         emergency_close_futures_and_stop(app, name)
 
     def _stop_only():
@@ -982,7 +993,7 @@ def show_futures_stop_dialog(app, name: str, positions: list) -> None:
             app,
             f"Stopping {label}",
             "Stopping bot  positions stay open",
-            lambda update: app._async_simple_stop(name, app.cards[name], update),
+            lambda update: async_simple_stop(app, name, app.cards[name], update, target=target),
         )
 
     def _cancel():
@@ -1628,18 +1639,17 @@ def _async_stop_all_and_quit_owned(
     from launcher.core.bot_controller import (
         _approved_fallback_modes,
         _release_dead_process_close_locks,
-        _require_owned_close_target,
         _stop_bot_process_verified,
-        _validate_close_stop_preview,
+        _validate_close_stop_previews,
     )
 
     native_scopes = {}
+    unresolved = frozenset()
     if close_positions and previews is not None:
         try:
-            _require_owned_close_target(app)
-            for bot_name in BOT_ORDER:
-                _validate_close_stop_preview(app, bot_name, previews[bot_name], check_owner=False)
-                native_scopes[bot_name] = previews[bot_name].native_scope()
+            previews = {name: previews[name] for name in BOT_ORDER}
+            unresolved = _validate_close_stop_previews(app, previews, running_bots)
+            native_scopes = {name: previews[name].native_scope() for name in running_bots}
         except Exception:
             update("Close scope or process ownership changed - application left open")
             return False
@@ -1662,6 +1672,8 @@ def _async_stop_all_and_quit_owned(
             stopped_pid = _stop_bot_process_verified(
                 app.bots[bot_name], graceful_close=graceful, **scope,
             )
+            if unresolved and (stopped_pid is None or stopped_pid[1] != previews[bot_name].run_id):
+                raise RuntimeError("Managed SIM exit could not be verified")
             _release_dead_process_close_locks(stopped_pid)
         except Exception as e:
             detail = _dialog_exception_text(e)
@@ -1713,11 +1725,7 @@ def _async_stop_all_and_quit_owned(
         approved_modes = {}
         if previews is not None:
             try:
-                _require_owned_close_target(app)
-                approved_modes = {
-                    bot_name: _approved_fallback_modes(app, bot_name, previews[bot_name], check_owner=False)
-                    for bot_name in BOT_ORDER
-                }
+                approved_modes = _approved_fallback_modes(app, previews, unresolved)
             except Exception:
                 update("Close verification failed - application left open")
                 return False
@@ -1776,6 +1784,8 @@ def _async_stop_all_and_quit_owned(
                         pass
 
         for bot in BOT_ORDER:
+            if previews is not None and not approved_modes[bot]:
+                continue
             state, start_error = _launch_owned_dialog_worker(
                 lambda bot_name=bot: _close_worker(bot_name),
                 name=f"quit-close-{bot.lower()}",
