@@ -365,31 +365,12 @@ def show_state_read_error_dialog(app, title: str, detail: str) -> None:
 
 #  Generic busy dialog 
 
-def show_busy_dialog(
-    app, title: str, intro: str, worker, *,
-    on_definite_prelaunch_failure=None, **worker_kwargs,
-) -> None:
-    """Modal busy-dialog with progress text.
-
-    Runs ``worker(update_fn)`` in a background thread so the UI doesn't
-    freeze. ``update_fn(msg)`` posts a new status line, thread-safe via
-    ``.after()``.
-
-    The dialog is informational only  it sits on top of the relevant
-    card but does NOT ``grab_set()``, so the other bot cards and sidebar
-    controls stay fully operable while the worker runs. The X button is
-    disabled until the worker is done so the user can't accidentally
-    dismiss a running operation.
-    """
-    dlg = _ShutdownToplevel(app)
+def _prepare_busy_dialog(app, dlg, title, intro, *, quitting):
     dlg.title(title)
     dlg.configure(fg_color=COLORS["panel"])
-    # NOTE: NO grab_set()  that blocked the entire UI. The dialog is
-    # informational, not blocking. Other bot cards remain fully usable.
     dlg.transient(app)
     force_dark_titlebar(dlg)
     dlg.resizable(False, False)
-    quitting = title == "Quitting"
     safe_geometry(dlg, 480 if quitting else 440, 224 if quitting else 180, parent=app)
     # Stop the user closing it with X while the worker is running
     dlg.protocol("WM_DELETE_WINDOW", lambda: None)
@@ -418,14 +399,58 @@ def show_busy_dialog(
         started = time.monotonic()
 
         def tick():
-            elapsed = int(time.monotonic() - started)
-            heading.configure(text=f"Quitting · {elapsed} s")
-            dlg.after(1000, tick)
+            try:
+                elapsed = int(time.monotonic() - started)
+                heading.configure(text=f"Quitting · {elapsed} s")
+                dlg.after(1000, tick)
+            except tk.TclError:
+                # The elapsed time is cosmetic. Stop and finalization run
+                # independently of this timer.
+                return
 
         # Keep a single visible progress window throughout the parallel stop.
         dlg.lift()
         dlg.grab_set()
         tick()
+    return prog, status_var
+
+
+def show_busy_dialog(
+    app, title: str, intro: str, worker, *,
+    on_definite_prelaunch_failure=None, quit_after_stop=False, **worker_kwargs,
+) -> None:
+    """Individual stops leave other cards operable. Quit retains the grab
+    and all stop barriers until the exact worker has left its registry.
+    """
+    def warn_quit(reason):
+        from tkinter import messagebox
+        try:
+            app.status_text.set(reason)
+        except (AttributeError, tk.TclError):
+            pass
+        messagebox.showwarning("Launcher bleibt geöffnet", reason, parent=app)
+
+    quitting = title == "Quitting"
+    dlg = None
+    try:
+        dlg = _ShutdownToplevel(app)
+        prog, status_var = _prepare_busy_dialog(app, dlg, title, intro, quitting=quitting)
+    except Exception:
+        # The confirmation window is already gone. A partially constructed
+        # progress window can hold the grab even though no worker started.
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except tk.TclError:
+                try:
+                    dlg.grab_release()
+                except tk.TclError:
+                    pass
+        if not quit_after_stop:
+            raise
+        warn_quit("Das Fortschrittsfenster konnte nicht geöffnet werden. "
+                  "Der Stopp wurde nicht gestartet. Bitte erneut schließen.")
+        return
 
     def update_fn(msg: str) -> None:
         # The worker only enqueues; Tcl is entered by the UI owner thread.
@@ -435,26 +460,69 @@ def show_busy_dialog(
         except Exception:
             pass
 
-    def _run() -> None:
-        failed = False
+    def dismiss():
         try:
-            failed = worker(update_fn) is False
+            prog.stop()
+        finally:
+            dlg.destroy()
+
+    def leave_open():
+        detail = status_var.get()
+        dismiss()
+        warn_quit(detail)
+
+    def handoff(finalize):
+        # The registry retires its entry after _run returns. A fixed delay
+        # cannot prove that the worker has released ownership.
+        owner = threading.current_thread()
+
+        def finish():
+            if owner.is_alive():
+                try:
+                    app.after(25, finish)
+                except Exception:
+                    finalize(cancelled=True)
+                    status_var.set("Das Schließen wurde unterbrochen. Bitte den Botstatus prüfen und erneut schließen.")
+                    leave_open()
+                return
+            try:
+                dismiss()
+            finally:
+                finalize()
+
+        return _post_ui_lifecycle(app, finish)
+
+    # start() may raise before, during or after the target runs. Only one
+    # side can own this confirmation and the progress window's cleanup.
+    launch_lock = threading.Lock()
+    claimed = False
+
+    def _run() -> None:
+        nonlocal claimed
+        if quit_after_stop:
+            with launch_lock:
+                if claimed:
+                    return
+                claimed = True
+        failed = quit_after_stop
+        try:
+            if quit_after_stop:
+                failed = worker(update_fn, handoff=handoff) is not True
+            else:
+                failed = worker(update_fn) is False
         except Exception as e:
             failed = True
             detail = _dialog_exception_text(e)
             print(f"[BusyDialog] worker failed: {detail}")
             update_fn(f"Failed: {detail}")
+        except BaseException:
+            if quit_after_stop:
+                update_fn("Der Stopp wurde unterbrochen. Bitte den Botstatus prüfen.")
+            raise
         finally:
             if quitting and failed:
-                def leave_open():
-                    from tkinter import messagebox
-                    prog.stop()
-                    detail = status_var.get()
-                    dlg.destroy()
-                    messagebox.showwarning("Shutdown incomplete", detail, parent=app)
-
                 _post_ui_lifecycle(app, leave_open)
-            else:
+            elif not quit_after_stop:
                 _post_ui_lifecycle(
                     app,
                     lambda: (prog.stop(), dlg.destroy()),
@@ -468,7 +536,25 @@ def show_busy_dialog(
             name=f"busy-{title}",
             on_definite_prelaunch_failure=on_definite_prelaunch_failure,
         )
-    except Exception as exc:
+    except BaseException as exc:
+        if quit_after_stop:
+            with launch_lock:
+                if claimed:
+                    if not isinstance(exc, Exception):
+                        raise
+                    return
+                claimed = True
+            if not isinstance(exc, Exception):
+                dismiss()
+                raise
+            try:
+                dismiss()
+            finally:
+                warn_quit("Der Stopp wurde nicht gestartet. Bitte erneut schließen. "
+                          + _dialog_exception_text(exc))
+            return
+        if not isinstance(exc, Exception):
+            raise
         try:
             prog.stop()
         except Exception:
@@ -1039,6 +1125,15 @@ def emergency_close_futures(app) -> None:
 
 #  Quit dialogs 
 
+def _show_quit_progress(app, intro, *, close_positions, previews):
+    def stop(update, *, handoff=None):
+        return async_stop_all_and_quit(
+            app, update, close_positions=close_positions, previews=previews, handoff=handoff,
+        )
+
+    show_busy_dialog(app, "Quitting", intro, stop, quit_after_stop=True)
+
+
 def show_quit_no_positions_dialog(app, *, previews=None) -> None:
     """Quit dialog when bots are running but no open positions exist."""
     dlg = _ShutdownToplevel(app)
@@ -1071,13 +1166,9 @@ def show_quit_no_positions_dialog(app, *, previews=None) -> None:
 
     def stop_quit():
         dlg.destroy()
-        show_busy_dialog(
-            app,
-            "Quitting",
-            "Stopping all bots and closing application",
-            lambda update: async_stop_all_and_quit(
-                app, update, close_positions=False, previews=previews,
-            ),
+        _show_quit_progress(
+            app, "Stopping all bots and closing application",
+            close_positions=False, previews=previews,
         )
 
     def just_close():
@@ -1198,24 +1289,16 @@ def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) 
             ):
                 return
         dlg.destroy()
-        show_busy_dialog(
-            app,
-            "Quitting",
-            "Closing all positions and shutting down",
-            lambda update: async_stop_all_and_quit(
-                app, update, close_positions=True, previews=previews,
-            ),
+        _show_quit_progress(
+            app, "Closing all positions and shutting down",
+            close_positions=True, previews=previews,
         )
 
     def stop_no_close():
         dlg.destroy()
-        show_busy_dialog(
-            app,
-            "Quitting",
-            "Stopping bots (positions kept open)",
-            lambda update: async_stop_all_and_quit(
-                app, update, close_positions=False, previews=previews,
-            ),
+        _show_quit_progress(
+            app, "Stopping bots (positions kept open)",
+            close_positions=False, previews=previews,
         )
 
     action_color = COLORS["danger"] if any_live else COLORS["warning"]
@@ -1247,7 +1330,7 @@ def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) 
     ).pack(side="right", padx=(0, 8))
 
 
-def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None) -> bool:
+def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None, handoff=None) -> bool:
     """Keep every running bot restart-blocked through quit cleanup."""
     barriers = ExitStack()
     transferred_to_shutdown = False
@@ -1282,17 +1365,19 @@ def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None
                 return False
             shutdown_delay_ms = 500
 
-        def _shutdown_with_barrier_release() -> None:
+        def _shutdown_with_barrier_release(*, cancelled=False) -> None:
             try:
-                app._shutdown_clean()
+                if not cancelled:
+                    app._shutdown_clean()
             finally:
                 barriers.close()
 
-        transferred_to_shutdown = _post_ui_lifecycle(
-            app,
-            _shutdown_with_barrier_release,
-            delay_ms=shutdown_delay_ms,
-        )
+        if handoff is None:
+            transferred_to_shutdown = _post_ui_lifecycle(
+                app, _shutdown_with_barrier_release, delay_ms=shutdown_delay_ms,
+            )
+        else:
+            transferred_to_shutdown = handoff(_shutdown_with_barrier_release) is True
         return transferred_to_shutdown
     finally:
         if not transferred_to_shutdown:
