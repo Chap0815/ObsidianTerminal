@@ -264,6 +264,10 @@ def _windows_process_name_snapshot() -> dict[int, str]:
 class _IncompleteBotProcessScan(RuntimeError):
     """A fresh inventory may resolve an otherwise ambiguous process scan."""
 
+    def __init__(self, message, *, can_close_idle_launcher=False):
+        super().__init__(message)
+        self.can_close_idle_launcher = can_close_idle_launcher
+
 
 def _scan_active_bot_processes(
     *,
@@ -304,6 +308,7 @@ def _scan_active_bot_processes(
     scan_incomplete = False
     current_owner = ""
     incomplete_candidate_owners: list[str] = []
+    unreadable_python_candidates: list[tuple[int, str]] = []
     unknown_identity_candidates: list[tuple[int, str]] = []
     seen_pids: set[int] = set()
     found: dict[str, dict] = {}
@@ -383,9 +388,11 @@ def _scan_active_bot_processes(
                     continue
                 if not isinstance(raw_cmdline, (list, tuple)) or not raw_cmdline:
                     if python_like:
-                        incomplete_candidate_owners.append(
-                            normalized_owner(info.get("username"))
-                        )
+                        owner = normalized_owner(info.get("username"))
+                        if raw_cmdline is None:
+                            unreadable_python_candidates.append((pid, owner))
+                        else:
+                            incomplete_candidate_owners.append(owner)
                     continue
                 if not python_like:
                     continue
@@ -524,14 +531,28 @@ def _scan_active_bot_processes(
         ):
             scan_incomplete = True
 
-    if any(
-        not current_owner or not owner or owner == current_owner
-        for owner in incomplete_candidate_owners
-    ):
-        scan_incomplete = True
+    def possibly_owned(owner):
+        return not current_owner or not owner or owner == current_owner
 
-    if scan_incomplete or not saw_current:
-        raise _IncompleteBotProcessScan("bot process scan incomplete")
+    unresolved_identity = any(possibly_owned(owner) for owner in incomplete_candidate_owners)
+    unreadable_pids = [pid for pid, owner in unreadable_python_candidates if possibly_owned(owner)]
+    unreadable_pids_bracketed = snapshots_usable and all(
+        pid in before_names and pid in after_names
+        and before_names[pid] == after_names[pid]
+        and isinstance(after_names[pid], str) and python_name.fullmatch(after_names[pid].lower())
+        for pid in unreadable_pids
+    )
+
+    if scan_incomplete or not saw_current or unresolved_identity or unreadable_pids:
+        # Retain partial evidence for a UI-only close. This is never an
+        # empty result for callers that intend to change trading/runtime state.
+        raise _IncompleteBotProcessScan(
+            "bot process scan incomplete",
+            can_close_idle_launcher=(
+                bool(unreadable_pids) and unreadable_pids_bracketed
+                and not scan_incomplete and not unresolved_identity and saw_current and not found
+            ),
+        )
     return found
 
 
@@ -819,6 +840,10 @@ class ObsidianApp(ctk.CTk):
         self._bad_hours_refresh_ctr = 0   # throttle: refresh BadHoursRow every ~30s
         self.param_rows     = {bot: {} for bot in BOT_ORDER}
         self._dirty_param_keys = {bot: set() for bot in BOT_ORDER}
+        self._parameter_editor = None
+        self._param_drafts = {}
+        self._param_edit_tokens = {}
+        self._parameter_writes = set()
         self.bad_hours_rows = {}  # bot_name  BadHoursRow widget
         self._pending_update_data = None
         self._inflight_update_process = None
@@ -1557,7 +1582,6 @@ class ObsidianApp(ctk.CTk):
             on_research_cancel=self._cancel_research)
         self.training_panel.set_cards(training_status_cards(None))
         main.bind("<Configure>", self._on_main_resize, add="+")
-        main.bind("<Configure>", self._schedule_main_scrollregion, add="+")
         self._refresh_visibility_layout()
 
     def _start_research_serving_gui(self):
@@ -1776,7 +1800,6 @@ class ObsidianApp(ctk.CTk):
             if _has_own_scroll(getattr(event, "widget", None), below=units > 0):
                 return None
             canvas.yview_scroll(units, "units")
-            self.after_idle(self._refresh_main_scrollregion)
             return "break"
 
         def _enter(_event=None):
@@ -1813,21 +1836,21 @@ class ObsidianApp(ctk.CTk):
         if canvas is None:
             return
         try:
-            frame.update_idletasks()
             bbox = canvas.bbox("all")
             req_w = max(canvas.winfo_width(), frame.winfo_reqwidth())
             req_h = max(canvas.winfo_height(), frame.winfo_reqheight()) + 24
             if bbox:
-                canvas.configure(
-                    scrollregion=(
-                        min(0, int(bbox[0])),
-                        min(0, int(bbox[1])),
-                        max(req_w, int(bbox[2])),
-                        max(req_h, int(bbox[3]) + 24),
-                    )
+                region = (
+                    min(0, int(bbox[0])),
+                    min(0, int(bbox[1])),
+                    max(req_w, int(bbox[2])),
+                    max(req_h, int(bbox[3]) + 24),
                 )
             else:
-                canvas.configure(scrollregion=(0, 0, req_w, req_h))
+                region = (0, 0, req_w, req_h)
+            current = canvas.tk.splitlist(canvas.cget("scrollregion"))
+            if tuple(map(float, current)) != region:
+                canvas.configure(scrollregion=region)
         except Exception:
             pass
 
@@ -1856,7 +1879,6 @@ class ObsidianApp(ctk.CTk):
         # Row 3 (params) and row 9 (log) share vertical space. The cards area
         # scrolls, so five expanded bot cards keep their natural height instead
         # of clipping parameter rows on smaller displays.
-        card.grid_rowconfigure(3, weight=2, minsize=390)
 
         #  ROW 0: Header 
         head = ctk.CTkFrame(card, fg_color="transparent")
@@ -2175,152 +2197,21 @@ class ObsidianApp(ctk.CTk):
         # Alias used by body_widgets visibility handling.
         spark_row = spark_wrap
 
-        #  ROW 3: Parameters in tinted Container-Box 
-        # Sektion-Wrapper mit dunklem Hintergrund (entspricht bg-black/20 im Redesign)
-        # COLLAPSIBLE: click the header chevron to fold the params away and
-        # give the activity log all the vertical space. The collapsed state
-        # is per-bot and persists in app.config["UI"]["params_collapsed"][name].
         param_wrap = ctk.CTkFrame(card, fg_color=COLORS["panel_alt"], corner_radius=10,
-                                     border_width=1, border_color=COLORS["border_soft"])
-        param_wrap.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 2))
-
-        # Monitoring first: keep saved choices, collapse settings on first use.
-        try:
-            collapsed_state = (self.config.get("UI", {})
-                                .get("params_collapsed", {})
-                                .get(name, True))
-        except Exception:
-            collapsed_state = True
-        collapsed_flag = {"value": bool(collapsed_state)}
-
-        # Header IM Container
-        param_header = ctk.CTkFrame(param_wrap, fg_color="transparent")
-        param_header.pack(fill="x", padx=12, pady=(6, 6))
-
-        # Real button: the parameter section is reachable without a mouse.
-        chevron_var = ctk.StringVar(
-            value=("> PARAMETERS" if collapsed_flag["value"]
-                   else "v PARAMETERS")
-        )
-        chevron_lbl = keyboard_button(
-            param_header, textvariable=chevron_var,
-            width=122, height=28, corner_radius=5,
+                                  border_width=1, border_color=COLORS["border_soft"])
+        param_wrap.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 2))
+        params_button = keyboard_button(
+            param_wrap, text="Parameters", width=122, height=28, corner_radius=5,
             font=ctk.CTkFont(self.display_font, 11, "bold"),
             fg_color="transparent", hover_color=COLORS["panel_hover"],
-            text_color=COLORS["text_dim"],
+            text_color=COLORS["accent_text"], command=lambda: self._open_parameter_editor(name),
         )
-        chevron_lbl.pack(side="left")
-
-        unsaved_lbl = ctk.CTkLabel(param_header, text="",
-                                    font=ctk.CTkFont(FONT_BODY, 9, "bold"),
-                                    text_color=COLORS["warning"])
+        params_button.pack(side="left", padx=(12, 0), pady=6)
+        unsaved_lbl = ctk.CTkLabel(
+            param_wrap, text="", font=ctk.CTkFont(FONT_BODY, 9, "bold"),
+            text_color=COLORS["warning"],
+        )
         unsaved_lbl.pack(side="left", padx=(10, 0))
-
-        keyboard_button(param_header, text=" Default",
-                       width=72, height=22, corner_radius=5,
-                       font=ctk.CTkFont(FONT_BODY, 9, "bold"),
-                       fg_color="transparent", hover_color=COLORS["panel_hover"],
-                       text_color=COLORS["text_muted"],
-                       border_width=1, border_color=COLORS["border"],
-                       command=lambda n=name: self._reset_params(n)
-                       ).pack(side="right", padx=(4, 0))
-
-        save_btn = keyboard_button(
-            param_header, text=" Save",
-            width=72, height=28, corner_radius=5,
-            font=ctk.CTkFont(FONT_BODY, 11, "bold"),
-            fg_color="transparent", hover_color=COLORS["panel_hover"],
-            text_color=COLORS["accent_text"], border_width=2, border_color=accent,
-            command=lambda n=name: self._save_params(n)
-        )
-        save_btn.pack(side="right")
-
-        #  Parameters (2 Spalten) IM Container 
-        params_box = ctk.CTkFrame(param_wrap, fg_color="transparent")
-        params_box.pack(fill="x", padx=10, pady=(2, 12))
-        params_box.grid_columnconfigure(0, weight=1, uniform="params")
-        params_box.grid_columnconfigure(1, weight=1, uniform="params")
-
-        col_left = ctk.CTkFrame(params_box, fg_color="transparent")
-        col_right = ctk.CTkFrame(params_box, fg_color="transparent")
-        col_left.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-        col_right.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
-
-        # Param-Set abhngig von Bot-Typ. TREND ist jetzt der "Trend"-Bot
-        # (eigene Parameter), SPOT bleibt der Momentum-Spot-Bot.
-        if name == "CROSS":
-            params = PARAM_DEFS_CROSS
-        elif name == "FUTREND":
-            params = PARAM_DEFS_FUTREND
-        elif is_futures:
-            params = PARAM_DEFS_FUTURES
-        elif name == "TREND":
-            params = PARAM_DEFS_TREND
-        else:
-            params = PARAM_DEFS_SPOT
-        split = (len(params) + 1) // 2
-
-        for i, param_def in enumerate(params):
-            # Defs sind 8-tuple (mit tooltip)  7-tuple fallback for safety
-            if len(param_def) == 8:
-                key, label, step, vmin, vmax, fmt, unit, tip = param_def
-            else:
-                key, label, step, vmin, vmax, fmt, unit = param_def
-                tip = ""
-            default_val = DEFAULT_CONFIG[name].get(key, 0)
-            current = self.config[name].get(key, default_val)
-            target = col_left if i < split else col_right
-            row = ParamRow(
-                target, self.mono_font,
-                key, label, current, step, vmin, vmax, fmt, unit, accent,
-                on_change=lambda k, v, n=name: self._on_param_change(n, k, v),
-                tooltip=tip
-            )
-            row.pack(fill="x", pady=1)
-            self.param_rows[name][key] = row
-
-        #  Blocked Hours (UTC)  full-width text entry 
-        # Thin divider so the row is visually separated from the numeric params
-        ctk.CTkFrame(params_box, fg_color=COLORS["border_soft"], height=1
-                     ).grid(row=1, column=0, columnspan=2, sticky="ew",
-                            padx=0, pady=(6, 4))
-
-        bhr = BadHoursRow(params_box, bot_name=name, accent=accent,
-                          mono_font=self.mono_font)
-        bhr.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-        self.bad_hours_rows[name] = bhr
-        if name == 'FUTREND':
-            # Blank is deliberate; an ordinary parameter save never chooses lag.
-            policy_box = ctk.CTkFrame(params_box, fg_color='transparent')
-            policy_box.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(4, 6))
-            ctk.CTkLabel(policy_box, text='Maximaler Rückstand bestätigter Tagesdaten (Sekunden)').pack(anchor='w')
-            policy_value = ctk.CTkEntry(policy_box, placeholder_text='Ganze Sekunden eingeben')
-            policy_value.pack(fill='x', pady=3)
-            policy_status = ctk.CTkLabel(policy_box, text='Keine neue Auswahl. Bestehende Einstellung bleibt unverändert.', wraplength=600)
-            policy_status.pack(anchor='w')
-            keyboard_button(policy_box, text='Für aktuelles LIVE-Konto übernehmen',
-                command=lambda: self._apply_futrend_coverage_policy_setup(policy_value, policy_status)).pack(anchor='w', pady=3)
-
-        # Collapsing must also release the parameter row's minimum height
-        # and weight, allowing the activity log to use the remaining space.
-        _PARAMS_ROW_EXPANDED  = {"weight": 2, "minsize": 390}
-        _PARAMS_ROW_COLLAPSED = {"weight": 0, "minsize": 0}
-
-        def _toggle_params(_event=None, n=name, body=params_box,
-                            cv=chevron_var, flag=collapsed_flag,
-                            the_card=card):
-            self._toggle_params_persisted(
-                n, body, cv, flag, the_card,
-                _PARAMS_ROW_COLLAPSED, _PARAMS_ROW_EXPANDED)
-
-        chevron_lbl.configure(command=_toggle_params)
-        enable_keyboard_activation(chevron_lbl)
-
-        # Apply initial collapsed state if persisted  must adjust BOTH
-        # the body visibility and the row weight/minsize.
-        if collapsed_flag["value"]:
-            params_box.pack_forget()
-            card.grid_rowconfigure(3, **_PARAMS_ROW_COLLAPSED)
 
         #  ROW 5: Restart Hint 
         restart_hint = ctk.CTkLabel(card, text="", height=16,
@@ -2602,9 +2493,9 @@ class ObsidianApp(ctk.CTk):
             "log_filter":   LiveLogDisplayFilter(
                 emit_routine_summaries=False, summary_interval_seconds=120.0),
             "routine_var":  routine_var,
-            "params_toggle": chevron_lbl,
+            "params_toggle": params_button,
             "sim_btn":      sim_btn,
-            "save_btn":     save_btn,
+            "save_btn":     None,
             "unsaved_lbl":  unsaved_lbl,
             "prompt_btn":   prompt_btn,
             "rebalance_btn": reb if name == "CROSS" else None,
@@ -2641,44 +2532,216 @@ class ObsidianApp(ctk.CTk):
         # Re-apply all together for consistent layout.
         self._refresh_visibility_layout()
 
-    def _apply_params_collapse_state(self, body, cv, card, collapsed: bool,
-                                     collapsed_layout: dict,
-                                     expanded_layout: dict) -> None:
-        if collapsed:
-            body.pack_forget()
-            cv.set("> PARAMETERS")
-            card.grid_rowconfigure(3, **collapsed_layout)
+    def _close_parameter_editor(self, window, name: str, *, after_close=None) -> bool:
+        if self._parameter_editor != (name, window):
+            return True
+
+        def close_now():
+            self._parameter_editor = None
+            self.param_rows[name] = {}
+            self.bad_hours_rows.pop(name, None)
+            self.cards[name]["save_btn"] = None
+            self.cards[name].pop("param_status", None)
+            self.cards[name].pop("param_actions", None)
+            if window.parameter_build is not None:
+                window.after_cancel(window.parameter_build)
+            window.destroy()
+            self.cards[name]["params_toggle"]._canvas.focus_set()
+
+        def close_after_save():
+            if self._parameter_editor == (name, window):
+                close_now()
+                if after_close is not None:
+                    after_close()
+
+        hours = self.bad_hours_rows.get(name)
+        if hours is not None and not hours.request_close(close_after_save):
+            return False
+        close_now()
+        return True
+
+    def _open_parameter_editor(self, name: str) -> None:
+        current = self._parameter_editor
+        if current is not None:
+            current_name, current_window = current
+            if current_name == name:
+                current_window.lift()
+                current_window.focus_set()
+                return
+            if not self._close_parameter_editor(
+                current_window, current_name, after_close=lambda: self._open_parameter_editor(name)
+            ):
+                return
+        window = ctk.CTkToplevel(self)
+        self._parameter_editor = (name, window)
+        window.title(f"{name} Parameters")
+        safe_geometry(window, 820, 740, parent=self)
+        force_dark_titlebar(window)
+        window.transient(self)
+        close = lambda: self._close_parameter_editor(window, name)
+        window.protocol("WM_DELETE_WINDOW", close)
+        window.bind("<Escape>", lambda _event: close())
+        header = ctk.CTkFrame(window, fg_color="transparent")
+        header.pack(fill="x", padx=12, pady=(12, 4))
+        ctk.CTkLabel(header, text=f"{name} Parameters", font=ctk.CTkFont(FONT_BODY, 16, "bold")
+                     ).pack(side="left")
+        keyboard_button(header, text="Close", width=72, command=close).pack(side="right")
+        footer = ctk.CTkFrame(window, fg_color="transparent")
+        footer.pack(side="bottom", fill="x", padx=12, pady=(4, 12))
+        accent = BOT_META[name]["accent"]
+        save = keyboard_button(footer, text=" Save", width=82, state="disabled",
+            fg_color="transparent", border_width=2, border_color=accent,
+            text_color=COLORS["accent_text"], command=lambda: self._save_params(name))
+        save.pack(side="right")
+        reset = keyboard_button(footer, text="Defaults", width=82, state="disabled",
+                                command=lambda: self._reset_params(name))
+        reset.pack(side="right", padx=(0, 8))
+        self.cards[name]["save_btn"] = save
+        status = ctk.CTkLabel(footer, text="")
+        status.pack(side="left", padx=4)
+        self.cards[name]["param_status"] = status
+        if name in self._parameter_writes:
+            status.configure(text="Saving parameters…")
+        loading = ctk.CTkLabel(window, text="Loading parameters?")
+        loading.pack(padx=12, pady=12)
+
+        def build():
+            window.parameter_build = None
+            if self._parameter_editor != (name, window):
+                return
+            scroll = tk.Frame(window, bg=COLORS["panel_alt"])
+            scroll.pack(fill="both", expand=True, padx=12, pady=4)
+            canvas = tk.Canvas(scroll, bg=COLORS["panel_alt"], highlightthickness=0,
+                               borderwidth=0, yscrollincrement=16)
+            scrollbar = tk.Scrollbar(scroll, orient="vertical", command=canvas.yview)
+            canvas.configure(yscrollcommand=scrollbar.set)
+            scrollbar.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            params = ctk.CTkFrame(canvas, fg_color=COLORS["panel_alt"], corner_radius=0)
+            pane = canvas.create_window(0, 0, anchor="nw", window=params)
+            params.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox(pane)))
+            canvas.bind("<Configure>", lambda event: canvas.itemconfigure(pane, width=event.width))
+
+            def wheel(event):
+                if event.delta:
+                    canvas.yview_scroll(-int(event.delta / abs(event.delta)) * 3, "units")
+
+            def reveal(event):
+                widget = event.widget
+                while widget is not None and widget is not params:
+                    widget = getattr(widget, "master", None)
+                if widget is None:
+                    return
+                content_height = params.winfo_height()
+                top = event.widget.winfo_rooty() - params.winfo_rooty()
+                bottom = top + event.widget.winfo_height()
+                viewport_top = canvas.canvasy(0)
+                height = canvas.winfo_height()
+                if top < viewport_top:
+                    canvas.yview_moveto(top / max(1, content_height))
+                elif bottom > viewport_top + height:
+                    canvas.yview_moveto((bottom - height + 16) / max(1, content_height))
+
+            window.bind("<MouseWheel>", wheel)
+            window.bind("<Button-4>", lambda _event: canvas.yview_scroll(-3, "units"))
+            window.bind("<Button-5>", lambda _event: canvas.yview_scroll(3, "units"))
+            window.bind("<FocusIn>", reveal, add="+")
+            fields = self._build_parameter_fields(params, name, accent)
+
+            def render_next():
+                window.parameter_build = None
+                if self._parameter_editor != (name, window):
+                    return
+                try:
+                    next(fields)
+                except StopIteration:
+                    loading.destroy()
+                    self.cards[name]["param_actions"] = (save, reset)
+                    self._update_parameter_actions(name)
+                except Exception as exc:
+                    scroll.destroy()
+                    self.param_rows[name] = {}
+                    self.bad_hours_rows.pop(name, None)
+                    loading.configure(text="Could not load parameters. Close and reopen the editor.")
+                    self._log_to_card(self.cards[name], "error", f"Parameter editor failed: {exc}")
+                else:
+                    window.parameter_build = window.after(1, render_next)
+
+            render_next()
+
+        window.parameter_build = window.after(25, build)
+
+    def _build_parameter_fields(self, params_box, name: str, accent: str):
+        drafts = self._param_drafts.get(name, {})
+        params_box.grid_columnconfigure(0, weight=1, uniform="params")
+        params_box.grid_columnconfigure(1, weight=1, uniform="params")
+
+        col_left = ctk.CTkFrame(params_box, fg_color="transparent")
+        col_right = ctk.CTkFrame(params_box, fg_color="transparent")
+        col_left.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+        col_right.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+
+        # Param-Set abhngig von Bot-Typ. TREND ist jetzt der "Trend"-Bot
+        # (eigene Parameter), SPOT bleibt der Momentum-Spot-Bot.
+        if name == "CROSS":
+            params = PARAM_DEFS_CROSS
+        elif name == "FUTREND":
+            params = PARAM_DEFS_FUTREND
+        elif BOT_META[name]["is_futures"]:
+            params = PARAM_DEFS_FUTURES
+        elif name == "TREND":
+            params = PARAM_DEFS_TREND
         else:
-            body.pack(fill="x", padx=10, pady=(2, 12))
-            cv.set("v PARAMETERS")
-            card.grid_rowconfigure(3, **expanded_layout)
+            params = PARAM_DEFS_SPOT
+        split = (len(params) + 1) // 2
 
-    def _persist_param_collapse(self, bot: str, collapsed: bool) -> None:
-        self.config = save_config_merge(
-            {"UI": {"params_collapsed": {bot: collapsed}}},
-            merge_ui_param_collapse=True,
+        for i, param_def in enumerate(params):
+            # Defs sind 8-tuple (mit tooltip)  7-tuple fallback for safety
+            if len(param_def) == 8:
+                key, label, step, vmin, vmax, fmt, unit, tip = param_def
+            else:
+                key, label, step, vmin, vmax, fmt, unit = param_def
+                tip = ""
+            default_val = DEFAULT_CONFIG[name].get(key, 0)
+            current = drafts.get(key, self.config[name].get(key, default_val))
+            target = col_left if i < split else col_right
+            row = ParamRow(
+                target, self.mono_font,
+                key, label, current, step, vmin, vmax, fmt, unit, accent,
+                on_change=lambda k, v, n=name: self._on_param_change(n, k, v),
+                tooltip=tip
+            )
+            row.pack(fill="x", pady=1)
+            self.param_rows[name][key] = row
+            if (i + 1) % 6 == 0:
+                yield
+
+        #  Blocked Hours (UTC)  full-width text entry 
+        # Thin divider so the row is visually separated from the numeric params
+        ctk.CTkFrame(params_box, fg_color=COLORS["border_soft"], height=1
+                     ).grid(row=1, column=0, columnspan=2, sticky="ew",
+                            padx=0, pady=(6, 4))
+
+        from launcher.core.bot_controller import parameter_lifecycle_blocker
+
+        bhr = BadHoursRow(
+            params_box, bot_name=name, accent=accent, mono_font=self.mono_font,
+            post_ui=self.post_ui_lifecycle, critical_workers=self.critical_workers,
+            write_blocker=lambda: parameter_lifecycle_blocker(self, name),
         )
-
-    def _toggle_params_persisted(self, bot: str, body, cv, flag: dict, card,
-                                 collapsed_layout: dict,
-                                 expanded_layout: dict) -> None:
-        previous = flag["value"]
-        new_state = not previous
-        flag["value"] = new_state
-        self._apply_params_collapse_state(
-            body, cv, card, new_state, collapsed_layout, expanded_layout)
-        try:
-            self._persist_param_collapse(bot, new_state)
-        except Exception as exc:
-            flag["value"] = previous
-            self._apply_params_collapse_state(
-                body, cv, card, previous, collapsed_layout, expanded_layout)
-            try:
-                self._log_to_card(
-                    card, "error", f"UI preference save failed: {exc}")
-            except Exception:
-                pass
-        self.after_idle(self._refresh_main_scrollregion)
+        bhr.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        self.bad_hours_rows[name] = bhr
+        if name == 'FUTREND':
+            # Blank is deliberate; an ordinary parameter save never chooses lag.
+            policy_box = ctk.CTkFrame(params_box, fg_color='transparent')
+            policy_box.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(4, 6))
+            ctk.CTkLabel(policy_box, text='Maximaler Rückstand bestätigter Tagesdaten (Sekunden)').pack(anchor='w')
+            policy_value = ctk.CTkEntry(policy_box, placeholder_text='Ganze Sekunden eingeben')
+            policy_value.pack(fill='x', pady=3)
+            policy_status = ctk.CTkLabel(policy_box, text='Keine neue Auswahl. Bestehende Einstellung bleibt unverändert.', wraplength=600)
+            policy_status.pack(anchor='w')
+            keyboard_button(policy_box, text='Für aktuelles LIVE-Konto übernehmen',
+                command=lambda: self._apply_futrend_coverage_policy_setup(policy_value, policy_status)).pack(anchor='w', pady=3)
 
     def _toggle_visibility(self, bot: str):
         """Toggle visible/hidden."""
@@ -2941,6 +3004,16 @@ class ObsidianApp(ctk.CTk):
         from config.exchange_config import get_futrend_policy_setup_scope
         from trading.futrend_risk_day_v4 import prepare_explicit_coverage_lag_setup
         from launcher.config.settings import _build_config_merge_expectations
+        from launcher.core.bot_controller import parameter_lifecycle_blocker, parameter_write_pending
+
+        def busy():
+            if parameter_lifecycle_blocker(self, "FUTREND") or parameter_write_pending(self, "FUTREND"):
+                status.configure(text="Start, Neustart oder Speichern läuft. Bitte erneut versuchen.")
+                return True
+            return False
+
+        if busy():
+            return
         try:
             scope = get_futrend_policy_setup_scope()
             seconds = entry.get()
@@ -2950,6 +3023,8 @@ class ObsidianApp(ctk.CTk):
                     '...)\nMaximaler Rückstand: ' + seconds +
                     ' Sekunden.\nHandelsfreigaben bleiben gesondert geprüft.\n'
                     'Für dieses Konto beim nächsten Start übernehmen?'):
+                return
+            if busy():
                 return
             if get_futrend_policy_setup_scope() != scope:
                 raise ValueError('selected credential domain changed')
@@ -2965,7 +3040,15 @@ class ObsidianApp(ctk.CTk):
             status.configure(text='Nicht übernommen. Bitte ganze Sekunden eingeben und die Kontowahl erneut prüfen.')
 
     def _on_param_change(self, bot_name, key, value):
+        if self._parameter_editor_blocked(bot_name):
+            row = self.param_rows.get(bot_name, {}).get(key)
+            if row is not None:
+                row.set_value(self._param_drafts.get(bot_name, {}).get(
+                    key, self.config[bot_name].get(key, DEFAULT_CONFIG[bot_name].get(key, 0))))
+            return
         self.config[bot_name][key] = value
+        self._param_drafts.setdefault(bot_name, {})[key] = value
+        self._param_edit_tokens.setdefault(bot_name, {})[key] = object()
         self._dirty_param_keys.setdefault(bot_name, set()).add(key)
         self._mark_dirty(bot_name, True)
 
@@ -2979,6 +3062,25 @@ class ObsidianApp(ctk.CTk):
             card["unsaved_lbl"].configure(text="")
 
             self._dirty_param_keys.setdefault(bot_name, set()).clear()
+            self._param_drafts.pop(bot_name, None)
+            self._param_edit_tokens.pop(bot_name, None)
+
+    def _parameter_editor_blocked(self, bot_name):
+        from launcher.core.bot_controller import parameter_lifecycle_blocker
+        reason = parameter_lifecycle_blocker(self, bot_name)
+        if reason is None:
+            return False
+        card = self.cards[bot_name]
+        status = card.get("param_status")
+        if status is not None:
+            status.configure(text=reason)
+        self._log_to_card(card, "warn", reason)
+        return True
+
+    def _update_parameter_actions(self, bot_name):
+        state = "disabled" if bot_name in self._parameter_writes else "normal"
+        for button in self.cards[bot_name].get("param_actions", ()):
+            button.configure(state=state)
 
     def _save_params(self, bot_name: str):
         card = self.cards[bot_name]
@@ -2986,46 +3088,82 @@ class ObsidianApp(ctk.CTk):
         if not dirty:
             self._log_to_card(card, "system", "No parameter changes to save")
             return
-        rows = self.param_rows.get(bot_name, {})
-        missing_rows = sorted(k for k in dirty if k not in rows)
-        if missing_rows:
-            self._log_to_card(
-                card,
-                "error",
-                "Config save failed: parameter rows unavailable: "
-                + ", ".join(missing_rows),
-            )
-            return
+        from launcher.core.bot_controller import dirty_parameter_updates
         try:
-            updates = {k: rows[k].value for k in dirty}
+            updates = dirty_parameter_updates(self, bot_name, dirty)
         except Exception as exc:
             self._log_to_card(card, "error", f"Config save failed: {exc}")
             return
-        try:
-            self.config = save_config_merge({bot_name: updates})
-        except Exception as exc:
-            self._log_to_card(card, "error", f"Config save failed: {exc}")
+        self._write_editor_parameters(bot_name, updates, "Parameters saved")
+
+    def _write_editor_parameters(self, bot_name, updates, success_message):
+        if bot_name in self._parameter_writes or self._parameter_editor_blocked(bot_name):
             return
-        self._mark_dirty(bot_name, False)
-        self._log_to_card(card, "system", "Parameters saved to bot_config.json")
-        accent = card["accent"]
-        card["save_btn"].configure(text=" Saved", fg_color=COLORS["success"],
-                                   text_color=COLORS["bg"],
-                                   border_width=2,
-                                   border_color=COLORS["success"])
-        self.after(1200, lambda: card["save_btn"].configure(
-            text=" Save", fg_color="transparent", text_color=COLORS["accent_text"],
-            border_width=2, border_color=accent
-        ) if card["save_btn"].winfo_exists() else None)
+        self._parameter_writes.add(bot_name)
+        self._update_parameter_actions(bot_name)
+        card = self.cards[bot_name]
+        captured = dict(self._param_edit_tokens.get(bot_name, {}))
+        name = f"save-parameters-{bot_name}"
+        entered = threading.Event()
+
+        def show(message):
+            status = card.get("param_status")
+            if status is not None:
+                status.configure(text=message)
+
+        def finish(values, error=None):
+            self._parameter_writes.discard(bot_name)
+            self._update_parameter_actions(bot_name)
+            if error is not None:
+                show("Save failed. Try again.")
+                self._log_to_card(card, "error", f"Parameter save failed: {error}")
+                return
+            drafts = self._param_drafts.get(bot_name, {})
+            tokens = self._param_edit_tokens.get(bot_name, {})
+            dirty = self._dirty_param_keys.setdefault(bot_name, set())
+            rows = self.param_rows[bot_name]
+            for key, value in values.items():
+                if tokens.get(key) is not captured.get(key):
+                    continue
+                self.config[bot_name][key] = value
+                drafts.pop(key, None)
+                tokens.pop(key, None)
+                dirty.discard(key)
+                if key in rows:
+                    rows[key].set_value(value)
+            self._mark_dirty(bot_name, bool(dirty))
+            show("Saved. New edits pending." if dirty else success_message)
+            self._log_to_card(card, "system", success_message)
+
+        def write():
+            entered.set()
+            try:
+                config = save_config_merge({bot_name: updates})
+                values = {key: config[bot_name][key] for key in updates}
+            except Exception as exc:
+                self.post_ui_lifecycle(lambda error=exc: finish(None, error))
+            else:
+                self.post_ui_lifecycle(lambda: finish(values))
+
+        show("Saving parameters…")
+        try:
+            self.critical_workers.start(write, name=name)
+        except Exception as exc:
+            if not entered.is_set() and name not in self.critical_workers.active_names():
+                finish(None, exc)
 
     def _reset_params(self, bot_name):
+        if bot_name in self._parameter_writes or self._parameter_editor_blocked(bot_name):
+            return
         card = self.cards[bot_name]
         try:
             from tkinter import messagebox
+            editor = self._parameter_editor
             ok = messagebox.askyesno(
                 "Reset parameters",
                 f"Reset visible {bot_name} parameters to defaults?\n\n"
                 "SIM/LIVE mode and hidden technical config are not changed.",
+                parent=editor[1] if editor is not None else None,
             )
             if not ok:
                 return
@@ -3046,27 +3184,13 @@ class ObsidianApp(ctk.CTk):
                 "Config reset failed: defaults unavailable: "
                 + ", ".join(missing_defaults),
             )
-            self._mark_dirty(bot_name, True)
+            status = card.get("param_status")
+            if status is not None:
+                status.configure(text="Defaults unavailable.")
             return
-        updates = {
-            k: defaults[k]
-            for k in reset_keys
-        }
+        updates = {key: defaults[key] for key in reset_keys}
         if updates:
-            try:
-                self.config = save_config_merge({bot_name: updates})
-            except Exception as exc:
-                self._log_to_card(card, "error", f"Config reset failed: {exc}")
-                self._mark_dirty(bot_name, True)
-                return
-        for key in updates:
-            self.config[bot_name][key] = updates[key]
-        for key, row in rows.items():
-            if key not in updates:
-                continue
-            row.set_value(updates[key])
-        self._mark_dirty(bot_name, False)
-        self._log_to_card(card, "system", "Parameters reset to defaults")
+            self._write_editor_parameters(bot_name, updates, "Parameters reset to defaults")
 
     def _toggle_simulation(self, bot_name: str):
         card = self.cards[bot_name]
@@ -4036,11 +4160,20 @@ class ObsidianApp(ctk.CTk):
         updater_process = None
         retained_updater_stopped = True
         try:
-            from launcher.core.bot_controller import start_precheck_pending
+            from launcher.core.bot_controller import parameter_write_pending, start_precheck_pending
             if any(start_precheck_pending(self, name) for name in self.bots):
                 from tkinter import messagebox
                 messagebox.showwarning("Obsidian Update", "Eine Startprüfung läuft noch.")
                 return
+            if parameter_write_pending(self):
+                from tkinter import messagebox
+                messagebox.showwarning("Obsidian Update", "Parameter werden noch gespeichert.")
+                return
+            editor = getattr(self, "_parameter_editor", None)
+            if editor is not None:
+                name, window = editor
+                if not self._close_parameter_editor(window, name, after_close=self._start_external_update_and_exit):
+                    return
             running = [name for name, bot in self.bots.items() if bot.is_running()]
             external = self._externally_active_bots()
             blockers = running + [b for b in external if b not in running]
@@ -5057,12 +5190,15 @@ class ObsidianApp(ctk.CTk):
         unreadable status file cannot prove that no bot process exists.
         """
         if not telemetry:
+            can_close_idle_launcher = True
             for attempt in range(3):
                 try:
                     active = _scan_active_bot_processes(include_pids=True)
                     break
-                except _IncompleteBotProcessScan:
+                except _IncompleteBotProcessScan as exc:
+                    can_close_idle_launcher &= exc.can_close_idle_launcher
                     if attempt == 2:
+                        exc.can_close_idle_launcher = can_close_idle_launcher
                         raise
                     time.sleep(0.1)
             external = {}
@@ -5171,12 +5307,34 @@ class ObsidianApp(ctk.CTk):
         card["_capture_quality_signature"] = signature
 
     def _refresh(self):
-        # Logs verarbeiten
+        def configure_button(button, **options):
+            # CTk can redraw even when configure receives the existing colors.
+            changed = {key: value for key, value in options.items()
+                       if button.cget(key) != value}
+            if changed:
+                button.configure(**changed)
+
         now_ts = time.time()
         now_monotonic = time.monotonic()
-        for bot in BOT_ORDER:
+        # Share a soft wall-clock budget across cards. Rotate the first card so
+        # even a slow Tk insertion or an unusually costly line cannot starve
+        # the same queues on consecutive ticks.
+        clock = time.perf_counter
+        log_deadline = clock() + 0.012
+        first = self.__dict__.get("_log_refresh_start", 0)
+        log_order = BOT_ORDER[first:] + BOT_ORDER[:first]
+        self._log_refresh_start = (first + 1) % len(BOT_ORDER)
+        for offset, bot in enumerate(log_order):
+            started = clock()
+            if offset and started >= log_deadline:
+                break
+            card_deadline = started + (log_deadline - started) / (len(log_order) - offset)
             card = self.cards[bot]
             q = self.log_queues[bot]
+            display_filter = card.get("log_filter")
+            details_var = card.get("details_var")
+            detailed = bool(details_var.get()) if details_var else False
+            messages = []
             count = 0
             try:
                 backlog = q.qsize()
@@ -5186,53 +5344,38 @@ class ObsidianApp(ctk.CTk):
             # BoundedLogQueue protects important entries and reports any
             # mathematically unavoidable overflow explicitly.
             refresh_budget = 100 if backlog > 1000 else 25
-            while not q.empty() and count < refresh_budget:
+            while count < refresh_budget and (not count or clock() < card_deadline):
                 try:
                     line = q.get_nowait()
-                    sev = self._classify_severity(line)
-                    clean = re.sub(r'\x1b\[[0-9;]*m', '', line)
-
-                    # AI-Mode aus Logs ableiten
-                    mode = self._detect_ai_mode_from_log(clean)
-                    if mode is not None:
-                        card["ai_mode"] = mode
-                        card["ai_mode_ts"] = now_ts
-
-                    display_filter = card.get("log_filter")
-                    details_var = card.get("details_var")
-                    detailed = bool(details_var.get()) if details_var else False
-                    if display_filter is None:
-                        visible_lines = (clean,)
-                    else:
-                        visible_lines = display_filter.push(
-                            clean,
-                            sev,
-                            detailed=detailed,
-                            now=now_monotonic,
-                        )
-                    for visible_line in visible_lines:
-                        visible_severity = self._classify_severity(visible_line)
-                        self._log_to_card(
-                            card, visible_severity, visible_line
-                        )
-
-                    count += 1
                 except queue.Empty:
                     break
 
-            display_filter = card.get("log_filter")
-            details_var = card.get("details_var")
-            detailed = bool(details_var.get()) if details_var else False
+                sev = self._classify_severity(line)
+                clean = re.sub(r'\x1b\[[0-9;]*m', '', line)
+                mode = self._detect_ai_mode_from_log(clean)
+                if mode is not None:
+                    card["ai_mode"] = mode
+                    card["ai_mode_ts"] = now_ts
+                visible_lines = (
+                    (clean,) if display_filter is None else display_filter.push(
+                        clean, sev, detailed=detailed, now=now_monotonic
+                    )
+                )
+                messages.extend(
+                    (self._classify_severity(visible_line), visible_line)
+                    for visible_line in visible_lines
+                )
+                count += 1
+
             if display_filter is not None:
                 due_lines = (
                     display_filter.flush()
                     if detailed
                     else display_filter.poll_due(now=now_monotonic)
                 )
-                for due_line in due_lines:
-                    self._log_to_card(
-                        card, self._classify_severity(due_line), due_line
-                    )
+                messages.extend(
+                    (self._classify_severity(due_line), due_line) for due_line in due_lines
+                )
                 routine_var = card.get("routine_var")
                 if routine_var is not None:
                     count = getattr(display_filter, "routine_hidden_count", 0)
@@ -5241,6 +5384,16 @@ class ObsidianApp(ctk.CTk):
                         label += " | Details on (new output)"
                     if routine_var.get() != label:
                         routine_var.set(label)
+
+            if messages:
+                emit = self._log_to_card
+                default_emit = getattr(ObsidianApp, "_log_to_card", None)
+                if default_emit is not None and getattr(emit, "__func__", None) is default_emit:
+                    from launcher.ui.logging_panel import write_log_batch
+                    write_log_batch(card["log_box"], card["auto_var"], messages)
+                else:
+                    for severity, message in messages:
+                        emit(card, severity, message)
 
         # Log queues remain responsive at 500 ms, while the expensive full
         # CTk render and config/status reads run at most once per second.
@@ -5314,12 +5467,12 @@ class ObsidianApp(ctk.CTk):
                     )
                 except Exception:
                     pass
-                card["start_btn"].configure(state="disabled",
+                configure_button(card["start_btn"], state="disabled",
                                               fg_color=COLORS["border"],
                                               border_width=2,
                                               border_color="#4b4664",
                                               text_color=COLORS["text_muted"])
-                card["stop_btn"].configure(state="normal",
+                configure_button(card["stop_btn"], state="normal",
                                            fg_color="transparent",
                                            hover_color="#3a1820",
                                            text_color=COLORS["danger"],
@@ -5345,12 +5498,12 @@ class ObsidianApp(ctk.CTk):
                     self._set_card_led_color(card, COLORS["warning"])
                 except Exception:
                     card["status"].set("External Active")
-                card["start_btn"].configure(state="disabled",
+                configure_button(card["start_btn"], state="disabled",
                                               fg_color=COLORS["border"],
                                               border_width=2,
                                               border_color="#4b4664",
                                               text_color=COLORS["text_muted"])
-                card["stop_btn"].configure(state="normal" if checking_start else "disabled",
+                configure_button(card["stop_btn"], state="normal" if checking_start else "disabled",
                                            fg_color="transparent",
                                            hover_color=COLORS["panel_hover"],
                                            text_color=COLORS["danger"] if checking_start else COLORS["text_muted"],
@@ -5362,13 +5515,13 @@ class ObsidianApp(ctk.CTk):
                     self._set_card_led_color(card, COLORS["danger"])
                 except Exception:
                     pass
-                card["start_btn"].configure(state="disabled" if checking_start else "normal",
+                configure_button(card["start_btn"], state="disabled" if checking_start else "normal",
                                               fg_color=COLORS["border"] if checking_start else COLORS["success"],
                                               hover_color="#1ea350",
                                               border_width=2,
                                               border_color="#a7f3d0",
                                               text_color=COLORS["bg"])
-                card["stop_btn"].configure(state="normal" if checking_start else "disabled",
+                configure_button(card["stop_btn"], state="normal" if checking_start else "disabled",
                                            fg_color="transparent",
                                            hover_color=COLORS["panel_hover"],
                                            text_color=COLORS["danger"] if checking_start else COLORS["text_muted"],
@@ -5399,7 +5552,7 @@ class ObsidianApp(ctk.CTk):
             rebalance_btn = card.get("rebalance_btn")
             if rebalance_btn is not None:
                 if running:
-                    rebalance_btn.configure(
+                    configure_button(rebalance_btn,
                         state="normal",
                         fg_color="#6D28D9",
                         hover_color="#5b21b6",
@@ -5407,7 +5560,7 @@ class ObsidianApp(ctk.CTk):
                         border_width=0,
                     )
                 else:
-                    rebalance_btn.configure(
+                    configure_button(rebalance_btn,
                         state="disabled",
                         fg_color="transparent",
                         hover_color=COLORS["panel_hover"],
@@ -6015,35 +6168,21 @@ class ObsidianApp(ctk.CTk):
           2. If bots running but no positions  ask Stop & Quit or Background
           3. If nothing running  close immediately
         """
-        from launcher.core.bot_controller import start_precheck_pending
+        from launcher.core.bot_controller import parameter_write_pending, start_precheck_pending
         if any(start_precheck_pending(self, name) for name in self.bots):
             from tkinter import messagebox
             messagebox.showwarning("Obsidian Shutdown", "Eine Startprüfung läuft noch.")
             return
+        if parameter_write_pending(self):
+            from tkinter import messagebox
+            messagebox.showwarning("Obsidian Shutdown", "Parameter werden noch gespeichert.")
+            return
+        editor = getattr(self, "_parameter_editor", None)
+        if editor is not None:
+            name, window = editor
+            if not self._close_parameter_editor(window, name, after_close=self._on_close):
+                return
         running = [name for name, bot in self.bots.items() if bot.is_running()]
-        try:
-            external = self._externally_active_bots()
-        except Exception as exc:
-            from tkinter import messagebox
-            messagebox.showerror(
-                "Obsidian Shutdown",
-                "Der Launcher bleibt geoeffnet, weil der Bot-Prozessscan "
-                f"keine vollstaendige Windows-Prozessliste bestaetigen konnte.\n\n{exc}",
-            )
-            return
-        if external:
-            from tkinter import messagebox
-            names = ", ".join(external.keys())
-            messagebox.showwarning(
-                "External bots running",
-                "Der Launcher sieht laufende Bot-Prozesse, die nicht von "
-                f"diesem Fenster gestartet wurden: {names}.\n\n"
-                "Bitte diese Session zuerst sauber stoppen. Der Launcher "
-                "schliesst jetzt nicht, damit kein Live-Prozess unbeaufsichtigt "
-                "weiterlaeuft."
-            )
-            return
-
         from launcher.core.bot_controller import read_close_stop_preview
         from launcher.config.settings import BOT_ORDER as _ORDER
 
@@ -6066,12 +6205,76 @@ class ObsidianApp(ctk.CTk):
                 self, "Quit Application", "\n".join(state_read_errors))
             return
 
+        # Ask for the operator's intent before attempting any system-wide
+        # ownership check. The preserve action only uses owned process handles;
+        # the close-positions worker performs its own strict fresh scan.
         if open_summary:
             self._show_quit_with_positions_dialog(open_summary, previews=previews)
-        elif running:
-            self._show_quit_no_positions_dialog()
-        else:
-            self._shutdown_clean()
+            return
+        if running:
+            self._show_quit_no_positions_dialog(previews=previews)
+            return
+
+        idle_close_only = False
+        try:
+            external = self._externally_active_bots()
+        except Exception as exc:
+            idle_close_only = (
+                isinstance(exc, _IncompleteBotProcessScan) and exc.can_close_idle_launcher
+                and not getattr(self, "_restart_in_progress", ())
+            )
+            if not idle_close_only:
+                from tkinter import messagebox
+                messagebox.showerror(
+                    "Obsidian Shutdown",
+                    "Der Launcher bleibt geoeffnet, weil der Bot-Prozessscan "
+                    f"keine vollstaendige Windows-Prozessliste bestaetigen konnte.\n\n{exc}",
+                )
+                return
+            external = {}
+        if external:
+            from tkinter import messagebox
+            names = ", ".join(external.keys())
+            messagebox.showwarning(
+                "External bots running",
+                "Der Launcher sieht laufende Bot-Prozesse, die nicht von "
+                f"diesem Fenster gestartet wurden: {names}.\n\n"
+                "Bitte diese Session zuerst sauber stoppen. Der Launcher "
+                "schliesst jetzt nicht, damit kein Live-Prozess unbeaufsichtigt "
+                "weiterlaeuft."
+            )
+            return
+
+        if idle_close_only:
+            if getattr(self, "_restart_in_progress", ()) or any(
+                not bot.idle_for_launcher_close() or start_precheck_pending(self, name)
+                for name, bot in self.bots.items()
+            ):
+                from tkinter import messagebox
+                messagebox.showerror(
+                    "Obsidian Shutdown",
+                    "Der Bot-Prozessscan ist unvollstaendig und der Launcher "
+                    "konnte keinen leeren, gestoppten Botbestand bestaetigen.",
+                )
+                return
+            from core.database import get_open_positions_db
+            try:
+                has_claims = any(get_open_positions_db(claim_name)
+                                 for name in _ORDER for claim_name in (name, f"{name} (SIM)"))
+            except Exception:
+                has_claims = True
+            if has_claims:
+                from tkinter import messagebox
+                messagebox.showerror(
+                    "Obsidian Shutdown",
+                    "Der Bot-Prozessscan ist unvollstaendig und der Launcher "
+                    "konnte keine leere Positionszuordnung bestaetigen.",
+                )
+                return
+            # Closing the idle UI uses only launcher-owned cleanup. Do not
+            # interpret the incomplete scan as authority to act on any bot.
+
+        self._shutdown_clean()
 
     def _stop_registered_tools_for_shutdown(self) -> bool:
         """Fail closed unless every owned research tree and tool is stopped."""
@@ -6138,6 +6341,10 @@ class ObsidianApp(ctk.CTk):
 
     def _shutdown_clean(self, *, tools_stopped: bool = False):
         """Clean shutdown after every owned process tree is proven stopped."""
+        from launcher.core.bot_controller import parameter_write_pending
+        if parameter_write_pending(self):
+            self.status_text.set("Parameter werden noch gespeichert. Danach erneut schließen.")
+            return False
         ObsidianApp._cancel_dashboard_open(self)
         if getattr(self, "_poller_shutdown_waiting", False):
             return False
@@ -6366,9 +6573,9 @@ class ObsidianApp(ctk.CTk):
             return False
         return True
 
-    def _show_quit_no_positions_dialog(self):
+    def _show_quit_no_positions_dialog(self, *, previews):
         from launcher.ui.dialogs.shutdown import show_quit_no_positions_dialog
-        show_quit_no_positions_dialog(self)
+        show_quit_no_positions_dialog(self, previews=previews)
 
     def _show_quit_with_positions_dialog(self, open_summary, *, previews):
         from launcher.ui.dialogs.shutdown import show_quit_with_positions_dialog

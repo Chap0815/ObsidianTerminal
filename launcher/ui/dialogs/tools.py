@@ -476,6 +476,10 @@ def optimizer_best_config_updates(cfg: dict) -> tuple[dict, list[str]]:
     return updates, applied
 
 
+class _OptimizerApplyBusy(RuntimeError):
+    """The staged result can be retried after the launcher action ends."""
+
+
 def apply_optimizer_best_config_to_app(
     app,
     strategy: str,
@@ -493,6 +497,10 @@ def apply_optimizer_best_config_to_app(
     provenance = optimizer_apply_provenance(cfg)
     if not updates:
         return applied
+    from launcher.core.bot_controller import parameter_lifecycle_blocker, parameter_write_pending
+    blocker = parameter_lifecycle_blocker(app, strategy)
+    if blocker or parameter_write_pending(app, strategy):
+        raise _OptimizerApplyBusy(blocker or f"{strategy} parameter write is still in progress")
     dirty_by_strategy = getattr(app, "_dirty_param_keys", {})
     dirty_keys = (
         dirty_by_strategy.get(strategy, set())
@@ -1293,6 +1301,10 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
                 cfg,
                 expected_section_values=parse_state.get("apply_expectations"),
             )
+        except _OptimizerApplyBusy as exc:
+            status_var.set(f" {exc}. Apply again when it finishes.")
+            status_lbl.configure(text_color=COLORS["warning"])
+            return
         except Exception as exc:
             stale_conflict = isinstance(exc, ConfigMergeConflict)
             try:

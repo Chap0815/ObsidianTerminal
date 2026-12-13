@@ -13,6 +13,7 @@ from __future__ import annotations
 import customtkinter as ctk
 import tkinter as tk
 import tkinter.font as tkfont
+import threading
 from contextlib import suppress
 
 from launcher.config.settings import COLORS, FONT_BODY, _safe_mono_font
@@ -838,16 +839,20 @@ def _measure_text_px(family: str, size: int, weight: str, text: str) -> int:
 def _ellipsize_text(text: str, max_px: int, family: str, size: int, weight: str) -> str:
     if max_px <= 0:
         return text
-    if _measure_text_px(family, size, weight, text) <= max_px:
+    try:
+        measure = tkfont.Font(family=family, size=size, weight=weight).measure
+    except tk.TclError:
+        measure = lambda value: max(1, len(value) * max(6, size // 2))
+    if measure(text) <= max_px:
         return text
     ellipsis = "..."
-    available = max_px - _measure_text_px(family, size, weight, ellipsis)
+    available = max_px - measure(ellipsis)
     if available <= 0:
         return ellipsis
     out = ""
     for ch in text:
         nxt = out + ch
-        if _measure_text_px(family, size, weight, nxt) > available:
+        if measure(nxt) > available:
             break
         out = nxt
     return (out.rstrip() + ellipsis) if out else ellipsis
@@ -1150,6 +1155,8 @@ class BadHoursRow(ctk.CTkFrame):
     3. Learning system writes local-tz hours back to this same field
     """
 
+    _io_slots = threading.BoundedSemaphore(2)
+
     @staticmethod
     def _get_tz_label() -> str:
         """Return short timezone label for the badge  e.g. 'CST', 'CEST', 'UTC'."""
@@ -1196,8 +1203,9 @@ class BadHoursRow(ctk.CTkFrame):
         "your local timezone, so the numbers always make sense."
     )
 
-    def __init__(self, parent, bot_name: str, accent: str, mono_font: str):
-        super().__init__(parent, fg_color="transparent", height=30)
+    def __init__(self, parent, bot_name: str, accent: str, mono_font: str, *,
+                 post_ui=None, critical_workers=None, write_blocker=None):
+        super().__init__(parent, fg_color="transparent", height=56 if post_ui else 30)
         self.pack_propagate(False)
         self.grid_propagate(False)
         self.grid_columnconfigure(0, weight=1)
@@ -1205,6 +1213,16 @@ class BadHoursRow(ctk.CTkFrame):
         self.bot_name = bot_name
         self.accent = accent
         self.mono_font = mono_font
+        self._post_ui = post_ui
+        self._critical_workers = critical_workers
+        self._write_blocker = write_blocker
+        self._read_pending = False
+        self._read_retry = None
+        self._loaded_value = None
+        self._edit_revision = 0
+        self._write_pending = False
+        self._close_prompt_open = False
+        self._feedback_timer = None
 
         #  Label (left)
         lbl_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -1239,7 +1257,7 @@ class BadHoursRow(ctk.CTkFrame):
         attach_tooltip(utc_badge, self._TZ_TOOLTIP, delay_ms=400)
 
         #  Entry (right)
-        self._var = ctk.StringVar(value=self._read_from_db())
+        self._var = ctk.StringVar(value=self._read_from_db() if post_ui is None else "")
         self._entry = ctk.CTkEntry(
             self,
             textvariable=self._var,
@@ -1255,11 +1273,19 @@ class BadHoursRow(ctk.CTkFrame):
         )
         self._entry.grid(row=0, column=1, padx=(4, 0))
         self._entry.bind("<Return>", self._commit)
-        self._entry.bind("<FocusOut>", self._commit)
+        if post_ui is None:
+            self._entry.bind("<FocusOut>", self._commit)
+            save_hint = "Press Enter or click away to save (values in local time)"
+        else:
+            self._var.trace_add("write", self._record_edit)
+            self._save_button = keyboard_button(
+                self, text="Save hours", width=90, height=24,
+                state="disabled", command=self._commit,
+            )
+            self._save_button.grid(row=0, column=2, padx=(6, 0))
+            save_hint = "Press Enter or choose Save hours (values in local time)"
         attach_tooltip(
-            self._entry,
-            "Press Enter or click away to save  (values in local time)",
-            delay_ms=600,
+            self._entry, save_hint, delay_ms=600,
         )
 
         self._err_lbl = ctk.CTkLabel(
@@ -1268,7 +1294,11 @@ class BadHoursRow(ctk.CTkFrame):
             font=ctk.CTkFont(FONT_BODY, 9, "bold"),
             text_color=COLORS["danger"],
         )
-        self._err_lbl.grid(row=1, column=0, columnspan=2, sticky="w", pady=(1, 0))
+        self._err_lbl.grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 0))
+        if post_ui is not None:
+            self._entry.configure(state="disabled")
+            self._err_lbl.configure(text="Loading blocked hours…")
+            self.refresh()
 
     #  DB helpers
 
@@ -1286,49 +1316,215 @@ class BadHoursRow(ctk.CTkFrame):
             if focused is self._entry:
                 return
             focused = getattr(focused, "master", None)
+        if getattr(self, "_post_ui", None) is not None:
+            self._refresh_async()
+            return
         self._var.set(self._read_from_db())
         self._err_lbl.configure(text="")
 
+    def _refresh_async(self) -> None:
+        if (self._read_pending or self._read_retry is not None
+                or self._write_pending or self._has_edit()):
+            return
+        if not self._io_slots.acquire(blocking=False):
+            self._retry_read(125)
+            return
+        self._read_pending = True
+        revision = self._edit_revision
+
+        def finish(value):
+            if not self.winfo_exists():
+                return
+            self._read_pending = False
+            if self._write_pending or self._edit_revision != revision or self._has_edit():
+                return
+            focused = self.focus_get()
+            while focused is not None:
+                if focused is self._entry:
+                    return
+                focused = getattr(focused, "master", None)
+            if value is None:
+                self._err_lbl.configure(text="Blocked hours unavailable. Retrying…")
+                self._retry_read(1_000)
+                return
+            self._loaded_value = value
+            self._var.set(value)
+            self._entry.configure(state="normal")
+            self._save_button.configure(state="normal")
+            self._err_lbl.configure(text="")
+
+        def read():
+            try:
+                value = self._read_from_db()
+            except Exception:
+                value = None
+            finally:
+                self._io_slots.release()
+            self._post_ui(lambda: finish(value))
+
+        from bot_utils.runtime_threads import thread_definitely_never_started
+
+        thread = None
+        try:
+            thread = threading.Thread(target=read, name=f"ui-hours-{self.bot_name}", daemon=True)
+            thread.start()
+        except Exception:
+            if thread is None or thread_definitely_never_started(thread):
+                self._io_slots.release()
+                finish(None)
+
+    def _retry_read(self, delay_ms: int) -> None:
+        def retry():
+            self._read_retry = None
+            self._refresh_async()
+
+        self._read_retry = self.after(delay_ms, retry)
+
+    def destroy(self) -> None:
+        if self._read_retry is not None:
+            self.after_cancel(self._read_retry)
+            self._read_retry = None
+        if self._feedback_timer is not None:
+            self.after_cancel(self._feedback_timer)
+            self._feedback_timer = None
+        super().destroy()
+
+    @property
+    def write_pending(self) -> bool:
+        return self._write_pending
+
+    def _record_edit(self, *_args) -> None:
+        self._edit_revision += 1
+
+    def _has_edit(self) -> bool:
+        return self._loaded_value is not None and self._var.get().strip() != self._loaded_value
+
+    def request_close(self, after_save) -> bool:
+        """Return True for an immediate close, or defer until a chosen save succeeds."""
+        if self._write_pending:
+            self._err_lbl.configure(text="Blocked hours are still saving. Please wait.")
+            return False
+        if self._close_prompt_open:
+            return False
+        if not self._has_edit():
+            return True
+        from tkinter import messagebox
+
+        self._close_prompt_open = True
+        try:
+            answer = messagebox.askyesnocancel(
+                "Unsaved blocked hours",
+                "Save the blocked hours before closing?\n\n"
+                "Yes saves the edit. No discards it. Cancel keeps the editor open.",
+                parent=self.winfo_toplevel(),
+            )
+        finally:
+            self._close_prompt_open = False
+        if answer is True:
+            self._commit(after_save=after_save)
+        return answer is False
+
     #  Validation & save
 
-    def _commit(self, _evt=None):
+    def _commit(self, _evt=None, *, after_save=None):
         raw = self._var.get().strip()
-        if not raw:
-            # Empty = clear the setting (no hours blocked)
-            if self._write_to_db("") is True:
-                self._flash_ok()
+        asynchronous = getattr(self, "_post_ui", None) is not None
+        if asynchronous and (
+            not self._has_edit() or self._write_pending or self._close_prompt_open
+        ):
             return
-        # Validate: must be comma-separated integers 0-23
-        try:
-            hours = [int(h.strip()) for h in raw.split(",") if h.strip()]
-            if not hours:
-                raise ValueError("empty after parse")
-            out_of_range = [h for h in hours if not (0 <= h <= 23)]
-            if out_of_range:
-                raise ValueError(f"out of range: {out_of_range}")
-        except ValueError as exc:
-            self._err_lbl.configure(text=f" {exc}  (use 023, comma-separated)")
-            self._entry.configure(border_color=COLORS["danger"])
+        clean = ""
+        if raw:
+            try:
+                hours = [int(h.strip()) for h in raw.split(",") if h.strip()]
+                if not hours:
+                    raise ValueError("empty after parse")
+                out_of_range = [h for h in hours if not 0 <= h <= 23]
+                if out_of_range:
+                    raise ValueError(f"out of range: {out_of_range}")
+            except ValueError as exc:
+                BadHoursRow._show_error(self, f"{exc} (use 0–23, comma-separated)")
+                return
+            clean = ",".join(str(h) for h in sorted(set(hours)))
+        if asynchronous:
+            self._write_async(clean, after_save)
             return
-        # Normalise: sort + deduplicate, then write
-        clean = ",".join(str(h) for h in sorted(set(hours)))
-        self._var.set(clean)
+        if raw:
+            self._var.set(clean)
         if self._write_to_db(clean) is True:
+            self._loaded_value = clean
             self._flash_ok()
+
+    def _show_error(self, message: str) -> None:
+        self._err_lbl.configure(text=message)
+        self._entry.configure(border_color=COLORS["danger"])
+
+    def _write_async(self, value: str, after_save) -> None:
+        if self._critical_workers is None:
+            self._show_error("Blocked hours cannot be saved in this window.")
+            return
+        blocked = self._write_blocker() if self._write_blocker is not None else None
+        if blocked:
+            self._show_error(str(blocked))
+            return
+        revision = self._edit_revision
+        self._write_pending = True
+        self._save_button.configure(state="disabled")
+        self._err_lbl.configure(text="Saving blocked hours…")
+        name = f"save-blocked-hours-{self.bot_name}"
+        entered = threading.Event()
+
+        def finish(error=None):
+            if not self.winfo_exists():
+                return
+            self._write_pending = False
+            self._save_button.configure(state="normal")
+            if error is not None:
+                self._show_error(f"Blocked hours save failed: {error}")
+                return
+            self._loaded_value = value
+            if revision != self._edit_revision:
+                self._err_lbl.configure(text="Blocked hours saved. Review the new edit.")
+                return
+            self._var.set(value)
+            if after_save is not None:
+                after_save()
+            else:
+                self._flash_ok()
+
+        def write():
+            entered.set()
+            error = None
+            try:
+                from core.database import close_thread_local_conn
+
+                try:
+                    self._persist_value(self.bot_name, value)
+                finally:
+                    close_thread_local_conn()
+            except Exception as exc:
+                error = exc
+            self._post_ui(lambda: finish(error))
+
+        try:
+            self._critical_workers.start(write, name=name)
+        except Exception as exc:
+            if not entered.is_set() and name not in self._critical_workers.active_names():
+                finish(exc)
+
+    @staticmethod
+    def _persist_value(bot_name: str, value: str) -> None:
+        from core.database import set_param
+
+        result = set_param(
+            bot_name, "bad_hours", value, f"Gesperrte Stunden (lokal): {value or 'keine'}",
+        )
+        if result is not None:
+            raise RuntimeError("parameter save returned an unexpected acknowledgement")
 
     def _write_to_db(self, value: str) -> bool:
         try:
-            from core.database import set_param  # type: ignore
-
-            result = set_param(
-                self.bot_name,
-                "bad_hours",
-                value,
-                f"Gesperrte Stunden (lokal): {value or 'keine'}",
-            )
-            # set_param commits synchronously and returns None on success.
-            if result is not None:
-                raise RuntimeError("parameter save returned an unexpected acknowledgement")
+            BadHoursRow._persist_value(self.bot_name, value)
             return True
         except Exception as exc:
             self._err_lbl.configure(text=f"DB error: {exc}")
@@ -1338,11 +1534,12 @@ class BadHoursRow(ctk.CTkFrame):
     def _flash_ok(self) -> None:
         self._err_lbl.configure(text="")
         self._entry.configure(border_color=COLORS["success"])
-        self.after(
-            800,
-            lambda: (
+
+        def reset_color():
+            self._feedback_timer = None
+            if self._entry.winfo_exists() and not self._err_lbl.cget("text"):
                 self._entry.configure(border_color=COLORS["border"])
-                if self._entry.winfo_exists() and not self._err_lbl.cget("text")
-                else None
-            ),
-        )
+
+        if getattr(self, "_feedback_timer", None) is not None:
+            self.after_cancel(self._feedback_timer)
+        self._feedback_timer = self.after(800, reset_color)
