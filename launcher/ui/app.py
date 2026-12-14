@@ -4318,35 +4318,100 @@ class ObsidianApp(ctk.CTk):
         except Exception:
             pass
 
-    def _start_external_update_and_exit(self) -> None:
-        """Start the out-of-process updater and close the GUI.
+    def _offer_cross_live_first_run(self, bot, card, snapshot) -> None:
+        from tkinter import messagebox
+        from bot_utils.sim_flag import _to_bool
+        from trading.cross_rebalance_evidence import configured_risk_scope
 
-        The updater waits for this process to disappear before touching files,
-        so the user does not have to run update.bat manually.
+        if (self._ui_dispatch_closed or self._inflight_update_process is not None
+                or self.bots.get("CROSS") is not bot or self.cards.get("CROSS") is not card
+                or bot.is_running() or self.config.get("CROSS", {}) != snapshot
+                or _to_bool(snapshot.get("SIMULATION")) is not False):
+            return
+        try:
+            scope = configured_risk_scope(simulation=False)
+        except (OSError, TypeError, ValueError):
+            messagebox.showerror("CROSS LIVE einrichten", "Das konfigurierte Konto konnte nicht geprüft werden.", parent=self)
+            return
+        if messagebox.askyesno(
+                "CROSS LIVE einrichten",
+                "CROSS LIVE benötigt einen ersten Risikostand für das konfigurierte Konto.\n\n"
+                "Die Einrichtung schließt den Launcher und prüft das Konto und die lokalen Handelsdaten. "
+                "Stoppe vorher alle Bots. Die Prüfung kann mehrere Minuten dauern.\n\n"
+                "Der Risikostand beginnt ohne historische Renditen. Anschließend öffnet sich der Launcher "
+                "wieder und du kannst CROSS mit Start aktivieren.\n\nJetzt einrichten?",
+                parent=self):
+            if (self.bots.get("CROSS") is bot and self.cards.get("CROSS") is card
+                    and self.config.get("CROSS", {}) == snapshot):
+                self._start_external_update_and_exit(cross_live_scope=scope)
+
+    def _can_close_idle_ui_for_cross_setup(self, scan_error) -> bool:
+        """This fallback permits GUI teardown; the helper performs a strict scan."""
+        from core.database import get_open_positions_db
+        from launcher.core.bot_controller import read_close_stop_preview
+
+        if (not scan_error.can_close_idle_launcher or getattr(scan_error, "external", None)
+                or getattr(self, "_restart_in_progress", ())
+                or any(not bot.idle_for_launcher_close() for bot in self.bots.values())):
+            return False
+        try:
+            for name in self.bots:
+                preview = read_close_stop_preview(self, name)
+                if (preview.sim_positions or preview.live_positions or get_open_positions_db(name)
+                        or get_open_positions_db(f"{name} (SIM)")):
+                    return False
+        except Exception:
+            return False
+        return True
+
+    def _start_external_update_and_exit(self, *, cross_live_scope: str | None = None) -> None:
+        """Hand off exclusive maintenance to a helper and close the GUI.
+
+        The helper waits for the launcher and its supervisor to exit before
+        changing the installation or writing the initial CROSS LIVE epoch.
         """
+        cross_setup = cross_live_scope is not None
+        title = "CROSS LIVE einrichten" if cross_setup else "Obsidian Update"
         registry_prepared = False
         updater_process = None
         retained_updater_stopped = True
         try:
             from launcher.core.bot_controller import parameter_write_pending, start_precheck_pending
+            from tkinter import messagebox
+            if cross_setup:
+                from trading.cross_rebalance_evidence import configured_risk_scope
+                from bot_utils.sim_flag import read_simulation_flag
+                if (self._ui_dispatch_closed or self._inflight_update_process is not None
+                        or read_simulation_flag("CROSS") is not False
+                        or configured_risk_scope(simulation=False) != cross_live_scope):
+                    messagebox.showwarning(title, "CROSS-Modus oder Konto hat sich geändert. Klicke erneut auf Start.")
+                    return
             if any(start_precheck_pending(self, name) for name in self.bots):
-                from tkinter import messagebox
-                messagebox.showwarning("Obsidian Update", "Eine Startprüfung läuft noch.")
+                messagebox.showwarning(title, "Eine Startprüfung läuft noch.")
                 return
             if parameter_write_pending(self):
-                from tkinter import messagebox
-                messagebox.showwarning("Obsidian Update", "Parameter werden noch gespeichert.")
+                messagebox.showwarning(title, "Parameter werden noch gespeichert.")
                 return
             editor = getattr(self, "_parameter_editor", None)
             if editor is not None:
+                if cross_setup:
+                    messagebox.showwarning(title, "Schließe zuerst das Parameterfenster und klicke erneut auf Start.")
+                    return
                 name, window = editor
                 if not self._close_parameter_editor(window, name, after_close=self._start_external_update_and_exit):
                     return
             running = [name for name, bot in self.bots.items() if bot.is_running()]
-            external = self._externally_active_bots()
+            try:
+                external = self._externally_active_bots()
+            except _IncompleteBotProcessScan as exc:
+                if not cross_setup or running or not self._can_close_idle_ui_for_cross_setup(exc):
+                    raise
+                external = {}
             blockers = running + [b for b in external if b not in running]
             if blockers:
-                from tkinter import messagebox
+                if cross_setup:
+                    messagebox.showwarning(title, "Stoppe zuerst die laufenden Bots: " + ", ".join(blockers))
+                    return
                 messagebox.showwarning(
                     "Obsidian Update",
                     "Update nicht gestartet. Stoppe zuerst alle laufenden Bots: "
@@ -4355,10 +4420,10 @@ class ObsidianApp(ctk.CTk):
                 )
                 self._set_update_cta_visible(True)
                 return
-            runner = os.path.join(PROJECT_ROOT, "tools", "update_launcher.py")
+            runner_name = "cross_live_setup_launcher.py" if cross_setup else "update_launcher.py"
+            runner = os.path.join(PROJECT_ROOT, "tools", runner_name)
             if not os.path.exists(runner):
-                from tkinter import messagebox
-                messagebox.showerror("Obsidian Update", "Update-Runner fehlt: tools/update_launcher.py")
+                messagebox.showerror(title, "Installationsdatei fehlt: tools/" + runner_name)
                 return
             if not ObsidianApp._stop_registered_tools_for_shutdown(self):
                 return
@@ -4371,19 +4436,23 @@ class ObsidianApp(ctk.CTk):
                 raise RuntimeError("previous update runner is still active")
             pyw = _get_pythonw_exe()
             exe = pyw if pyw and os.path.exists(str(pyw)) else _get_python_exe()
-            cmd = [exe, runner, "--parent-pid", str(os.getpid()), "--restart"]
-            cmd.append("--progress-ui")
-            pending = getattr(self, "_pending_update_data", None)
-            if isinstance(pending, dict):
-                remote = str(pending.get("remote") or "").strip()
-                branch = str(pending.get("branch") or "").strip()
-                if remote:
-                    cmd.extend(["--remote", remote])
-                if branch:
-                    cmd.extend(["--branch", branch])
-            self._set_update_cta_visible(False)
-            self._clear_update_status_override()
-            self.status_text.set("Update startet, Launcher wird geschlossen ...")
+            cmd = [exe, runner, "--parent-pid", str(os.getpid())]
+            if cross_setup:
+                cmd.extend(["--expected-scope", cross_live_scope])
+                self.status_text.set("CROSS LIVE wird eingerichtet. Der Launcher wird geschlossen …")
+            else:
+                cmd.extend(["--restart", "--progress-ui"])
+                pending = getattr(self, "_pending_update_data", None)
+                if isinstance(pending, dict):
+                    remote = str(pending.get("remote") or "").strip()
+                    branch = str(pending.get("branch") or "").strip()
+                    if remote:
+                        cmd.extend(["--remote", remote])
+                    if branch:
+                        cmd.extend(["--branch", branch])
+                self._set_update_cta_visible(False)
+                self._clear_update_status_override()
+                self.status_text.set("Update startet, Launcher wird geschlossen ...")
             updater_process = subprocess.Popen(
                 cmd,
                 cwd=PROJECT_ROOT,
@@ -4425,8 +4494,9 @@ class ObsidianApp(ctk.CTk):
                         cleanup_errors.append(cleanup_exc)
             if registry_reopened:
                 try:
-                    self._set_update_cta_visible(True)
-                    self.status_text.set("Update nicht gestartet")
+                    if not cross_setup:
+                        self._set_update_cta_visible(True)
+                    self.status_text.set("Einrichtung nicht gestartet" if cross_setup else "Update nicht gestartet")
                 except BaseException as cleanup_exc:
                     cleanup_errors.append(cleanup_exc)
             cleanup_kinds = ", ".join(
@@ -4458,8 +4528,9 @@ class ObsidianApp(ctk.CTk):
                     else ""
                 )
                 messagebox.showerror(
-                    "Obsidian Update",
-                    f"Update konnte nicht gestartet werden:\n{exc}"
+                    title,
+                    ("Einrichtung konnte nicht gestartet werden.\n" + type(exc).__name__ if cross_setup
+                     else f"Update konnte nicht gestartet werden:\n{exc}")
                     + cleanup_note,
                 )
             except BaseException as report_exc:

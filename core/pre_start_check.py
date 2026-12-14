@@ -1100,7 +1100,11 @@ def _check_cross_risk_start(simulation: bool, *, recovery: bool,
                             client_scope: str | None = None) -> list[CheckIssue]:
     """Check the exact runtime scope without creating a client or seeding history."""
     from contextlib import closing
-    from trading.cross_rebalance_evidence import configured_risk_scope
+    from config.exchange_config import get_active_exchange_name
+    from core.database import cross_live_epoch_is_first_run
+    from trading.cross_rebalance_evidence import (
+        configured_risk_scope, cross_epoch_local_blockers, read_empty_cross_state_evidence,
+    )
     from trading.cross_rebalance_journal import _risk, read_operation
 
     mode = "SIM" if simulation else "LIVE"
@@ -1139,6 +1143,13 @@ def _check_cross_risk_start(simulation: bool, *, recovery: bool,
                    AND param_name='SIM_EPOCH_BOOTSTRAP_V1' AND param_value='1'"""
             ).fetchone():
                 return []
+            if (row is None and not simulation and not recovery
+                    and get_active_exchange_name() in {"mexc", "bitget"}
+                    and cross_live_epoch_is_first_run(conn)
+                    and not cross_epoch_local_blockers(conn, simulation=False)):
+                read_empty_cross_state_evidence()
+                return [_issue("error", "cross_live_first_run",
+                               "CROSS LIVE: set up the initial risk state in the launcher.")]
             # Local orders alone cannot identify a LIVE account. A verified
             # journal or legacy binding can permit protection. The original
             # risk loader still has to authorize any new rebalance.

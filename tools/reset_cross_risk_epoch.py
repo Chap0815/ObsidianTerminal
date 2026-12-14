@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from trading.cross_rebalance_evidence import (  # noqa: E402
+    CROSS_LIVE_EPOCH_EVIDENCE_MAX_AGE_SECONDS,
     cross_epoch_local_blockers, read_empty_cross_state_evidence, risk_scope,
 )
 
@@ -36,6 +37,7 @@ MAX_WINDOW_MS = 90 * 24 * 3600 * 1000
 # apply immediately before the epoch can commit.
 TOTAL_TIMEOUT_SECONDS = 240.0
 PRIVATE_CALL_SPACING_SECONDS = 0.125  # <=16 calls/2s, below venue's20/2s
+MEXC_BUDGET_WAIT_SECONDS = 62  # The shared 60 s gate uses inclusive, whole-second timestamps.
 
 # Classic Bitget's pending APIs default to three months. Never treat that
 # implicit subset as account-wide absence of old GTC/trigger orders. Twelve
@@ -143,6 +145,34 @@ class _NativeProbe:
             raise ResetVeto("credential_scope_changed")
         return value
 
+    def _reserve_call(self):
+        if self.budget is not None:
+            if not self.budget():
+                raise ResetVeto("native_api_budget_denied")
+            return
+
+        from bot_utils.api_budget import try_consume_api_call
+
+        wait_until = min(self.deadline, self._check() + MEXC_BUDGET_WAIT_SECONDS)
+        # A diagnosis and its immediately following apply share the same
+        # minute ledger. Wait without dispatching and admit the call only
+        # through the original atomic gate.
+        for _ in range(MEXC_BUDGET_WAIT_SECONDS + 1):
+            try:
+                reservation = try_consume_api_call(
+                    "cross_epoch_native_read", return_reservation=True, deadline_monotonic=self.deadline)
+            except TimeoutError as exc:
+                raise ResetVeto("native_api_budget_denied") from exc
+            if reservation:
+                return
+            now = self._check()
+            if now + 1.0 >= wait_until:
+                break
+            self.sleep(1.0)
+            if self._check() <= now:
+                raise ResetVeto("native_pacing_clock_unverified")
+        raise ResetVeto("native_api_budget_denied")
+
     def empty(self, method, params):
         now = self._check()
         if self.calls >= MAX_PRIVATE_CALLS:
@@ -153,13 +183,7 @@ class _NativeProbe:
                 self.sleep(delay)
                 if self._check() - self.last_call < PRIVATE_CALL_SPACING_SECONDS - 1e-9:
                     raise ResetVeto("native_pacing_clock_unverified")
-        if self.budget is None:
-            from bot_utils.api_budget import try_consume_api_call
-            allowed = try_consume_api_call("cross_epoch_native_read", return_reservation=True)
-        else:
-            allowed = self.budget()
-        if not allowed:
-            raise ResetVeto("native_api_budget_denied")
+        self._reserve_call()
         self._check()
         function = getattr(self.exchange, method, None)
         if not callable(function):
@@ -655,16 +679,61 @@ def _live_flat_evidence(exchange, *, epoch_ms=None, probe=None, before_final_rea
     for start, stop in _windows(0, end):
         plans(start, stop)
         last_start = start
-    if before_final_read is not None:
-        before_final_read()
-    latest = current_epoch()
-    if latest < end:
-        raise ResetVeto("epoch_clock_rollback")
-    for start, stop in _windows(last_start, latest):
-        plans(start, stop)
-    current_orders()
-    positions()
-    return {"scope": probe.scope, "observed_monotonic": probe._check()}
+    # A quota wait during the final reads can age the earlier answers.
+    # Repeat the whole final group once and bind the commit to its start.
+    for _ in range(2):
+        if before_final_read is not None:
+            before_final_read()
+        observed = probe._check()
+        latest = current_epoch()
+        if latest < end:
+            raise ResetVeto("epoch_clock_rollback")
+        for start, stop in _windows(last_start, latest):
+            plans(start, stop)
+        current_orders()
+        positions()
+        if probe._check() - observed <= CROSS_LIVE_EPOCH_EVIDENCE_MAX_AGE_SECONDS:
+            return {"scope": probe.scope, "observed_monotonic": observed}
+        end = latest
+    raise ResetVeto("native_final_reads_stale")
+
+
+def _own_setup_redirector_pid() -> int | None:
+    """Identify the Windows venv stub of this exact setup helper."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import psutil
+    except ImportError:
+        return None
+
+    try:
+        interpreter = Path(sys.executable)
+        if interpreter.name.lower() not in {"python.exe", "pythonw.exe"}:
+            return None
+        scripts = ROOT / ".venv" / "Scripts"
+        if (not interpreter.samefile(scripts / interpreter.name)
+                or not (scripts.parent / "pyvenv.cfg").is_file()):
+            return None
+        script = ROOT / "tools" / "cross_live_setup_launcher.py"
+        if not Path(sys.argv[0]).samefile(script):
+            return None
+        child = psutil.Process()
+        parent = child.parent()
+        if parent is None or parent.pid != os.getppid():
+            return None
+        base_image = Path(sys._base_executable).with_name(interpreter.name)
+        if (not Path(parent.exe()).samefile(interpreter)
+                or not Path(child.exe()).samefile(base_image)
+                or interpreter.samefile(base_image)
+                or parent.cmdline()[1:] != child.cmdline()[1:]
+                or not Path(parent.cwd()).samefile(ROOT)
+                or not Path(child.cwd()).samefile(ROOT)
+                or not parent.is_running()):
+            return None
+        return parent.pid
+    except (OSError, ValueError, IndexError, psutil.Error):
+        return None
 
 
 def _require_processes_stopped():
@@ -672,15 +741,19 @@ def _require_processes_stopped():
         _running_bots, _running_launchers, _running_tool_processes,
         _running_dashboard_processes,
     )
-    if any(check() for check in (
-        _running_bots, _running_launchers, _running_tool_processes,
-        _running_dashboard_processes,
-    )):
+    if _running_bots() or _running_launchers():
+        raise ResetVeto("project_processes_running")
+    tools = _running_tool_processes()
+    if tools:
+        redirector = _own_setup_redirector_pid()
+        if redirector is None or tools != [f"tool tools.cross_live_setup_launcher pid {redirector}"]:
+            raise ResetVeto("project_processes_running")
+    if _running_dashboard_processes():
         raise ResetVeto("project_processes_running")
 
 
-def _local_snapshot(*, simulation):
-    from core.database import get_connection
+def _local_snapshot(*, simulation, first_live=False):
+    from core.database import cross_live_epoch_is_first_run, get_connection
 
     state = read_empty_cross_state_evidence()
     conn = get_connection()
@@ -690,6 +763,8 @@ def _local_snapshot(*, simulation):
     try:
         if cross_epoch_local_blockers(conn, simulation=simulation):
             raise ResetVeto("local_positions_or_recovery_present")
+        if first_live and not cross_live_epoch_is_first_run(conn):
+            raise ResetVeto("cross_live_first_run_unavailable")
         row = conn.execute(
             """SELECT LENGTH(param_value) AS n, SUBSTR(param_value,1,65537) AS value
                FROM bot_params WHERE bot_name='CROSS' AND param_name='REBALANCE_STATE_V2'""",
@@ -707,7 +782,15 @@ def _local_snapshot(*, simulation):
         conn.rollback()
 
 
-def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
+def run_first_live_epoch(expected_scope: str):
+    """Create the first CROSS LIVE epoch for the credential binding approved in the GUI."""
+    if type(expected_scope) is not str or not expected_scope.startswith("LIVE:"):
+        raise ResetVeto("cross_live_first_run_scope_changed")
+    return run(simulation=False, reset=True, expected_old_sha256=hashlib.sha256(b"").hexdigest(),
+               reason="CROSS LIVE first-run setup approved in launcher", _first_live_scope=expected_scope)
+
+
+def run(*, simulation, reset=False, expected_old_sha256=None, reason="", _first_live_scope=None):
     from bot_utils.sim_flag import read_simulation_flag
     from config.exchange_config import get_futures_exchange_connection
     from trading.cross_rebalance_evidence import configured_risk_scope
@@ -715,7 +798,17 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
     from core.clock import now_ms
     from core.cross_bot import CrossBot, _encode_rebalance_state
     from core.paths import PROJECT_ROOT
-    from update_barrier import update_lifecycle_lock
+    from update_barrier import update_lifecycle_lock, update_marker_exists
+
+    first_live = _first_live_scope is not None
+
+    def require_first_live_context():
+        if not first_live:
+            return
+        if update_marker_exists(PROJECT_ROOT):
+            raise ResetVeto("cross_live_first_run_update_pending")
+        if configured_risk_scope(simulation=False) != _first_live_scope:
+            raise ResetVeto("cross_live_first_run_scope_changed")
 
     if type(simulation) is not bool or read_simulation_flag("CROSS") is not simulation:
         raise ResetVeto("configured_mode_mismatch")
@@ -727,8 +820,9 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
     with update_lifecycle_lock(PROJECT_ROOT, fail_when_locked=True, timeout=0.0):
         if read_simulation_flag("CROSS") is not simulation:
             raise ResetVeto("configured_mode_mismatch")
+        require_first_live_context()
         _require_processes_stopped()
-        initial = _local_snapshot(simulation=simulation)
+        initial = _local_snapshot(simulation=simulation, first_live=first_live)
         if reset and expected_old_sha256 != initial["old_sha256"]:
             raise ResetVeto("expected_old_payload_mismatch")
         native = None
@@ -740,6 +834,11 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
                 _require_processes_stopped()
             else:
                 exchange = get_futures_exchange_connection()
+                if first_live and risk_scope(
+                    simulation=False, exchange_id=exchange.id,
+                    api_key_identifier=getattr(exchange, "apiKey", None),
+                ) != _first_live_scope:
+                    raise ResetVeto("cross_live_first_run_scope_changed")
                 # Only this CLI-owned client is changed; never exchange settings.
                 timeout = getattr(exchange, "timeout", 5000)
                 if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
@@ -751,11 +850,14 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
                 # and rereading current orders and positions, never afterwards.
                 native = _live_flat_evidence(exchange, before_final_read=_require_processes_stopped)
                 scope = native["scope"]
-            final = _local_snapshot(simulation=simulation)
+                if first_live and scope != _first_live_scope:
+                    raise ResetVeto("cross_live_first_run_scope_changed")
+            final = _local_snapshot(simulation=simulation, first_live=first_live)
             if final != initial:
                 raise ResetVeto("local_evidence_changed")
             if read_simulation_flag("CROSS") is not simulation:
                 raise ResetVeto("configured_mode_mismatch")
+            require_first_live_context()
             if not reset:
                 outcome = {"status": "eligible_new_epoch", "mode": "SIM" if simulation else "LIVE",
                            "old_sha256": final["old_sha256"], "historical_returns_verified": False}
@@ -779,6 +881,7 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason=""):
                 payload, mode_is_sim=simulation,
                 expected_old_sha256=final["old_sha256"], expected_trade_hwm=final["hwm"],
                 expected_state=final["state"], reason=reason, native_evidence=native,
+                expected_first_live_scope=_first_live_scope,
             )
             outcome = {"status": "new_epoch_committed", "mode": "SIM" if simulation else "LIVE",
                        "historical_returns_verified": False}

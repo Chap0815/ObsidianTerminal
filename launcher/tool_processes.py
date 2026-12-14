@@ -26,6 +26,7 @@ from bot_utils.subprocess_capture import (
 
 KNOWN_TOOL_MODULES = (
     "tools.backtester",
+    "tools.cross_live_setup_launcher",
     "tools.futures_capture_phase2",
     "tools.futures_capture_train",
     "tools.optimizer",

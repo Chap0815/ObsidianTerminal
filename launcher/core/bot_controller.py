@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -764,6 +765,27 @@ def _finish_validated_start(app, name, bot, card, snapshot, issues, failure) -> 
             log_to_card(card, severity, f"Pre-start: {line}")
         if has_errors(issues):
             log_to_card(card, "error", "Start aborted by pre-start check")
+            offer = getattr(app, "_offer_cross_live_first_run", None)
+            if (name == "CROSS" and callable(offer)
+                    and [i.code for i in issues if i.severity == "error"] == ["cross_live_first_run"]):
+                request = getattr(app, "_start_prechecks", {}).get(name)
+                registry = getattr(app, "critical_workers", None)
+                deadline = time.monotonic() + 2.0
+
+                def offer_when_idle():
+                    if (getattr(app, "_ui_dispatch_closed", False)
+                            or getattr(app, "_start_prechecks", {}).get(name) is not request):
+                        return
+                    if (start_precheck_pending(app, name)
+                            or (registry is not None and f"pre-start-{name}" in registry.active_names())):
+                        if time.monotonic() < deadline:
+                            app.after(25, offer_when_idle)
+                        else:
+                            log_to_card(card, "warn", "Startprüfung läuft noch. Klicke erneut auf Start.")
+                        return
+                    offer(bot, card, snapshot)
+
+                app.after_idle(offer_when_idle)
             return
 
     # Close the previous run's display-only aggregation, reset warning/state
