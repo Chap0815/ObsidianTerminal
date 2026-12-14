@@ -4357,16 +4357,18 @@ class ObsidianApp(ctk.CTk):
                     and self.config.get("CROSS", {}) == snapshot):
                 self._start_external_update_and_exit(cross_live_scope=scope)
 
-    def _can_close_idle_ui_for_cross_setup(self, scan_error) -> bool:
-        """This fallback permits GUI teardown; the helper performs a strict scan."""
+    def _can_close_idle_ui_for_maintenance(self, scan_error) -> bool:
+        """This fallback permits GUI teardown only. Maintenance proves exclusion."""
         from core.database import get_open_positions_db
         from launcher.core.bot_controller import read_close_stop_preview
 
-        if (not scan_error.can_close_idle_launcher or getattr(scan_error, "external", None)
-                or getattr(self, "_restart_in_progress", ())
-                or any(not bot.idle_for_launcher_close() for bot in self.bots.values())):
+        if (not scan_error.can_close_idle_launcher or scan_error.external
+                or scan_error.inventory or scan_error.confirmed_bots
+                or getattr(self, "_restart_in_progress", ())):
             return False
         try:
+            if any(not bot.idle_for_launcher_close() for bot in self.bots.values()):
+                return False
             for name in self.bots:
                 preview = read_close_stop_preview(self, name)
                 if (preview.sim_positions or preview.live_positions or get_open_positions_db(name)
@@ -4383,6 +4385,7 @@ class ObsidianApp(ctk.CTk):
         changing the installation or writing the initial CROSS LIVE epoch.
         """
         cross_setup = cross_live_scope is not None
+        require_install_lease = False
         title = "CROSS LIVE einrichten" if cross_setup else "Obsidian Update"
         registry_prepared = False
         updater_process = None
@@ -4416,9 +4419,10 @@ class ObsidianApp(ctk.CTk):
             try:
                 external = self._externally_active_bots()
             except _IncompleteBotProcessScan as exc:
-                if not cross_setup or running or not self._can_close_idle_ui_for_cross_setup(exc):
+                if running or not ObsidianApp._can_close_idle_ui_for_maintenance(self, exc):
                     raise
                 external = {}
+                require_install_lease = True
             blockers = running + [b for b in external if b not in running]
             if blockers:
                 if cross_setup:
@@ -4454,6 +4458,8 @@ class ObsidianApp(ctk.CTk):
                 self.status_text.set("CROSS LIVE wird eingerichtet. Der Launcher wird geschlossen …")
             else:
                 cmd.extend(["--restart", "--progress-ui"])
+                if require_install_lease:
+                    cmd.append("--require-install-lease")
                 pending = getattr(self, "_pending_update_data", None)
                 if isinstance(pending, dict):
                     remote = str(pending.get("remote") or "").strip()

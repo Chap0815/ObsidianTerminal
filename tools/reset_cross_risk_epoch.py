@@ -765,38 +765,19 @@ def _require_processes_stopped():
 @contextmanager
 def _first_live_install_lease(root):
     """Require a complete installed release and its existing Windows presence file."""
-    from core import paths
-    from launcher.tool_processes import KNOWN_TOOL_MODULES
-    from tools import update_from_git
-    from update_barrier import exclusive_install_presence, UpdateInProgressError
+    from tools.update_from_git import verified_install_lease
+    from update_barrier import UpdateInProgressError
 
     root = Path(root)
-    # tools/selftest.py intentionally skips the installation guard only for
-    # immutable release sources with no test suite.
-    unguarded_selftest = root.name.endswith("_Release") and not (root / "tests").is_dir()
-    if (root != ROOT or root != paths.PROJECT_ROOT or root != update_from_git.ROOT
-            or paths.LOGS_DIR != root / "logs" or paths.DB_PATH != root / "data/trading_bot.db"
-            or unguarded_selftest):
+    if root != ROOT:
         raise ResetVeto("cross_installation_unverified")
-    # Runtime entry points hold the shared installation handle until exit.
-    # Setup helpers exclude each other through the enclosing lifecycle lock.
-    required = (
-        "update_barrier.py", "launcher.pyw", "setup_wizard.pyw", "launcher/main.py",
-        "launcher/supervisor.py", "launcher/tool_processes.py", "tools/dashboard.py",
-        "bots/_bootstrap.py", "tools/reset_cross_risk_epoch.py",
-        "tools/update_launcher.py", "tools/update_from_git.py",
-        *(f"bots/main_bot_{name}.py" for name in ("aggressive", "balanced", "cross", "futures", "trendfut")),
-        *(module.replace(".", "/") + ".py" for module in KNOWN_TOOL_MODULES),
-    )
-    try:
-        update_from_git._verify_deploy_manifest_hashes_at(root, required_paths=required)
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise ResetVeto("cross_installation_unverified") from exc
     with ExitStack() as stack:
         try:
-            stack.enter_context(exclusive_install_presence(root))
+            stack.enter_context(verified_install_lease(root))
         except UpdateInProgressError as exc:
             raise ResetVeto("cross_installation_busy") from exc
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ResetVeto("cross_installation_unverified") from exc
         yield
 
 
