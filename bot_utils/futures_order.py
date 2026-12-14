@@ -429,21 +429,15 @@ class FuturesOpeningRestricted(FuturesOrderNotSubmitted):
     """MEXC explicitly rejected this opening request with regional code 8950."""
 
 
-def _is_mexc_opening_restriction(exchange_id: str, error: Exception) -> bool:
-    """Accept only the complete, unambiguous venue rejection response.
-
-    A code in transport text, malformed payload, or another exchange is never
-    proof that an order did not land. Reduce-only callers do not use this gate.
-    """
-    if exchange_id != "mexc":
-        return False
+def _mexc_exchange_error_response(error: Exception) -> dict | None:
+    """Decode the MEXC response body carried by CCXT's ExchangeError."""
     from ccxt import ExchangeError
 
     if not isinstance(error, ExchangeError):
-        return False
+        return None
     text = str(error)
     if not text.startswith("mexc ") or len(text) > 4096:
-        return False
+        return None
 
     def unique_object(pairs):
         result = {}
@@ -455,10 +449,18 @@ def _is_mexc_opening_restriction(exchange_id: str, error: Exception) -> bool:
 
     try:
         response = json.loads(text[5:], object_pairs_hook=unique_object)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return response if type(response) is dict else None
+
+
+def _is_mexc_opening_restriction(exchange_id: str, error: Exception) -> bool:
+    """Accept only the complete, unambiguous venue rejection response."""
+    if exchange_id != "mexc":
         return False
+    response = _mexc_exchange_error_response(error)
     return (
-        type(response) is dict
+        response is not None
         and response.get("success") is False
         and type(response.get("code")) is int
         and response["code"] == 8950
@@ -1179,6 +1181,8 @@ def _find_order_by_client_id(
     exchange_id: str = "",
     expected_reduce_only: Optional[bool] = None,
     lookup_since_ms: Optional[int] = None,
+    *,
+    startup_entry_recovery: bool = False,
 ):
     """Locate an order by clientOrderId - open orders first, then recent
     history. Used to recover from a lost-response timeout so a retry doesn't
@@ -1358,6 +1362,33 @@ def _find_order_by_client_id(
         market = (getattr(ex, "markets", None) or {}).get(symbol_full) or {}
         market_id = market.get("id")
         if callable(native) and market_id:
+            exact_not_found = object()
+
+            def _fetch_mexc_exact():
+                try:
+                    return invoke_native_close_leaf(
+                        "exchange.contractPrivateGetOrderExternalSymbolExternalOid",
+                        native, ({"symbol": market_id, "external_oid": cid},),
+                    )
+                except Exception as error:
+                    if (
+                        startup_entry_recovery
+                        and expected_reduce_only is not True
+                        and lookup_since_ms is not None
+                    ):
+                        response = _mexc_exchange_error_response(error)
+                        code = response.get("code") if response is not None else None
+                        if (
+                            response is not None
+                            and response.get("success") is False
+                            and ((type(code) is int and code == 2040)
+                                 or (type(code) is str and code == "2040"))
+                            and set(response) <= {"success", "code", "message", "data"}
+                            and response.get("data") in (None, [])
+                        ):
+                            return exact_not_found
+                    raise
+
             try:
                 # This venue lookup can fail transiently while the other
                 # authenticated recovery endpoints succeed. Each retry gets
@@ -1368,13 +1399,37 @@ def _find_order_by_client_id(
                         raw = _budgeted(
                             "order_recovery_mexc_external_oid",
                             "mexc_exact",
-                            lambda: invoke_native_close_leaf('exchange.contractPrivateGetOrderExternalSymbolExternalOid', native, ({"symbol": market_id, "external_oid": cid}, )),
+                            _fetch_mexc_exact,
                         )
                         break
                     except Exception:
                         if exact_attempt == 2:
                             raise
                         time.sleep(2.0)
+                # Some MEXC accounts receive a success envelope without a data
+                # field. That is not negative evidence. Confirm through the
+                # documented single-ID use of the read-only batch query.
+                if (startup_entry_recovery and lookup_since_ms is not None
+                        and expected_reduce_only is not True and type(raw) is dict
+                        and raw.get("success") is True and str(raw.get("code")) == "0"
+                        and "data" not in raw):
+                    from ccxt import mexc
+
+                    receiver = getattr(native, "__self__", None)
+                    if type(receiver) is mexc:
+                        batch = _budgeted(
+                            "order_recovery_mexc_external_oid",
+                            "mexc_exact",
+                            lambda: receiver.contractPrivatePostOrderBatchQueryWithExternal(
+                                [{"symbol": market_id, "externalOid": cid}],
+                            ),
+                        )
+                        rows = batch.get("data") if type(batch) is dict else None
+                        if (type(rows) is list and len(rows) <= 1
+                                and batch.get("success") is True and str(batch.get("code")) == "0"
+                                and all(type(row) is dict and row.get("symbol") == market_id
+                                        and row.get("externalOid") == cid for row in rows)):
+                            raw = {**batch, "data": rows[0] if rows else []}
                 # CCXT can return contradictory success/code combinations.
                 # Such a response proves neither a fill nor a missing order.
                 code = raw.get("code") if isinstance(raw, dict) else None
@@ -1480,7 +1535,7 @@ def _find_order_by_client_id(
                             lookup_status["mexc_exact_entry_envelope"] = code_ok
                         return selected
                     _set_source("mexc_exact", "found")
-                elif valid_envelope and data in (None, []):
+                elif raw is exact_not_found or (valid_envelope and data in (None, [])):
                     _set_source("mexc_exact", "empty")
                     source_complete["mexc_exact"] = True
                 elif source_status.get("mexc_exact") != "unavailable":
@@ -1496,12 +1551,77 @@ def _find_order_by_client_id(
                         )
                     except Exception:
                         pass
+    is_anchored_mexc_lookup = (
+        _exchange_id(ex) == "mexc" and lookup_since_ms is not None
+    )
+    history_limit = 100 if is_anchored_mexc_lookup else 20
+    mexc_receiver = None
+    history_by_id = {}
+    if startup_entry_recovery and is_anchored_mexc_lookup and expected_reduce_only is not True:
+        from ccxt import mexc
+        from core import clock
+
+        receiver = getattr(native, "__self__", None)
+        if type(receiver) is mexc:
+            mexc_receiver = receiver
+            recovery_until = int(clock.now_ms())
+
+    def _fetch_recovery_rows(endpoint, source, legacy, *, states=None):
+        open_orders = source == "open_orders"
+        if mexc_receiver is None:
+            return _recovery_rows(
+                _budgeted(endpoint, source, legacy), source,
+                page_limit=None if open_orders else history_limit,
+            )
+        trades = source == "my_trades"
+        if open_orders:
+            native_page = mexc_receiver.contractPrivateGetOrderListOpenOrders
+        elif trades:
+            native_page = mexc_receiver.contractPrivateGetOrderListOrderDealsV3
+        else:
+            native_page = mexc_receiver.contractPrivateGetOrderListHistoryOrders
+
+        def read(page, header, seen_ids):
+            return _budgeted(endpoint, source, lambda: _mexc_entry_recovery_page(
+                native_page, symbol_full, history_limit, page=page, previous_header=header,
+                seen_ids=seen_ids, since_ms=None if open_orders else lookup_since_ms,
+                until_ms=recovery_until, states=states, trades=trades,
+            ))
+
+        rows = []
+        seen_ids = set()
+        header = None
+        for page in range(1, 4):
+            result = read(page, header, seen_ids)
+            if result is None:
+                return ()
+            batch, header, complete = result
+            if page == 1:
+                first_batch = batch
+            rows.extend(batch)
+            if complete:
+                # Current open orders have no time anchor. Recheck page one
+                # before trusting a multi-page traversal of this moving list.
+                if open_orders and page > 1:
+                    recheck = read(1, header, set())
+                    _mark_unavailable(source)
+                    if recheck is None or recheck[0] != first_batch:
+                        return ()
+                    # Page numbers cannot prove absence in a moving book.
+                    # The validated rows can still identify an observed order.
+                    return rows
+                _set_source(source, "empty")
+                source_complete[source] = True
+                return rows
+        _mark_unavailable(source)
+        return () if trades else rows
+
     try:
-        selected = _select_recovery_batch(_recovery_rows(_budgeted(
+        selected = _select_recovery_batch(_fetch_recovery_rows(
             "order_recovery_fetch_open_orders",
             "open_orders",
             lambda: invoke_native_close_leaf('exchange.fetch_open_orders', ex.fetch_open_orders, (symbol_full, )),
-        ), "open_orders"))
+        ))
         if selected is not None:
             state = (
                 "conflict"
@@ -1521,10 +1641,6 @@ def _find_order_by_client_id(
             except Exception:
                 pass
     has = getattr(ex, "has", {}) or {}
-    is_anchored_mexc_lookup = (
-        _exchange_id(ex) == "mexc" and lookup_since_ms is not None
-    )
-    history_limit = 100 if is_anchored_mexc_lookup else 20
 
     def _fetch_history(method, role):
         if is_anchored_mexc_lookup:
@@ -1533,11 +1649,15 @@ def _find_order_by_client_id(
 
     try:
         if has.get("fetchOrders"):
-            selected = _select_recovery_batch(_recovery_rows(_budgeted(
+            rows = _fetch_recovery_rows(
                 "order_recovery_fetch_orders",
                 "orders",
                 lambda: _fetch_history(ex.fetch_orders, 'exchange.fetch_orders'),
-            ), "orders", page_limit=history_limit))
+                states="1,2,3,4,5",
+            )
+            if mexc_receiver is not None and source_complete.get("orders") and source_status.get("orders") == "empty":
+                history_by_id.update((int(order["id"]), order) for order in rows)
+            selected = _select_recovery_batch(rows)
             if selected is not None:
                 state = (
                     "conflict"
@@ -1561,11 +1681,12 @@ def _find_order_by_client_id(
     # the lost-response retry can fire a second entry in the fill/no-ack window.
     try:
         if has.get("fetchClosedOrders"):
-            selected = _select_recovery_batch(_recovery_rows(_budgeted(
+            selected = _select_recovery_batch(_fetch_recovery_rows(
                 "order_recovery_fetch_closed_orders",
                 "closed_orders",
                 lambda: _fetch_history(ex.fetch_closed_orders, 'exchange.fetch_closed_orders'),
-            ), "closed_orders", page_limit=history_limit))
+                states="3",
+            ))
             if selected is not None:
                 state = (
                     "conflict"
@@ -1585,11 +1706,12 @@ def _find_order_by_client_id(
                 pass
     try:
         if has.get("fetchCanceledOrders"):
-            selected = _select_recovery_batch(_recovery_rows(_budgeted(
+            selected = _select_recovery_batch(_fetch_recovery_rows(
                 "order_recovery_fetch_canceled_orders",
                 "canceled_orders",
                 lambda: _fetch_history(ex.fetch_canceled_orders, 'exchange.fetch_canceled_orders'),
-            ), "canceled_orders", page_limit=history_limit))
+                states="4",
+            ))
             if selected is not None:
                 state = (
                     "conflict"
@@ -1609,15 +1731,26 @@ def _find_order_by_client_id(
                 pass
     try:
         if has.get("fetchMyTrades"):
-            matching_trades = [
-                trade
-                for trade in _recovery_rows(_budgeted(
-                    "order_recovery_fetch_my_trades",
-                    "my_trades",
-                    lambda: _fetch_history(ex.fetch_my_trades, 'exchange.fetch_my_trades'),
-                ), "my_trades", page_limit=history_limit)
-                if _order_client_id_matches(trade, cid)
-            ]
+            trades = _fetch_recovery_rows(
+                "order_recovery_fetch_my_trades",
+                "my_trades",
+                lambda: _fetch_history(ex.fetch_my_trades, 'exchange.fetch_my_trades'),
+            )
+            matching_trades = []
+            for trade in trades:
+                matches = _order_client_id_matches(trade, cid)
+                if mexc_receiver is not None:
+                    order = history_by_id.get(int(trade["order"]))
+                    history_ids = _explicit_client_order_ids(order) if order is not None else set()
+                    deal_ids = _explicit_client_order_ids(trade)
+                    if len(deal_ids | history_ids) > 1:
+                        _set_source("my_trades", "conflict")
+                        _set_result("conflict")
+                        return None
+                    if not matches and (not history_ids or cid in history_ids):
+                        _mark_unavailable("my_trades")
+                if matches:
+                    matching_trades.append(trade)
             if matching_trades:
                 recovered = _order_from_recovery_trades(
                     matching_trades,
@@ -1644,7 +1777,18 @@ def _find_order_by_client_id(
                           f"{symbol_full}: {type(e).__name__}", "WARN")
             except Exception:
                 pass
-    if terminal_zero_fill is not None:
+    if terminal_zero_fill is not None and (
+        mexc_receiver is None
+        or (
+            source_status.get("my_trades") == "empty"
+            and source_status.get("mexc_exact") in {"empty", "found"}
+            and all(
+                state == "empty" and source_complete.get(source)
+                for source, state in source_status.items() if source != "mexc_exact"
+            )
+            and (not isinstance(lookup_status, dict) or lookup_status.get("budget_denied") is not True)
+        )
+    ):
         _set_result("found")
         return terminal_zero_fill
     result = "unavailable" if any(
@@ -1659,6 +1803,7 @@ def _find_order_by_client_id(
         # evidence can therefore never be mistaken for absence.
         lookup_status["complete_negative"] = bool(
             _exchange_id(ex) == "mexc"
+            and terminal_zero_fill is None
             and source_status.get("mexc_exact") == "empty"
             and source_status.get("open_orders") == "empty"
             and source_status.get("my_trades") == "empty"
@@ -1674,6 +1819,83 @@ def _find_order_by_client_id(
         )
     _set_result(result)
     return None
+
+
+def _mexc_entry_recovery_page(native, symbol, limit, *, page, previous_header, seen_ids,
+                              since_ms, until_ms, states, trades):
+    """Verify the MEXC page before converting its rows to unified orders or trades."""
+    def unsigned(value):
+        text = _order_id_text(value)
+        if not (0 < len(text) <= 19 and text.isascii() and text.isdecimal()):
+            raise ValueError("MEXC entry history integer unavailable")
+        return int(text)
+
+    receiver = native.__self__
+    market = receiver.market(symbol)
+    market_id = market["id"]
+    params = {"symbol": market_id, "page_num": page, "page_size": limit}
+    if since_ms is not None:
+        if not 0 < until_ms - since_ms < 90 * 86_400_000:
+            raise ValueError("MEXC entry history interval unavailable")
+        params.update(start_time=since_ms, end_time=until_ms)
+    if states is not None:
+        params["states"] = states
+    response = native(params)
+    code = response.get("code") if type(response) is dict else None
+    if (
+        type(response) is not dict
+        or response.get("success") is not True
+        or not ((type(code) is int and code == 0) or (type(code) is str and code == "0"))
+    ):
+        raise ValueError("MEXC entry history response unavailable")
+    data = response.get("data")
+    if type(data) is dict:
+        rows = data.get("resultList")
+        current, size, total, pages = (
+            unsigned(data.get(key)) for key in ("currentPage", "pageSize", "totalCount", "totalPage")
+        )
+        pages = max(1, pages) if total == 0 else pages
+        header = size, total, pages
+        if (
+            current != page or size != limit or page > pages
+            or pages != max(1, (total + limit - 1) // limit)
+            or type(rows) is not list or len(rows) != min(limit, total - (page - 1) * limit)
+        ):
+            raise ValueError("MEXC entry history pagination conflicts")
+        complete = page == pages
+    else:
+        rows = data
+        header = ()
+        complete = type(rows) is list and len(rows) < limit
+    if previous_header is not None and header != previous_header:
+        raise ValueError("MEXC entry recovery pagination changed")
+    if type(rows) is not list or len(rows) > limit:
+        raise ValueError("MEXC entry history page unavailable")
+    parsed = []
+    allowed_states = set((states or "1,2").split(","))
+    for row in rows:
+        if type(row) is not dict or row.get("symbol") != market_id:
+            raise ValueError("MEXC entry recovery row symbol unavailable")
+        row_id = unsigned(row.get("id") if trades else row.get("orderId"))
+        if not row_id or row_id in seen_ids:
+            raise ValueError("MEXC entry recovery row identity conflicts")
+        seen_ids.add(row_id)
+        order_id = unsigned(row.get("orderId"))
+        if not order_id:
+            raise ValueError("MEXC entry recovery order ID unavailable")
+        timestamp = unsigned(row.get("timestamp" if trades else "createTime"))
+        if since_ms is not None and not since_ms <= timestamp <= until_ms:
+            raise ValueError("MEXC entry recovery row outside interval")
+        if trades:
+            parsed.append(receiver.parse_trade(row, market))
+        else:
+            if _order_id_text(row.get("state")) not in allowed_states:
+                raise ValueError("MEXC entry order state conflicts")
+            cid = row.get("externalOid")
+            if "externalOid" not in row or (cid not in (None, "") and not _order_id_text(cid)):
+                raise ValueError("MEXC entry order external ID unavailable")
+            parsed.append(receiver.parse_order(row, market))
+    return parsed, header, complete
 
 
 def _mexc_market_close_receiver(ex):

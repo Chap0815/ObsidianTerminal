@@ -48,12 +48,11 @@ from tools.backtester import connect_exchange, get_top_volume_coins, fetch_histo
 from tools.simulation_workspace import load_history_dataset, read_dataset_market_identity
 from tools.trend_check import _safe_exc
 from trading.xsec_signal import (
-    TargetBook,
     XSecParams,
     advance_crash_history,
     compute_target_book,
     lookback_return,
-    select_retained_ranked_symbols,
+    retention_buffer3_book,
 )
 
 DEFAULT_DAYS = 180
@@ -547,17 +546,7 @@ def run_stateful_replay(
                 (symbol for symbol, value in past_returns.items() if value is not None),
                 key=lambda symbol: past_returns[symbol], reverse=True,
             )
-            # Preserve the baseline's stable tie order. The shared helper
-            # accepts an ascending ranking; ordinary ASC sorting would reverse
-            # tied long/short membership even before any retention occurred.
-            ranked = list(reversed(descending))
-            longs, shorts = select_retained_ranked_symbols(ranked, previous_weights, k, 3)
-            # Membership comes only from the helper. Canonical baseline order
-            # also preserves reporting and floating-point summation for K>1.
-            long_members, short_members = set(longs), set(shorts)
-            longs = [symbol for symbol in descending if symbol in long_members]
-            shorts = [symbol for symbol in descending if symbol in short_members]
-            book = TargetBook(longs=longs, shorts=shorts, exposure_mult=book.exposure_mult)
+            book = retention_buffer3_book(descending, previous_weights, k, book.exposure_mult)
         target = _target_weights(book, k)
         entry = prices.iloc[index]
         exit_row = prices.iloc[index + rebalance]

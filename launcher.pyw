@@ -2,7 +2,9 @@
 launcher.pyw - thin bootstrap for the Obsidian Trading Terminal.
 
 Windows shortcuts and the launcher supervisor start the application through
-this file. The ``.pyw`` entry point uses pythonw.exe without a console window.
+this file. The supervisor starts python.exe with a hidden console so that
+ordinary child processes inherit it. Direct pythonw.exe starts are handled
+by launcher.main.
 
 It also adds the project root to ``sys.path`` defensively, in case
 ``launcher.pyw`` is double-clicked from a shortcut whose working directory was

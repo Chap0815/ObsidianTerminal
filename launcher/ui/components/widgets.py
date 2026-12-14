@@ -262,7 +262,8 @@ class TrainingStatusPanel(ctk.CTkFrame):
 
     def __init__(self, parent, *, compact=False, on_research_start=None,
                  on_research_evaluate=None, on_research_finish=None,
-                 on_research_cancel=None, on_spot_research_start=None):
+                 on_research_cancel=None, on_spot_research_start=None,
+                 on_observed_worker_start=None, on_observed_worker_stop=None):
         super().__init__(parent, fg_color=COLORS["panel" if compact else "panel_alt"],
                          corner_radius=14 if compact else 12,
                          border_width=1, border_color=COLORS["border"])
@@ -347,6 +348,29 @@ class TrainingStatusPanel(ctk.CTkFrame):
                 self.research_cancel_button.pack(**action_layout)
             self.set_research_state({})
 
+        self.observed_worker_start_button = None
+        self.observed_worker_stop_button = None
+        if on_observed_worker_start is not None or on_observed_worker_stop is not None:
+            actions = ctk.CTkFrame(self, fg_color="transparent")
+            actions.grid(row=3, column=0, columnspan=2, sticky="ew", padx=12, pady=(0, 8))
+            if on_observed_worker_start is not None:
+                self.observed_worker_start_button = keyboard_button(
+                    actions, text="Start FUTURES SIM worker", width=160,
+                    command=on_observed_worker_start, **action_style)
+                self.observed_worker_start_button.pack(side="left", fill="x", expand=compact)
+            if on_observed_worker_stop is not None:
+                self.observed_worker_stop_button = keyboard_button(
+                    actions, text="Stop worker", width=86,
+                    command=on_observed_worker_stop, **action_style)
+                self.observed_worker_stop_button.pack(side="left", padx=(6, 0))
+            self.set_observed_worker_active(False)
+
+    def set_observed_worker_active(self, active: bool):
+        if self.observed_worker_start_button is not None:
+            self.observed_worker_start_button.configure(state="disabled" if active else "normal")
+        if self.observed_worker_stop_button is not None:
+            self.observed_worker_stop_button.configure(state="normal" if active else "disabled")
+
     def set_research_state(self, snapshot):
         """Accept only bounded display facts; never retain process/path details."""
         value = snapshot if type(snapshot) is dict else {}
@@ -387,8 +411,8 @@ class TrainingStatusPanel(ctk.CTkFrame):
         self._cards = tuple(cards)
         cards = self._cards
         if self._compact and not self.details_visible:
-            cards = tuple(card for card in cards
-                          if not card.get("section") or card["section"] == "SIM research process")
+            cards = tuple(card for card in cards if not card.get("section")
+                          or card["section"] in ("SIM research process", "FUTURES SIM fit"))
         changed = len(cards) != len(self.cells)
         wide_cards = tuple(i for i, card in enumerate(cards) if card.get("layout") == "wide")
         if wide_cards != self._wide_cards:

@@ -21,6 +21,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FutTimeout
 from contextlib import contextmanager, nullcontext
+from trading.futures_market_observation import active_futures_market_capture
 from queue import SimpleQueue
 from weakref import WeakValueDictionary
 
@@ -137,7 +138,8 @@ def _timeout_worker_snapshot(future, snapshot, wait_before, caught_before,
             return unknown
         stage, entered, marked, returned = snapshot
         if (type(stage) is not str or stage not in (
-                "worker_pre", "public_pre", "fetch_selected", "fetch_call", "public_post",
+                "worker_pre", "public_pre", "fetch_selected", "capture_pre", "capture_pre_veto", "public_dispatch",
+                "fetch_call", "capture_post", "public_post",
                 "worker_post", "finalize", "handoff")
                 or type(returned) is not bool):
             return unknown
@@ -1230,8 +1232,12 @@ class TickerCache:
                             execution_token
                         )
 
-                from trading.original_futures_market_capture import (original_futures_ticker_data,original_futures_ticker_worker,observe_original_futures_public_call)
-                futures_ticker_task=original_futures_ticker_data()
+                # A task can only be installed by the already loaded optional
+                # observer. Ordinary quotes do not wait for its module import.
+                capture = active_futures_market_capture()
+                futures_ticker_task = (
+                    capture.original_futures_ticker_data() if capture is not None else None
+                )
                 worker_progress = [None]  # Private to this original submission/closure.
                 worker_failure_phase = None
                 received_at = None
@@ -1250,7 +1256,9 @@ class TickerCache:
                             worker_progress[0] = ("worker_pre", entered_ns, entered_ns, False)
                         except Exception:
                             worker_progress[0] = None
-                        with original_futures_ticker_worker(futures_ticker_task,ex,symbol_full):
+                        worker_capture = (nullcontext() if futures_ticker_task is None else
+                                          capture.original_futures_ticker_worker(futures_ticker_task, ex, symbol_full))
+                        with worker_capture:
                             try:
                                 worker_progress[0] = ("public_pre", entered_ns, _TICKER_CLOCK_NS(), False)
                             except Exception:
@@ -1264,7 +1272,21 @@ class TickerCache:
                                 worker_progress[0] = None
                             if deadline_monotonic is not None:
                                 _ticker_deadline_remaining(deadline_monotonic, symbol_full)
-                            with observe_original_futures_public_call(ex,'fetch_ticker',original_fetch) as native_trace:
+                            if futures_ticker_task is not None:
+                                try:
+                                    worker_progress[0] = ("capture_pre", entered_ns, _TICKER_CLOCK_NS(), False)
+                                except Exception:
+                                    worker_progress[0] = None
+                            public_capture = (nullcontext() if futures_ticker_task is None else
+                                              capture.observe_original_futures_public_call(ex, 'fetch_ticker', original_fetch))
+                            with public_capture as native_trace:
+                                if futures_ticker_task is not None:
+                                    try:
+                                        stage = ("capture_pre_veto" if getattr(native_trace, "pre_dispatch_aborted", False)
+                                                 is True else "public_dispatch")
+                                        worker_progress[0] = (stage, entered_ns, _TICKER_CLOCK_NS(), False)
+                                    except Exception:
+                                        worker_progress[0] = None
                                 capture_aborted = (
                                     futures_ticker_task is not None
                                     and "pre_dispatch_aborted" in futures_ticker_task
@@ -1308,7 +1330,8 @@ class TickerCache:
                                     fetch_returned = True
                                     received_at = time.monotonic()
                                 try:
-                                    worker_progress[0] = ("public_post", entered_ns, _TICKER_CLOCK_NS(), True)
+                                    stage = "public_post" if futures_ticker_task is None else "capture_post"
+                                    worker_progress[0] = (stage, entered_ns, _TICKER_CLOCK_NS(), True)
                                 except Exception:
                                     worker_progress[0] = None
                             try:

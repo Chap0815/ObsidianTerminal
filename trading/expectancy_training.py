@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import accumulate
 from types import MappingProxyType
 from typing import Callable, Mapping
 
@@ -360,18 +362,28 @@ def _split_grouped_fit_calibration(rows, *, calibration_fraction, min_calibratio
     return fitting, calibration
 
 
-def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purge,
-                              ridge, calibration_fraction, min_calibration,
-                              final_as_of, skip_unready_folds, checkpoint=None):
-    fit_options = {"checkpoint": checkpoint} if checkpoint is not None else {}
-    _validate_grouped_identities(rows)
-    rows = sorted(rows, key=lambda row: (row.candidate_time, row.entry_id))
+def _has_calibration_classes(rows):
+    return len({row.net_return_bps > 0 for row in rows}) == 2
+
+
+def _grouped_partitions(rows, *, min_train, test_size, purge, calibration_fraction, min_calibration,
+                        skip_unready_folds, require_full_test_folds, checkpoint=None):
     units = _grouped_units(rows)
+    available_at = [max(_label_ready_time(row) for row in unit) for unit in units]
+    decisions = [min(_decision_cutoff_time(row) for row in unit) for unit in units]
+    sizes = [len(unit) for unit in units]
+    prefix_rows = [0, *accumulate(sizes)]
+    if require_full_test_folds:
+        # Ready time is at or after the candidate. A group ready strictly
+        # before the purged test cutoff must precede the test block.
+        ordered = sorted(zip(available_at, sizes, strict=True))
+        readiness_times = [stamp for stamp, _ in ordered]
+        readiness_rows = [0, *accumulate(count for _, count in ordered)]
     start, prefix = 0, 0
     while start < len(units) and prefix < min_train:
         prefix += len(units[start])
         start += 1
-    folds, predictions, skipped, audits = [], [], [], []
+    attempt = 0
     while start < len(units):
         if checkpoint is not None:
             checkpoint()
@@ -380,38 +392,55 @@ def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purg
             count += len(units[end])
             end += 1
         test_rows = [row for unit in units[start:end] for row in unit]
+        decision = min(decisions[start:end])
         try:
-            cutoff = min(_decision_cutoff_time(row) for row in test_rows) - purge
+            cutoff = decision - purge
         except OverflowError as exc:
             raise ValueError("purge exceeds candidate timestamp range") from exc
-        prior = units[:start]
         eligible = []
-        for index, unit in enumerate(prior):
-            if checkpoint is not None and index % 64 == 0:
-                checkpoint()
-            if max(_label_ready_time(row) for row in unit) < cutoff:
-                eligible.append(unit)
-        training = [row for unit in eligible for row in unit]
-        _grouped_disjoint(training, test_rows)
-        audit = dict(attempt=len(audits) + 1, test_start=test_rows[0].candidate_time,
+        if require_full_test_folds:
+            eligible_clusters = bisect_left(readiness_times, cutoff)
+            training_count = readiness_rows[eligible_clusters]
+        else:
+            eligible_clusters = training_count = 0
+        if not require_full_test_folds or (count >= test_size and training_count >= min_train):
+            for index in range(start):
+                if checkpoint is not None and index % 64 == 0:
+                    checkpoint()
+                if available_at[index] < cutoff:
+                    eligible.append(units[index])
+            training = [row for unit in eligible for row in unit]
+            eligible_clusters, training_count = len(eligible), len(training)
+            _grouped_disjoint(training, test_rows)
+        else:
+            training = []
+        attempt += 1
+        audit = dict(attempt=attempt, test_start=test_rows[0].candidate_time,
             test_end=test_rows[-1].candidate_time, training_cutoff=cutoff,
-            test_decision_cutoff=min(_decision_cutoff_time(row) for row in test_rows),
+            test_decision_cutoff=decision,
             purge_seconds=purge.total_seconds(), calibration_fraction=calibration_fraction,
             requested_min_calibration_rows=min_calibration, required_min_fitting_rows=30,
             requested_min_training_rows=min_train, requested_test_rows=test_size,
             effective_test_rows=len(test_rows), test_clusters=end - start,
-            training_rows_before_purge=sum(len(unit) for unit in prior),
-            training_clusters_before_purge=len(prior), training_rows=len(training),
-            training_clusters=len(eligible),
-            purged_training_rows=sum(len(unit) for unit in prior) - len(training),
-            purged_training_clusters=len(prior) - len(eligible),
+            training_rows_before_purge=prefix_rows[start],
+            training_clusters_before_purge=start, training_rows=training_count,
+            training_clusters=eligible_clusters,
+            purged_training_rows=prefix_rows[start] - training_count,
+            purged_training_clusters=start - eligible_clusters,
             fitting_rows=0, fitting_clusters=0, calibration_rows=0, calibration_clusters=0,
             purged_fitting_rows=0, purged_fitting_clusters=0, calibration_cutoff=None,
             requested_calibration_rows=0, status="skipped", reason=None)
-        audits.append(audit)
-        reason = None
-        if len(training) < min_train:
-            reason = "insufficient available grouped training rows"
+        fitting = calibration = ()
+        next_start = end
+        if require_full_test_folds and len(test_rows) < test_size:
+            audit["reason"] = "insufficient grouped test rows"
+        elif training_count < min_train:
+            audit["reason"] = "insufficient available grouped training rows"
+            if require_full_test_folds:
+                # No prediction consumed these days. Move just the start day
+                # so a later complete block can qualify on label availability.
+                next_start = start + 1
+                audit["retry_at_next_test_cluster"] = True
         else:
             try:
                 fitting, calibration = _split_grouped_fit_calibration(training,
@@ -419,13 +448,32 @@ def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purg
             except CalibrationDataUnavailableError as exc:
                 if not skip_unready_folds:
                     raise
-                reason = str(exc)
-        if reason is not None:
-            audit["reason"] = reason
+                audit["reason"] = str(exc)
+            else:
+                if require_full_test_folds and not _has_calibration_classes(calibration):
+                    audit["reason"] = "probability calibration requires both outcome classes"
+        yield audit, test_rows, training, fitting, calibration
+        start = next_start
+
+
+def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purge,
+                              ridge, calibration_fraction, min_calibration, final_as_of,
+                              skip_unready_folds, require_full_test_folds, checkpoint=None):
+    fit_options = {"checkpoint": checkpoint} if checkpoint is not None else {}
+    _validate_grouped_identities(rows)
+    rows = sorted(rows, key=lambda row: (row.candidate_time, row.entry_id))
+    folds, predictions, skipped, audits = [], [], [], []
+    for audit, test_rows, training, fitting, calibration in _grouped_partitions(
+            rows, min_train=min_train, test_size=test_size, purge=purge,
+            calibration_fraction=calibration_fraction, min_calibration=min_calibration,
+            skip_unready_folds=skip_unready_folds, require_full_test_folds=require_full_test_folds,
+            checkpoint=checkpoint):
+        audits.append(audit)
+        if audit["reason"] is not None:
             if skip_unready_folds:
                 skipped.append(SkippedWalkForwardFold(test_rows[0].candidate_time,
-                    test_rows[-1].candidate_time, len(test_rows), len(training), cutoff, reason))
-            start = end
+                    test_rows[-1].candidate_time, len(test_rows), audit["training_rows"],
+                    audit["training_cutoff"], audit["reason"]))
             continue
         model = _fit_model(fitting, calibration, feature_order, ridge, **fit_options)
         for row in test_rows:
@@ -438,12 +486,11 @@ def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purg
             len(fitting), len(calibration), calibration[0].candidate_time,
             max(row.label_closed_time for row in fitting)))
         audit["status"] = "fitted"
-        start = end
     if not folds:
         raise ValueError("purge leaves no valid grouped walk-forward folds")
     if checkpoint is not None:
         checkpoint()
-    final_audit = dict(training_rows=len(rows), training_clusters=len(units),
+    final_audit = dict(training_rows=len(rows), training_clusters=len(_grouped_units(rows)),
         training_cutoff=final_as_of, calibration_fraction=calibration_fraction,
         requested_min_calibration_rows=min_calibration, required_min_fitting_rows=30,
         status="fitted", reason=None)
@@ -454,6 +501,46 @@ def _grouped_walk_forward_fit(rows, *, feature_order, min_train, test_size, purg
         _calibration_metrics(predictions), tuple(skipped),
         cold_start_policy=("skip_unready_calibration_v1" if skip_unready_folds else "require_ready_calibration_v1"),
         grouping_audit=tuple(audits), final_grouping=final_audit)
+
+
+def grouped_walk_forward_readiness(rows, *, feature_order, min_train=1000, test_size=200,
+                                   purge=timedelta(days=8), calibration_fraction=.20,
+                                   min_calibration=30, final_as_of=None, checkpoint=None):
+    """Check complete UTC-day folds and final calibration before authorizing a fit."""
+    min_train, test_size = normalize_walk_forward_sizes(min_train, test_size)
+    calibration_fraction, min_calibration = normalize_calibration_controls(calibration_fraction, min_calibration)
+    order = normalize_feature_order(feature_order)
+    if not isinstance(purge, timedelta) or purge < timedelta(0):
+        raise ValueError("purge must be non-negative")
+    rows = _validate_rows(rows, order, final_as_of=final_as_of)
+    _validate_grouped_identities(rows)
+    rows.sort(key=lambda row: (row.candidate_time, row.entry_id))
+    result = dict(accepted_rows=len(rows), utc_day_groups=len(_grouped_units(rows)),
+                  eligible_folds=0, eligible_test_rows=0, fold_gaps={}, reason_codes=[])
+    if len(rows) < min_train + test_size:
+        result["reason_codes"].append("insufficient_labeled_candidates")
+        return result
+    for audit, test_rows, *_ in _grouped_partitions(rows, min_train=min_train, test_size=test_size,
+            purge=purge, calibration_fraction=calibration_fraction, min_calibration=min_calibration,
+            skip_unready_folds=True, require_full_test_folds=True, checkpoint=checkpoint):
+        if audit["reason"] is None:
+            result["eligible_folds"] += 1
+            result["eligible_test_rows"] += len(test_rows)
+        else:
+            gaps = result["fold_gaps"]
+            reason = audit["reason"]
+            gaps[reason] = gaps.get(reason, 0) + 1
+    if result["eligible_folds"] == 0:
+        result["reason_codes"].append("no_ready_grouped_walk_forward_fold")
+    try:
+        _, calibration = _split_grouped_fit_calibration(rows, calibration_fraction=calibration_fraction,
+                                                       min_calibration=min_calibration, audit={})
+    except CalibrationDataUnavailableError as exc:
+        result["reason_codes"].append(str(exc))
+    else:
+        if not _has_calibration_classes(calibration):
+            result["reason_codes"].append("probability calibration requires both outcome classes")
+    return result
 
 
 def _fit_model(
@@ -707,6 +794,7 @@ def expanding_walk_forward_fit(
     final_as_of: datetime | None = None,
     skip_unready_folds: bool = False,
     grouping_policy: str | None = None,
+    require_full_test_folds: bool = False,
     checkpoint: Callable[[], None] | None = None,
 ) -> WalkForwardResult:
     """Fit with optional cooperative checkpoints that may abort the entire fit."""
@@ -716,6 +804,8 @@ def expanding_walk_forward_fit(
         raise ValueError("skip_unready_folds must be boolean")
     if grouping_policy is not None and (type(grouping_policy) is not str or grouping_policy != GROUPED_UTC_DAY_POLICY):
         raise ValueError("unsupported training grouping_policy")
+    if type(require_full_test_folds) is not bool or (require_full_test_folds and grouping_policy is None):
+        raise ValueError("full test fold requirement needs grouped training")
     min_train, test_size = normalize_walk_forward_sizes(min_train, test_size)
     calibration_fraction, min_calibration = normalize_calibration_controls(
         calibration_fraction, min_calibration
@@ -742,7 +832,8 @@ def expanding_walk_forward_fit(
         return _grouped_walk_forward_fit(validated, feature_order=feature_order,
             min_train=min_train, test_size=test_size, purge=purge, ridge=ridge_value,
             calibration_fraction=calibration_fraction, min_calibration=min_calibration,
-            final_as_of=final_as_of, skip_unready_folds=skip_unready_folds, checkpoint=checkpoint)
+            final_as_of=final_as_of, skip_unready_folds=skip_unready_folds,
+            require_full_test_folds=require_full_test_folds, checkpoint=checkpoint)
     fit_options = {"checkpoint": checkpoint} if checkpoint is not None else {}
     folds = []
     predictions = []

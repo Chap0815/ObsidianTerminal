@@ -318,11 +318,14 @@ def enqueue_original_futrend_entry_fetch_observation(binding,opaque_observation)
 
 
 def enqueue_original_futures_observation(binding,opaque_observation,*,deadline_monotonic=None):
-    from trading.native_training_qualification import original_quote_source_deadline
+    from trading.native_training_qualification import (
+        _ORIGINAL_QUOTE_SOURCE_DEADLINE, original_quote_source_deadline,
+    )
     with original_quote_source_deadline(deadline_monotonic):
         return _enqueue_spot_observation(binding,opaque_observation,
             'trading.original_futures_runtime_capture','inspect_original_futures_observation',
-            contract='trading.original_futures_receipt_contract',domain='futures',deadline_monotonic=deadline_monotonic)
+            contract='trading.original_futures_receipt_contract',domain='futures',
+            deadline_monotonic=_ORIGINAL_QUOTE_SOURCE_DEADLINE.get())
 
 
 def enqueue_original_futures_state_observation(binding,opaque_observation):
@@ -451,11 +454,16 @@ def _enqueue_spot_observation(binding,opaque_observation,module,inspector,*,
                 raise ValueError('original CROSS CAS differs from the admitted basket')
         key=domain+':'+observed['observation_id']
         fingerprint=digest(observed)
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise TimeoutError('original receipt admission deadline expired')
         prior=state['emitted'].get(key)
         if prior is not None:
             if prior['observation_sha256']!=fingerprint:
                 raise ValueError('original spot observation identity conflict')
-            return _facts(prior)
+            result = _facts(prior)
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError('original receipt admission deadline expired')
+            return result
         from importlib import import_module
         contract_module=import_module(contract)
         OBSERVATION_SPECS=contract_module.OBSERVATION_SPECS

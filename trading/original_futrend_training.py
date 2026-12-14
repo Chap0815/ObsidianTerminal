@@ -39,6 +39,13 @@ _FLAGS = dict(research_only=True, promotion_eligible=False, runtime_model_change
     statistical_independence_verified=False)
 _ACCOUNTING = {"accounting_insert_commit_ack", "accounting_existing_trade_read_ack"}
 _GRAPHS = {"original_close_graph_event_v1", "original_recovery_graph_event_v1"}
+# Exact pre-sidecar manifests retained for the reviewed direct MEXC SIM partial.
+_MEXC_SIM_PARTIAL_TARGETS = {
+    ("core.database", "save_trade_db"):
+        "253b648005f13a7671341038b586fcc38d3a2485bf0e6f180579b1eff8a4da7d",
+    ("trading.futures_partial_exit_policy", "execute_futures_partial_tp"):
+        "c47657cd17661cc446233bb03f43f3e44b443f5224e63f6bdadd62bb09df0abd",
+}
 _READ_SCOPE = object()
 _ACTIVE_INDEX = ContextVar('original_futrend_private_read_index', default=None)
 
@@ -268,6 +275,23 @@ def _native_target(manifest, module, qualname):
         return validate_original_native_target(manifest, module, qualname)
     except ValueError as error:
         raise _Unready("native_source_version_mismatch") from error
+
+
+def _validate_direct_partial_target(manifest, role, scope, policy):
+    """Check a loaded role in an already linked direct partial-effect chain."""
+    from trading.original_native_profiles import _manifest_bytes
+
+    expected = _MEXC_SIM_PARTIAL_TARGETS.get(role)
+    if (expected is not None and policy == "public_current_rate_schedule_v1"
+            and scope == {"bot": "FUTREND", "mode": "SIM", "venue": "mexc",
+                          "market_type": "swap", "account_scope": None}):
+        try:
+            raw = _manifest_bytes(manifest, *role)
+        except ValueError as error:
+            raise _Unready("native_source_version_mismatch") from error
+        if hashlib.sha256(raw).hexdigest() == expected:
+            return
+    _native_target(manifest, *role)
 
 
 def _entry(index, feature):
@@ -1173,15 +1197,22 @@ def _campaign(index, entry, policy):
                 raise _Unready("partial_not_available_at_as_of")
             available = max(available, bound)
             partials.append((start, accounting[0], clear[0], chain))
-            for event, target in zip((start, accounting[0], clear[0]), (
-                    ("core.futures_bot_exits", "_persist_futures_partial_accounting_wal"),
-                    ("core.database", "save_trade_db"),
-                    ("bot_utils.trade_state", "update_many_if_current"))):
-                _native_target(event["target_loaded"], *target)
+            _native_target(start["target_loaded"],
+                "core.futures_bot_exits", "_persist_futures_partial_accounting_wal")
+            writer = ("core.database", "save_trade_db")
+            if recovered:
+                _native_target(accounting[0]["target_loaded"], *writer)
+            else:
+                _validate_direct_partial_target(accounting[0]["target_loaded"], writer, index.scope, policy)
+            _native_target(clear[0]["target_loaded"], "bot_utils.trade_state", "update_many_if_current")
             for i, state_record in enumerate(chain["state_records"]):
-                _native_target(state_record["binding_evidence"]["caller_loaded"],
-                    *(('trading.futrend_flow_helpers', 'handle_futrend_exit_recovery_gate')
-                      if recovered and i == 1 else ('trading.futures_partial_exit_policy', 'execute_futures_partial_tp')))
+                caller = state_record["binding_evidence"]["caller_loaded"]
+                if not recovered:
+                    _validate_direct_partial_target(caller,
+                        ("trading.futures_partial_exit_policy", "execute_futures_partial_tp"), index.scope, policy)
+                else:
+                    _native_target(caller, *(("trading.futrend_flow_helpers", "handle_futrend_exit_recovery_gate")
+                        if i == 1 else ("trading.futures_partial_exit_policy", "execute_futures_partial_tp")))
             if recovered:
                 graph = chain['recovery_graph']
                 records.extend(chain['leaf_records'])

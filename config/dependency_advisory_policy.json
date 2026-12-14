@@ -1,7 +1,7 @@
 {
   "advisories": [],
   "requirements_lock_sha256": "bfa2e0e7026b0a5fbb2a5a00278e6eea58c5beee9bac7fef53659fe43fd98799",
-  "retrieved_at_utc": "2026-12-13T02:34:20.657611+00:00",
+  "retrieved_at_utc": "2026-12-14T05:52:59.035874+00:00",
   "safety_floors": {
     "aiohttp": "3.14.4",
     "anyio": "4.14.2",

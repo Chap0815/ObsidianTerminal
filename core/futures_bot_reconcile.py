@@ -41,6 +41,8 @@ from core.clock import now_utc
 
 _OFFLINE_ACCOUNTING_RETRY_BASE_SEC = 30.0
 _OFFLINE_ACCOUNTING_RETRY_MAX_SEC = 300.0
+_ZERO_FILL_ABORT_REASON = "qualified zero-fill recovery"
+_UNPREPARED_ABORT_REASON = "futures entry was not submitted"
 
 
 def _finite_float_or_none(value) -> float | None:
@@ -58,35 +60,62 @@ def _positive_float_or_none(value) -> float | None:
     return parsed if parsed is not None and parsed > 0 else None
 
 
+def _zero_fill_close_conflict(row: dict) -> bool:
+    from core.futures_bot_exits import _futures_exit_intent_schema_status
+
+    return (
+        _finite_float_or_none(row.get("pending_close_filled_amount", 0)) != 0.0
+        or "futures_physical_close_pending_v1" in row
+        or any(row.get(key) for key in (
+            "pending_close_order_id", "accounting_pending", "entry_basis_pending_closes",
+            "accounting_pending_partials", "unpriced_external_partials",
+            "verified_flat_pending_accounting", "accounting_already_booked", "claim_conflict",
+            "full_exit_outcome_uncertain", "partial_exit_outcome_uncertain",
+            "emergency_exit_client_order_id", "emergency_exit_requested_amount",
+            "emergency_exit_outcome_uncertain", "launcher_exit_client_order_id",
+            "launcher_exit_requested_amount", "launcher_exit_outcome_uncertain",
+        ))
+        or _futures_exit_intent_schema_status(row, "full")[0]
+        or _futures_exit_intent_schema_status(row, "partial")[0]
+    )
+
+
 def _unsubmitted_provisional_generation(
     row: dict, intent: dict, *, retry_abort_reason: str | None = None,
+    intent_status: str = "RECOVERY_REQUIRED",
 ) -> bool:
     """Only a never-observed entry may be removed after zero-fill quorum."""
     if not isinstance(row, dict) or not isinstance(intent, dict):
         return False
-    direction = str(intent.get("direction") or "").upper()
-    observed = _finite_float_or_none(row.get("futures_entry_observed_amount"))
-    pending_close = _finite_float_or_none(row.get("pending_close_filled_amount", 0))
     return bool(
-        direction in {"LONG", "SHORT"}
-        and intent.get("status") == "RECOVERY_REQUIRED"
+        intent.get("status") == intent_status
         and str(intent.get("mode") or "").upper() == "LIVE"
         and not intent.get("filled_amount")
         and not intent.get("exchange_order_id")
+        and _matches_unsubmitted_provisional_row(
+            row, intent.get("intent_id"), intent.get("client_order_id"),
+            str(intent.get("direction") or "").upper(), retry_abort_reason=retry_abort_reason,
+        )
+    )
+
+
+def _matches_unsubmitted_provisional_row(
+    row, entry_id, client_order_id, direction, *, retry_abort_reason=None,
+) -> bool:
+    return bool(
+        isinstance(row, dict)
+        and direction in {"LONG", "SHORT"}
+        and isinstance(entry_id, str) and entry_id
+        and isinstance(client_order_id, str) and client_order_id
         and str(row.get("position_type") or "").upper() == direction
-        and row.get("entry_id") == intent.get("intent_id")
-        and row.get("futures_entry_client_order_id") == intent.get("client_order_id")
+        and row.get("entry_id") == entry_id
+        and row.get("futures_entry_client_order_id") == client_order_id
         and row.get("provisional") is True
         and row.get("entry_price_unverified") is True
-        and observed == 0.0
-        and pending_close == 0.0
+        and _finite_float_or_none(row.get("futures_entry_observed_amount")) == 0.0
+        and not _zero_fill_close_conflict(row)
         and _positive_float_or_none(row.get("futures_entry_requested_amount"))
         and not row.get("futures_entry_order_id")
-        and not row.get("entry_basis_pending_closes")
-        and not row.get("accounting_pending_partials")
-        and not row.get("unpriced_external_partials")
-        and row.get("verified_flat_pending_accounting") is not True
-        and row.get("accounting_already_booked") is not True
         and (
             row.get("claim_release_pending") is not True
             or (
@@ -95,7 +124,6 @@ def _unsubmitted_provisional_generation(
                 and row.get("entry_abort_reason") == retry_abort_reason
             )
         )
-        and row.get("claim_conflict") is not True
     )
 
 
@@ -2345,6 +2373,7 @@ class FuturesReconcileMixin:
             batch_limit = int(getattr(self, "ENTRY_RECOVERY_BATCH_MAX", 8))
             if self.BOT_NAME == "FUTURES":
                 FuturesReconcileMixin._recover_futures_before_submission(self, batch_limit)
+                FuturesReconcileMixin._recover_fenced_futures_claims(self, batch_limit)
             claimed = claim_due_order_intent_recoveries(
                 self.BOT_NAME,
                 base_delay_seconds=int(getattr(
@@ -2532,6 +2561,34 @@ class FuturesReconcileMixin:
         if len(candidates) < limit:
             self._futures_pre_submit_recovery_cursor = ("", "")
 
+    def _recover_fenced_futures_claims(self, limit: int) -> None:
+        from core.database import list_futures_unprepared_claims
+        from core.symbol_locks import close_lock
+
+        after = getattr(self, "_fenced_futures_claim_cursor", "")
+        candidates = list_futures_unprepared_claims(limit, after=after)
+        for claim in candidates:
+            entry_id = claim.pop("intent_id")
+            cid = claim.pop("unprepared_release_cid")
+            self._fenced_futures_claim_cursor = entry_id
+            base = claim["symbol"]
+            with close_lock(base, bot_name="FUTURES") as acquired:
+                if not acquired:
+                    continue
+                row = self.state.get(base)
+                if row is not None and not _matches_unsubmitted_provisional_row(
+                    row, entry_id, cid, claim["position_type"], retry_abort_reason=_UNPREPARED_ABORT_REASON,
+                ):
+                    continue
+                if self._still_open_on_exchange(base):
+                    continue
+                self.state.retire_unprepared_futures_claim(
+                    base, expected_row=row, expected_open_claim=claim, intent_id=entry_id, cid=cid,
+                    deadline_monotonic=time.monotonic() + .25,
+                )
+        if len(candidates) < limit:
+            self._fenced_futures_claim_cursor = ""
+
     def _finalize_qualified_zero_fill_recoveries(
         self,
         log_event,
@@ -2561,8 +2618,6 @@ class FuturesReconcileMixin:
                 order_intent_recovery_health,
             )
             from core.symbol_locks import close_lock
-            from bot_utils.trade_state import remove_with_restore_fields
-
             finalized = 0
             for item in list_qualified_zero_fill_order_intents(self.BOT_NAME):
                 base = _base_symbol(item.get("symbol"))
@@ -2572,12 +2627,21 @@ class FuturesReconcileMixin:
                     if not acquired:
                         continue
                     row = self.state.get(base)
+                    attempt = item["recovery_attempt_count"]
                     if row is None:
                         if self._still_open_on_exchange(base):
                             continue
+                        resolved = finalize_qualified_zero_fill_order_intent(
+                            item["intent_id"], bot_name=self.BOT_NAME,
+                            expected_attempt_count=attempt, allow_released_claim=True,
+                        )
                     else:
                         intent = get_order_intent(item["intent_id"])
-                        if not _unsubmitted_provisional_generation(row, intent):
+                        if not _unsubmitted_provisional_generation(
+                            row, intent, retry_abort_reason=_ZERO_FILL_ABORT_REASON,
+                        ):
+                            continue
+                        if self._still_open_on_exchange(base):
                             continue
                         claims = [
                             claim for claim in get_open_positions_db(self.BOT_NAME)
@@ -2589,6 +2653,7 @@ class FuturesReconcileMixin:
                         extra = _strict_claim_extra_object(claim.get("extra_json"))
                         if not (
                             str(claim.get("state") or "").upper() == "OPEN"
+                            and claim.get("buy_time") == row.get("buy_time")
                             and isinstance(extra, dict)
                             and extra.get("entry_id") == item["intent_id"]
                             and extra.get("futures_entry_client_order_id")
@@ -2598,24 +2663,14 @@ class FuturesReconcileMixin:
                                 extra.get("futures_entry_observed_amount")
                             ) == 0.0
                             and not extra.get("futures_entry_order_id")
+                            and not _zero_fill_close_conflict(extra)
                         ):
                             continue
-                        if self._still_open_on_exchange(base, row.get("position_type")):
-                            continue
-                        if not remove_with_restore_fields(
-                            self.state,
-                            base,
-                            {"entry_aborted": True,
-                             "entry_abort_reason": "qualified zero-fill recovery"},
-                            expected_row=row,
-                        ) or self.state.has(base):
-                            continue
-                    if finalize_qualified_zero_fill_order_intent(
-                        item["intent_id"],
-                        bot_name=self.BOT_NAME,
-                        expected_attempt_count=item["recovery_attempt_count"],
-                        allow_released_claim=True,
-                    ):
+                        resolved = self.state.finalize_provisional_zero_fill(
+                            base, expected_row=row, expected_open_claim=claim,
+                            expected_attempt_count=attempt,
+                        )
+                    if resolved:
                         finalized += 1
             health = order_intent_recovery_health(
                 self.BOT_NAME,
@@ -4718,6 +4773,11 @@ class FuturesReconcileMixin:
                 _positive_float_or_none(state_row.get("accounting_pending_sell_price"))
                 if pending_accounting else None
             )
+            if (self.BOT_NAME == "CROSS" and pending_accounting
+                    and "accounting_pending_liquidation_price" in state_row
+                    and pending_price is None):
+                # A receipt cannot replace one operand of an existing booking.
+                return False
             cid = state_row.get("full_exit_client_order_id") if live_futures else None
             flat_context = state_row.get("verified_flat_full_exit_v1") if live_futures else None
             if cid and not pending_accounting and not (frozen_flat and flat_context):
@@ -5070,6 +5130,18 @@ class FuturesReconcileMixin:
                     f"non-finite accounting value", "WARN",), {})
                 return False
 
+            trade_liquidation_price = liq_price
+            if ((self.BOT_NAME == "FUTURES" and accounting_mode_is_sim or self.BOT_NAME == "CROSS")
+                    and close_source == "accounting_pending"
+                    and "accounting_pending_liquidation_price" in state_row):
+                frozen_liq = state_row["accounting_pending_liquidation_price"]
+                trade_liquidation_price = _finite_float_or_none(frozen_liq)
+                if frozen_liq is not None and trade_liquidation_price is None:
+                    return False
+                if self.BOT_NAME == "CROSS" and frozen_liq is not None and (
+                        type(frozen_liq) not in (int, float) or trade_liquidation_price < 0):
+                    return False
+
             accounting_exchange_order_id = state_row.get(
                 "accounting_pending_exchange_order_id"
             ) or receipt_order_id
@@ -5184,6 +5256,9 @@ class FuturesReconcileMixin:
                 "accounting_pending_funding_unverified": False,
                 "entry_funding_window_unverified": False,
             }
+            if self.BOT_NAME == "CROSS" and (
+                    not pending_accounting or "accounting_pending_liquidation_price" in state_row):
+                replay_fields["accounting_pending_liquidation_price"] = trade_liquidation_price
             if close_evidence is not None:
                 replay_fields[cross_close_field] = close_evidence
             if mexc_whole_cash and mexc_close_cid is not None:
@@ -5222,7 +5297,6 @@ class FuturesReconcileMixin:
 
             # The regular FUTREND SIM close omits liquidation_price from its
             # SQL payload. Older pending journals identify that producer by reason.
-            trade_liquidation_price = liq_price
             if (self.BOT_NAME == "FUTREND" and accounting_mode_is_sim
                     and close_source == "accounting_pending" and reason.startswith("Trend ")):
                 trade_liquidation_price = None

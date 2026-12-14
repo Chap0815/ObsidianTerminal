@@ -598,6 +598,13 @@ def main() -> None:
     # above into the setup wizard.
     from launcher.ui.app import ObsidianApp
 
+    try:
+        from core.runtime_status import get_build_info
+        from trading.futures_sim_close_build import bind_launcher_futures_sim_booking_build
+
+        bind_launcher_futures_sim_booking_build(PROJECT_ROOT, get_build_info())
+    except Exception:
+        pass  # Optional booking evidence cannot prevent launcher startup.
     app = ObsidianApp()
     if retry_fresh_database:
         _arm_fresh_database_retry(app)

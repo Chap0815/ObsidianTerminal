@@ -37,7 +37,14 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     ).fetchone() is not None
 
 
-def _append_experiment_rows(root: str | Path, rows) -> None:
+def _require_dedicated_registry(conn):
+    tables = conn.execute("""SELECT name FROM sqlite_schema
+        WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 2""").fetchall()
+    if tables != [("experiment_registry",)]:
+        raise ValueError("prospective plans require a dedicated offline experiment registry")
+
+
+def _append_experiment_rows(root: str | Path, rows, *, prospective_before=None) -> None:
     project = _real_project_root(root)
     try:
         db_path = _absolute_without_links(
@@ -56,13 +63,20 @@ def _append_experiment_rows(root: str | Path, rows) -> None:
         if not _table_exists(conn, "experiment_registry"):
             raise ValueError("experiment registry is unavailable")
         conn.execute("BEGIN IMMEDIATE")
-        created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        if prospective_before is not None:
+            _require_dedicated_registry(conn)
+        registered_at = datetime.now(timezone.utc)
+        if prospective_before is not None and registered_at >= prospective_before:
+            raise ValueError("prospective registration window elapsed")
+        created_at = registered_at.strftime("%Y-%m-%d %H:%M:%S")
         conn.executemany(
             "INSERT INTO experiment_registry "
             "(trial_id, experiment_name, params_json, status, created_at) "
             "VALUES (?,?,?,?,?)",
             ((*row, created_at) for row in rows),
         )
+        if prospective_before is not None and datetime.now(timezone.utc) >= prospective_before:
+            raise ValueError("prospective registration window elapsed before commit")
         conn.commit()
     except sqlite3.IntegrityError as exc:
         conn.rollback()
@@ -100,7 +114,8 @@ def register_experiment_trial(
     return _trial_receipt(trial_id, experiment_name, status)
 
 
-def register_experiment_trial_family(root: str | Path, *, experiment_name: str, plans) -> list[dict]:
+def register_experiment_trial_family(root: str | Path, *, experiment_name: str, plans,
+                                     prospective_before=None) -> list[dict]:
     """Append all members in one commit under the original unique trial IDs."""
     rows = []
     for trial_id, params in plans:
@@ -108,5 +123,5 @@ def register_experiment_trial_family(root: str | Path, *, experiment_name: str, 
         rows.append((trial_id, name, encode_experiment_params(params), status))
     if not rows:
         raise ValueError("experiment trial family must contain at least one plan")
-    _append_experiment_rows(root, rows)
+    _append_experiment_rows(root, rows, prospective_before=prospective_before)
     return [_trial_receipt(trial_id, name, status) for trial_id, name, _encoded, status in rows]

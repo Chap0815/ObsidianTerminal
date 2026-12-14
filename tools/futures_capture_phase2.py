@@ -1920,6 +1920,10 @@ def _publication_paths(output):
     return output, directory, directory / "latest.json"
 
 
+class Phase2PublicationBusy(OSError):
+    """Another process holds the native publication lock."""
+
+
 @contextmanager
 def _publication_lock(directory):
     """Crash-released OS lock; a busy publisher asks the caller to retry."""
@@ -1941,12 +1945,19 @@ def _publication_lock(directory):
             raise ValueError("phase-2 publication lock generation changed")
         _absolute_without_links(path, label="phase-2 publication lock")
         stream.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            import errno
+
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise Phase2PublicationBusy(exc.errno, "phase-2 publication lock is busy") from exc
+            raise
         locked = True
         yield
     finally:

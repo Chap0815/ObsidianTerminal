@@ -643,6 +643,13 @@ def process_due_tca_markouts(
             )
         except Exception as exc:
             silent_log("recover SIM trade fragment availability", exc)
+        if family == "futures":
+            try:
+                from trading.cross_sim_slot_time import acknowledge_slot_commits
+
+                acknowledge_slot_commits(limit=row_limit)
+            except Exception as exc:
+                silent_log("witness CROSS SIM slot commit availability", exc)
         try:
             list_kwargs = {"limit": row_limit}
             if producer_bots is not None:
@@ -1005,9 +1012,9 @@ def run_tca_markout_worker(
 ) -> None:
     """Poll restart-safe LIVE/SIM markouts near their due timestamps.
 
-    Idle polls are read-only. The existing advisory lock inside
-    ``process_due_tca_markouts`` serializes the rare due batches across bot
-    processes, while the shared API budget still gates every ticker request.
+    Idle Futures polls may acknowledge durable CROSS SIM slot receipts.
+    The advisory lock in ``process_due_tca_markouts`` serializes due markouts
+    across bot processes, and the API budget gates every ticker request.
     """
     interval = _positive_finite_or_none(poll_interval_seconds)
     if interval is None or not 0.1 <= interval <= 60.0:
@@ -1134,6 +1141,13 @@ def run_tca_markout_worker(
                 scopes = _scope_health(summary)
                 completed_batch = 0
                 batch_lock_state = "idle"
+                if due_count == 0 and family == "futures":
+                    try:
+                        from trading.cross_sim_slot_time import acknowledge_slot_commits
+
+                        acknowledge_slot_commits(limit=row_limit)
+                    except Exception as exc:
+                        silent_log("witness idle CROSS SIM slot commit availability", exc)
                 if due_count > 0:
                     batch_lock_state = "unknown"
 

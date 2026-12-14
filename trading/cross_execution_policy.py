@@ -61,6 +61,13 @@ def run_cross_apply(host, book, params, sym_map, prices, attempt, *, services) -
         services.observe_apply(host, book, params, sym_map, prices, attempt, services)
 
     current = CrossBot._active_legs(self)             # {base: active state-dict}
+    if type(attempt) is _CrossApplyAttempt and attempt.authority is not None:
+        from trading.cross_rebalance_recovery import unopened_has_entry_conflict
+
+        if unopened_has_entry_conflict(self, attempt.authority, current):
+            attempt.preflight_veto = True
+            log_event(f"[{self.BOT_NAME}] frozen opening conflicts with a persisted entry ID", "WAIT")
+            return False
     target: Dict[str, str] = {}
     for b in book.longs:
         target[b] = "LONG"
@@ -477,6 +484,7 @@ def run_cross_topup(host, *, services) -> bool:
             book = services.compute_target_book(
                 prices, self._recent_rebalance_returns, params,
                 completed_crash_flat_slot=CrossBot._completed_cross_flat_slot(self, current_slot),
+                **({"retain_sim_ranking": True} if self.simulation else {}),
             )
         self._cross_regime_snapshot = CrossBot._cross_market_structure(
             book,

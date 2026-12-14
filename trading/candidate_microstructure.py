@@ -456,7 +456,7 @@ def capture_simulated_entry_tca(
                     decoded = normalize_feature_capsule(feature_capsule,
                         expected_entry_id=normalized_entry_id, expected_fill_time_ms=fill_time_ms)
                     context = decoded["prefill"]["receipt"]["context"]
-                    if (normalized_bot != "FUTURES" or context["venue_symbol"] != normalized_symbol
+                    if (normalized_bot != context["bot_name"] or context["venue_symbol"] != normalized_symbol
                             or context["direction"] != ("LONG" if normalized_side == "buy" else "SHORT")
                             or context["venue"] != execution_scope["venue"]
                             or context["market_type"] != execution_scope["market_type"]):

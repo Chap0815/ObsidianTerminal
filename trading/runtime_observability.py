@@ -661,6 +661,25 @@ def claim_recovery_metadata(
             from bot_utils.state_persist import _valid_entry_basis_close_fragments
 
             valid_basis = entry_id is not None
+            if row.get("bot_name") == "CROSS" and "accounting_pending_liquidation_price" in extra:
+                # Preserve explicit SQL NULLs on a claim-only restart. These
+                # fields provide no authority to infer a fill or a flat wallet.
+                valid_basis = (valid_basis and extra.get("accounting_pending") is True
+                               and extra.get("accounting_pending_mode_is_sim") is False)
+                liq_key = "accounting_pending_liquidation_price"
+                liq = extra[liq_key]
+                if liq is not None and (type(liq) not in (int, float) or _strict_nonnegative_float(liq) is None):
+                    valid_basis = False
+                metadata[liq_key] = liq
+                # Optional descriptors use the same canonical form as the
+                # trade writer. None prevents fallback to unrelated entry data.
+                for key, validate in (
+                    ("accounting_pending_entry_quality_score", _entry_quality_score_or_none),
+                    ("accounting_pending_entry_quality_label", _entry_quality_label_or_none),
+                    ("accounting_pending_entry_quality_reasons", _entry_quality_reasons_or_none),
+                ):
+                    value = validate(extra.get(key))
+                    metadata[key] = None if value == "" else value
             for key in basis_keys:
                 if key not in extra:
                     continue

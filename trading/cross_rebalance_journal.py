@@ -110,13 +110,15 @@ def _digest(raw):
 
 
 class _Owner:
-    __slots__ = ('host', 'exchange', 'scope', 'nonce', 'pid', 'thread', 'lease', 'active', 'authority', 'snapshot_operation_id', 'snapshot_generation', 'snapshot_verified', 'snapshot_reconciled', 'close_mutation_generation', 'snapshot_close_generation')
+    __slots__ = ('host', 'exchange', 'scope', 'nonce', 'pid', 'thread', 'lease', 'active', 'authority', 'snapshot_operation_id', 'snapshot_generation', 'snapshot_verified', 'snapshot_reconciled', 'close_mutation_generation', 'snapshot_close_generation', 'sim_rank_observation', 'sim_slot_schedule')
     def __init__(self, seal, host, scope, lease):
         if seal is not _SEAL:
             raise TypeError('live original CROSS kernel owner required')
         self.host, self.exchange, self.scope, self.lease = host, host.ex, scope, lease
         self.nonce = uuid4().hex
         self.authority = None
+        self.sim_rank_observation = None
+        self.sim_slot_schedule = None
         self.snapshot_operation_id=None;self.snapshot_generation=None;self.snapshot_verified=False;self.snapshot_reconciled=False
         self.close_mutation_generation=0;self.snapshot_close_generation=-1
         self.pid, self.thread, self.active = os.getpid(), threading.get_ident(), True
@@ -578,6 +580,33 @@ def has_committed_risk_target(connection, scope, risk_bytes):
     ).fetchone() is not None
 
 
+def is_waiting_live_epoch(connection, scope, risk_bytes):
+    """Identify the audited flat LIVE epoch before its first scheduled slot."""
+    from core.cross_bot import _decode_rebalance_state
+
+    risk = _risk(risk_bytes)["risk"]
+    _, history, crash_flat = _decode_rebalance_state(risk_bytes)
+    if (not scope.startswith("LIVE:") or risk["scope"] != scope or history or crash_flat
+            or risk["pending"] is not None or risk["reentry_slot"] is not None):
+        return False
+    return connection.execute("""
+        SELECT 1 FROM main.bot_params AS p
+        WHERE p.bot_name='CROSS' AND p.param_name='REBALANCE_STATE_V2'
+          AND p.param_value=? AND p.reason='explicit administrative CROSS risk epoch reset'
+          AND ? = (SELECT new_value FROM main.learning_log
+                   WHERE bot_name='CROSS' AND action='CROSS_RISK_EPOCH_RESET'
+                     AND param_name='REBALANCE_STATE_V2' ORDER BY rowid DESC LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM main.cross_rebalance_operations WHERE scope=?
+                  AND (target_risk=? OR phase IN ('CLOSES','OPEN_READY','APPLYING','READY_COMMIT')))
+          AND NOT EXISTS (SELECT 1 FROM main.trades WHERE bot_name='CROSS' AND id>?)
+          AND NOT EXISTS (SELECT 1 FROM main.bot_open_positions WHERE bot_name='CROSS'
+                          AND UPPER(TRIM(COALESCE(state,''))) NOT IN ('CLOSED','FLAT'))
+          AND NOT EXISTS (SELECT 1 FROM main.order_intents WHERE bot_name='CROSS'
+                          AND COALESCE(status,'')!='FINALIZED')
+        LIMIT 1
+    """, (risk_bytes, _digest(risk_bytes), scope, risk_bytes, risk["cursor"])).fetchone() is not None
+
+
 def read_committed_slot_basis(connection, scope, risk_bytes):
     from trading.cross_slot_returns import validate_slot_basis
 
@@ -603,6 +632,7 @@ def read_committed_slot_basis(connection, scope, risk_bytes):
 
 def finish(connection,owner,*,operation_id,revision,unchanged=False,preflight_attempt=None):
     from core.cross_bot import CrossBot, _CrossApplyAttempt
+    slot_commit_before = None
     with ExitStack() as stable:
         with _writer(connection,owner) as transaction:
             row=_row(connection,owner,operation_id,revision)
@@ -662,6 +692,19 @@ def finish(connection,owner,*,operation_id,revision,unchanged=False,preflight_at
                 (phase,progress_raw,operation_id,revision,owner.nonce)).rowcount
             if changed!=1:
                 raise RecoveryConflict('CROSS final operation CAS refused')
+            if not unchanged and row["plan"]["version"] == 2 and owner.host.simulation is True:
+                try:
+                    from trading.cross_sim_slot_time import publish_slot_commit, sample_slot_clock
+
+                    slot_commit_before = sample_slot_clock()
+                except Exception:
+                    pass
+    if slot_commit_before is not None:
+        try:
+            publish_slot_commit(connection, {**row, "revision": revision+1, "phase": phase,
+                                             "progress_json": progress_raw}, before=slot_commit_before)
+        except Exception:
+            pass
     return _Commit(operation_id,revision+1,owner.nonce)
 
 

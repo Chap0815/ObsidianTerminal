@@ -541,6 +541,7 @@ def _complete_expectancy_campaign(
     *,
     normalized_bot: str,
     expected_is_sim: int,
+    terminal_tie_is_proven: bool = False,
 ) -> tuple[dict | None, str | None]:
     """Validate and aggregate one authoritative entry-id trade campaign."""
     allowed_bot_names = {normalized_bot}
@@ -620,7 +621,10 @@ def _complete_expectancy_campaign(
         key=lambda item: (item[1], int(item[0]["_row_id"])),
     )
     terminal_row = terminal_rows[0]
-    if ordered[-1][0]["_row_id"] != terminal_row["_row_id"]:
+    if ordered[-1][0]["_row_id"] != terminal_row["_row_id"] and not (
+        terminal_tie_is_proven is True and normalized_bot == "FUTURES" and expected_is_sim == 1
+        and ordered[-1][0]["sell_time"] == terminal_row["sell_time"]
+    ):
         return None, "terminal_not_last"
     opened_at = next(iter(opened))
     if any(value < opened_at for value in closed_values):

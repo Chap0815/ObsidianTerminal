@@ -1036,6 +1036,23 @@ def execute_entry_order(
     except Exception as journal_error:
         if prepare_options and isinstance(journal_error, TimeoutError):
             raise FuturesOrderNotSubmitted("entry intent preparation deadline expired") from journal_error
+        if prepare_options:
+            from core.database import release_unprepared_futures_entry_reservation
+
+            blocked = FuturesOrderNotSubmitted("entry intent preparation failed before submit")
+            try:
+                released = release_unprepared_futures_entry_reservation(
+                    intent_id, client_order_id, symbol, "LONG" if side == "buy" else "SHORT",
+                    **prepare_options,
+                )
+            except Exception as cleanup_error:
+                blocked.add_note(f"unprepared reservation release failed: {type(cleanup_error).__name__}")
+                released = False
+            if released is not True:
+                blocked.intent_finalization_failed = True
+            else:
+                blocked.unprepared_reservation_released = True
+            raise blocked from journal_error
         if not is_futrend_live:
             raise
         # This invocation has not reached the first submit. A failed create
@@ -2110,6 +2127,7 @@ def recover_nonterminal_order_intents(
             log_event=log_event,
             lookup_status=lookup_status,
             lookup_since_ms=lookup_since_ms(intent),
+            startup_entry_recovery=intent.get("mode") == "LIVE",
         )
         report_evidence(intent, lookup_status)
         if order is None:

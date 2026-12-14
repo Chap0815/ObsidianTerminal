@@ -32,6 +32,9 @@ from bot_utils.indicators import (
     ema as _ta_ema,
 )
 from trading.original_persistence_receipts import receipt_admission_lock
+from trading.futures_market_observation import (
+    OriginalFuturesOhlcvDeadlineExpired, active_futures_market_capture,
+)
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from concurrent.futures import (
@@ -744,15 +747,11 @@ def _safe_get_indicators(
     _upstream=None, deadline_monotonic: float | None = None,
 ) -> dict:
     from trading.spot_upstream_capture import observe_public_call,begin_spot_indicator_math,record_spot_indicators
-    from trading.original_futures_market_capture import (
-        OriginalFuturesOhlcvDeadlineExpired,
-        observe_original_futures_public_call,
-        original_futures_indicator_scan_deadline,
-    )
 
     upstream_call=upstream_math=None
     bars=last_closed=result=None
-    futures_scan_deadline = original_futures_indicator_scan_deadline()
+    capture = active_futures_market_capture()
+    futures_scan_deadline = capture.original_futures_indicator_scan_deadline() if capture is not None else None
     scan_deadline = futures_scan_deadline
     if deadline_monotonic is not None and (scan_deadline is None or deadline_monotonic < scan_deadline):
         scan_deadline = deadline_monotonic
@@ -808,7 +807,9 @@ def _safe_get_indicators(
         dispatch_veto = None
         try:
             original_ohlcv_fetch=exchange.fetch_ohlcv
-            with observe_original_futures_public_call(exchange,'fetch_ohlcv',original_ohlcv_fetch) as native_trace:
+            observer = (nullcontext() if capture is None else
+                        capture.observe_original_futures_public_call(exchange, 'fetch_ohlcv', original_ohlcv_fetch))
+            with observer as native_trace:
                 with observe_public_call(_upstream,exchange,'fetch_ohlcv') as upstream_call:
                     if scan_deadline is not None and (
                         (native_trace is not None and native_trace.pre_dispatch_aborted)
@@ -882,16 +883,18 @@ def _safe_get_indicators(
 
         try:
             upstream_math=begin_spot_indicator_math(_upstream)
+            if capture is None:
+                result = _compute_indicators(bars, last_index=last_closed)
+                return result
             from trading.native_training_qualification import original_quote_source_deadline
-            from trading.original_futures_market_capture import (begin_original_futures_indicator_math,finish_original_futures_indicator_math)
             source_deadline = scan_deadline if futures_scan_deadline is not None else None
             with original_quote_source_deadline(source_deadline):
-                futures_math=begin_original_futures_indicator_math(exchange,bars,last_closed)
+                futures_math=capture.begin_original_futures_indicator_math(exchange,bars,last_closed)
                 if source_deadline is not None and time.monotonic() >= source_deadline:
                     result = {}
                 else:
                     result=_compute_indicators(bars,last_index=last_closed)
-                finish_original_futures_indicator_math(futures_math,bars,last_closed,result)
+                capture.finish_original_futures_indicator_math(futures_math,bars,last_closed,result)
             return result
         except Exception as e:
             _symbol_failure_cache.set(
@@ -1928,11 +1931,13 @@ def _get_top_momentum_coins_impl(
     from trading.original_trend_worker_capture import (register_original_spot_pool_future,
         enter_original_spot_pool_data,finish_original_spot_pool_data,consume_original_spot_pool_data)
     upstream=screener_upstream_data()
+    capture = active_futures_market_capture()
     dispatch_veto = None
     try:
-        from trading.original_futures_market_capture import (observe_original_futures_public_call,record_original_futures_screener_tickers)
         original_tickers_fetch=exchange.fetch_tickers
-        with observe_original_futures_public_call(exchange,'fetch_tickers',original_tickers_fetch) as native_trace:
+        observer = (nullcontext() if capture is None else
+                    capture.observe_original_futures_public_call(exchange, 'fetch_tickers', original_tickers_fetch))
+        with observer as native_trace:
             with observe_public_call(upstream,exchange,'fetch_tickers') as upstream_ticker_call:
                 if getattr(native_trace, "pre_dispatch_aborted", False) is True:
                     transport = nullcontext(False)
@@ -1947,7 +1952,8 @@ def _get_top_momentum_coins_impl(
                     tickers = original_tickers_fetch()
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             return pd.DataFrame()
-        record_original_futures_screener_tickers(exchange,tickers)
+        if capture is not None:
+            capture.record_original_futures_screener_tickers(exchange,tickers)
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             return pd.DataFrame()
         record_spot_tickers(upstream,upstream_ticker_call,tickers)
@@ -2145,13 +2151,15 @@ def _get_top_momentum_coins_impl(
         for sym, tf in tasks:
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 break
-            from trading.original_futures_market_capture import original_futures_pool_submit
-            if bounded_futures:
-                future = original_futures_pool_submit(
-                    pool, _fetch_with_clone, sym, tf, deadline_monotonic, time.monotonic,
-                )
+            if capture is not None:
+                capture_options = (deadline_monotonic, time.monotonic) if bounded_futures else ()
+                future = capture.original_futures_pool_submit(pool, _fetch_with_clone, sym, tf, *capture_options)
+            elif bounded_futures:
+                future = submit_before_deadline(pool, deadline_monotonic, time.monotonic, _fetch_with_clone, sym, tf)
+                if future is NOT_ENQUEUED:
+                    break
             else:
-                future = original_futures_pool_submit(pool, _fetch_with_clone, sym, tf)
+                future = pool.submit(_fetch_with_clone, sym, tf)
             if future is None:
                 break
             future_map[future]=(sym,tf)
@@ -2162,10 +2170,8 @@ def _get_top_momentum_coins_impl(
         fallback_ready = set()
         gather_timed_out = False
         gather_timeout = _GATHER_TIMEOUT_SEC
-        if future_map:
-            from trading.original_futures_market_capture import original_futures_screener_gather_limit
-
-            gather_timeout = original_futures_screener_gather_limit(
+        if future_map and capture is not None:
+            gather_timeout = capture.original_futures_screener_gather_limit(
                 exchange, deadline_monotonic, _GATHER_TIMEOUT_SEC,
             )
         if deadline_monotonic is not None:
@@ -2203,8 +2209,8 @@ def _get_top_momentum_coins_impl(
             try:
                 result = future.result(timeout=0 if fallback else _PER_FUTURE_TIMEOUT_SEC)
                 results[(sym, tf)] = result
-                from trading.original_futures_market_capture import consume_original_futures_pool_result
-                consume_original_futures_pool_result(future, result, sym, tf)
+                if capture is not None:
+                    capture.consume_original_futures_pool_result(future, result, sym, tf)
                 if upstream is not None:
                     try:
                         rows = consume_original_spot_pool_data(upstream, future, result, sym, tf)

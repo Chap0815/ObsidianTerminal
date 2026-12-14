@@ -48,29 +48,43 @@ MAX_CALIBRATION_ROW_BYTES = 256 * 1024
 MAX_CALIBRATION_READ_SECONDS = 30.0
 
 
+class EvidenceReadBudgetExceeded(RuntimeError):
+    def __init__(self, limit_kind):
+        self.limit_kind = limit_kind
+        reason = "rows/bytes" if limit_kind == "rows_or_bytes" else "time"
+        super().__init__(f"calibration read budget exceeded: {reason}")
+
+
 class _CalibrationReadBudget:
     def __init__(self):
         self.deadline = _calibration_monotonic() + MAX_CALIBRATION_READ_SECONDS
         self.rows = 0
         self.bytes = 0
+        self.interrupted_by_deadline = False
 
     def check(self):
         if _calibration_monotonic() >= self.deadline:
-            raise RuntimeError("calibration read budget exceeded: time")
+            raise EvidenceReadBudgetExceeded("time")
 
     def progress(self):
         # SQLite callbacks signal cancellation by returning nonzero. Raising
         # here would be swallowed by sqlite3's callback bridge.
-        return int(_calibration_monotonic() >= self.deadline)
+        if _calibration_monotonic() >= self.deadline:
+            self.interrupted_by_deadline = True
+            return 1
+        return 0
 
-    def row(self, cursor, values):
+    def charge(self, values):
         self.check()
         self.rows += 1
         self.bytes += sum(len(value.encode("utf-8")) if isinstance(value, str)
                           else len(value) if isinstance(value, bytes) else 8
                           for value in values)
         if self.rows > MAX_CALIBRATION_READ_ROWS or self.bytes > MAX_CALIBRATION_READ_BYTES:
-            raise RuntimeError("calibration read budget exceeded: rows/bytes")
+            raise EvidenceReadBudgetExceeded("rows_or_bytes")
+
+    def row(self, cursor, values):
+        self.charge(values)
         return sqlite3.Row(cursor, values)
 
 
