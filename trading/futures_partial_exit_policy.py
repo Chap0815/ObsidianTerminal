@@ -1366,6 +1366,8 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
     )
 
     remaining_after = amount_total - raw_partial
+    fill_price = curr
+    cross_partial_depth = None
 
     slice_notional = raw_partial * curr * contract_size
 
@@ -1396,6 +1398,26 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
             self.ex, symbol_full, remaining_after * contract_size, curr
 
         )
+
+    if ok_slice and ok_rem and self.simulation and self.BOT_NAME == "CROSS":
+        try:
+            from trading.cross_sim_exit_depth import observe_partial_exit_depth
+
+            cross_side = "sell" if pos_type == "LONG" else "buy"
+            cross_amount = raw_partial * contract_size
+            cross_partial_depth = observe_partial_exit_depth(self, symbol_full, cross_side, cross_amount)
+        except Exception:
+            pass  # The existing paper quote remains available for the close.
+        current = self.state.get(sym)
+        if (current is None or any(current.get(key) != d.get(key) for key in (
+                "entry_id", "buy_time", "position_type", "amount", "partial_sold"))):
+            return False
+        if cross_partial_depth is not None:
+            fill_price = cross_partial_depth[0]
+            slice_notional = cross_amount * fill_price
+            rem_notional = remaining_after * contract_size * fill_price
+            ok_slice, _ = _check_min_notional(self.ex, symbol_full, cross_amount, fill_price)
+            ok_rem, _ = _check_min_notional(self.ex, symbol_full, remaining_after * contract_size, fill_price)
 
     if not ok_slice or not ok_rem:
 
@@ -1449,7 +1471,17 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
 
 
-    fill_price = curr
+    booked_move_pct = move_pct
+    if cross_partial_depth is not None:
+        booked_move_pct = (fill_price / entry - 1.) * (100. if pos_type == "LONG" else -100.)
+    exit_quote = None
+    if self.simulation and getattr(self, "_futures_sim_close_build", None) is not None:
+        try:
+            from trading.futures_sim_close_build import capture_futures_sim_exit_quote
+
+            exit_quote = capture_futures_sim_exit_quote(self, d, fill_price, is_partial=True)
+        except Exception:
+            pass  # Optional market evidence cannot veto an exit.
 
     fill_src = "simulation" if self.simulation else "initial"
 
@@ -1467,9 +1499,8 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
         taker_fee_rate, = services.resolve('bot_utils.fee_math', 'taker_fee_rate')
 
-        partial_fee = (raw_partial * contract_size * curr
-
-                       * taker_fee_rate(self.ex, symbol_full))
+        simulated_fee_rate = taker_fee_rate(self.ex, symbol_full)
+        partial_fee = raw_partial * contract_size * fill_price * simulated_fee_rate
 
     else:
 
@@ -2508,9 +2539,17 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
             d.pop("funding_partial_close_time")
         freeze_funding_close_time, = services.resolve('bot_utils.futures_funding', 'freeze_funding_close_time')
 
+        if cross_partial_depth is not None:
+            from datetime import datetime, timezone
+
+            fill_second = cross_partial_depth[4] // 1000
+            close_time = datetime.fromtimestamp(fill_second, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            close_time = _utc_now_str()
         partial_sell_time = freeze_funding_close_time(
 
-            self.state, sym, d, _utc_now_str(), is_partial=True,
+            self.state, sym, d, close_time, is_partial=True,
+            **({"require_current_opening": True} if cross_partial_depth is not None else {}),
 
         )
 
@@ -2613,6 +2652,7 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
     )
 
     funding_evidence = None
+    funding_schedule = {} if self.simulation and self.BOT_NAME == "CROSS" else None
 
     if self.simulation:
 
@@ -2627,6 +2667,7 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
             contract_size=contract_size, is_partial=True,
 
             exchange_order_id=exch_oid,
+            **({"schedule_out": funding_schedule} if funding_schedule is not None else {}),
 
         )
 
@@ -2694,7 +2735,7 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
         sell_time=sell_time,
 
-        profit_pct=move_pct, profit_usdt=profit_partial,
+        profit_pct=booked_move_pct, profit_usdt=profit_partial,
 
         invested_usdt=notional_partial / max(lev, 1),
 
@@ -2800,6 +2841,13 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
     }
 
+    if self.simulation and self.BOT_NAME == "CROSS" and d.get("partial_sold") is not True:
+        # Legacy SIM positions may have provided these operands through
+        # fees_paid and amount. Preserve the values used for this booking
+        # before those two fields are changed by the partial exit.
+        updates["initial_entry_fee"] = initial_entry_fee
+        updates["original_amount"] = original_amount
+
     if d.get("entry_funding_window_unverified") is True:
 
         updates["funding_paid"] = d["funding_paid"]
@@ -2866,6 +2914,29 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
     try:
 
+        if state_persisted is True and cross_partial_depth is not None:
+            try:
+                from trading.cross_sim_exit_depth import publish_exit_depth
+
+                _, levels, opposite, receipt, observed_at = cross_partial_depth
+                publish_exit_depth(self, partial_trade, symbol=symbol_full, side=cross_side, amount=cross_amount,
+                                   depth=levels, opposite=opposite, receipt=receipt, filled_ms=observed_at,
+                                   entry_fee=prop_entry_fee, fee_rate=simulated_fee_rate)
+            except Exception:
+                pass  # Optional evidence cannot veto accounting.
+        if state_persisted is True and getattr(self, "_futures_sim_close_build", None) is not None:
+            try:
+                from trading.futures_sim_close_build import publish_futures_sim_close_origin
+
+                publish_futures_sim_close_origin(self, partial_trade, is_partial=True)
+            except Exception:
+                pass  # Optional process evidence cannot veto accounting.
+        if state_persisted is True and funding_schedule:
+            try:
+                from trading.cross_sim_funding_schedule import publish_schedule
+                publish_schedule(self.ex.id, funding_evidence, funding_schedule)
+            except Exception:
+                pass  # Optional evidence cannot veto partial accounting.
         accounting_ok = invoke_original_port(self, 'service.save_partial_trade', save_trade_db, (), partial_trade) is True
 
     except Exception as e:

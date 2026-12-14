@@ -233,8 +233,25 @@ def require_sqlite_rw_policy(connection, *, deadline=None, close_on_failure=True
     return connection
 
 
+def _connection_safety_options():
+    return (
+        (sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True),
+        (sqlite3.SQLITE_DBCONFIG_TRUSTED_SCHEMA, False),
+    )
+
+
+def verify_sqlite_connection_hardening(connection):
+    """Check connection-local safeguards without running SQL or changing the handle."""
+    for option, expected in _connection_safety_options():
+        if connection.getconfig(option) is not expected:
+            raise SQLiteWritePolicyError("SQLite handle lost required connection hardening")
+
+
 def verify_sqlite_rw_policy(connection, *, deadline=None, retry_busy=False):
     """Check a retained handle without changing an active transaction."""
+    if deadline is not None or retry_busy:
+        remaining_sqlite_timeout(deadline)
+    verify_sqlite_connection_hardening(connection)
     row = _read_policy_pragma(connection, 'PRAGMA main.journal_mode', deadline, retry_busy)
     mode = row[0] if row is not None else None
     if mode == 'wal':
@@ -308,10 +325,7 @@ def harden_sqlite_connection(
     lifecycle owners may retain cleanup responsibility with close_on_failure=False.
     """
     try:
-        for option, expected in (
-            (sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True),
-            (sqlite3.SQLITE_DBCONFIG_TRUSTED_SCHEMA, False),
-        ):
+        for option, expected in _connection_safety_options():
             connection.setconfig(option, expected)
             if connection.getconfig(option) is not expected:
                 raise sqlite3.OperationalError("SQLite connection safety setting was not applied")

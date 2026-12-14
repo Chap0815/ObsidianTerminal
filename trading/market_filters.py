@@ -16,6 +16,7 @@ import requests
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import nullcontext
+from trading.futures_market_observation import active_futures_market_capture
 from typing import Optional
 from dotenv import load_dotenv
 from core.constants import (
@@ -898,6 +899,7 @@ def get_market_regime(exchange, *, deadline_monotonic=None) -> dict:
 
     check_deadline()
     original_spot_regime=begin_original_spot_regime(exchange)
+    capture = active_futures_market_capture()
     def fetch():
         from core.database import log_market_regime
 
@@ -907,9 +909,10 @@ def get_market_regime(exchange, *, deadline_monotonic=None) -> dict:
             if not ticker_reservation:
                 raise RuntimeError("API budget exhausted before market-regime ticker")
             try:
-                from trading.original_futures_market_capture import observe_original_futures_public_call
                 original_ticker_fetch=exchange.fetch_ticker
-                with observe_original_futures_public_call(exchange,'fetch_ticker',original_ticker_fetch) as native_trace:
+                observer = (nullcontext() if capture is None else
+                            capture.observe_original_futures_public_call(exchange, 'fetch_ticker', original_ticker_fetch))
+                with observer as native_trace:
                     with observe_original_spot_regime_call(original_spot_regime,exchange,'fetch_ticker') as spot_ticker_trace:
                         check_deadline(native_trace)
                         ticker_24h = original_ticker_fetch(symbol)
@@ -957,9 +960,10 @@ def get_market_regime(exchange, *, deadline_monotonic=None) -> dict:
             if not ohlcv_reservation:
                 raise RuntimeError("API budget exhausted before market-regime OHLCV")
             try:
-                from trading.original_futures_market_capture import observe_original_futures_public_call
                 original_daily_fetch=exchange.fetch_ohlcv
-                with observe_original_futures_public_call(exchange,'fetch_ohlcv',original_daily_fetch) as native_trace:
+                observer = (nullcontext() if capture is None else
+                            capture.observe_original_futures_public_call(exchange, 'fetch_ohlcv', original_daily_fetch))
+                with observer as native_trace:
                     with observe_original_spot_regime_call(original_spot_regime,exchange,'fetch_ohlcv') as spot_daily_trace:
                         check_deadline(native_trace)
                         bars = original_daily_fetch(symbol, "1d", limit=9)
@@ -1499,8 +1503,9 @@ def can_buy_now(
 
     try:
         regime_data = get_market_regime(exchange, **options)
-        from trading.original_futures_market_capture import record_original_futures_regime
-        record_original_futures_regime(exchange,regime_data)
+        capture = active_futures_market_capture()
+        if capture is not None:
+            capture.record_original_futures_regime(exchange, regime_data)
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             return False, "Market regime scan deadline expired"
         if not isinstance(regime_data, Mapping):

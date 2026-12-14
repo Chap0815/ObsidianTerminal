@@ -625,10 +625,10 @@ def _physical_number(value, *, positive=False):
     return value
 
 
-def _physical_live_row(host, base, expected, *, record_state=False):
+def _physical_live_row(host, base, expected, *, record_state=False, allow_stopping=False):
     from bot_utils.trade_state import same_position_generation
     from trading.original_persistence_receipts import digest
-    if not is_futrend_physical_scope(host) or host._shutdown_event.is_set():
+    if not is_futrend_physical_scope(host) or (not allow_stopping and host._shutdown_event.is_set()):
         raise ValueError('physical FUTREND LIVE context is unavailable')
     if base in getattr(host, '_close_fragment_recovery_blocked', set()):
         raise ValueError('undurable physical execution recovery barrier is active')
@@ -1038,7 +1038,7 @@ def _fresh_physical_remaining(host, base, position_side, *, with_evidence=False)
 
 
 def retain_futrend_exit_reporting(host, base, row, *, kind, reason,
-                                  trigger_move_pct, liquidation_price, origin):
+                                  trigger_move_pct, liquidation_price, origin, allow_stopping=False):
     """Persist the actual caller's report after durable CID and before submit.
 
     A retained marker is immutable. Recovery without a retained marker records
@@ -1047,7 +1047,7 @@ def retain_futrend_exit_reporting(host, base, row, *, kind, reason,
     from copy import deepcopy
     from trading.futures_physical_close_pending import (FIELD, REPORT_FIELD,
         REPORT_ROW_FIELDS, validate_reporting_intent)
-    current = _physical_live_row(host, base, row)
+    current = _physical_live_row(host, base, row, allow_stopping=allow_stopping)
     _physical_claim_mirror(host, base, current)
     marker = current.get(REPORT_FIELD)
     prefix = 'partial_exit_' if kind == 'partial' else 'full_exit_'
@@ -1076,7 +1076,7 @@ def retain_futrend_exit_reporting(host, base, row, *, kind, reason,
     if _close_call('state.physical_reporting', host.state.update_many, (base, patch),
             {'expected_row': current, 'expected_carrier_revision': current[FIELD]['revision']}) is not True:
         raise ValueError('actual physical reporting intent was not durable')
-    fresh = _physical_live_row(host, base, {**current, **patch})
+    fresh = _physical_live_row(host, base, {**current, **patch}, allow_stopping=allow_stopping)
     _physical_claim_mirror(host, base, fresh)
     return fresh
 
@@ -1202,6 +1202,8 @@ def _submit_bitget_physical_reduce(host, base, row, kind, amount, preflight, *, 
     def before_submit():
         _physical_live_row(host, base, row)
         _physical_claim_mirror(host, base, row)
+        if kind == 'partial' and host._shutdown_event.is_set():
+            raise _BitgetPhysicalNotSent('Bitget physical partial stopped before dispatch')
 
     ack = request('create_order', 'v2/mix/order/place-order', 'POST', params,
                   deadline=deadline, before_submit=before_submit).get('data')
@@ -1587,6 +1589,7 @@ def run_futrend_physical_partial_tp(host, services, base, row, curr,
     unsent_row = None
     try:
         from bot_utils import create_order_with_retry
+        from bot_utils.futures_order import FuturesOrderNotSubmitted
         from bot_utils.trade_state import registry_order_guard, update_many_if_current
         from bot_utils.futures_exits import _check_min_notional
         from config.exchange_config import reduce_only_params, safe_amount_to_precision
@@ -1600,6 +1603,8 @@ def run_futrend_physical_partial_tp(host, services, base, row, curr,
             if not valid:
                 return False
             return recover_futrend_physical_partial_under_lock(host, base, current, log_event)
+        if host._shutdown_event.is_set():
+            return False
         if current.get('partial_sold'):
             return False
         if pos_type != current.get('position_type') or pos_type not in ('LONG', 'SHORT'):
@@ -1641,9 +1646,13 @@ def run_futrend_physical_partial_tp(host, services, base, row, curr,
         # A concurrently retained intent can only be recovered, never resent.
         if not created:
             return recover_futrend_physical_partial_under_lock(host, base, current, log_event)
+        # Finish the local marker so shutdown can undo this exact unsubmitted CID.
         current = retain_futrend_exit_reporting(host, base, current, kind='partial',
             reason='Partial Take-Profit', trigger_move_pct=move_pct,
-            liquidation_price=liquidation_price, origin='trigger')
+            liquidation_price=liquidation_price, origin='trigger', allow_stopping=True)
+        unsent_row = current
+        if host._shutdown_event.is_set():
+            return False
         margin_mode = str(current.get('margin_mode') or host.C('MARGIN_MODE', 'isolated') or 'isolated').lower()
         params = reduce_only_params(position_side='long' if pos_type == 'LONG' else 'short',
             margin_mode=margin_mode, leverage=max(1, int(math.ceil(lev))),
@@ -1662,11 +1671,9 @@ def run_futrend_physical_partial_tp(host, services, base, row, curr,
                     or fresh.get('partial_exit_position_side') != pos_type
                     or fresh.get('partial_exit_mode') != 'LIVE'):
                 return False
-            try:
-                preflight = require_futrend_physical_submit(host, base, fresh, requested)
-            except Exception:
-                unsent_row = fresh
-                raise
+            preflight = require_futrend_physical_submit(host, base, fresh, requested)
+            # Only an explicit pre-dispatch veto can undo the intent from here.
+            unsent_row = None
             if preflight is not None:
                 try:
                     order = _submit_bitget_physical_reduce(host, base, fresh, 'partial', requested, preflight)
@@ -1676,16 +1683,24 @@ def run_futrend_physical_partial_tp(host, services, base, row, curr,
                 if order is None:
                     return False
             else:
-                order = create_order_with_retry(host.ex, full, close_side, requested,
-                    params=params, shutdown_event=host._shutdown_event, max_attempts=1,
-                    action_label='partial-TP ' + base, log_event=log_event)
+                try:
+                    order = create_order_with_retry(host.ex, full, close_side, requested,
+                        params=params, shutdown_event=host._shutdown_event, max_attempts=1,
+                        action_label='partial-TP ' + base, log_event=log_event,
+                        admit_reduce_submission=lambda: not host._shutdown_event.is_set())
+                    if order is None:
+                        raise FuturesOrderNotSubmitted('physical partial dispatch was not admitted')
+                except FuturesOrderNotSubmitted:
+                    unsent_row = fresh
+                    raise
         return checkpoint_futrend_physical_exit(host, base, host.state.get(base), order,
             kind='partial', log_event=log_event)
     except Exception as error:
-        if unsent_row is not None:
-            _clear_proven_unsent_futrend_intent(host, base, unsent_row, 'partial')
         host._log_error('trend physical partial ' + base, error)
         return False
+    finally:
+        if unsent_row is not None:
+            _clear_proven_unsent_futrend_intent(host, base, unsent_row, 'partial')
 
 
 def recover_futrend_physical_partial_under_lock(host, base, row, log_event):

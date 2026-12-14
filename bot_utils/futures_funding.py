@@ -798,6 +798,7 @@ def estimate_funding_paid(ex,
             )
         _model_evidence.update(
             modeled_settlements=n_settlements,
+            schedule_preimage=payload,
             source_sha256=hashlib.sha256(json.dumps(
                 payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
             ).encode("utf-8")).hexdigest(),
@@ -866,7 +867,8 @@ def freeze_funding_close_time(state, symbol: str, row: dict,
 
 def sim_fragment_funding(ex, *, bot_name: str, symbol: str, row: dict,
                          sell_time: str, closed_amount: float, contract_size: float,
-                         is_partial: bool = False, exchange_order_id=None) -> tuple[float, dict]:
+                         is_partial: bool = False, exchange_order_id=None,
+                         schedule_out: dict | None = None) -> tuple[float, dict]:
     """Model only this closed quantity's lifetime; never query real payments.
 
     A fragment held from entry through its own close owes its own notional at
@@ -937,6 +939,10 @@ def sim_fragment_funding(ex, *, bot_name: str, symbol: str, row: dict,
             if row.get("funding_booked_on_partials_known") is True else None
         ),
     )
+    if schedule_out is not None:
+        schedule_out.clear()
+        if known and type(model.get("schedule_preimage")) is dict:
+            schedule_out.update(model["schedule_preimage"])
     return booked, evidence
 
 

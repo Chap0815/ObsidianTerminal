@@ -17,9 +17,11 @@ CLOCK_BOUND_KIND = "exchange_rtt_upper_v1"
 DECISION_CLOCK_KIND = "exchange_rtt_interval_v1"
 FEATURE_POLICY_VERSION = "futures_expectancy_features_v1"
 FEATURE_POLICY_VERSION_V2 = "futures_expectancy_features_consumed_regime_v2"
+FEATURE_POLICY_VERSION_V3 = "futures_expectancy_features_entry_build_v3"
+CROSS_FEATURE_POLICY = "cross_expectancy_features_entry_build_v1"
 MAX_FEATURE_EVIDENCE_BYTES = 8192
-_FEATURES = frozenset(("score", "spread_bps", "funding_rate_pct", "oi_change_pct",
-                       "change_pct", "btc_change_pct"))
+FEATURE_ORDER = ("score", "spread_bps", "funding_rate_pct", "oi_change_pct", "change_pct", "btc_change_pct")
+_FEATURES = frozenset(FEATURE_ORDER)
 
 
 class FeatureContext(TypedDict):
@@ -51,10 +53,18 @@ class FeatureContextV2(FeatureContext):
     consumed_regime: ConsumedRegimeSnapshot
 
 
+class FeatureContextV3(FeatureContextV2):
+    entry_process_build: dict
+
+
+class CrossFeatureContext(FeatureContext):
+    entry_process_build: dict
+
+
 class FeatureFact(TypedDict):
     schema_version: int
     entry_id: str
-    context: FeatureContext | FeatureContextV2
+    context: FeatureContext | FeatureContextV2 | FeatureContextV3 | CrossFeatureContext
     candidate_time: str
     feature_schema_version: int
     features: dict[str, float]
@@ -63,7 +73,7 @@ class FeatureFact(TypedDict):
 class FeatureReceipt(TypedDict):
     schema_version: int
     entry_id: str
-    context: FeatureContext | FeatureContextV2
+    context: FeatureContext | FeatureContextV2 | FeatureContextV3 | CrossFeatureContext
     candidate_time: str
     feature_schema_version: int
     feature_fact_sha256: str
@@ -97,7 +107,7 @@ class FeatureCapsule(TypedDict):
 class FeatureEntryBinding(TypedDict):
     schema_version: int
     entry_id: str
-    context: FeatureContext | FeatureContextV2
+    context: FeatureContext | FeatureContextV2 | FeatureContextV3 | CrossFeatureContext
     feature_fact_sha256: str
     feature_receipt_sha256: str
     entry_pair_facts_sha256: str
@@ -171,7 +181,22 @@ def normalize_consumed_regime_snapshot(value) -> ConsumedRegimeSnapshot:
         "btc_24h", "btc_7d", "bear_7d_threshold", "bull_7d_threshold")}}
 
 
-def normalize_feature_context(value) -> FeatureContext | FeatureContextV2:
+def _normalize_entry_process_build(value, *, cross=False):
+    from trading.futures_sim_entry_build import CROSS_ENTRY_ROLE_NAMES, ENTRY_ROLE_NAMES
+
+    if type(value) is not dict or set(value) != {"deploy_build_id", "deploy_manifest_sha256", "loaded_roles"}:
+        raise ValueError("invalid SIM entry build fields")
+    build_id = value["deploy_build_id"]
+    if type(build_id) is not str or re.fullmatch(r"[a-f0-9]{16}", build_id) is None:
+        raise ValueError("invalid SIM entry deployment id")
+    roles = value["loaded_roles"]
+    if type(roles) is not dict or set(roles) != (CROSS_ENTRY_ROLE_NAMES if cross else ENTRY_ROLE_NAMES):
+        raise ValueError("invalid SIM entry build roles")
+    return dict(deploy_build_id=build_id, deploy_manifest_sha256=_digest(value["deploy_manifest_sha256"]),
+                loaded_roles={name: _digest(digest) for name, digest in roles.items()})
+
+
+def normalize_feature_context(value) -> FeatureContext | FeatureContextV2 | FeatureContextV3 | CrossFeatureContext:
     if type(value) is not dict or type(value.get("schema_version")) is not int:
         raise ValueError("unknown feature context schema")
     version = value["schema_version"]
@@ -183,10 +208,21 @@ def normalize_feature_context(value) -> FeatureContext | FeatureContextV2:
             raise ValueError("feature context keys differ from schema")
         _encoded(value)
         policy = FEATURE_POLICY_VERSION_V2
+    elif version == 3:
+        if set(value) != set(FeatureContextV2.__annotations__) | {"entry_process_build"}:
+            raise ValueError("feature context keys differ from schema")
+        _encoded(value)
+        policy = FEATURE_POLICY_VERSION_V3
+    elif version == 4:
+        if set(value) != set(CrossFeatureContext.__annotations__):
+            raise ValueError("CROSS feature context keys differ from schema")
+        _encoded(value)
+        policy = CROSS_FEATURE_POLICY
     else:
         raise ValueError("unknown feature context schema")
-    if (value["bot_name"] != "FUTURES" or value["mode"] != "SIM"
-            or value["venue"] != "mexc" or value["market_type"] != "swap"
+    venues = ("mexc", "bitget", "binance", "binanceusdm") if version == 4 else ("mexc",)
+    if (value["bot_name"] != ("CROSS" if version == 4 else "FUTURES") or value["mode"] != "SIM"
+            or value["venue"] not in venues or value["market_type"] != "swap"
             or value["feature_policy_version"] != policy
             or value["direction"] not in ("LONG", "SHORT")):
         raise ValueError("unsupported feature evidence scope")
@@ -195,20 +231,34 @@ def normalize_feature_context(value) -> FeatureContext | FeatureContextV2:
             or re.fullmatch(r"[A-Z0-9]{1,24}/USDT:USDT", venue_symbol) is None
             or symbol not in (venue_symbol, venue_symbol.partition("/")[0])):
         raise ValueError("feature symbols do not match bound market")
-    if version == 2:
-        return {**value, "consumed_regime": normalize_consumed_regime_snapshot(value["consumed_regime"])}
-    return dict(value)
+    normalized = dict(value)
+    if version in (2, 3):
+        normalized["consumed_regime"] = normalize_consumed_regime_snapshot(value["consumed_regime"])
+    if version in (3, 4):
+        normalized["entry_process_build"] = _normalize_entry_process_build(value["entry_process_build"], cross=version == 4)
+    return normalized
+
+
+def _feature_names(context, version):
+    if type(version) is int:
+        if context["bot_name"] == "FUTURES" and version == 1:
+            return _FEATURES
+        if context["bot_name"] == "CROSS" and version in (1, 2):
+            from trading.expectancy_telemetry import EXPECTANCY_FEATURE_SCHEMAS
+            return frozenset(EXPECTANCY_FEATURE_SCHEMAS["CROSS"][version])
+    raise ValueError("unknown SIM feature schema")
 
 
 def normalize_feature_fact(value) -> FeatureFact:
     _shape(value, FeatureFact.__annotations__)
     context = normalize_feature_context(value["context"])
-    if type(value["feature_schema_version"]) is not int or value["feature_schema_version"] != 1:
-        raise ValueError("unknown FUTURES feature schema")
+    names = _feature_names(context, value["feature_schema_version"])
     features = value["features"]
-    if type(features) is not dict or set(features) != _FEATURES:
-        raise ValueError("FUTURES feature vector differs from schema")
+    if type(features) is not dict or set(features) != names:
+        raise ValueError("SIM feature vector differs from schema")
     features = {name: _number(number) for name, number in features.items()}
+    if context["bot_name"] == "CROSS" and features["side_sign"] != (1 if context["direction"] == "LONG" else -1):
+        raise ValueError("CROSS feature direction conflict")
     if not 0 <= features["score"] <= 100:
         raise ValueError("feature score is outside its range")
     return {**value, "entry_id": _identity(value["entry_id"]), "context": context,
@@ -229,8 +279,8 @@ def normalize_feature_receipt(value, *, expected_fact_sha256=None, expected_cont
                               expected_entry_id=None) -> FeatureReceipt:
     _shape(value, FeatureReceipt.__annotations__)
     context = normalize_feature_context(value["context"])
-    if (type(value["feature_schema_version"]) is not int or value["feature_schema_version"] != 1
-            or value["clock_bound_kind"] != CLOCK_BOUND_KIND):
+    _feature_names(context, value["feature_schema_version"])
+    if value["clock_bound_kind"] != CLOCK_BOUND_KIND:
         raise ValueError("unproven feature clock or feature schema")
     normalized = {**value, "context": context, "entry_id": _identity(value["entry_id"]),
                   "candidate_time": _stamp(value["candidate_time"]),
@@ -317,7 +367,7 @@ def build_feature_entry_binding(capsule, *, entry_pair_facts_sha256) -> FeatureE
 def feature_capsule_for_pending(pending) -> FeatureCapsule | None:
     """Decode optional research evidence without invalidating financial WALs."""
     try:
-        if (type(pending) is not dict or pending.get("bot_name") != "FUTURES"
+        if (type(pending) is not dict or pending.get("bot_name") not in ("FUTURES", "CROSS")
                 or type(pending.get("version")) is not int or pending["version"] != 1
                 or pending.get("side") not in ("buy", "sell")):
             return None
@@ -325,7 +375,7 @@ def feature_capsule_for_pending(pending) -> FeatureCapsule | None:
         capsule = normalize_feature_capsule(pending.get("feature_capsule_v1"),
             expected_entry_id=_identity(pending.get("entry_id")), expected_fill_time_ms=fill_ms)
         context = capsule["prefill"]["receipt"]["context"]
-        if (context["venue_symbol"] != pending.get("symbol")
+        if (context["bot_name"] != pending["bot_name"] or context["venue_symbol"] != pending.get("symbol")
                 or context["direction"] != ("LONG" if pending["side"] == "buy" else "SHORT")):
             return None
         return capsule

@@ -920,6 +920,72 @@ def _flatten_without_accounting(**kw):
         )
 
 
+def _emergency_ticker_price(ex, sym, symbol_full, ticker_cache, log_event):
+    """Try the critical cached and direct ticker before stored prices."""
+    curr = 0.0
+    if ticker_cache is not None:
+        try:
+            ticker = ticker_cache.get(
+                ex, symbol_full, timeout=5.0, critical=True
+            )
+            if not explicit_trade_symbol_matches(ticker, symbol_full):
+                raise ValueError(
+                    "cached emergency futures ticker changed requested symbol"
+                )
+            curr = _positive_finite_or_zero(ticker.get("last"))
+            if curr <= 0:
+                curr = _positive_finite_or_zero(ticker.get("close"))
+        except Exception as cache_error:
+            log_event(
+                f"  Price (cached) for {sym} unavailable "
+                f"({type(cache_error).__name__}) - trying direct fetch",
+                "WARN",
+            )
+    if curr <= 0:
+        try:
+            price_reservation = try_consume_api_call(
+                "futures_emergency_exit_fetch_ticker",
+                critical=True,
+                return_reservation=True,
+            )
+        except Exception as gate_error:
+            log_event(
+                f"  Price (direct) for {sym} unavailable: "
+                f"API budget gate failed ({type(gate_error).__name__})",
+                "WARN",
+            )
+            price_reservation = None
+        if price_reservation:
+            try:
+                ticker = ex.fetch_ticker(symbol_full)
+                if not explicit_trade_symbol_matches(ticker, symbol_full):
+                    raise ValueError(
+                        "emergency futures ticker changed requested symbol"
+                    )
+                curr = _positive_finite_or_zero(ticker.get("last"))
+                if curr <= 0:
+                    curr = _positive_finite_or_zero(ticker.get("close"))
+                if curr <= 0:
+                    raise ValueError(
+                        "emergency futures ticker returned no positive price"
+                    )
+            except Exception as direct_price_error:
+                if isinstance(price_reservation, ApiCallReservation):
+                    try:
+                        record_api_error(
+                            "futures_emergency_exit_fetch_ticker",
+                            price_reservation,
+                        )
+                    except Exception:
+                        pass
+                log_event(
+                    f"  Price (direct) for {sym} unavailable "
+                    f"({type(direct_price_error).__name__})",
+                    "WARN",
+                )
+    return curr
+
+
 def _close_single_position_impl(*,
                               sym: str,
                               d: dict,
@@ -992,68 +1058,7 @@ def _close_single_position_impl(*,
                     "close fragment recovery state invalid",
                 )
 
-        # Price fallback chain
-        curr = 0.0
-        if ticker_cache is not None:
-            try:
-                ticker = ticker_cache.get(
-                    ex, symbol_full, timeout=5.0, critical=True
-                )
-                if not explicit_trade_symbol_matches(ticker, symbol_full):
-                    raise ValueError(
-                        "cached emergency futures ticker changed requested symbol"
-                    )
-                curr = _positive_finite_or_zero(ticker.get("last"))
-                if curr <= 0:
-                    curr = _positive_finite_or_zero(ticker.get("close"))
-            except Exception as cache_error:
-                log_event(
-                    f"  Price (cached) for {sym} unavailable "
-                    f"({type(cache_error).__name__}) - trying direct fetch",
-                    "WARN",
-                )
-        if curr <= 0:
-            try:
-                price_reservation = try_consume_api_call(
-                    "futures_emergency_exit_fetch_ticker",
-                    critical=True,
-                    return_reservation=True,
-                )
-            except Exception as gate_error:
-                log_event(
-                    f"  Price (direct) for {sym} unavailable: "
-                    f"API budget gate failed ({type(gate_error).__name__})",
-                    "WARN",
-                )
-                price_reservation = None
-            if price_reservation:
-                try:
-                    ticker = ex.fetch_ticker(symbol_full)
-                    if not explicit_trade_symbol_matches(ticker, symbol_full):
-                        raise ValueError(
-                            "emergency futures ticker changed requested symbol"
-                        )
-                    curr = _positive_finite_or_zero(ticker.get("last"))
-                    if curr <= 0:
-                        curr = _positive_finite_or_zero(ticker.get("close"))
-                    if curr <= 0:
-                        raise ValueError(
-                            "emergency futures ticker returned no positive price"
-                        )
-                except Exception as direct_price_error:
-                    if isinstance(price_reservation, ApiCallReservation):
-                        try:
-                            record_api_error(
-                                "futures_emergency_exit_fetch_ticker",
-                                price_reservation,
-                            )
-                        except Exception:
-                            pass
-                    log_event(
-                        f"  Price (direct) for {sym} unavailable "
-                        f"({type(direct_price_error).__name__})",
-                        "WARN",
-                    )
+        curr = _emergency_ticker_price(ex, sym, symbol_full, ticker_cache, log_event)
         if curr <= 0:
             curr = _positive_finite_or_zero(d.get("last_price", 0))
         used_entry_fallback = False

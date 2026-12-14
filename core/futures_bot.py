@@ -89,6 +89,7 @@ _SIM_TCA_ARRIVAL_ERRORS = {
     "capture_contract_size_unavailable": "ContractSizeUnavailable",
     "entry_orderbook_unavailable": "EntryOrderBookUnavailable",
     "entry_orderbook_depth_unqualified": "EntryOrderBookDepthUnqualified",
+    "entry_orderbook_time_unverified": "EntryOrderBookTimeUnverified",
 }
 
 
@@ -388,6 +389,13 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 )
                 from trading.candidate_feature_evidence import feature_capsule_for_pending
                 feature_capsule = feature_capsule_for_pending(pending)
+                if feature_capsule is not None:
+                    entry_build = feature_capsule["prefill"]["receipt"]["context"].get("entry_process_build")
+                    if entry_build is not None:
+                        from trading.futures_sim_entry_build import observe_futures_sim_entry_build
+
+                        if observe_futures_sim_entry_build(self, "state_tca_finalize") != entry_build:
+                            feature_capsule = None
 
                 capture_simulated_entry_tca(
                     exchange=self.ex,
@@ -2371,7 +2379,7 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                                   set_structured_log_dir, load_j)
         from core.database import (init_db, get_futures_state,
                                     remove_futures_state, set_metrics_sim_mode)
-        from core.runtime_status import get_build_info, write_runtime_status
+        from core.runtime_status import PROJECT_ROOT, get_build_info, write_runtime_status
         from trading.risk_manager import validate_config_or_die
         from config.telegram_config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
         from core.logger import send_telegram
@@ -2399,6 +2407,26 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         set_metrics_sim_mode(self.simulation)   # pin SIM/LIVE metrics namespace
         set_structured_log_dir(self.LOG_DIR)
         build_info = get_build_info()
+        if self.BOT_NAME == "FUTURES" and self.simulation:
+            from trading.futures_sim_entry_build import bind_futures_sim_entry_build
+
+            self._futures_sim_entry_build = bind_futures_sim_entry_build(self, PROJECT_ROOT, build_info)
+            try:
+                from trading.futures_sim_close_build import bind_futures_sim_close_build
+
+                self._futures_sim_close_build = bind_futures_sim_close_build(self, PROJECT_ROOT, build_info)
+            except Exception:
+                self._futures_sim_close_build = None
+        elif self.BOT_NAME == "CROSS" and self.simulation:
+            try:
+                from trading.futures_sim_entry_build import bind_cross_sim_builds
+
+                (self._cross_sim_entry_build, self._cross_sim_exit_build,
+                 self._cross_sim_booking_build, self._cross_sim_partial_exit_build) = bind_cross_sim_builds(
+                    self, PROJECT_ROOT, build_info, include_partial=True)
+            except Exception:
+                self._cross_sim_entry_build = self._cross_sim_exit_build = self._cross_sim_booking_build = None
+                self._cross_sim_partial_exit_build = None
         write_runtime_status = partial(
             write_runtime_status, build_info=build_info
         )
@@ -2994,8 +3022,12 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                             "futures load_markets API budget exhausted"
                         )
                     try:
-                        from trading.original_futures_market_capture import observe_original_futures_catalog
-                        with observe_original_futures_catalog(self,raw_ex):
+                        if getattr(self, "_original_futures_market_catalog_enabled", False) is True:
+                            from trading.original_futures_market_capture import observe_original_futures_catalog
+
+                            with observe_original_futures_catalog(self, raw_ex):
+                                raw_ex.load_markets()
+                        else:
                             raw_ex.load_markets()
                         if hasattr(raw_ex, "markets"):
                             market_snapshot = raw_ex.markets
@@ -3182,8 +3214,10 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 market_startup_primary = original_cleanup_control
                 raise
             finally:
-                from trading.original_futures_market_capture import finish_original_futures_startup_market
-                finish_original_futures_startup_market(self,primary=market_startup_primary)
+                if getattr(self, "_original_futures_market_startup_state", None) is not None:
+                    from trading.original_futures_market_capture import finish_original_futures_startup_market
+
+                    finish_original_futures_startup_market(self, primary=market_startup_primary)
 
     #  Shutdown 
 
@@ -3836,8 +3870,8 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             send_telegram=send_telegram,
             remove_futures_state=remove_futures_state,
             **({"authorized_close_generations": scope} if scope is not None else {}),
-            **({"owner_close": self._close_shutdown_position_locked}
-               if self.simulation is False and self.BOT_NAME in {"FUTURES", "CROSS"} else {}),
+             **({"owner_close": self._close_shutdown_position_locked}
+                if self.BOT_NAME == "CROSS" or (self.BOT_NAME == "FUTURES" and self.simulation is False) else {}),
             **({"close_block_reason": close_block_reason} if close_block_reason is not None else {}),
             reduce_only_params=reduce_only_params,
             error_logger=self._log_error,

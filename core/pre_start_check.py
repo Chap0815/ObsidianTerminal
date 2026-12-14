@@ -1166,7 +1166,9 @@ def _check_cross_risk_start(simulation: bool, *, recovery: bool,
                        f"CROSS {mode}: risk history unverified. Check recovery before rebalancing.")]
     return [_issue("error", "cross_risk_epoch_required",
                    f"CROSS {mode}: risk history missing or bound to another mode or account. "
-                   "Run the CROSS risk epoch check with the terminal stopped.")]
+                   "Stop all bots and close the launcher before checking eligibility. "
+                   f"From the installation directory, run .\\python\\python.exe -m tools.reset_cross_risk_epoch --mode {mode}. "
+                   "The command only checks eligibility.")]
 
 
 def _check_state_and_claims(bot_name: str | None,

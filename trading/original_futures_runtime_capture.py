@@ -4,7 +4,7 @@ Contracts, contract size and entry margin retain their swap units. Public
 funding-rate observations are never private funding-payment labels.
 """
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 import inspect
 import json
 import math
@@ -46,6 +46,7 @@ class _Pending(OriginalFuturesObservation):pass
 @dataclass(frozen=True,slots=True)
 class OriginalFuturesFacts:
     canonical_bytes:bytes
+    market_reference:tuple[str,str]|None=field(default=None,repr=False,compare=False)
     def to_native(self):return json.loads(self.canonical_bytes)
 
 
@@ -81,8 +82,9 @@ def inspect_original_futures_observation(value):
             return OriginalFuturesFacts(raw)
         if kind=='original_futures_market_source_observation_v1':
             inspector,_=_origin(__name__,'_inspect_original_futures_market_origin')
+            market_reference = facts['observation_id'], facts['phase']
             inspector(row[3],facts)
-            return OriginalFuturesFacts(raw)
+            return OriginalFuturesFacts(raw,market_reference=market_reference)
         if kind==_KINDS[2]:
             inspector,_=_origin(__name__,'_inspect_futures_entry_private_origin')
             inspector(row[3],facts)

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import time
 
 
 def _parser():
@@ -21,6 +22,8 @@ def _parser():
     parser.add_argument("--as-of", required=True)
     parser.add_argument("--cost-policy", required=True, choices=("private_account_payments_v1", "private_position_payments_v2",
         "public_settlements_v1", "public_current_rate_schedule_v1", "native_closed_receipt_pit_v1"))
+    parser.add_argument("--finance-snapshot", type=Path,
+        help="Explicit read-only SQLite input for native closed LIVE finance evidence")
     parser.add_argument("--output", type=Path, required=True, help="Fresh offline research directory")
     parser.add_argument("--fit", action="store_true")
     parser.add_argument("--min-train", type=int, default=1000)
@@ -69,16 +72,34 @@ def _artifact_contract(path):
     return result
 
 
+def _require_live_registry_separation(database):
+    from core import database as db
+    from trading.file_paths import checked_path, io_path
+
+    active = checked_path(db.DB_PATH, label="active finance database")
+    if database == active or (io_path(database).exists() and io_path(active).exists()
+                              and io_path(database).samefile(io_path(active))):
+        raise ValueError("LIVE research registry must be separate from the active finance database")
+
+
 def _prepare_paths(args):
     from trading.file_paths import checked_path, io_path
     if not 1 <= len(args.segment) <= 128:
         raise ValueError("original training requires 1..128 explicit receipt segments")
     segments = [checked_path(path, label="original receipt segment") for path in args.segment]
+    finance = None
+    if args.cost_policy == "native_closed_receipt_pit_v1":
+        from core import database as db
+
+        finance = checked_path(args.finance_snapshot or db.DB_PATH, label="original finance snapshot")
+    elif args.finance_snapshot is not None:
+        raise ValueError("finance snapshot requires native closed LIVE finance policy")
+    inputs = segments if finance is None else [*segments, finance]
     identities = []
-    for path in segments:
+    for path in inputs:
         info = io_path(path).stat()
         if not io_path(path).is_file() or info.st_nlink != 1:
-            raise ValueError("original receipt segment must be a regular unaliased file")
+            raise ValueError("original receipt and finance inputs must be regular unaliased files")
         identities.append((info.st_dev, info.st_ino))
     if len(set(identities)) != len(identities):
         raise ValueError("original receipt segment identity repeats")
@@ -88,14 +109,21 @@ def _prepare_paths(args):
         raise ValueError("original research output must be outside the product repository")
     if io_path(output).exists():
         raise FileExistsError("original research output must be fresh")
-    if any(output == source or output in source.parents for source in segments):
-        raise ValueError("original research output overlaps receipt evidence")
+    if any(output == source or output in source.parents for source in inputs):
+        raise ValueError("original research output overlaps input evidence")
     if args.registry_root is not None:
         registry = checked_path(args.registry_root, label="original training registry")
-        database = registry / "data" / "trading_bot.db"
-        if database in segments or output == registry or registry in output.parents or output in registry.parents:
+        database = checked_path(registry / "data" / "trading_bot.db", label="original training registry database")
+        aliases_input = False
+        if io_path(database).exists():
+            registered = io_path(database).stat()
+            aliases_input = (registered.st_dev, registered.st_ino) in identities
+        if (database in inputs or aliases_input or output == registry
+                or registry in output.parents or output in registry.parents):
             raise ValueError("research output, registry and native receipts must be separate")
-    return segments, output, identities
+        if args.mode == "LIVE":
+            _require_live_registry_separation(database)
+    return segments, finance, inputs, output, identities
 
 
 def _export_digest(output, exports):
@@ -184,32 +212,29 @@ def _ui_observer(args, segments, output):
 
 
 
-@contextmanager
-def _actual_finance_connection():
-    """Use and close the original thread-owned DB handle for explicit PIT research."""
+def _actual_finance_connection(snapshot=None):
     from core import database as finance_db
-    connection=finance_db.get_connection()
-    if connection.in_transaction:
-        raise ValueError('actual original idle finance connection required')
-    primary=None
-    try:
-        connection.execute('PRAGMA query_only=ON')
-        yield connection
-    except BaseException as error:
-        primary=error
-        raise
-    finally:
-        try:
-            if finance_db.close_thread_local_conn() is not True:
-                raise RuntimeError('actual original finance connection cleanup unconfirmed')
-        except BaseException as failure:
-            if primary is None:raise
-            try:BaseException.add_note(primary,'Finance connection cleanup: '+type(failure).__name__)
-            except BaseException:pass
+
+    return finance_db.read_only_training_finance_connection(
+        finance_db.DB_PATH if snapshot is None else snapshot)
+
+@contextmanager
+def _open_receipt_snapshot(path, *, live):
+    from sqlite_safety import _preflight_write_file, harden_sqlite_connection
+    from trading.file_paths import io_path, sqlite_file_uri
+
+    if live:
+        # Read-only SQLite can still create or update WAL shared-memory files.
+        _preflight_write_file(io_path(path), time.monotonic() + 1.0)
+    with closing(sqlite3.connect(sqlite_file_uri(path, mode="ro"), uri=True, timeout=1.0)) as conn:
+        harden_sqlite_connection(conn, close_on_failure=False)
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        yield conn
+
 
 def main(argv=None):
-    from sqlite_safety import harden_sqlite_connection
-    from trading.file_paths import checked_path, io_path, sqlite_file_uri
+    from trading.file_paths import checked_path, io_path
     from trading.original_futrend_training import train_original_futrend, _sources_for_policy
     from tools.simulation_workspace import _atomic_write
     args = _parser().parse_args(argv)
@@ -224,7 +249,7 @@ def main(argv=None):
     if args.scope_version == 2:
         from trading.original_futrend_training import _scope
         selected_scope = _scope(dict(selected_scope, scope_version=2))
-    segments, output, identities = _prepare_paths(args)
+    segments, finance, inputs, output, identities = _prepare_paths(args)
     declaration = None if args.artifact_contract is None else _artifact_contract(args.artifact_contract)
     as_of = datetime.fromisoformat(args.as_of.replace("Z", "+00:00"))
     fit_observations = []
@@ -233,28 +258,22 @@ def main(argv=None):
         strict_options = dict(raw_feature_mode=args.raw_feature_mode, raw_policy_sha256=args.raw_policy_sha256)
         if args.fit:
             strict_options["fit_observation_callback"] = fit_observations.append
-    with _ui_observer(args, segments, output) as observed, ExitStack() as stack:
-        connections = []
-        for path in segments:
-            conn = harden_sqlite_connection(sqlite3.connect(sqlite_file_uri(path, mode="ro"),
-                uri=True, timeout=1.))
-            stack.callback(conn.close)
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("BEGIN")
-            connections.append(conn)
-        finance_connection = (stack.enter_context(_actual_finance_connection())
-            if args.cost_policy == 'native_closed_receipt_pit_v1' else None)
-        report = train_original_futrend(connections,
-            scope=selected_scope,
-            as_of=as_of, cost_policy=args.cost_policy, fit=args.fit,
-            min_train=args.min_train, test_size=args.test_size, purge_seconds=args.purge_seconds,
-            ridge=args.ridge, calibration_fraction=args.calibration_fraction,
-            min_calibration=args.min_calibration, registry_root=args.registry_root, trial_id=args.trial_id,
-            finance_connection=finance_connection, **strict_options)
-        for path, identity in zip(segments, identities):
-            current = io_path(checked_path(path, label="original receipt segment")).stat()
+    with _ui_observer(args, inputs, output) as observed:
+        with ExitStack() as stack:
+            connections = [stack.enter_context(_open_receipt_snapshot(path, live=args.mode == "LIVE"))
+                           for path in segments]
+            finance_connection = stack.enter_context(_actual_finance_connection(finance)) if finance is not None else None
+            report = train_original_futrend(connections,
+                scope=selected_scope,
+                as_of=as_of, cost_policy=args.cost_policy, fit=args.fit,
+                min_train=args.min_train, test_size=args.test_size, purge_seconds=args.purge_seconds,
+                ridge=args.ridge, calibration_fraction=args.calibration_fraction,
+                min_calibration=args.min_calibration, registry_root=args.registry_root, trial_id=args.trial_id,
+                finance_connection=finance_connection, **strict_options)
+        for path, identity in zip(inputs, identities, strict=True):
+            current = io_path(checked_path(path, label="original training input")).stat()
             if (current.st_dev, current.st_ino) != identity:
-                raise ValueError("original receipt segment was replaced during training")
+                raise ValueError("original training input was replaced during training")
         encoded = json.dumps(report, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if _sources_for_policy(args.cost_policy) != report["sources"]:
             raise ValueError("original training source changed before export")

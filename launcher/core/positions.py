@@ -385,7 +385,7 @@ def _persist_launcher_spot_exit_fields(trades_file: str, all_rows: dict,
 
 
 def _checkpoint_launcher_entry_basis_claim(bot_name, symbol, row) -> bool:
-    from bot_utils.trade_state import _CLAIM_EXTRA_FIELDS, _normalize_position_row
+    from bot_utils.trade_state import _claim_extra_fields_for, _normalize_position_row
     from core.database import open_position_claim_generation_conflicts, upsert_open_position
     is_futures = str(row.get("position_type") or "SPOT").upper() != "SPOT"
     normalized, rejection = _normalize_position_row(row, is_futures=is_futures)
@@ -402,7 +402,7 @@ def _checkpoint_launcher_entry_basis_claim(bot_name, symbol, row) -> bool:
         invested_usdt=normalized.get("invested_usdt"),
         position_type=normalized.get("position_type", "SPOT"),
         leverage=normalized.get("leverage", 1.0), state="OPEN",
-        extra={key: normalized[key] for key in _CLAIM_EXTRA_FIELDS if key in normalized},
+        extra={key: normalized[key] for key in _claim_extra_fields_for(bot_name, normalized) if key in normalized},
         preserve_existing_generation=True,
     ) is True
 
@@ -626,6 +626,11 @@ def _clamp_sim_cross_close_costs(
         entry_fee = expected_side_fee
     if exit_fee < 0 or exit_fee > max_side_fee:
         exit_fee = expected_side_fee
+
+    # Two individually plausible sides can exceed the DB's combined
+    # limit. Apply the same SIM estimate before freezing the first WAL.
+    if entry_fee + exit_fee > max(0.25, notional * 0.02):
+        entry_fee = exit_fee = expected_side_fee
 
     max_funding = notional * 0.20
     if abs(funding_for_close) > max_funding:
@@ -2514,11 +2519,27 @@ def _direct_close_remaining_futures(
                 pending_margin = _positive_finite(
                     p.get("margin_usdt") or p.get("invested_usdt"))
                 pending_leverage = _positive_finite(p.get("leverage", 1.0))
-                has_frozen_liq = (bot_name == "FUTURES" and sim_only
+                has_frozen_liq = ((bot_name == "FUTURES" and sim_only or cross_sim or cross_live)
                                   and "accounting_pending_liquidation_price" in pending_retry_state)
                 frozen_liq = pending_retry_state.get("accounting_pending_liquidation_price")
-                pending_liq = (_finite_float(frozen_liq) if has_frozen_liq
-                               else _non_negative_finite(p.get("liquidation_price", 0.0)))
+                if has_frozen_liq and (cross_sim or cross_live):
+                    if cross_sim and any(
+                        type(pending_retry_state.get(key)) not in (int, float)
+                        for key in ("accounting_pending_fees_usdt", "accounting_pending_funding_paid")
+                    ):
+                        failed_syms.append(sym)
+                        failed_position_updates[sym] = pending_retry_state
+                        log("error", f"{sym}: incomplete frozen CROSS SIM costs")
+                        continue
+                    if frozen_liq is not None and type(frozen_liq) not in (int, float):
+                        failed_syms.append(sym)
+                        failed_position_updates[sym] = pending_retry_state
+                        log("error", f"{sym}: invalid frozen CROSS liquidation price")
+                        continue
+                    pending_liq = _non_negative_finite(frozen_liq)
+                else:
+                    pending_liq = (_finite_float(frozen_liq) if has_frozen_liq
+                                   else _non_negative_finite(p.get("liquidation_price", 0.0)))
                 pending_funding = _finite_float(
                     0.0 if p.get("accounting_pending_funding_paid") is None
                     else p.get("accounting_pending_funding_paid"))
@@ -2705,6 +2726,11 @@ def _direct_close_remaining_futures(
                     repaired_fees != pending_fees
                     or repaired_funding != pending_funding
                 ):
+                    if has_frozen_liq:
+                        failed_syms.append(sym)
+                        failed_position_updates[sym] = pending_retry_state
+                        log("error", f"{sym}: invalid frozen CROSS SIM costs")
+                        continue
                     log(
                         "warn",
                         f"{sym}: repaired rejected CROSS SIM pending costs "
@@ -2750,6 +2776,10 @@ def _direct_close_remaining_futures(
                     giveback_pct=pending_giveback,
                     mode_is_sim=sim_only,
                 )
+                if cross_sim or cross_live:
+                    for field in ("entry_quality_score", "entry_quality_label", "entry_quality_reasons"):
+                        if "accounting_pending_" + field in pending_retry_state:
+                            pending_kwargs[field] = pending_retry_state["accounting_pending_" + field]
                 if CROSS_CLOSE_FIELD in p:
                     pending_kwargs["cross_close_evidence"] = p[CROSS_CLOSE_FIELD]
                 if not sim_only and not manual_state.update_many(
@@ -3006,7 +3036,8 @@ def _direct_close_remaining_futures(
                 ),
             )
             if amount > 0 and curr > 0:
-                exit_fee = amount * contract_size * curr * taker_fee
+                # CROSS paper amounts already represent base coins.
+                exit_fee = amount * (1.0 if cross_sim else contract_size) * curr * taker_fee
             else:
                 exit_fee = notional * taker_fee
             entry_fee, exit_fee, funding_for_close = _clamp_sim_cross_close_costs(
@@ -3236,6 +3267,16 @@ def _direct_close_remaining_futures(
                 continue
             p["funding_close_time"] = sell_time
             funding_evidence = None
+            manual_operands = {}
+            if cross_sim or cross_live:
+                # Preserve exactly the operands of the manual INSERT. NULL
+                # and 0.0 are distinct in the generation's dedup payload.
+                manual_operands.update(
+                    accounting_pending_liquidation_price=p["liquidation_price"],
+                    accounting_pending_entry_quality_score=None,
+                    accounting_pending_entry_quality_label=None,
+                    accounting_pending_entry_quality_reasons=None,
+                )
             funding_resolution = {}
             if not sim_only:
                 from bot_utils.futures_funding import live_close_funding_evidence
@@ -3252,6 +3293,7 @@ def _direct_close_remaining_futures(
                 if exact_funding is None:
                     retry_state = _failed_futures_state(p)
                     retry_state.update({
+                        **manual_operands,
                         "accounting_pending": True,
                         "accounting_pending_funding_unverified": True,
                         "accounting_pending_reason": reason,
@@ -3324,8 +3366,8 @@ def _direct_close_remaining_futures(
                     exchange_order_id=exchange_order_id,
                 )
                 pnl_usdt = round(notional * price_move / 100.0 - entry_fee - exit_fee - funding_for_close, 2)
-            accounting_wal = {
-                "buy_time": buy_time,
+            trade_wal = {
+                **manual_operands,
                 "accounting_pending": True,
                 "accounting_pending_reason": reason,
                 "accounting_pending_sell_price": curr,
@@ -3337,6 +3379,10 @@ def _direct_close_remaining_futures(
                 "accounting_pending_funding_evidence": funding_evidence,
                 "accounting_pending_exchange_order_id": exchange_order_id,
                 "accounting_pending_mode_is_sim": sim_only,
+            }
+            accounting_wal = {
+                **trade_wal,
+                "buy_time": buy_time,
                 "entry_funding_window_unverified": False,
                 "accounting_pending_funding_unverified": False,
             }
@@ -3375,19 +3421,7 @@ def _direct_close_remaining_futures(
                     _failed_futures_state(p) if not sim_only
                     else _json_state_from_futures_row(p)
                 )
-                retry_state.update({
-                    "accounting_pending": True,
-                    "accounting_pending_reason": reason,
-                    "accounting_pending_sell_price": curr,
-                    "accounting_pending_sell_time": sell_time,
-                    "accounting_pending_profit_pct": price_move,
-                    "accounting_pending_profit_usdt": pnl_usdt,
-                    "accounting_pending_fees_usdt": entry_fee + exit_fee,
-                    "accounting_pending_funding_paid": funding_for_close,
-                    "accounting_pending_funding_evidence": funding_evidence,
-                    "accounting_pending_mode_is_sim": sim_only,
-                    "accounting_pending_exchange_order_id": exchange_order_id,
-                })
+                retry_state.update(trade_wal)
                 failed_position_updates[sym] = retry_state
                 continue
             booked_state = None

@@ -239,13 +239,44 @@ def get_offset_age_seconds() -> float | None:
     return max(0.0, age)
 
 
-def now_ms() -> float:
+def try_exchange_observation_ms() -> float | None:
+    """Sample the exchange anchor for optional evidence without waiting or using OS time."""
+    if not _lock.acquire(blocking=False):
+        return None
+    try:
+        if not _have_offset or _anchor_epoch_ms is None or _anchor_monotonic is None:
+            return None
+        observed = float(time.monotonic())
+        upper, _ = _availability_bound_at_locked(observed)
+        if upper is None or _availability_lower_epoch_ms is None or observed < _anchor_monotonic:
+            return None
+        lower = _availability_lower_epoch_ms + (observed - _availability_upper_monotonic) * 1000.0
+        sample = _anchor_epoch_ms + (observed - _anchor_monotonic) * 1000.0
+        return sample if 0 < sample and lower <= sample <= upper else None
+    except Exception:
+        return None
+    finally:
+        _lock.release()
+
+
+def now_ms(*, deadline_monotonic: float | None = None) -> float:
     """Exchange-anchored epoch milliseconds immune to later wall-clock jumps."""
-    with _lock:
+    if deadline_monotonic is None:
+        _lock.acquire()
+    else:
+        remaining = deadline_monotonic - time.monotonic()
+        if (not math.isfinite(remaining) or remaining <= 0
+                or not _lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))):
+            raise TimeoutError("exchange clock deadline elapsed")
+    try:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise TimeoutError("exchange clock deadline elapsed")
         anchored = _have_offset
         offset_ms = _offset_ms if anchored else 0.0
         anchor_epoch_ms = _anchor_epoch_ms
         anchor_monotonic = _anchor_monotonic
+    finally:
+        _lock.release()
     if (
         anchored
         and anchor_epoch_ms is not None
@@ -261,14 +292,16 @@ def now_ms() -> float:
     return time.time() * 1000.0 + offset_ms
 
 
-def now_utc() -> datetime:
+def now_utc(*, deadline_monotonic: float | None = None) -> datetime:
     """Exchange-anchored timezone-aware UTC datetime."""
-    return datetime.fromtimestamp(now_ms() / 1000.0, tz=timezone.utc)
+    value = now_ms() if deadline_monotonic is None else now_ms(deadline_monotonic=deadline_monotonic)
+    return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc)
 
 
-def utc_now_str(fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+def utc_now_str(fmt: str = "%Y-%m-%d %H:%M:%S", *, deadline_monotonic: float | None = None) -> str:
     """Exchange-anchored UTC timestamp string (default '%Y-%m-%d %H:%M:%S')."""
-    return now_utc().strftime(fmt)
+    value = now_utc() if deadline_monotonic is None else now_utc(deadline_monotonic=deadline_monotonic)
+    return value.strftime(fmt)
 
 
 def backtest_asof_ms():

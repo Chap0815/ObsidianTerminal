@@ -34,12 +34,29 @@ from typing import Any
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
-_ISOLATED_NATIVE_IMPORT_SMOKE = (
-    "import os\n"
-    "if os.environ.get('SSLKEYLOGFILE'):\n"
-    "    raise RuntimeError('TLS key logging must be disabled before native imports')\n"
-    "import aiohttp; import ccxt.pro; import portalocker\n"
-)
+_ISOLATED_NATIVE_IMPORT_SMOKE = r"""
+import os
+import sys
+
+if os.environ.get('SSLKEYLOGFILE'):
+    raise RuntimeError('TLS key logging must be disabled before native imports')
+
+if os.name == 'nt':
+    # Imports run inside the deep recovery workspace before the runtime is moved.
+    def extended_path(path):
+        if not os.path.isabs(path) or path.startswith(('\\\\?\\', '\\\\.\\')):
+            return path
+        path = os.path.normpath(path)
+        if path.startswith('\\\\'):
+            return '\\\\?\\UNC\\' + path[2:]
+        return '\\\\?\\' + path
+
+    sys.path[:] = [extended_path(path) for path in sys.path]
+
+import aiohttp
+import ccxt.pro
+import portalocker
+"""
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 

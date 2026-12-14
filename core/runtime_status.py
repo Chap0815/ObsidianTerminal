@@ -50,7 +50,7 @@ _SPOT_HEALTH_SOURCES = (
 _DEGRADATION_SOURCES = (
     "clock_health", *dict.fromkeys((*_FUTURES_HEALTH_SOURCES, *_SPOT_HEALTH_SOURCES)), "runtime_health",
 )
-_CROSS_REBALANCE_OUTCOMES = ("applied", "deferred", "incomplete")
+_CROSS_REBALANCE_OUTCOMES = ("applied", "deferred", "incomplete", "waiting_epoch_slot")
 _BUILD_ID_CHARS = 16
 _BUILD_CREATED_AT_MAX_CHARS = 128
 _BUILD_SOURCE_MAX_CHARS = 64

@@ -183,14 +183,16 @@ def _original_futrend_snapshots(options, registry_root):
     These are explicit caller snapshots, not complete namespace admission or an
     atomic filesystem/whole-account snapshot. The Suite reads the handles once.
     """
-    import sqlite3
     import stat
-    from sqlite_safety import harden_sqlite_connection
-    from trading.file_paths import checked_path, io_path, sqlite_file_uri
+    from tools.original_futrend_train import _open_receipt_snapshot, _require_live_registry_separation
+    from trading.file_paths import checked_path, io_path
     segments = tuple(checked_path(path, label="original receipt segment")
                      for path in options["segments"])
     registry = checked_path(registry_root, label="original research registry")
-    database = registry / "data" / "trading_bot.db"
+    database = checked_path(registry / "data" / "trading_bot.db", label="original research registry database")
+    live = options.get("scope", {}).get("mode") == "LIVE"
+    if live:
+        _require_live_registry_separation(database)
     identities = []
     for path in segments:
         info = io_path(path).stat()
@@ -214,16 +216,9 @@ def _original_futrend_snapshots(options, registry_root):
                 raise ValueError("original receipt segment was replaced during research")
 
     with ExitStack() as stack:
-        connections = []
-        for path in segments:
-            conn = sqlite3.connect(sqlite_file_uri(path, mode="ro"), uri=True, timeout=1.)
-            stack.callback(conn.close)
-            harden_sqlite_connection(conn, close_on_failure=False)
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("BEGIN")
-            connections.append(conn)
+        connections = tuple(stack.enter_context(_open_receipt_snapshot(path, live=live)) for path in segments)
         recheck()
-        yield tuple(connections), recheck
+        yield connections, recheck
         recheck()
 
 
@@ -244,6 +239,13 @@ def _parser() -> argparse.ArgumentParser:
         "--root", type=Path, default=Path(__file__).resolve().parents[1]
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    cross = sub.add_parser("observed-cross-sim", help="read-only CROSS SIM booking and execution coverage")
+    cross.add_argument("--venue", required=True)
+    cross.add_argument("--as-of", type=_booked_timestamp, required=True,
+                       help="cutoff for booking and entry witnesses, ISO timestamp with timezone")
+    cross.add_argument("--slot-start", type=_booked_timestamp, help="inclusive UTC slot window start")
+    cross.add_argument("--slot-end", type=_booked_timestamp, help="exclusive UTC slot window end")
 
     status = sub.add_parser("status", help="read-only readiness and data report")
     status.add_argument("--minimum-cost-samples", type=_positive_int, default=50)
@@ -376,6 +378,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("run-experiments --trial-id must be at most 87 characters (unit suffix reserved)")
             original_options = _original_futrend_options(args)
         root = _real_project_root(args.root)
+        if args.command == "observed-cross-sim":
+            from trading.observed_cross_sim_campaign import summarize_observed_cross_sim
+            if (args.slot_start is None) != (args.slot_end is None):
+                raise ValueError("observed-cross-sim requires --slot-start and --slot-end together")
+            slot_window = None if args.slot_start is None else (args.slot_start, args.slot_end)
+            _print(summarize_observed_cross_sim(root, venue=args.venue, as_of=args.as_of, slot_window=slot_window))
+            return 0
         if args.command == "status":
             funding_options = {}
             booked_window = None
@@ -473,8 +482,9 @@ def main(argv: list[str] | None = None) -> int:
                         original_futrend_cost_policy=original_options["cost_policy"],
                         original_futrend_finance_connection=finance_connection)
                     recheck()
-                    if args.write_report:
-                        payload["report"] = str(write_immutable_experiment_report(root, payload))
+                recheck()
+                if args.write_report:
+                    payload["report"] = str(write_immutable_experiment_report(root, payload))
                     recheck()
                 _print(payload)
                 return 0

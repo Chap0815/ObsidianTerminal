@@ -112,12 +112,26 @@ _CLAIM_EXTRA_FIELDS = frozenset((
     "launcher_exit_client_order_id", "launcher_exit_requested_amount", "launcher_exit_outcome_uncertain",
 ))
 
+_CROSS_BOOKING_FIELDS = frozenset((
+    "accounting_pending_liquidation_price", "accounting_pending_entry_quality_score",
+    "accounting_pending_entry_quality_label", "accounting_pending_entry_quality_reasons",
+))
+
+
+def _claim_extra_fields_for(bot_name, row):
+    if (bot_name == "CROSS" and row.get("accounting_pending") is True
+            and row.get("accounting_pending_mode_is_sim") is False
+            and "accounting_pending_liquidation_price" in row):
+        return _CLAIM_EXTRA_FIELDS | _CROSS_BOOKING_FIELDS
+    return _CLAIM_EXTRA_FIELDS
+
+
 # Every recovery-defining claim field must publish its new generation when it
 # changes.  Only the two deliberately high-frequency price observations stay
 # piggy-backed on the next recovery/position update instead of hammering the
 # registry on every monitor tick.
 _CLAIM_UPDATE_FIELDS = (
-    _CLAIM_FIELDS | (_CLAIM_EXTRA_FIELDS - {"highest", "last_price"})
+    _CLAIM_FIELDS | _CROSS_BOOKING_FIELDS | (_CLAIM_EXTRA_FIELDS - {"highest", "last_price"})
 )
 
 
@@ -863,10 +877,13 @@ def remove_with_restore_fields(
     *,
     expected_row: Optional[dict] = None,
     expected_fields: Optional[dict] = None,
+    require_unchanged_row: bool = False,
 ) -> bool:
     """Remove state while supporting older/fake state objects in tests/tools."""
     getter = getattr(state, "get", None)
     current = getter(sym) if callable(getter) else None
+    if require_unchanged_row and (expected_row is None or current != expected_row):
+        return False
     if expected_fields is not None and (expected_row is None or (current is not None and (
             not _same_position_generation(current, expected_row)
             or not _update_still_current(current, current, expected_fields)))):
@@ -882,6 +899,16 @@ def remove_with_restore_fields(
         params = inspect.signature(remove).parameters
     except (TypeError, ValueError):
         params = {}
+    if require_unchanged_row:
+        if "require_unchanged_row" not in params:
+            return False
+        options = {"expected_row": expected_row, "require_unchanged_row": True}
+        if expected_fields is not None:
+            if "expected_fields" not in params:
+                return False
+            options["expected_fields"] = expected_fields
+        result = remove(sym, fields, **options)
+        return result is None or result is True
     supports_restore = any(
         p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
     ) or len(params) >= 2
@@ -1410,6 +1437,8 @@ class TradeState:
                         mode_is_sim=carrier_context_mode_is_sim,runtime_scope=self._carrier_runtime_scope)
         self._trades: Dict[str, Dict[str, Any]] = clean
         self.init_rejected: List[str] = rejected
+        for sym, row in list(clean.items()):
+            self._cleanup_committed_zero_fill(sym, row)
         self._recover_finalized_cash_anchors_on_startup()
         self._cleanup_orphaned_claim_release_markers(clean)
         # Startup resync: re-claim positions we just loaded. Do not delete
@@ -1423,6 +1452,45 @@ class TradeState:
     # (add/remove) so EVERY path  normal open, provisional orphan write,
     # full close, emergency close, reconcile removal  keeps the registry in
     # sync from ONE place (no per-call-site patchwork).
+
+    def _cleanup_committed_zero_fill(self, sym: str, row: dict) -> bool:
+        """Remove only the unchanged provisional row of a committed SQL recovery."""
+        if (not self._is_futures or not self._bot_name or row.get("provisional") is not True
+                or not row.get("futures_entry_client_order_id")):
+            return False
+        from core.database import get_committed_zero_fill_intent, is_completed_unprepared_futures_release
+        from core.futures_bot_reconcile import (
+            _UNPREPARED_ABORT_REASON, _ZERO_FILL_ABORT_REASON, _matches_unsubmitted_provisional_row,
+            _unsubmitted_provisional_generation,
+        )
+
+        try:
+            entry_id = row.get("entry_id")
+            receipt = get_committed_zero_fill_intent(self._bot_name, sym, entry_id)
+            confirmed = _unsubmitted_provisional_generation(
+                row, receipt, retry_abort_reason=_ZERO_FILL_ABORT_REASON, intent_status="FINALIZED",
+            )
+            if not confirmed and self._bot_name == "FUTURES":
+                cid = row["futures_entry_client_order_id"]
+                confirmed = _matches_unsubmitted_provisional_row(
+                    row, entry_id, cid, row.get("position_type"), retry_abort_reason=_UNPREPARED_ABORT_REASON,
+                ) and is_completed_unprepared_futures_release(sym, entry_id, cid)
+        except Exception:
+            # The SQL mirror independently checks the receipt before an upsert.
+            self._log_registry_warning(f"zero-fill receipt unavailable for {self._bot_name}:{sym}")
+            return False
+        if not confirmed:
+            return False
+        with self._registry_lock:
+            with self._lock:
+                if (self._trades.get(sym) != row or self._registry_order_inflight.get(sym)
+                        or sym in self._allocation_write_inflight):
+                    return False
+                self._trades.pop(sym)
+                rev, snapshot = self._snapshot_locked()
+            self._clear_registry_retry_if_absent(sym)
+            self._persist_snapshot(rev, snapshot)
+        return True
 
     def _recover_finalized_cash_anchors_on_startup(self) -> None:
         """Resolve terminal retained JSON before any original claim resync."""
@@ -1839,7 +1907,7 @@ class TradeState:
                         raise ValueError('actual native WAL mirror PRE owner changed')
 
             extra = {k: copy.deepcopy(normalized.get(k))
-                     for k in _CLAIM_EXTRA_FIELDS if k in normalized}
+                     for k in _claim_extra_fields_for(self._bot_name, normalized) if k in normalized}
             if (not self._is_futures and self._bot_name in('SPOT','TREND')
                     and 'spot_acquisition_entry_v1'in normalized):
                 from trading.spot_acquisition_basis import claim_entry_subject_data,AcquisitionPolicyError
@@ -2489,7 +2557,11 @@ class TradeState:
             next_retry_at = time.monotonic() + self._registry_retry_interval_sec
             repaired = []
             conflicted = {}
-            for sym in pending:
+            recovered = 0
+            for sym, row in pending.items():
+                if self._cleanup_committed_zero_fill(sym, row):
+                    recovered += 1
+                    continue
                 if self._registry_upsert_current(sym):
                     repaired.append(sym)
                     continue
@@ -2512,7 +2584,7 @@ class TradeState:
                     if self._registry_retry_pending:
                         self._registry_retry_next_at = max(
                             self._registry_retry_next_at, next_retry_at)
-                return 0
+                return recovered
             with self._lock:
                 cleared_repaired = []
                 for sym in repaired:
@@ -2559,7 +2631,7 @@ class TradeState:
                 )
                 rev, snapshot = self._snapshot_locked()
             self._persist_snapshot(rev, snapshot)
-            return len(cleared_repaired)
+            return recovered + len(cleared_repaired)
 
     #  Reads (always return deep copies) 
 
@@ -3940,6 +4012,53 @@ class TradeState:
                 if not self._registry_retry_pending:
                     self._registry_retry_next_at = 0.0
                 return True
+
+    def finalize_provisional_zero_fill(
+        self, sym: str, *, expected_row: dict, expected_open_claim: dict,
+        expected_attempt_count: int,
+    ) -> bool:
+        """Commit SQL recovery before removing this never-filled local generation."""
+        from core.database import finalize_qualified_zero_fill_order_intent
+
+        if (not self._is_futures or not self._bot_name
+                or expected_open_claim.get("buy_time") != expected_row.get("buy_time")):
+            return False
+        return self._retire_no_fill_state(sym, expected_row, lambda: finalize_qualified_zero_fill_order_intent(
+            expected_row["entry_id"], bot_name=self._bot_name,
+            expected_attempt_count=expected_attempt_count, expected_open_claim=expected_open_claim,
+        ))
+
+    def retire_unprepared_futures_claim(self, sym, *, expected_row, expected_open_claim, intent_id, cid,
+                                      deadline_monotonic) -> bool:
+        from core.database import release_unprepared_futures_entry_reservation
+
+        if (self._bot_name != "FUTURES" or not self._is_futures
+                or (expected_row is not None and expected_row.get("buy_time") != expected_open_claim["buy_time"])):
+            return False
+        return self._retire_no_fill_state(sym, expected_row, lambda: release_unprepared_futures_entry_reservation(
+            intent_id, cid, sym, expected_open_claim["position_type"], deadline_monotonic=deadline_monotonic,
+            expected_open_claim=expected_open_claim,
+        ))
+
+    def _retire_no_fill_state(self, sym, expected_row, commit) -> bool:
+        with self._registry_lock:
+            with self._lock:
+                if self._trades.get(sym) != expected_row or self._registry_order_inflight.get(sym):
+                    return False
+                if not commit():
+                    return False
+                self._trades.pop(sym, None)
+                self._registry_retry_pending.pop(sym, None)
+                self._registry_retry_generation.pop(sym, None)
+                self._registry_conflict_deferred.discard(sym)
+                if not self._registry_retry_pending:
+                    self._registry_retry_next_at = 0.0
+                if expected_row is None:
+                    return True
+                rev, snapshot = self._snapshot_locked()
+            if self._persist_snapshot(rev, snapshot) == "failed":
+                self._log_registry_warning(f"zero-fill state cleanup will retry for {self._bot_name}:{sym}")
+        return True
 
     def remove(
         self,

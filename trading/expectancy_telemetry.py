@@ -66,13 +66,15 @@ _RETENTION_ADVISORY_TTL_SECONDS = 900
 _FEATURE_PROCESS_NONCE = uuid.uuid4().hex
 
 
-def capture_prefill_feature_observation(*, entry_id, receipt, context):
+def capture_prefill_feature_observation(*, entry_id, receipt, context, deadline_monotonic=None):
     """Re-read real committed feature evidence before the actual SIM calculation.
 
     Missing storage/clock authority is observational unavailability, never an
     entry gate. A restart finalizer must not call this function to mint history.
     """
     try:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return None
         from trading.candidate_feature_evidence import (
             build_prefill_observation, normalize_feature_receipt,
         )
@@ -81,16 +83,28 @@ def capture_prefill_feature_observation(*, entry_id, receipt, context):
 
         expected = normalize_feature_receipt(receipt, expected_entry_id=entry_id,
                                               expected_context=context)
+        if expected["context"]["schema_version"] in (3, 4):
+            from trading.futures_sim_entry_build import verify_futures_sim_entry_publication
+
+            if not verify_futures_sim_entry_publication(entry_id, expected["context"]["entry_process_build"], "prefill"):
+                return None
         retrieved = get_candidate_feature_receipt(
-            entry_id=entry_id, expected_fact_sha256=expected["feature_fact_sha256"], context=context)
+            entry_id=entry_id, expected_fact_sha256=expected["feature_fact_sha256"], context=context,
+            **({"deadline": deadline_monotonic} if deadline_monotonic is not None else {}))
         retrieved = normalize_feature_receipt(retrieved, expected_entry_id=entry_id,
                                                expected_context=context,
                                                expected_fact_sha256=expected["feature_fact_sha256"])
         if retrieved != expected:
             return None
         received_monotonic = time.monotonic()
-        interval = availability_time_interval_ms()
+        if expected["context"]["bot_name"] == "CROSS":
+            cross_deadline = received_monotonic + .005
+            deadline_monotonic = cross_deadline if deadline_monotonic is None else min(deadline_monotonic, cross_deadline)
+        interval = (availability_time_interval_ms() if deadline_monotonic is None
+                    else availability_time_interval_ms(deadline_monotonic=deadline_monotonic))
         before_sim_execution = time.monotonic()
+        if deadline_monotonic is not None and before_sim_execution >= deadline_monotonic:
+            return None
         return build_prefill_observation(retrieved, process_nonce=_FEATURE_PROCESS_NONCE,
             retrieved_monotonic=received_monotonic,
             before_sim_execution_monotonic=before_sim_execution, decision_interval_ms=interval)
@@ -161,14 +175,16 @@ def _run_retention_cleanup() -> None:
                 _RETENTION_THREAD = None
 
 
-def _schedule_retention_cleanup(now: float | None = None) -> None:
+def _schedule_retention_cleanup(now: float | None = None, *, deadline_monotonic=None) -> None:
     global _NEXT_RETENTION_CHECK, _RETENTION_GENERATION
     global _RETENTION_RUNNING, _RETENTION_THREAD
     observed = time.monotonic() if now is None else now
-    if observed < _NEXT_RETENTION_CHECK:
+    if observed < _NEXT_RETENTION_CHECK or (deadline_monotonic is not None and observed >= deadline_monotonic):
         return
     start_error = None
-    with _RETENTION_LOCK:
+    if not _RETENTION_LOCK.acquire(blocking=deadline_monotonic is None):
+        return
+    try:
         existing = _RETENTION_GENERATION
         if existing is not None and not _retention_generation_unresolved(existing):
             if _RETENTION_GENERATION is existing:
@@ -223,8 +239,11 @@ def _schedule_retention_cleanup(now: float | None = None) -> None:
                 _NEXT_RETENTION_CHECK = (
                     observed + _RETENTION_RETRY_SECONDS
                 )
+    finally:
+        _RETENTION_LOCK.release()
     if start_error is not None:
-        _log_telemetry_error("start research telemetry retention", start_error)
+        if deadline_monotonic is None:
+            _log_telemetry_error("start research telemetry retention", start_error)
         if not isinstance(start_error, Exception):
             raise start_error
 
@@ -399,12 +418,13 @@ def emit_expectancy_candidate(
         feature_receipt_out.clear()
     normalized_bot = str(bot).strip().upper()
     normalized_direction = str(direction).strip().upper()
+    normalized_mode = str(mode).strip().upper()
     bounded = deadline_monotonic is not None
     if bounded and (
-        normalized_bot != "FUTURES" or str(mode).strip().upper() != "LIVE"
-        or persist_candidate is not None or feature_fact_context is not None
+        normalized_bot != "FUTURES" or normalized_mode not in {"LIVE", "SIM"}
+        or persist_candidate is not None or (normalized_mode == "LIVE" and feature_fact_context is not None)
     ):
-        raise ValueError("absolute deadline requires default LIVE FUTURES candidate telemetry")
+        raise ValueError("absolute deadline requires default FUTURES candidate telemetry")
     if bounded and time.monotonic() >= deadline_monotonic:
         return False
     deadline_options = {"deadline_monotonic": deadline_monotonic} if bounded else {}
@@ -449,7 +469,10 @@ def emit_expectancy_candidate(
             return False
     from core.clock import utc_now_str
 
-    candidate_time = utc_now_str()
+    try:
+        candidate_time = utc_now_str(**deadline_options)
+    except TimeoutError:
+        return False
     snapshot_payload = {
         **normalized_features,
         "direction": normalized_direction,
@@ -471,7 +494,7 @@ def emit_expectancy_candidate(
             entry_id=str(entry_id),
             bot_name=normalized_bot,
             symbol=str(symbol),
-            mode=str(mode).strip().upper(),
+            mode=normalized_mode,
             candidate_time=candidate_time,
             schema_version=schema_version,
             features=normalized_features,
@@ -490,7 +513,7 @@ def emit_expectancy_candidate(
                         candidate_time=candidate_time, feature_schema_version=schema_version,
                         features=normalized_features)
                     if (expected_feature_fact["context"]["bot_name"] != normalized_bot
-                            or expected_feature_fact["context"]["mode"] != str(mode).strip().upper()
+                            or expected_feature_fact["context"]["mode"] != normalized_mode
                             or expected_feature_fact["context"]["symbol"] != str(symbol)
                             or expected_feature_fact["context"]["direction"] != normalized_direction):
                         raise ValueError("feature context conflicts with emitted candidate")
@@ -525,7 +548,7 @@ def emit_expectancy_candidate(
             feature_receipt_out.clear()
     if bounded and time.monotonic() >= deadline_monotonic:
         return persisted
-    if default_persistence and not persisted:
+    if default_persistence and not persisted and not bounded:
         _log_telemetry_error(
             "persist expectancy candidate",
             persistence_error
@@ -545,13 +568,13 @@ def emit_expectancy_candidate(
                 priority_persisted = request_venue_capture_priority(
                     symbol=str(venue_symbol or symbol),
                     bot_name=normalized_bot,
-                    mode=str(mode).strip().upper(),
+                    mode=normalized_mode,
                     reason="expectancy_candidate",
                     **deadline_options,
                 )
                 if bounded and time.monotonic() >= deadline_monotonic:
                     return persisted
-                if priority_persisted is not True:
+                if priority_persisted is not True and not bounded:
                     _log_telemetry_error(
                         "persist candidate venue priority",
                         RuntimeError(
@@ -559,11 +582,16 @@ def emit_expectancy_candidate(
                         ),
                     )
         except Exception as exc:
-            _log_telemetry_error("persist candidate enrichment", exc)
-        _schedule_retention_cleanup()
+            if not bounded:
+                _log_telemetry_error("persist candidate enrichment", exc)
+        _schedule_retention_cleanup(**deadline_options)
+    if bounded and time.monotonic() >= deadline_monotonic:
+        return persisted
     try:
         if log_struct is None:
-            from core.logger import log_struct as writer
+            from core.logger import log_struct as writer, try_log_struct
+            if bounded:
+                writer = try_log_struct
         else:
             writer = log_struct
         log_fields = dict(
@@ -571,7 +599,7 @@ def emit_expectancy_candidate(
             bot=normalized_bot,
             entry_id=str(entry_id),
             symbol=str(symbol),
-            mode=str(mode).strip().upper(),
+            mode=normalized_mode,
             direction=normalized_direction,
             candidate_time=candidate_time,
             durable=persisted,

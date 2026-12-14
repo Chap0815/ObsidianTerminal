@@ -90,7 +90,7 @@ def _encode_planned_trial(sources, dataset, controls, baseline, split_policy):
     return encoded
 
 
-def _read_planned_trial_receipts(registry_root, experiment_name, plans, *, required):
+def _read_planned_trial_receipts(registry_root, experiment_name, plans, *, required, prospective_before=None):
     import sqlite3
     from sqlite_safety import harden_sqlite_connection
     from trading.capture_replay_validation import _finish_read_transaction
@@ -105,18 +105,27 @@ def _read_planned_trial_receipts(registry_root, experiment_name, plans, *, requi
     try:
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 256 * 1024)
         conn.execute("BEGIN")
+        if prospective_before is not None:
+            from trading.experiment_registry import _require_dedicated_registry
+
+            _require_dedicated_registry(conn)
         receipts = []
         for trial_id, encoded in plans:
             row = conn.execute("""SELECT experiment_name,status,
-                CASE WHEN length(CAST(params_json AS BLOB))<=131072 THEN params_json END
+                CASE WHEN length(CAST(params_json AS BLOB))<=131072 THEN params_json END,
+                CASE WHEN length(CAST(created_at AS BLOB))=19 THEN created_at END
                 FROM experiment_registry WHERE trial_id=?""", (trial_id,)).fetchone()
             if row is None:
                 if required:
                     raise ValueError("evaluation resume has no original registry receipt")
                 receipts.append(None)
                 continue
-            if row != (experiment_name, "PLANNED", encoded):
+            if row[:3] != (experiment_name, "PLANNED", encoded):
                 raise ValueError("existing planned evaluation does not match immutable inputs")
+            if prospective_before is not None and (
+                row[3] is None or row[3] >= prospective_before.strftime("%Y-%m-%d %H:%M:%S")
+            ):
+                raise ValueError("stored registration does not precede the prospective window")
             receipts.append({"trial_id": trial_id, "experiment_name": experiment_name,
                              "status": "PLANNED", "trading_changed": False})
         return receipts
@@ -167,6 +176,7 @@ def register_planned_trial(
 
 def register_planned_trial_family(
     registry_root, *, experiment_name, sources, dataset, plans, baseline, split_policy, resume,
+    prospective_before=None,
 ):
     """Commit a fresh family atomically or verify the complete original family."""
     from trading.experiment_registry import register_experiment_trial_family
@@ -183,10 +193,12 @@ def register_planned_trial_family(
     if not encoded_plans:
         raise ValueError("experiment trial family must contain at least one plan")
     if resume:
-        receipts = _read_planned_trial_receipts(registry_root, name, encoded_plans.items(), required=True)
+        receipts = _read_planned_trial_receipts(registry_root, name, encoded_plans.items(), required=True,
+                                                 prospective_before=prospective_before)
     else:
         receipts = register_experiment_trial_family(registry_root, experiment_name=name,
-            plans=((trial_id, json.loads(encoded)) for trial_id, encoded in encoded_plans.items()))
+            plans=((trial_id, json.loads(encoded)) for trial_id, encoded in encoded_plans.items()),
+            prospective_before=prospective_before)
     return [_planned_trial_receipt(receipt, encoded, reused=bool(resume))
             for receipt, encoded in zip(receipts, encoded_plans.values(), strict=True)]
 

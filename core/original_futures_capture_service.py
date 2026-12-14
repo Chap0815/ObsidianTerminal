@@ -304,7 +304,6 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         self._host()
         if getattr(self,'_market_sources_enabled',False)is not True:
             raise ValueError('explicit original FUTURES market capture required')
-        from trading.original_futures_market_capture import _ScanScope
         from trading.native_training_qualification import (
             OriginalQuoteSourceDeadlineExpired, _ORIGINAL_QUOTE_SOURCE_DEADLINE,
             _origin, _require_quote_source_time,
@@ -313,6 +312,7 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= time.monotonic():
             raise ValueError('live unchanged original scan deadline required')
         with original_quote_source_deadline(deadline):
+            from trading.original_futures_market_capture import _ScanScope
             native,binding=_origin('core.futures_bot_scan','FuturesScanMixin._scan_tick')
         function=self.host._scan_tick
         if getattr(function,'__self__',None)is not self.host or getattr(function,'__func__',None)is not native:
@@ -350,17 +350,25 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         return result,operations
 
     def _sweep_market_producers(self, *, deadline_monotonic=None):
+        from trading.native_training_qualification import _require_quote_source_time
+
         retained = getattr(self, '_market_producer_emissions', {})
         reclaimable = getattr(self, '_market_producer_reclaimable', set())
         options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
         for identity in tuple(reclaimable):
+            if deadline_monotonic is not None:
+                _require_quote_source_time(deadline_monotonic)
             _, result, _ = retained[identity]
-            if self.backend.delivery_for(result['record_id'], **options) is not None:
+            delivery = self.backend.delivery_for(result['record_id'], **options)
+            if deadline_monotonic is not None:
+                _require_quote_source_time(deadline_monotonic)
+            if delivery is not None:
                 del retained[identity]
                 reclaimable.remove(identity)
 
     def _handoff_scan_market_producers(self, operations, child_nodes, *, deadline_monotonic=None):
         """Transfer the original tokens, then retire detached writer-confirmed pairs."""
+        from trading.native_training_qualification import _require_quote_source_time
         from trading.original_futures_market_capture import _market_reference_dependencies
 
         retained = getattr(self, '_market_producer_emissions', {})
@@ -371,13 +379,16 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             selected = set()
             parents = {}
             while pending:
+                if deadline_monotonic is not None:
+                    _require_quote_source_time(deadline_monotonic)
                 identity = pending.pop()
                 if identity in selected:
                     continue
                 selected.add(identity)
                 if identity in children:
                     pending.extend(ref['observation_id']
-                                   for ref in _market_reference_dependencies(children[identity]))
+                                   for ref in _market_reference_dependencies(
+                                       children[identity], deadline_monotonic=deadline_monotonic))
                 else:
                     emission = retained[identity]
                     pending.extend(emission[2])
@@ -389,31 +400,46 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         cache_nodes.extend(point['node'] for key in ('clone_points', 'ticker_points')
                            for point in data.get(key, ()))
         pinned = parent_roster([node[1]['observation_id'] for node in cache_nodes], {})
-        children = {body['observation_id']: body for body in child_nodes}
+        children = {}
+        entry_roots = {}
+        for body in child_nodes:
+            if deadline_monotonic is not None:
+                _require_quote_source_time(deadline_monotonic)
+            identity = body['observation_id']
+            children[identity] = body
+            if body['phase'] == 'entry_link':
+                context = (body['invocation_id'], body['context_request_sha256'])
+                entry_roots.setdefault(context, []).append(identity)
+        transfers = []
         for operation in operations:
-            roots = [body['observation_id'] for body in child_nodes
-                     if body['phase'] == 'entry_link'
-                     and body['invocation_id'] == operation.context.invocation_id
-                     and body['context_request_sha256'] == operation.context.request_sha256]
-            parents = parent_roster(roots, children)
-            operation._futures_market_producer_emissions = tuple(parents.values())
-        self._market_producer_reclaimable = set(retained).difference(pinned)
+            if deadline_monotonic is not None:
+                _require_quote_source_time(deadline_monotonic)
+            context = (operation.context.invocation_id, operation.context.request_sha256)
+            parents = parent_roster(list(entry_roots.get(context, ())), children)
+            transfers.append((operation, tuple(parents.values())))
+        reclaimable = set(retained).difference(pinned)
+        if deadline_monotonic is not None:
+            _require_quote_source_time(deadline_monotonic)
+        for operation, emissions in transfers:
+            operation._futures_market_producer_emissions = emissions
+        self._market_producer_reclaimable = reclaimable
         self._sweep_market_producers(deadline_monotonic=deadline_monotonic)
 
     def retain_market_producer(self,observation,*,deadline_monotonic=None):
         """Actual existing anchor emission, retaining genuine native delivery."""
         self._host()
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            raise TimeoutError('original market producer deadline expired')
-        from trading.original_futures_market_capture import _market_reference_dependencies
-        from trading.original_futures_runtime_capture import inspect_original_futures_observation
-        if deadline_monotonic is None:
+        from trading.native_training_qualification import (
+            _ORIGINAL_QUOTE_SOURCE_DEADLINE, original_quote_source_deadline,
+        )
+        with original_quote_source_deadline(deadline_monotonic):
+            deadline_monotonic = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError('original market producer deadline expired')
+            from trading.original_futures_market_capture import _market_reference_dependencies
+            from trading.original_futures_runtime_capture import inspect_original_futures_observation
+
             facts=inspect_original_futures_observation(observation).to_native()
-        else:
-            from trading.native_training_qualification import original_quote_source_deadline
-            with original_quote_source_deadline(deadline_monotonic):
-                facts=inspect_original_futures_observation(observation).to_native()
-            if time.monotonic() >= deadline_monotonic:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 raise TimeoutError('original market producer deadline expired')
         if(facts['kind']!='original_futures_market_source_observation_v1'or facts['entry_id']is not None
                 or facts['scope']!=self.scope or getattr(self,'_market_sources_enabled',False)is not True):
@@ -431,7 +457,8 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
                 self._sweep_market_producers()
             if len(retained) >= 512:
                 raise ValueError('bounded original market producer retention required')
-        dependencies = tuple(ref['observation_id'] for ref in _market_reference_dependencies(facts))
+        dependencies = tuple(ref['observation_id'] for ref in _market_reference_dependencies(
+            facts, deadline_monotonic=deadline_monotonic))
         options = {}
         if deadline_monotonic is None:
             if self.start()is not True:return None

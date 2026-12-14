@@ -18,6 +18,107 @@ def _job_utc(value):
     return None
 
 
+def _observed_sim_worker_cards(status: dict) -> tuple[dict[str, str], ...]:
+    item = status.get("observed_sim_worker")
+    if type(item) is not dict or type(item.get("state")) is not str:
+        return ()
+    headline = {
+        "unavailable": "FUTURES SIM worker status unavailable",
+        "checking": "Checking SIM snapshot",
+        "snapshot_busy": "Waiting for SIM snapshot",
+        "snapshot_limit": "SIM snapshot exceeds the inventory limit",
+        "snapshot_read_budget": "SIM snapshot read budget exhausted",
+        "snapshot_changed": "SIM snapshot changed before fit",
+        "snapshot_invalid": "SIM snapshot evidence conflict",
+        "not_ready": "FUTURES SIM data not ready",
+        "busy": "Fit already owned",
+        "fitted": "FUTURES SIM fit exported",
+        "exported": "Verified fit already exists",
+        "started_without_local_export": "Previous fit has no local export",
+        "stopping": "Stopping worker",
+        "stopped": "FUTURES SIM worker stopped",
+        "failed": "FUTURES SIM worker exited with an error",
+    }.get(item["state"])
+    if headline is None:
+        return ()
+    detail = []
+    limit = item.get("terminal_row_limit")
+    if item["state"] == "snapshot_limit" and type(limit) is int and limit > 0:
+        detail.append(f"Limit {limit} terminal rows. Waiting for a smaller snapshot")
+    if item["state"] == "snapshot_read_budget":
+        if item.get("limit_kind") == "rows_or_bytes":
+            detail.append("The snapshot reached the row or byte limit. The worker will check again.")
+        elif item.get("limit_kind") == "time":
+            detail.append("The snapshot reached the read time limit. The worker will check again.")
+    if item["state"] == "snapshot_changed":
+        detail.append("The worker will check the new data before starting a fit.")
+    if item["state"] == "snapshot_invalid":
+        detail.append("The execution or booking evidence failed validation. The worker will check again.")
+    accepted = item.get("accepted")
+    if type(accepted) is int and accepted >= 0:
+        detail.append(f"Eligible campaigns {accepted}")
+    missing = item.get("missing_tables")
+    reasons = item.get("reason_codes")
+    journal_gaps = item.get("journal_gaps")
+    gaps = item.get("gaps")
+    if type(missing) is int and missing > 0:
+        detail.append("The snapshot has no complete execution journal")
+    if type(reasons) is tuple:
+        reason_names = {
+            "insufficient_labeled_candidates": "Too few complete labeled campaigns",
+            "no_ready_grouped_walk_forward_fold": "No fold meets 1,000 train, 200 test and 8-day separation",
+            "probability calibration requires both outcome classes": "Calibration needs both outcome classes",
+            "insufficient rows for grouped disjoint calibration": "Too few separate calibration rows",
+            "grouped calibration purge leaves too few fitting rows": "Too few training rows after calibration purge",
+        }
+        detail.extend(reason_names[code] for code in reasons if type(code) is str and code in reason_names)
+    if type(journal_gaps) is tuple:
+        journal_names = {
+            "legacy_terminal_row_scope": "Legacy closing rows without current SIM scope",
+            "terminal_row_without_valid_entry_id": "Closing rows without a valid entry ID",
+            "terminal_rows_without_requested_manifest_hint": "Closing rows without the requested entry manifest tag",
+            "missing_prefill_feature_evidence": "Missing pre-entry feature evidence",
+            "missing_entry_commit_availability": "Missing entry commit receipt",
+            "missing_observed_entry_capture_contract": "Missing entry execution and cost evidence",
+            "missing_closed_campaign": "Incomplete position close",
+            "missing_fragment_commit_availability": "Missing booking commit receipt",
+            "missing_booked_sim_funding": "Missing booked funding evidence",
+            "campaign_not_available_at_cutoff": "Campaigns not yet available at the cutoff",
+        }
+        detail.extend(f"{journal_names[key]} ({count})" for key, count in journal_gaps if key in journal_names)
+    if type(gaps) is tuple and gaps:
+        gap_names = {
+            "missing_or_other_entry_manifest": "Missing or different entry manifest",
+            "economic_close_manifest_differs": "Exit build differs from entry build",
+            "economic_close_build_id_conflict": "Exit build ID conflicts with the entry manifest",
+            "booking_build_id_conflict": "Booking build ID conflicts with the entry manifest",
+            "exit_spread_and_slippage": "Missing exit quotes",
+            "terminal_fill_order_unproven": "Unverified order of exits in the same second",
+            "exit_execution_timing_unproven": "Exit fill timing unverified against entry and booking",
+            "close_process_builds": "Missing exit or booking build",
+            "entry_process_build": "Missing entry build",
+            "entry_and_close_process_builds": "Missing entry, exit and booking builds",
+            "missing_entry_quote_timing": "Missing pre-fill order book timing",
+            "inconsistent_entry_quote_timing": "Conflicting order book and fill times",
+            "missing_entry_arrival_spread": "Missing verified entry order book spread",
+            "closed_second_precedes_entry_fill": "Booked close time precedes the entry fill",
+            "label_not_ready_at_observed_cutoff": "Booking label is later than the snapshot cutoff",
+            "booking_process_builds": "Missing booking build",
+            "close_origin_process_builds": "Missing exit build",
+        }
+        detail.extend(f"{gap_names[key]} ({count})" for key, count in gaps if key in gap_names)
+    report = item.get("report_sha256")
+    if type(report) is str and len(report) == 64:
+        detail.append(f"Report {report[:12]}")
+    stand = item.get("input_sha256")
+    if type(stand) is str and len(stand) == 64:
+        detail.append(f"Snapshot {stand[:12]}")
+        if item.get("trial_id") == "observed-futures-sim-" + stand:
+            detail.append(f"Trial observed-futures-sim-{stand[:12]}")
+    return ({"section": "FUTURES SIM fit", "title": "Observed FUTURES SIM",
+             "value": headline, "detail": ". ".join(detail)},)
+
+
 def _capture_training_job_cards(status: dict) -> tuple[dict[str, str], ...]:
     """Render only backend observations; never infer progress or process exit."""
     if "capture_training_job" not in status:
@@ -335,4 +436,4 @@ def training_status_cards(status: dict | None) -> tuple[dict[str, str], ...]:
         {"title": "Model approval",
          "value": text("approval_status", "No approval recorded"),
          "detail": text("approval_detail", "Training completion does not confirm live activation.")},
-    ) + _capture_research_cards(status) + _capture_training_job_cards(status) + _original_model_review_cards(status) + _research_process_cards(status)
+    ) + _capture_research_cards(status) + _capture_training_job_cards(status) + _observed_sim_worker_cards(status) + _original_model_review_cards(status) + _research_process_cards(status)

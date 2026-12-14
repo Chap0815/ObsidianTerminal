@@ -26,10 +26,12 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial
+from types import ModuleType
 from core.logger import _date as _utc_now_str
 
 import math
 import os
+import sys
 import time
 
 from ccxt import RequestTimeout
@@ -60,12 +62,16 @@ from bot_utils.api_budget import (
 from bot_utils.order_utils import explicit_trade_symbol_matches
 from bot_utils.trade_state import state_exposure_count
 from trading.entry_quality import EntryQuality, score_futures_entry
+from trading.futures_market_observation import (
+    OriginalFuturesSpreadBookDeadlineExpired, active_futures_market_capture,
+)
 
 _FUTURES_SCAN_BUDGET_SECONDS = 120.0
 _TICKER_TIMEOUT_ORIGINS = ('wait_budget', 'worker_timeout', 'unknown')
 _TICKER_TIMEOUT_WORKER_STAGES = (
     'unobserved', 'pending_cancelled', 'worker_pre', 'public_pre', 'fetch_selected',
-    'fetch_call', 'public_post', 'worker_post', 'finalize', 'handoff',
+    'capture_pre', 'capture_pre_veto', 'public_dispatch', 'fetch_call', 'capture_post', 'public_post',
+    'worker_post', 'finalize', 'handoff',
 )
 _futures_scan_metrics = ContextVar("futures_scan_metrics", default=None)
 
@@ -196,12 +202,31 @@ class FuturesScanMixin:
         if total_timeout:
             ticker_deadline = time.monotonic() + timeout
             deadline = ticker_deadline if deadline is None else min(deadline, ticker_deadline)
-        from trading.original_futures_market_capture import invoke_original_futures_ticker_cache
+        # A live source deadline can already be in force even when the optional
+        # market observer has no active scan. Do not import capture on this path.
+        qualification = sys.modules.get("trading.native_training_qualification")
+        inherited_scope = (vars(qualification).get("_ORIGINAL_QUOTE_SOURCE_DEADLINE")
+                           if type(qualification) is ModuleType else None)
+        if type(inherited_scope) is ContextVar:
+            inherited = inherited_scope.get()
+            if type(inherited) in (int, float) and math.isfinite(inherited):
+                deadline = inherited if deadline is None else min(deadline, inherited)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"entry ticker deadline expired for {symbol_full}")
         timing_options = {} if quote_timing is None else {"quote_timing": quote_timing}
-        ticker = invoke_original_futures_ticker_cache(
-            self, symbol_full, timeout=timeout, deadline_monotonic=deadline,
-            **timing_options,
-        )
+        capture = active_futures_market_capture()
+        if capture is not None:
+            ticker = capture.invoke_original_futures_ticker_cache(
+                self, symbol_full, timeout=timeout, deadline_monotonic=deadline,
+                **timing_options,
+            )
+        else:
+            if deadline is not None:
+                timing_options["deadline_monotonic"] = deadline
+            ticker = self.ticker_cache.get(
+                self.ex, symbol_full, timeout=timeout, critical=False,
+                allow_extended_rate_limit_stale=False, **timing_options,
+            )
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError(f"entry ticker deadline expired for {symbol_full}")
         return ticker
@@ -766,10 +791,21 @@ class FuturesScanMixin:
         deadline_options = {"deadline_monotonic": deadline_monotonic}
         if deadline_reached("market_filter"):
             return
-        allowed, reason = can_buy_now(
-            self.ex, bot_name=self.BOT_NAME, open_symbols=open_syms,
-            allow_shorts=True, **deadline_options,
+        from trading.native_training_qualification import (
+            OriginalQuoteSourceDeadlineExpired,
+            original_quote_source_deadline,
         )
+
+        capture = active_futures_market_capture()
+        try:
+            with original_quote_source_deadline(deadline_monotonic):
+                allowed, reason = can_buy_now(
+                    self.ex, bot_name=self.BOT_NAME, open_symbols=open_syms,
+                    allow_shorts=True, **deadline_options,
+                )
+        except OriginalQuoteSourceDeadlineExpired:
+            outcome("scan_deadline", "market_filter")
+            return
         if deadline_reached("market_filter"):
             return
         if not allowed:
@@ -777,14 +813,18 @@ class FuturesScanMixin:
             log_event(f"[{self.BOT_NAME}] Markt-Filter: {reason}", "WAIT")
             return
         try:
-            regime = get_market_regime(self.ex, **deadline_options)
+            with original_quote_source_deadline(deadline_monotonic):
+                regime = get_market_regime(self.ex, **deadline_options)
         except MarketRegimeDeadlineExpired:
             outcome("scan_deadline", "market_regime")
             return
+        except OriginalQuoteSourceDeadlineExpired:
+            outcome("scan_deadline", "market_capture")
+            return
         if deadline_reached("market_regime"):
             return
-        from trading.original_futures_market_capture import record_original_futures_regime
-        record_original_futures_regime(self.ex,regime)
+        if capture is not None:
+            capture.record_original_futures_regime(self.ex, regime)
         if deadline_reached("market_capture"):
             return
         log_event(
@@ -865,8 +905,12 @@ class FuturesScanMixin:
             try:
                 if metrics is not None:
                     metrics["candidate_attempts"] += 1
-                from trading.original_futures_market_capture import invoke_original_futures_scan_entry
-                invoke_original_futures_scan_entry(self, r, regime, **deadline_options)
+                if capture is not None:
+                    capture.invoke_original_futures_scan_entry(self, r, regime, **deadline_options)
+                elif deadline_monotonic is None:
+                    self._try_open_trade(r, regime)
+                else:
+                    self._try_open_trade(r, regime, **deadline_options)
             except Exception as e:
                 _record_futures_candidate_block("candidate_exception")
                 log_event(f"Open-trade {r['symbol']} failed: {e}", "WARN")
@@ -1018,20 +1062,19 @@ class FuturesScanMixin:
             f"{'Analyzing' if use_llm else 'Signal check'} {sym} (Futures) ...",
             "INFO")
         # Funding + OI
-        from trading.original_futures_runtime_capture import invoke_original_futures_funding
         from trading.native_training_qualification import (
             OriginalQuoteSourceDeadlineExpired,
             original_quote_source_deadline,
         )
         from config.exchange_config import FuturesScanFundingDeadlineExpired
         try:
-            if deadline_monotonic is None:
-                funding = invoke_original_futures_funding(self, get_funding_info, self.ex, symbol_full)
-            else:
-                with original_quote_source_deadline(deadline_monotonic):
-                    funding = invoke_original_futures_funding(
-                        self, get_funding_info, self.ex, symbol_full, deadline_monotonic=deadline_monotonic,
-                    )
+            with original_quote_source_deadline(deadline_monotonic):
+                from trading.original_futures_runtime_capture import invoke_original_futures_funding
+
+                funding_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+                funding = invoke_original_futures_funding(
+                    self, get_funding_info, self.ex, symbol_full, **funding_options,
+                )
         except (FuturesScanFundingDeadlineExpired, OriginalQuoteSourceDeadlineExpired):
             _record_futures_candidate_block("funding_deadline")
             return
@@ -1299,10 +1342,6 @@ class FuturesScanMixin:
                         return
                     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                         return
-                    from trading.original_futures_market_capture import (
-                        OriginalFuturesSpreadBookDeadlineExpired,
-                        observe_original_futures_public_call,
-                    )
                     from trading.screener import owned_public_transport_timeout
 
                     _entry_spread_stage = "order_book_call"
@@ -1311,9 +1350,11 @@ class FuturesScanMixin:
                         original_book_fetch = self.ex.fetch_order_book
                         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                             return
-                        with observe_original_futures_public_call(
-                            self.ex, "fetch_order_book", original_book_fetch,
-                        ) as native_trace:
+                        capture = active_futures_market_capture()
+                        observer = (nullcontext() if capture is None else
+                                    capture.observe_original_futures_public_call(
+                                        self.ex, "fetch_order_book", original_book_fetch))
+                        with observer as native_trace:
                             if getattr(native_trace, "pre_dispatch_aborted", False) is True:
                                 transport = nullcontext(False)
                             else:
@@ -1495,8 +1536,7 @@ class FuturesScanMixin:
         )
         from trading.native_training_qualification import original_quote_source_deadline
 
-        feature_deadline = None if self.simulation else entry_submit_until
-        with original_quote_source_deadline(feature_deadline):
+        with original_quote_source_deadline(entry_submit_until):
             futures_feature_pending = begin_original_futures_features(
                 self, entry_id=entry_id, symbol=symbol_full, direction=direction,
                 raw_features={"spread_bps":entry_spread_pct,"funding_rate_pct":funding_rate,
@@ -1560,7 +1600,7 @@ class FuturesScanMixin:
             "change_pct": expectancy_feature_value(r.get("change_percent")),
             "btc_change_pct": expectancy_feature_value(btc_chg),
         }
-        with original_quote_source_deadline(feature_deadline):
+        with original_quote_source_deadline(entry_submit_until):
             futures_feature_observation = finish_original_futures_features(
                 self, futures_feature_pending, features=expectancy_features, raw_score=quality.score,
             )
@@ -1574,16 +1614,19 @@ class FuturesScanMixin:
             try:
                 from trading.candidate_microstructure import _simulated_execution_scope
                 from trading.candidate_feature_evidence import (
-                    FEATURE_POLICY_VERSION_V2, normalize_feature_context,
+                    FEATURE_POLICY_VERSION_V2, FEATURE_POLICY_VERSION_V3, normalize_feature_context,
                 )
+                from trading.futures_sim_entry_build import observe_futures_sim_entry_build
                 if consumed_regime is None:
                     raise ValueError("actual consumed regime witness unavailable")
                 scope = _simulated_execution_scope(self.ex, symbol_full)
+                entry_build = observe_futures_sim_entry_build(self, "open_trade")
                 feature_fact_context = normalize_feature_context({
-                    "schema_version": 2, "bot_name": "FUTURES", "mode": "SIM",
+                    "schema_version": 3 if entry_build is not None else 2, "bot_name": "FUTURES", "mode": "SIM",
                     "symbol": sym, "venue_symbol": symbol_full, "venue": scope["venue"],
                     "market_type": scope["market_type"], "direction": direction,
-                    "feature_policy_version": FEATURE_POLICY_VERSION_V2,
+                    "feature_policy_version": FEATURE_POLICY_VERSION_V3 if entry_build is not None else FEATURE_POLICY_VERSION_V2,
+                    **({"entry_process_build": entry_build} if entry_build is not None else {}),
                     "consumed_regime": consumed_regime})
             except Exception:
                 feature_fact_context = None
@@ -1595,8 +1638,7 @@ class FuturesScanMixin:
             direction=direction,
             features=expectancy_features,
             venue_symbol=symbol_full,
-            **({"deadline_monotonic": entry_submit_until}
-               if not self.simulation and entry_submit_until is not None else {}),
+            **({"deadline_monotonic": entry_submit_until} if entry_submit_until is not None else {}),
             **({"feature_fact_context": feature_fact_context, "feature_receipt_out": feature_receipt_out}
                if feature_fact_context is not None else {}),
             quality_decision={
@@ -1836,7 +1878,16 @@ class FuturesScanMixin:
         fill_price = entry_price
         fees_paid = 0.0
         entry_verified = bool(self.simulation)
-        entry_time = _utc_now_str()
+        if self.simulation and entry_submit_until is not None:
+            from core.clock import utc_now_str
+
+            try:
+                entry_time = utc_now_str(deadline_monotonic=entry_submit_until)
+            except TimeoutError:
+                abort_if_entry_expired()
+                return
+        else:
+            entry_time = _utc_now_str()
         sim_tca_pending = None
         sim_arrival_book = None
         sim_arrival_received_at_ms = None
@@ -1847,9 +1898,14 @@ class FuturesScanMixin:
             feature_prefill = None
             if feature_fact_context is not None:
                 from trading.expectancy_telemetry import capture_prefill_feature_observation
-                feature_prefill = capture_prefill_feature_observation(
-                    entry_id=entry_id, receipt=feature_receipt_out.get("receipt"),
-                    context=feature_fact_context)
+                entry_build = feature_fact_context.get("entry_process_build")
+                if entry_build is None or observe_futures_sim_entry_build(self, "open_trade") == entry_build:
+                    feature_prefill = capture_prefill_feature_observation(
+                        entry_id=entry_id, receipt=feature_receipt_out.get("receipt"),
+                        context=feature_fact_context,
+                        **({"deadline_monotonic": entry_submit_until} if entry_submit_until is not None else {}))
+            if abort_if_entry_expired():
+                return
             try:
                 notional = float(margin_usdt) * float(leverage)
                 contract_size = max(self._get_contract_size(symbol_full), 1e-9)
@@ -1913,7 +1969,7 @@ class FuturesScanMixin:
                 from datetime import datetime, timezone
                 from core.clock import now_ms
 
-                fill_time_ms = float(now_ms())
+                fill_time_ms = float(now_ms(**sim_deadline_options))
                 if not math.isfinite(fill_time_ms) or fill_time_ms <= 0:
                     raise ValueError("SIM fill time is invalid")
                 if sim_arrival_received_at_ms is not None:
@@ -1939,6 +1995,8 @@ class FuturesScanMixin:
                     **({"feature_capsule": feature_capsule} if feature_capsule is not None else {}),
                 )
             except Exception as capture_exc:
+                if abort_if_entry_expired():
+                    return
                 from bot_utils.silent_log import silent_log
 
                 silent_log("FUTURES SIM entry arrival preparation", capture_exc)
@@ -2897,7 +2955,8 @@ class FuturesScanMixin:
                 deferred_rejection = (
                     _not_submitted and self.BOT_NAME == "FUTURES" and entry_mode == "LIVE"
                     and entry_submit_until is not None
-                    and getattr(e, "intent_finalization_failed", False)
+                    and (getattr(e, "intent_finalization_failed", False)
+                         or getattr(e, "unprepared_reservation_released", False))
                 )
                 if deferred_rejection:
                     # Recovery needs the original intent and provisional generation together.

@@ -5164,6 +5164,16 @@ class FuturesExitsMixin:
 
 
         # Fetch current price (cached, timeout-protected)
+        exit_quote_timing = None
+        if getattr(self, "_futures_sim_close_build", None) is not None:
+            try:
+                from trading.futures_sim_close_build import supports_futures_sim_exit_quote
+
+                if supports_futures_sim_exit_quote(self):
+                    exit_quote_timing = {}
+            except Exception:
+                pass  # Keep the existing ticker call usable without timing evidence.
+        exit_quote_options = {} if exit_quote_timing is None else {"quote_timing": exit_quote_timing}
 
         try:
 
@@ -5175,7 +5185,7 @@ class FuturesExitsMixin:
 
             ticker = self.ticker_cache.get(self.ex, symbol_full, timeout=5.0,
 
-                                           critical=True)
+                                           critical=True, **exit_quote_options)
 
             curr = FuturesExitsMixin._ticker_price(ticker)
 
@@ -5197,6 +5207,7 @@ class FuturesExitsMixin:
 
             # killswitch keeps seeing a real drawdown instead of a stale value.
 
+            exit_quote_timing = None
             curr = self._fallback_mark_price(symbol_full)
 
         if not math.isfinite(curr) or curr <= 0:
@@ -6871,6 +6882,14 @@ class FuturesExitsMixin:
                 return
 
         fill_price = curr
+        exit_quote = None
+        if self.simulation and getattr(self, "_futures_sim_close_build", None) is not None:
+            try:
+                from trading.futures_sim_close_build import capture_futures_sim_exit_quote
+
+                exit_quote = capture_futures_sim_exit_quote(self, d, fill_price, is_partial=False)
+            except Exception:
+                pass  # Optional market evidence cannot veto an exit.
 
         close_fee = 0.0
 
@@ -7794,6 +7813,13 @@ class FuturesExitsMixin:
 
         }
 
+        if self.BOT_NAME == "FUTURES" and self.simulation:
+            # The close decision can supply a different liquidation estimate
+            # from the position row. Replay must send the original SQL value.
+            pending_close["accounting_pending_liquidation_price"] = (
+                FuturesExitsMixin._safe_finite_float(liq_price, None)
+            )
+
         if funding_resolution_pending:
 
             pending_close["accounting_pending_funding_unverified"] = True
@@ -7923,6 +7949,13 @@ class FuturesExitsMixin:
 
         try:
 
+            if pending_persisted is True and getattr(self, "_futures_sim_close_build", None) is not None:
+                try:
+                    from trading.futures_sim_close_build import publish_futures_sim_close_origin
+
+                    publish_futures_sim_close_origin(self, trade_row, is_partial=False)
+                except Exception:
+                    pass  # Optional process evidence cannot veto accounting.
             accounting_ok = save_trade_db(**trade_row) is True
 
             if not accounting_ok:

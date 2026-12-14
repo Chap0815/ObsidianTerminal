@@ -64,7 +64,7 @@ def lookback_return(prices: List[float], lookback: int) -> Optional[float]:
     return result if math.isfinite(result) else None
 
 
-def rank_and_select(returns: Dict[str, float], k: int) -> Tuple[List[str], List[str]]:
+def rank_and_select(returns: Dict[str, float], k: int, *, rank_observation=None) -> Tuple[List[str], List[str]]:
     """From {symbol: lookback_return} return (longs, shorts).
 
     Top-k by return = longs, bottom-k = shorts. Enforces a dollar-neutral,
@@ -85,6 +85,8 @@ def rank_and_select(returns: Dict[str, float], k: int) -> Tuple[List[str], List[
     if n < 2 or k <= 0:
         return [], []
     ranked = sorted(valid, key=lambda s: valid[s], reverse=True)
+    if rank_observation is not None and len(ranked) <= 512:
+        rank_observation.extend((symbol, valid[symbol]) for symbol in ranked)
     k_eff = min(k, n // 2)        # never overlap; keep both legs equal-sized
     if k_eff < 1:
         return [], []
@@ -107,6 +109,11 @@ def select_retained_ranked_symbols(
     if (any(not isinstance(symbol, str) or not symbol for symbol in ranked_symbols)
             or len(set(ranked_symbols)) != len(ranked_symbols)):
         raise ValueError("retention rank symbols must be unique and non-empty")
+    # Use the same paired capacity as the original ranking when fewer than
+    # 2K symbols are eligible. Long-first retention cannot consume short slots.
+    k = min(k, len(ranked_symbols) // 2)
+    if k == 0:
+        return [], []
     ranks = {symbol: rank for rank, symbol in enumerate(ranked_symbols)}
     held_longs = [
         symbol for symbol in reversed(ranked_symbols)
@@ -135,6 +142,19 @@ def select_retained_ranked_symbols(
             shorts.append(symbol)
             short_symbols.add(symbol)
     return longs, shorts
+
+
+def retention_buffer3_book(descending, previous_weights, k, exposure_mult):
+    """Use the baseline's stable order for the fixed research variant."""
+    # Reverse the actual descending order, including ties, when passing the
+    # ranking to the ascending helper. Restore baseline side order afterward.
+    longs, shorts = select_retained_ranked_symbols(list(reversed(descending)), previous_weights, k, 3)
+    long_members, short_members = set(longs), set(shorts)
+    return TargetBook(
+        longs=[symbol for symbol in descending if symbol in long_members],
+        shorts=[symbol for symbol in descending if symbol in short_members],
+        exposure_mult=exposure_mult,
+    )
 
 
 def crash_exposure(recent_rebalance_returns: List[float],
@@ -231,7 +251,8 @@ def advance_crash_history(
 def compute_target_book(prices_by_symbol: Dict[str, List[float]],
                         recent_rebalance_returns: List[float],
                         params: XSecParams, *,
-                        completed_crash_flat_slot: bool = False) -> TargetBook:
+                        completed_crash_flat_slot: bool = False,
+                        retain_sim_ranking: bool = False) -> TargetBook:
     """PURE: from price histories + own recent realized PnL  the target book."""
     mult = crash_exposure(recent_rebalance_returns, params,
                           completed_crash_flat_slot=completed_crash_flat_slot)
@@ -242,8 +263,17 @@ def compute_target_book(prices_by_symbol: Dict[str, List[float]],
         for s, p in prices_by_symbol.items()
     }
     returns = {s: r for s, r in returns.items() if r is not None}
-    longs, shorts = rank_and_select(returns, params.k_per_side)
-    return TargetBook(longs=longs, shorts=shorts, exposure_mult=mult)
+    ranked = [] if retain_sim_ranking else None
+    longs, shorts = rank_and_select(returns, params.k_per_side, rank_observation=ranked)
+    book = TargetBook(longs=longs, shorts=shorts, exposure_mult=mult)
+    if ranked:
+        try:
+            from trading.cross_sim_slot_ranking import remember_original_slot_rank
+
+            remember_original_slot_rank(book)
+        except Exception:
+            pass
+    return book
 
 
 def leg_notional(equity: float, leverage: float, exposure_mult: float,

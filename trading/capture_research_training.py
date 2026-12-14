@@ -6,7 +6,7 @@ trade labels, historical forward receipts, or a deployable runtime model.
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -233,9 +233,7 @@ class _CaptureFitTrial:
 
     def prepare(self, plan):
         from tools import futures_capture_phase2 as phase2
-        self.check_namespace()
-        if io_path(self.output).exists() or io_path(checked_path(self.started, label="fit start")).exists():
-            raise FileExistsError("registered capture fit already started or exported")
+        self.check_unstarted()
         fields = dict(kind="capture_fit_owner_v1", trial_id=self.trial_id,
             registry_path=os.path.normcase(str(self.database)), registry_identity=self.database_identity,
             workspace=os.path.normcase(str(self.workspace)), workspace_identity=self.workspace_identity,
@@ -254,6 +252,11 @@ class _CaptureFitTrial:
         self.owner = owner
         self.marker_identity = _trial_identity(self.prepared)
         return {**owner, "prepared_file_identity": self.marker_identity}
+
+    def check_unstarted(self):
+        self.check_namespace()
+        if io_path(self.output).exists() or io_path(checked_path(self.started, label="fit start")).exists():
+            raise FileExistsError("registered capture fit already started or exported")
 
     def consume(self, receipt):
         from tools import futures_capture_phase2 as phase2
@@ -290,6 +293,27 @@ class _CaptureFitTrial:
         phase2._sync_phase2_publication_chain(self.output.parent, stop_at=boundary)
 
 
+def capture_fit_registry_paths(registry_root, trial_id):
+    from tools.simulation_workspace import validate_trial_registry_options
+
+    validate_trial_registry_options(registry_root, trial_id)
+    registry = checked_path(registry_root, label="explicit fit registry")
+    database = checked_path(registry / "data" / "trading_bot.db", label="registered fit database")
+    trial_key = hashlib.sha256(trial_id.encode("ascii")).hexdigest()
+    directory = checked_path(database.parent / "capture-fit-trials" / trial_key,
+        label="registered fit lock directory")
+    return registry, database, directory
+
+
+def read_capture_fit_registry_plan(database, trial_id):
+    from trading.capture_replay_validation import _read_connection
+
+    with closing(_read_connection(database)) as connection:
+        return connection.execute("""SELECT experiment_name,status,
+            CASE WHEN length(CAST(params_json AS BLOB))<=131072 THEN params_json END
+            FROM experiment_registry WHERE trial_id=?""", (trial_id,)).fetchone()
+
+
 @contextmanager
 def capture_fit_trial(mode, *, fit, registry_root, trial_id, workspace, output):
     """Hold the exclusive registration through fitting and immutable report publication."""
@@ -297,18 +321,12 @@ def capture_fit_trial(mode, *, fit, registry_root, trial_id, workspace, output):
         yield None
         return
     from tools import futures_capture_phase2 as phase2
-    from tools.simulation_workspace import validate_trial_registry_options
-    validate_trial_registry_options(registry_root, trial_id)
-    if mode not in ("plan-new", "resume-registered") or fit is not True or registry_root is None:
+    if mode not in ("plan-new", "resume-registered", "auto") or fit is not True or registry_root is None:
         raise ValueError("registered capture fit requires --fit, --registry-root and --trial-id")
-    registry = checked_path(registry_root, label="explicit fit registry")
+    registry, database, directory = capture_fit_registry_paths(registry_root, trial_id)
     workspace = checked_path(workspace, label="registered fit workspace")
     output = checked_path(output, label="registered fit output")
-    database = checked_path(registry / "data" / "trading_bot.db", label="registered fit database")
     database_identity = _trial_identity(database)
-    trial_key = hashlib.sha256(trial_id.encode("ascii")).hexdigest()
-    directory = checked_path(database.parent / "capture-fit-trials" / trial_key,
-        label="registered fit lock directory")
     if mode == "resume-registered":
         _trial_identity(directory, directory=True)
         _trial_identity(directory / "publication.lock")
@@ -317,6 +335,9 @@ def capture_fit_trial(mode, *, fit, registry_root, trial_id, workspace, output):
         if [info.st_dev, info.st_ino] != database_identity:
             raise ValueError("registered fit database changed while opening")
         with _preserve_primary(phase2._publication_lock(directory)):
+            if mode == "auto":
+                existing = read_capture_fit_registry_plan(database, trial_id)
+                mode = "plan-new" if existing is None else "resume-registered"
             trial = _CaptureFitTrial(mode, registry, trial_id, workspace, output, directory, database_identity)
             trial.active = True
             try:

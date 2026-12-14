@@ -2247,11 +2247,16 @@ def _cross_candidate_hook_position(frame, functions, hook):
     assignments = [node for node in ast.walk(tree) if isinstance(node,ast.Assign)
         and len(node.targets)==1 and isinstance(node.targets[0],ast.Name)
         and node.targets[0].id=='native_cross_candidate_sql_params']
-    expected_tuple = ast.parse('(*values, _utcnow_str())',mode='eval').body
+    legacy_tuple = ast.parse('(*values, _utcnow_str())',mode='eval').body
+    timestamp_branch_tuple = ast.parse('(*values, bounded_created_at or _utcnow_str())',mode='eval').body
+    allowed_tuples = {ast.dump(legacy_tuple)}
+    # The original observer is available only on the unbounded CROSS branch.
+    if frame.f_locals.get('bounded') is False and frame.f_locals.get('bounded_created_at') is None:
+        allowed_tuples.add(ast.dump(timestamp_branch_tuple))
     if (len(inserts)!=1 or len(assignments)!=1 or len(inserts[0].args)!=2
             or not isinstance(inserts[0].args[1],ast.Name)
             or inserts[0].args[1].id!='native_cross_candidate_sql_params'
-            or ast.dump(assignments[0].value)!=ast.dump(expected_tuple)
+            or ast.dump(assignments[0].value) not in allowed_tuples
             or assignments[0].end_lineno>=inserts[0].lineno):
         raise ValueError('actual original INSERT must consume its exact native8 tuple')
     call, commit = calls[0], commits[0]

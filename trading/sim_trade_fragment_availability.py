@@ -44,8 +44,10 @@ def _trade_id(value):
     return value
 
 
-def read_trade_fragment_facts(connection, trade_id):
-    """Read one stable row, with SQL byte bounds before materialization."""
+def read_trade_fragment_facts(connection, trade_id, *, bot_name="FUTURES (SIM)"):
+    """Read one stable row in the caller's exact journal namespace."""
+    if type(bot_name) is not str or bot_name not in ("FUTURES (SIM)", "CROSS (SIM)"):
+        raise ValueError("trade fragment scope is unsupported")
     identity = _trade_id(trade_id)
     lengths = [f"COALESCE(length(CAST({field} AS BLOB)),0)" for field in TRADE_FIELDS]
     bounds = " AND ".join(f"{length}<=?" for length in lengths)
@@ -56,7 +58,7 @@ def read_trade_fragment_facts(connection, trade_id):
     if len(rows) != 1:
         raise ValueError("trade fragment is missing or exceeds read budget")
     row = dict(zip(TRADE_FIELDS, rows[0]))
-    if (_trade_id(row["id"]) != identity or row["bot_name"] != "FUTURES (SIM)"
+    if (_trade_id(row["id"]) != identity or row["bot_name"] != bot_name
             or type(row["is_sim"]) is not int or row["is_sim"] != 1
             or type(row["is_futures"]) is not int or row["is_futures"] != 1
             or row["position_type"] not in {"LONG", "SHORT"}
@@ -91,12 +93,14 @@ def trade_fragment_minimum_time_ms(facts):
     return max(values)
 
 
-def validate_trade_fragment_proof(proof, facts, *, cutoff_ms=None):
+def validate_trade_fragment_proof(proof, facts, *, cutoff_ms=None, bot_name="FUTURES (SIM)"):
     if proof is None or proof.get("clock_bound_kind") is None:
         return "unproven_trade_fragment_availability"
     try:
         row = facts["trade"]
-        if (type(proof.get("schema_version")) is not int or proof["schema_version"] != FRAGMENT_SCHEMA
+        if (type(bot_name) is not str or bot_name not in ("FUTURES (SIM)", "CROSS (SIM)")
+                or row["bot_name"] != bot_name
+                or type(proof.get("schema_version")) is not int or proof["schema_version"] != FRAGMENT_SCHEMA
                 or proof.get("state") != "ACKED" or proof.get("clock_bound_kind") != CLOCK_BOUND_KIND
                 or proof.get("witness_kind") not in {"commit_ack", "recovery_read"}
                 or _trade_id(proof.get("trade_id")) != _trade_id(facts["trade_id"])
@@ -117,3 +121,93 @@ def validate_trade_fragment_proof(proof, facts, *, cutoff_ms=None):
     except (KeyError, TypeError, ValueError, OverflowError):
         return "invalid_trade_fragment_availability"
     return None
+
+
+class SimFragmentsUnavailable(ValueError):
+    """The snapshot cannot prove a complete booked position."""
+
+
+def _futures_sim_terminal_tie_order(connection, campaign, fragments):
+    """Use only nonoverlapping original fill intervals for a tied closing second."""
+    from trading.futures_sim_close_build import read_futures_sim_close_build
+    from trading.profit_research_runner import _utc_datetime
+
+    terminal = next(index for index, row in enumerate(campaign) if row["is_partial"] == 0)
+    stamp = campaign[terminal]["sell_time"]
+    # A book-order conflict can be repaired only within the terminal second.
+    if campaign[-1]["sell_time"] != stamp:
+        return None
+    try:
+        second = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    if second.strftime("%Y-%m-%d %H:%M:%S") != stamp:
+        return None
+    second = second.replace(tzinfo=timezone.utc)
+    second_ms = second.timestamp() * 1000
+    preceding = []
+    tied = []
+    for index, (row, fragment) in enumerate(zip(campaign, fragments, strict=True)):
+        if row["sell_time"] != stamp:
+            closed_at = _utc_datetime(row["sell_time"])
+            if closed_at is None or closed_at >= second:
+                return None
+            preceding.append((closed_at, index))
+            continue
+        facts = {"trade": row, "trade_id": fragment["trade_id"]}
+        build = read_futures_sim_close_build(connection, facts, fragment["facts_sha256"])
+        origin = build["origin"] if build else None
+        quote = origin.get("exit_quote") if origin else None
+        if quote is None:
+            return None
+        lower, upper = quote["fill_lower_ms"], quote["fill_upper_ms"]
+        if not (second_ms <= lower <= upper < second_ms + 1000 and upper <= fragment["available_by_ms"]):
+            return None
+        tied.append((lower, upper, index))
+    tied.sort()
+    if tied[-1][2] != terminal or any(a[1] >= b[0] for a, b in zip(tied, tied[1:])):
+        return None
+    return [index for _, index in sorted(preceding)] + [index for _, _, index in tied]
+
+
+def read_booked_sim_fragments(connection, entry_id, *, bot_name):
+    """Check every fragment of one entry in the caller's read transaction."""
+    from trading.capture_replay_validation import _table_exists
+    from trading.funding_forward_corpus import _one
+    from trading.profit_research_runner import _complete_expectancy_campaign
+    from trading.settled_funding_model import MAX_FRAGMENTS
+
+    if not connection.in_transaction or bot_name not in ("FUTURES", "CROSS"):
+        raise ValueError("booked SIM fragments require a supported scope and snapshot")
+    scope = f"{bot_name} (SIM)"
+    identities = connection.execute("SELECT id FROM trades WHERE entry_id=? ORDER BY sell_time,id LIMIT ?",
+                                    (entry_id, MAX_FRAGMENTS + 1)).fetchall()
+    if not identities:
+        raise SimFragmentsUnavailable("missing_closed_campaign")
+    if len(identities) > MAX_FRAGMENTS:
+        raise ValueError("funding_generation_fragment_budget_exceeded")
+    campaign, fragments, fragment_proofs = [], [], []
+    for (trade_id,) in identities:
+        fragment = read_trade_fragment_facts(connection, trade_id, bot_name=scope)
+        proof = _one(connection, "SELECT * FROM sim_trade_fragment_availability WHERE trade_id=?", (trade_id,))
+        if proof is None or proof.get("state") == "PENDING":
+            raise SimFragmentsUnavailable("missing_fragment_commit_availability")
+        reason = validate_trade_fragment_proof(proof, fragment, bot_name=scope)
+        if reason:
+            raise ValueError(reason)
+        campaign.append({**fragment["trade"], "_row_id": trade_id})
+        fragments.append({"trade_id": trade_id, "facts_sha256": trade_fragment_facts_digest(fragment),
+                          "available_by_ms": proof["available_by_ms"]})
+        fragment_proofs.append(proof)
+    complete, reason = _complete_expectancy_campaign(campaign, normalized_bot=bot_name, expected_is_sim=1)
+    if reason == "terminal_not_last" and bot_name == "FUTURES" and _table_exists(connection, "sim_trade_fragment_build"):
+        order = _futures_sim_terminal_tie_order(connection, campaign, fragments)
+        if order is not None:
+            campaign, fragments, fragment_proofs = (
+                [rows[index] for index in order] for rows in (campaign, fragments, fragment_proofs)
+            )
+            complete, reason = _complete_expectancy_campaign(
+                campaign, normalized_bot=bot_name, expected_is_sim=1, terminal_tie_is_proven=True)
+    if reason or complete is None:
+        raise SimFragmentsUnavailable(reason or "incomplete_funding_campaign")
+    return campaign, fragments, fragment_proofs, complete

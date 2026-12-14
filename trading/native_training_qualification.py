@@ -318,6 +318,8 @@ def _origin_source_compile(source_path, raw, cache):
         if retained is None:
             source_code = compile(raw, str(source_path), 'exec', dont_inherit=True,
                                   optimize=optimize)
+            if type(source_code) is not CodeType or source_code.co_filename != str(source_path):
+                raise ValueError('native training compile returned invalid source code')
             _ORIGIN_SOURCE_COMPILES[source_key] = (len(raw), source_code)
             # Limits concern retained source-input bytes, not an asserted
             # exact interpreter heap size. No raw-source byte strings retained.
@@ -430,7 +432,6 @@ def _origin_source_check(module_name, path, module, function, source_path, raw, 
     deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
     if deadline is not None:
         _require_quote_source_time(deadline)
-    source_root = cache[source_path]
     loaded_check = _ORIGIN_LOADED_CHECK
     if (type(loaded_check) is not FunctionType
             or _origin_loaded_check is not loaded_check
@@ -441,7 +442,7 @@ def _origin_source_check(module_name, path, module, function, source_path, raw, 
             or loaded_check.__kwdefaults__ is not None or loaded_check.__closure__ is not None):
         raise ValueError('native training loaded checker changed')
     return loaded_check(module_name, path, module, function, source_path,
-                        source_key, source_root, cache, freeze_function, qualname)
+                         source_key, source_code, cache, freeze_function, qualname)
 
 
 def _origin_loaded_check(module_name, path, module, function, source_path,

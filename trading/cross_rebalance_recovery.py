@@ -15,6 +15,22 @@ def _has_booked_entry_id(connection, entry_id):
     ).fetchone() is not None
 
 
+def _mirrors_hold_entry_ids(connection, entry_ids):
+    """Either durable position mirror can reserve an ID before state reload."""
+    if not entry_ids:
+        return False
+    placeholders = ','.join('?' for _ in entry_ids)
+    return connection.execute(f'''
+        SELECT 1 FROM main.futures_state WHERE entry_id IN ({placeholders})
+        UNION ALL
+        SELECT 1 FROM main.bot_open_positions AS position
+        CROSS JOIN json_each(CASE WHEN json_valid(position.extra_json) THEN position.extra_json ELSE '{{}}' END) AS field
+        WHERE UPPER(TRIM(COALESCE(position.state, ''))) NOT IN ('CLOSED', 'FLAT')
+          AND field.key = 'entry_id' AND field.type = 'text' AND field.value IN ({placeholders})
+        LIMIT 1
+    ''', (*entry_ids, *entry_ids)).fetchone() is not None
+
+
 def make_plan(host, *, operation_id, kind, target_payload, book, params, sym_map,
               prices, planned=None):
     from core.cross_bot import CrossBot
@@ -50,11 +66,14 @@ def make_plan(host, *, operation_id, kind, target_payload, book, params, sym_map
         for _ in range(4):
             # Reserve an identity without starting an entry watchdog.
             entry_id = new_entry_id()
-            if entry_id not in reserved_ids and not _has_booked_entry_id(connection, entry_id):
-                if connection.execute(
-                    'SELECT 1 FROM main.order_intents WHERE intent_id=? LIMIT 1', (entry_id,),
-                ).fetchone() is None:
-                    break
+            if entry_id in reserved_ids or _has_booked_entry_id(connection, entry_id):
+                continue
+            if _mirrors_hold_entry_ids(connection, (entry_id,)):
+                continue
+            if connection.execute(
+                'SELECT 1 FROM main.order_intents WHERE intent_id=? LIMIT 1', (entry_id,),
+            ).fetchone() is None:
+                break
         else:
             raise journal.RecoveryConflict(f'unused CROSS {mode} entry generation unavailable')
         reserved_ids.add(entry_id)
@@ -101,6 +120,8 @@ def planned_entry(host, authority, base, full, side):
     if _has_booked_entry_id(connection, leg['entry_id']):
         mode = 'SIM' if host.simulation else 'LIVE'
         raise journal.RecoveryConflict(f'planned CROSS {mode} generation already has trade history')
+    if _mirrors_hold_entry_ids(connection, (leg['entry_id'],)):
+        raise journal.RecoveryConflict('planned CROSS generation is already in the position mirror')
     return dict(leg)
 
 
@@ -114,6 +135,29 @@ def opening_has_booked_identity(host, authority, planned):
     candidates = set(planned)
     return entries_have_booked_identity(
         connection, (leg for leg in row['plan']['entries'] if (leg['base'], leg['side']) in candidates),
+    )
+
+
+def unopened_has_entry_conflict(host, authority, current):
+    """Veto a known ID conflict before a rotation sells its existing basket."""
+    from core.database import get_connection
+
+    owner = journal.current_owner(host)
+    connection = get_connection()
+    row = journal._row(connection, owner, authority.operation_id, authority.revision)
+    plan = row['plan']
+    before_closes = row['phase'] == 'CLOSES' and any(leg['base'] in current for leg in plan['closes'])
+    return plan_has_unopened_entry_conflict(connection, plan, current, before_closes=before_closes)
+
+
+def plan_has_unopened_entry_conflict(connection, plan, current, *, before_closes=False):
+    opened = {(base, leg.get('position_type'), leg.get('entry_id')) for base, leg in current.items()}
+    unopened = [
+        leg for leg in plan['entries']
+        if (leg['base'], leg['side'], leg['entry_id']) not in opened
+    ]
+    return _mirrors_hold_entry_ids(connection, tuple(leg['entry_id'] for leg in unopened)) or (
+        before_closes and entries_have_booked_identity(connection, unopened)
     )
 
 
@@ -715,6 +759,10 @@ def open_budget(host, authority, *, planned, notional, gross_cap):
     positions={leg:index for index,leg in enumerate(reserved)}
     if (len(set(candidate))!=len(candidate) or any(leg not in positions for leg in candidate)
             or [positions[leg] for leg in candidate]!=sorted(positions[leg] for leg in candidate)):
+        return False
+    selected = set(candidate)
+    if _mirrors_hold_entry_ids(connection, tuple(
+            leg['entry_id'] for leg in row['plan']['entries'] if (leg['base'], leg['side']) in selected)):
         return False
     if row['open_budget_json'] is None:
         committed=journal.seal_open_budget(connection,owner,operation_id=authority.operation_id,

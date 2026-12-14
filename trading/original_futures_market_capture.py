@@ -1,5 +1,4 @@
 """Working fragment: native FUTURES public frame/identity tracer, no RPC."""
-from contextvars import ContextVar
 from collections import deque,OrderedDict
 from hashlib import sha256
 from _thread import RLock as _DEBUG_RLOCK_TYPE
@@ -18,6 +17,12 @@ from weakref import WeakKeyDictionary,ref
 
 from trading.original_persistence_receipts import canonical,digest
 from trading.original_futures_runtime_capture import _leaf as _native_leaf
+from trading.futures_market_observation import (
+    _SCAN, _TASK, _TICKER_TASK,
+    OriginalFuturesOhlcvDeadlineExpired,
+    OriginalFuturesSpreadBookDeadlineExpired,
+    _register_futures_market_capture,
+)
 
 _MONOTONIC=time.monotonic
 _MONOTONIC_NS=time.monotonic_ns
@@ -42,7 +47,6 @@ _OWN_PLAN_TUPLE=builtins.tuple
 _OWN_PLAN_GLOBALS=builtins.globals
 _OWN_PLAN_FUNCTION=FunctionType
 
-_SCAN=ContextVar('original_futures_market_scan_data',default=None)
 _RAW_KEYS=frozenset(('symbols','data','symbol','pair','status','contractType','deliveryDate','onboardDate',
  'baseAsset','quoteAsset','marginAsset','pricePrecision','quantityPrecision','baseAssetPrecision',
  'quotePrecision','underlyingType','underlyingSubType','settlePlan','triggerProtect','liquidationFee',
@@ -3101,6 +3105,20 @@ def _participant_qualify(state,phase,*,post_header=None,post_debug=None,post_coo
 
 
 def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False,*,ticker_trace=None,heads_deadline=None):
+    ticker_task = ticker_trace.owner if ticker_trace is not None else None
+
+    def source_work_expired():
+        if heads_deadline is not None and time.monotonic() >= heads_deadline:
+            return True
+        # Only the published timeout for this original request can stop its
+        # source checks early. The worker still owns the final dispatch check.
+        return (ticker_task is not None and ticker_task['dispatch_expired'] is True
+                and ticker_task['worker_deadline_bound'] is True
+                and ticker_task['work_future'] is ticker_task['future']
+                and time.monotonic is _MONOTONIC)
+
+    if source_work_expired():
+        return None
     from trading.native_training_qualification import _origin
     from trading.original_futures_public_capture import _source_receiver
     receiver,local,generation,resolver,resolver_sha=_source_receiver(exchange)
@@ -3115,6 +3133,8 @@ def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False
     if getattr(receiver,'number',None)is not float:raise ValueError('original SDK float-number cohort required')
     names=helpers['_participant_sdk_names'][0](receiver)if participants else _SDK_NAMES+_PARSER_HEADS
     for name in names:
+        if source_work_expired():
+            return None
         actual=getattr(receiver,name,None)
         function=actual.__func__ if type(actual)is MethodType else actual
         if type(actual)is MethodType and actual.__self__ is not receiver:
@@ -3134,6 +3154,8 @@ def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False
         aliases[name]=(receiver,name)
         profiles[name]=(dict(kind='unqualified_loaded_participant_DATA_v1',module=function.__module__,qualname=function.__qualname__)
             if binding is None else dict(module=function.__module__,qualname=function.__qualname__,manifest_sha256=binding.sha256))
+    if source_work_expired():
+        return None
     base_module=sys.modules['ccxt.base.exchange'];base=vars(base_module)['Exchange']
     parent,parent_binding=_origin('ccxt.base.exchange','Exchange.safe_market',compiled=compiled)
     if vars(base).get('safe_market')is not parent:raise ValueError('actual native safe_market super target required')
@@ -3145,6 +3167,8 @@ def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False
             or Precise.__new__ is not object.__new__ or Precise.__getattribute__ is not object.__getattribute__):
         raise ValueError('original native decimal helper class required')
     for name in _PRECISE_HEADS:
+        if source_work_expired():
+            return None
         if participants:
             function=phase_participant_data(phase,'ccxt.base.precise','Precise.'+name);binding=None
         else:function,binding=_origin('ccxt.base.precise','Precise.'+name,compiled=compiled)
@@ -3152,25 +3176,17 @@ def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False
         key='Precise.'+name;functions[key]=_loaded_row(function,binding);aliases[key]=(Precise,name)
         profiles[key]=(dict(kind='unqualified_loaded_participant_DATA_v1',module='ccxt.base.precise',qualname='Precise.'+name)
             if binding is None else dict(module='ccxt.base.precise',qualname='Precise.'+name,manifest_sha256=binding.sha256))
-    if heads_deadline is not None and time.monotonic() >= heads_deadline:
+    if source_work_expired():
         return None
     identity=helpers['_native_identity_encoder_sources'][0](compiled)
-    frame_bindings={name:helpers['_native_frame_binding'][0](row[0],row[3],identity,
-        candidate_data=participants and row[3]is None)
-        for name,row in functions.items()if not isinstance(row[3],_ClassCellBinding)}
-    if heads_deadline is not None and time.monotonic() >= heads_deadline:
-        return None
-    ticker_task = ticker_trace.owner if ticker_trace is not None else None
-
-    def ticker_wait_expired():
-        # Only the published timeout for this original request can stop its
-        # source checks early. The worker still owns the final dispatch check.
-        return (ticker_task['dispatch_expired'] is True
-                and ticker_task['worker_deadline_bound'] is True
-                and ticker_task['work_future'] is ticker_task['future']
-                and time.monotonic is _MONOTONIC)
-
-    if ticker_task is not None and ticker_wait_expired():
+    frame_bindings = {}
+    for name, row in functions.items():
+        if source_work_expired():
+            return None
+        if not isinstance(row[3], _ClassCellBinding):
+            frame_bindings[name] = helpers['_native_frame_binding'][0](
+                row[0], row[3], identity, candidate_data=participants and row[3] is None)
+    if source_work_expired():
         return None
     for key,row in identity['heads'].items():
         profiles['identity_encoder.'+key]=dict(module=row[0].__module__,qualname=row[0].__qualname__,manifest_sha256=row[3].sha256)
@@ -3190,18 +3206,15 @@ def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False
             ('bot_utils.api_budget','record_api_error'))}
         result['lease']=helpers['_participant_lease_snapshot'][0](result)
         result['urllib']=helpers['_participant_urllib_prepare'][0](result,phase,helpers)
-        if ((heads_deadline is not None and time.monotonic() >= heads_deadline)
-                or (ticker_task is not None and ticker_wait_expired())):
+        if source_work_expired():
             return None
         result['header_mapping']=helpers['_header_mapping_prepare'][0](result,phase,helpers)
         result['requests_mapping']=helpers['_requests_mapping_prepare'][0](result,helpers)
-        if ((heads_deadline is not None and time.monotonic() >= heads_deadline)
-                or (ticker_task is not None and ticker_wait_expired())):
+        if source_work_expired():
             return None
         result['disabled_debug']=helpers['_disabled_debug_prepare'][0](result,phase,helpers)
         result['transport_debug']=helpers['_transport_debug_prepare'][0](result,phase,helpers,result['disabled_debug'])
-        if ((heads_deadline is not None and time.monotonic() >= heads_deadline)
-                or (ticker_task is not None and ticker_wait_expired())):
+        if source_work_expired():
             return None
         result['transport_headers']=helpers['_transport_header_prepare'][0](consumer=True)
         result['cookie_clear']=helpers['_cookie_clear_prepare'][0](result,phase,helpers)
@@ -4281,8 +4294,6 @@ _MARKET_KIND='original_futures_market_source_observation_v1'
 _MARKET_RECEIPT='original_futures_market_source_receipt_v1'
 _PHASES=frozenset(('catalog','clone','screener_tickers','screener_indicators','regime',
     'entry_ticker','entry_order_book','entry_quality','entry_link','fragment'))
-_TASK=ContextVar('original_futures_market_pool_data',default=None)
-_TICKER_TASK=ContextVar('original_futures_market_ticker_data',default=None)
 _TICKER_CLONE_BIRTHS=WeakKeyDictionary()
 
 
@@ -4359,6 +4370,14 @@ def _scope_source_roles():
         ('screener_score','trading.screener','_score_candidates'),
     ):
         result[key]=_original_head(module,name,compiled)
+    observer=_original_head('trading.futures_market_observation','active_futures_market_capture',compiled)
+    _,_,observer_globals,_=observer
+    if (any(observer_globals[name] is not globals()[name] for name in ('_SCAN','_TASK','_TICKER_TASK'))
+            or any(result[key][2].get('active_futures_market_capture') is not observer[0]
+                   for key in ('scan','entry','entry_ticker','ticker_get_body','regime','market_filter',
+                               'screener_body','indicators'))):
+        raise ValueError('original FUTURES market observer binding changed')
+    result['market_observer']=observer
     return result
 
 
@@ -4411,73 +4430,70 @@ def _ordinary_loss(root,code):
 
 def _emit_market_node(root,phase,payload,*,entry=None,symbol=None,direction=None,interval=None,pairs=(),carrier=None,
                       deadline_monotonic=None):
-    if deadline_monotonic is None:
-        from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+    from trading.native_training_qualification import (
+        _ORIGINAL_QUOTE_SOURCE_DEADLINE, original_quote_source_deadline,
+    )
 
+    with original_quote_source_deadline(deadline_monotonic):
         deadline_monotonic = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
-    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-        raise _MarketPostDeadlineExpired
-    service,host=_scope_actor(root)
-    if phase not in _PHASES:raise ValueError('closed original FUTURES market phase required')
-    if len(root['nodes'])>=512:raise ValueError('bounded original FUTURES market node roster')
-    from trading.original_futures_runtime_capture import _retain_original_futures_market_observation
-    if entry is None:
-        context = service._public_anchor_context
-    else:
-        operation = service._operation
-        if operation is None or operation.context.scope != root['scope']:
-            raise ValueError('actual own FUTURES entry operation required')
-        context = operation.context
-    body=dict(schema_version=1,kind=_MARKET_KIND,observation_id=uuid4().hex,
-        invocation_id=context.invocation_id,context_request_sha256=context.request_sha256,
-        scope=dict(root['scope']),entry_id=entry,symbol=symbol,direction=direction,
-        scan_id=root['scan_id'],phase=phase,source_profiles=_source_profiles(root),
-        observed_interval=interval or root['functions']['runtime.interval'][0](root['start'],root['before']),
-        payload=payload,reason_codes=sorted(root['losses']|root['local_losses']),verification_flags=dict(_FALSE))
-    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-        raise _MarketPostDeadlineExpired
-    if deadline_monotonic is None:
-        token=_retain_original_futures_market_observation(root,body,pairs,carrier)
-    else:
-        from trading.native_training_qualification import original_quote_source_deadline
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
+        service,host=_scope_actor(root)
+        if phase not in _PHASES:raise ValueError('closed original FUTURES market phase required')
+        if len(root['nodes'])>=512:raise ValueError('bounded original FUTURES market node roster')
+        from trading.original_futures_runtime_capture import _retain_original_futures_market_observation
+        if entry is None:
+            context = service._public_anchor_context
+        else:
+            operation = service._operation
+            if operation is None or operation.context.scope != root['scope']:
+                raise ValueError('actual own FUTURES entry operation required')
+            context = operation.context
+        body=dict(schema_version=1,kind=_MARKET_KIND,observation_id=uuid4().hex,
+            invocation_id=context.invocation_id,context_request_sha256=context.request_sha256,
+            scope=dict(root['scope']),entry_id=entry,symbol=symbol,direction=direction,
+            scan_id=root['scan_id'],phase=phase,source_profiles=_source_profiles(root),
+            observed_interval=interval or root['functions']['runtime.interval'][0](root['start'],root['before']),
+            payload=payload,reason_codes=sorted(root['losses']|root['local_losses']),verification_flags=dict(_FALSE))
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
         try:
-            with original_quote_source_deadline(deadline_monotonic):
-                token=_retain_original_futures_market_observation(root,body,pairs,carrier)
-        except TimeoutError:
-            if time.monotonic() >= deadline_monotonic:
-                raise _MarketPostDeadlineExpired from None
-            raise
-    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-        raise _MarketPostDeadlineExpired
-    if entry is None:
-        options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
-        try:
-            emission = service.retain_market_producer(token, **options)
+            token=_retain_original_futures_market_observation(root,body,pairs,carrier)
         except TimeoutError:
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 raise _MarketPostDeadlineExpired from None
             raise
-    else:
-        capture = operation.feature_capture
-        if len(capture.observations) >= 1024:
-            raise ValueError('bounded original Entry observation registry full')
-        emission_index = len(operation.receipt_emissions)
-        service._on_observation(token)
-        if (service._operation is not operation
-                or len(operation.receipt_emissions) != emission_index + 1
-                or len(operation.observations) != emission_index + 1
-                or operation.observations[emission_index] is not token):
-            raise ValueError('exact original Entry observation emission required')
-        emission = operation.receipt_emissions[emission_index]
-    if emission is None or emission['accepted'] is not True:
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise _MarketPostDeadlineExpired
-        raise ValueError('original FUTURES market observation was not admitted')
-    if entry is not None:
-        capture.observations.append(token)
-        capture.counts['market_sources'] = capture.counts.get('market_sources', 0) + 1
-    root['nodes'].append((token,body,emission))
-    return token,body
+        if entry is None:
+            options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+            try:
+                emission = service.retain_market_producer(token, **options)
+            except TimeoutError:
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    raise _MarketPostDeadlineExpired from None
+                raise
+        else:
+            capture = operation.feature_capture
+            if len(capture.observations) >= 1024:
+                raise ValueError('bounded original Entry observation registry full')
+            emission_index = len(operation.receipt_emissions)
+            service._on_observation(token)
+            if (service._operation is not operation
+                    or len(operation.receipt_emissions) != emission_index + 1
+                    or len(operation.observations) != emission_index + 1
+                    or operation.observations[emission_index] is not token):
+                raise ValueError('exact original Entry observation emission required')
+            emission = operation.receipt_emissions[emission_index]
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
+        if emission is None or emission['accepted'] is not True:
+            raise ValueError('original FUTURES market observation was not admitted')
+        if entry is not None:
+            capture.observations.append(token)
+            capture.counts['market_sources'] = capture.counts.get('market_sources', 0) + 1
+        root['nodes'].append((token,body,emission))
+        return token,body
 
 
 def _native_fragment_codec(module, name):
@@ -4493,14 +4509,21 @@ def _native_fragment_codec(module, name):
 def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,pairs=(),deadline_monotonic=None):
     # Canonical fragments preserve the complete observed source, not a DTO
     # containing only the selected result or a digest with missing operands.
-    deadline = root['deadline'] if phase == 'screener_tickers' else deadline_monotonic
+    from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+
+    deadline = deadline_monotonic
+    if phase == 'screener_tickers':
+        deadline = root['deadline'] if deadline is None else min(deadline, root['deadline'])
+    inherited = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    if inherited is not None:
+        deadline = inherited if deadline is None else min(deadline, inherited)
     options = {} if deadline is None else {'deadline_monotonic': deadline}
     if deadline is not None and time.monotonic() >= deadline:
         raise _MarketPostDeadlineExpired
     encoded=canonical(facts)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _MarketPostDeadlineExpired
     if len(encoded)<=128*1024:
-        if deadline is not None and time.monotonic() >= deadline:
-            raise _MarketPostDeadlineExpired
         return _emit_market_node(root,phase,dict(native=facts,fragments=None),
             entry=entry,symbol=symbol,direction=direction,interval=facts['interval'],pairs=pairs,carrier=facts,
             **options)
@@ -4511,7 +4534,11 @@ def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,p
     except ImportError:
         packed=encoded
     else:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
         packed=_native_fragment_codec(zlib,'compress')(encoded,6)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _MarketPostDeadlineExpired
     compressed=type(packed)is bytes and len(packed)<len(encoded)
     document=packed if compressed else encoded
     chunk_bytes=49152 if compressed else 32768
@@ -4520,7 +4547,7 @@ def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,p
     manifest_id=uuid4().hex;links=[]
     encoding={'encoding':'zlib-base64-v1'} if compressed else {}
     encode_chunk=_native_fragment_codec(binascii,'b2a_base64') if compressed else None
-    full_sha256 = digest(facts)
+    full_sha256 = sha256(encoded).hexdigest()
     for index,piece in enumerate(pieces):
         if deadline is not None and time.monotonic() >= deadline:
             raise _MarketPostDeadlineExpired
@@ -4541,31 +4568,47 @@ def _emit_native_node(root,phase,facts,*,entry=None,symbol=None,direction=None,p
 
 def _node_reference(node, *, deadline_monotonic=None):
     token,body=node[:2]
-    from trading.original_futures_runtime_capture import inspect_original_futures_observation
-    if deadline_monotonic is None:
-        actual=inspect_original_futures_observation(token).to_native()
-    else:
-        from trading.native_training_qualification import original_quote_source_deadline
-        if time.monotonic() >= deadline_monotonic:
-            raise _MarketPostDeadlineExpired
+    from trading.original_futures_runtime_capture import OriginalFuturesFacts, inspect_original_futures_observation
+    from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE, original_quote_source_deadline
+
+    with original_quote_source_deadline(deadline_monotonic):
+        deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+
+        def check_time():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _MarketPostDeadlineExpired
+
+        check_time()
         try:
-            with original_quote_source_deadline(deadline_monotonic):
-                actual=inspect_original_futures_observation(token).to_native()
+            retained = inspect_original_futures_observation(token)
+            check_time()
+            market_reference = retained.market_reference if type(retained) is OriginalFuturesFacts else None
+            if market_reference is None:
+                actual = retained.to_native()
+            else:
+                actual_bytes = retained.canonical_bytes
+                if type(actual_bytes) is not bytes:
+                    raise ValueError('retained original market source bytes required')
         except TimeoutError:
-            if time.monotonic() >= deadline_monotonic:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise _MarketPostDeadlineExpired from None
             raise
-    actual_bytes=canonical(actual)
-    if actual_bytes!=canonical(body):raise ValueError('retained original market source DATA changed')
-    return dict(observation_id=actual['observation_id'],sha256=sha256(actual_bytes).hexdigest(),phase=actual['phase'])
-
-
-class OriginalFuturesOhlcvDeadlineExpired(TimeoutError):
-    """The original screener's scan expired before this OHLCV call."""
-
-
-class OriginalFuturesSpreadBookDeadlineExpired(TimeoutError):
-    """The FUTURES entry spread fallback expired before order-book dispatch."""
+        check_time()
+        if market_reference is None:
+            actual_bytes = canonical(actual)
+            check_time()
+        body_bytes = canonical(body)
+        check_time()
+        if actual_bytes != body_bytes:
+            raise ValueError('retained original market source DATA changed')
+        if market_reference is None:
+            market_reference = actual['observation_id'], actual['phase']
+        elif market_reference != (body['observation_id'], body['phase']):
+            raise ValueError('retained original market source reference changed')
+        observation_id, phase = market_reference
+        reference = dict(observation_id=observation_id, sha256=sha256(actual_bytes).hexdigest(), phase=phase)
+        check_time()
+        return reference
 
 
 class _OptionalNativeTrace:
@@ -5312,15 +5355,32 @@ def _nested_code(function,name):
 
 def original_futures_screener_gather_limit(exchange, deadline, ordinary_limit):
     """Use the measured wait allowance only for an explicit native FUTURES scan."""
-    if _SCAN.get() is None:
+    root = _SCAN.get()
+    if root is None:
         return ordinary_limit
+    from trading.native_training_qualification import (
+        OriginalQuoteSourceDeadlineExpired, _ORIGINAL_QUOTE_SOURCE_DEADLINE,
+        original_quote_source_deadline,
+    )
+
     frame = sys._getframe(1)
-    root = _current_scan(frame)
-    if (not _actual_head(frame, root['roles']['screener_body'])
-            or exchange is not root['exchange'] or frame.f_locals.get('exchange') is not exchange
-            or deadline is not root['deadline'] or frame.f_locals.get('deadline_monotonic') is not deadline):
-        raise ValueError('actual original FUTURES screener gather and scan deadline required')
-    return 600.0
+    with original_quote_source_deadline(root['deadline']):
+        effective_deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+        if time.monotonic() < effective_deadline:
+            try:
+                _current_scan(frame)
+                if (not _actual_head(frame, root['roles']['screener_body'])
+                        or exchange is not root['exchange'] or frame.f_locals.get('exchange') is not exchange
+                        or deadline is not root['deadline'] or frame.f_locals.get('deadline_monotonic') is not deadline):
+                    raise ValueError('actual original FUTURES screener gather and scan deadline required')
+            except OriginalQuoteSourceDeadlineExpired:
+                pass
+            else:
+                remaining = effective_deadline - time.monotonic()
+                if remaining > 0:
+                    return min(600.0, remaining)
+    _ordinary_loss(root, 'original_ohlcv_scan_deadline_before_gather')
+    return 0.0
 
 
 def original_futures_pool_submit(pool,function,symbol,timeframe,deadline_monotonic=None,clock=None):
@@ -5458,61 +5518,75 @@ def original_futures_indicator_scan_deadline():
 def consume_original_futures_pool_result(future,result,symbol,timeframe):
     root=_SCAN.get()
     if root is None:return
-    frame=inspect.currentframe().f_back;deadline=root['deadline']
+    from trading.native_training_qualification import (
+        OriginalQuoteSourceDeadlineExpired, _ORIGINAL_QUOTE_SOURCE_DEADLINE,
+        original_quote_source_deadline,
+    )
+
+    frame=inspect.currentframe().f_back
+    task=None
     try:
-        _scope_actor(root)
-        if not _actual_head(frame,root['roles']['screener_body']):
-            raise ValueError('actual original screener Future recipient required')
         task=root.get('pool_tasks',{}).get(future)
-        if time.monotonic() >= deadline:
-            raise _MarketPostDeadlineExpired
-        from concurrent.futures._base import FINISHED
-        if (task is None or task['future']is not future or task.get('work_future')is not future
-                or not task['started']or not task['finished']
-                or task['consumed']or task['active']or future._state!=FINISHED
-                or future._exception is not None or future._result is not result or result is not task['result']
-                or (symbol,timeframe)!=(task['symbol'],task['timeframe'])
-                or frame.f_locals.get('future_map',{}).get(future)!=(symbol,timeframe)
-                or frame.f_locals.get('results',{}).get((symbol,timeframe))is not result
-                or not task['future_result'][3].matches(task['future_result'][0])
-                or not task['submit'][3].matches(task['submit'][0])or not task['work'][3].matches(task['work'][0])):
-            raise ValueError('same actual completed Future result/recipient required')
-        if time.monotonic() >= deadline:
-            raise _MarketPostDeadlineExpired
-        task['consumed']=True
-        math_facts=task['math']
-        if math_facts is None or len(task['calls'])!=1:
-            raise ValueError('one actual native indicator call/math result required')
-        actual,native,pair=task['calls'][0]
-        if actual is not math_facts['bars_object']or math_facts['result_object']is not result:
-            raise ValueError('native bars/math/Future result objects differ')
-        if task.get('actual_math_return')is not result:
-            raise ValueError('actual original mechanical math return required')
-        for row in task.get('clone_uses', ()):
-            if not any(used is row for used in root['clone_uses']):
-                root['clone_uses'].append(row)
-        _seal_original_market_clones(root,deadline_monotonic=deadline)
-        descriptor=dict(native=native,math=math_facts['facts'],
-            handoff=dict(actual_work_item=True,original_submit=True,actual_completed_future=True,
-                actual_result_identity=True,original_recipient=True,worker_thread_distinct=task['thread']!=root['thread']),
-            reason_codes=sorted(task['losses']|task['local_losses']))
-        facts=dict(kind='original_futures_indicators_v1',symbol=symbol,timeframe=timeframe,
-            interval=native['interval'],**descriptor)
-        node=_emit_native_node(root,'screener_indicators',facts,symbol=symbol,pairs=(pair,),deadline_monotonic=deadline)
-        if time.monotonic() >= deadline:
-            raise _MarketPostDeadlineExpired
-        # Local DATA preserves the very payload that was just sealed (possibly
-        # as fragments). It carries no independent token/permission registry.
-        local_facts=dict(full_native=facts,sha256=digest(facts))
-        if time.monotonic() >= deadline:
-            raise _MarketPostDeadlineExpired
-        root.setdefault('indicator_nodes',{}).setdefault(symbol,{})[timeframe]=(
-            node[0],node[1],local_facts)
-    except _MarketPostDeadlineExpired:_ordinary_loss(root,'original_ohlcv_scan_deadline_during_consume')
+        deadline=root['deadline']
+        if task is not None and task['scan_deadline'] is not None:
+            deadline=min(deadline,task['scan_deadline'])
+        with original_quote_source_deadline(deadline):
+            deadline=_ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+            if time.monotonic() >= deadline:
+                raise _MarketPostDeadlineExpired
+            _scope_actor(root)
+            if not _actual_head(frame,root['roles']['screener_body']):
+                raise ValueError('actual original screener Future recipient required')
+            if time.monotonic() >= deadline:
+                raise _MarketPostDeadlineExpired
+            from concurrent.futures._base import FINISHED
+            if (task is None or task['future']is not future or task.get('work_future')is not future
+                    or not task['started']or not task['finished']
+                    or task['consumed']or task['active']or future._state!=FINISHED
+                    or future._exception is not None or future._result is not result or result is not task['result']
+                    or (symbol,timeframe)!=(task['symbol'],task['timeframe'])
+                    or frame.f_locals.get('future_map',{}).get(future)!=(symbol,timeframe)
+                    or frame.f_locals.get('results',{}).get((symbol,timeframe))is not result
+                    or not task['future_result'][3].matches(task['future_result'][0])
+                    or not task['submit'][3].matches(task['submit'][0])or not task['work'][3].matches(task['work'][0])):
+                raise ValueError('same actual completed Future result/recipient required')
+            if time.monotonic() >= deadline:
+                raise _MarketPostDeadlineExpired
+            task['consumed']=True
+            math_facts=task['math']
+            if math_facts is None or len(task['calls'])!=1:
+                raise ValueError('one actual native indicator call/math result required')
+            actual,native,pair=task['calls'][0]
+            if actual is not math_facts['bars_object']or math_facts['result_object']is not result:
+                raise ValueError('native bars/math/Future result objects differ')
+            if task.get('actual_math_return')is not result:
+                raise ValueError('actual original mechanical math return required')
+            for row in task.get('clone_uses', ()):
+                if not any(used is row for used in root['clone_uses']):
+                    root['clone_uses'].append(row)
+            _seal_original_market_clones(root,deadline_monotonic=deadline)
+            descriptor=dict(native=native,math=math_facts['facts'],
+                handoff=dict(actual_work_item=True,original_submit=True,actual_completed_future=True,
+                    actual_result_identity=True,original_recipient=True,worker_thread_distinct=task['thread']!=root['thread']),
+                reason_codes=sorted(task['losses']|task['local_losses']))
+            facts=dict(kind='original_futures_indicators_v1',symbol=symbol,timeframe=timeframe,
+                interval=native['interval'],**descriptor)
+            node=_emit_native_node(root,'screener_indicators',facts,symbol=symbol,pairs=(pair,),deadline_monotonic=deadline)
+            if time.monotonic() >= deadline:
+                raise _MarketPostDeadlineExpired
+            # Local DATA preserves the very payload that was just sealed (possibly
+            # as fragments). It carries no independent token/permission registry.
+            local_facts=dict(full_native=facts,sha256=digest(facts))
+            if time.monotonic() >= deadline:
+                raise _MarketPostDeadlineExpired
+            root.setdefault('indicator_nodes',{}).setdefault(symbol,{})[timeframe]=(
+                node[0],node[1],local_facts)
+    except (_MarketPostDeadlineExpired, OriginalQuoteSourceDeadlineExpired):
+        _ordinary_loss(root,'original_ohlcv_scan_deadline_during_consume')
     except Exception:_ordinary_loss(root,'original_indicator_future_or_math_unavailable')
     finally:
         # The parent keeps the sealed source token, not executor/worker objects.
-        if 'task'in locals()and task is not None:
+        if task is not None:
             task['calls'].clear();task['result']=None;task['math']=None
             task['future']=None;task['root']=None;task.pop('function',None)
             task.pop('work_future',None)
@@ -6508,7 +6582,6 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
         kwargs['deadline_monotonic'] = deadline_monotonic
     if quote_timing is not None:
         kwargs['quote_timing'] = quote_timing
-    publication_options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
     root=_SCAN.get()
     if root is None:
         return host.ticker_cache.get(host.ex,symbol,**kwargs)
@@ -6527,12 +6600,14 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
             future_result = _original_head('concurrent.futures._base', 'Future.result')
             use_start = _MONOTONIC_NS()
             use_clock = root['functions']['runtime.sample'][0]()
-            source_deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
-            if source_deadline is not None and time.monotonic() >= source_deadline:
+            deadline_monotonic = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 raise OriginalQuoteSourceDeadlineExpired('original ticker clock sample deadline expired')
     except OriginalQuoteSourceDeadlineExpired:
         _ordinary_loss(root, 'original_entry_ticker_deadline_before_dispatch')
         raise
+    publication_options = {} if deadline_monotonic is None else {'deadline_monotonic': deadline_monotonic}
+    kwargs.update(publication_options)
     task=dict(root=root,pid=root['pid'],thread=root['thread'],active=False,
         cache=host.ticker_cache,exchange=host.ex,symbol=symbol,started=False,finished=False,
         deadline=deadline_monotonic,dispatch_expired=False,pre_dispatch_aborted=False,
@@ -6540,7 +6615,11 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
         stored_generation=None,cached_generation=None,stale_generation=None,normalization=None,
         work=work,future_result=future_result)
     context=_TICKER_TASK;token=context.set(task);own_primary=None
+    source_token = None
+    deferred_clone = False
     try:
+        if deadline_monotonic is not None:
+            source_token = _ORIGINAL_QUOTE_SOURCE_DEADLINE.set(deadline_monotonic)
         result=host.ticker_cache.get(host.ex,symbol,**kwargs)
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise _MarketPostDeadlineExpired
@@ -6637,7 +6716,7 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
                                 and clone_row['catalogue'] is catalogue['node'] and birth.role == clone_row['role']):
                             root['deferred_ticker_clone'] = (clone_row, birth)
                             _ordinary_loss(root, 'original_entry_ticker_capture_deadline_before_clone_seal')
-                            return result
+                            deferred_clone = True
             raise
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise _MarketPostDeadlineExpired
@@ -6647,7 +6726,8 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
         root['entry_tickers'].append(dict(result=result,node=node,symbol=symbol,original_snapshot=snapshot))
         return result
     except _MarketPostDeadlineExpired:
-        _ordinary_loss(root,'original_entry_ticker_capture_deadline_before_publication')
+        if not deferred_clone:
+            _ordinary_loss(root,'original_entry_ticker_capture_deadline_before_publication')
         raise
     except Exception as error:
         offer=task.get('clone_birth_offer')
@@ -6664,18 +6744,23 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
                 and type(caught_ns) is int and 0<=caught_ns<2**63
                 and caught_ns/1_000_000_000>=deadline_monotonic):
             task['dispatch_expired']=True
-        # The original call has already run exactly once. Its actual return
-        # survives an ordinary observation loss; source qualification fails.
+        # An ordinary observation loss can preserve only a timely quote.
+        if 'result' in locals() and deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            _ordinary_loss(root,'original_entry_ticker_capture_deadline_before_publication')
+            raise _MarketPostDeadlineExpired from error
         _ordinary_loss(root,'original_ticker_cache_source_unavailable')
         if 'result'in locals():return result
         raise
     except BaseException as error:own_primary=error;raise
     finally:
         task['active']=False
-        context.reset(token)
-        # Late work can still finish through its original Future. An inactive
-        # owner cannot publish or backdate it into this already returned use.
-        task['closed']=True
+        try:
+            context.reset(token)
+            # A late Future cannot publish into this already returned use.
+            task['closed']=True
+        finally:
+            if source_token is not None:
+                _ORIGINAL_QUOTE_SOURCE_DEADLINE.reset(source_token)
 
 
 def _link_original_futures_spread(root,frame,feature):
@@ -6968,9 +7053,12 @@ def original_futures_market_profiles_current(profiles):
     return _profiles_current(ordinary,compiled=compiled)
 
 
-def _market_reference_dependencies(body):
+def _market_reference_dependencies(body, *, deadline_monotonic=None):
+    from trading.native_training_qualification import _require_quote_source_time
+
     pending=[body['payload']];result=[]
     while pending:
+        if deadline_monotonic is not None:_require_quote_source_time(deadline_monotonic)
         item=pending.pop()
         if type(item)is dict:
             if set(item)=={'observation_id','sha256','phase'}:
@@ -6979,7 +7067,9 @@ def _market_reference_dependencies(body):
                 result.append(dict(observation_id=item['observation_id'],sha256=item['sha256'],phase='fragment'))
             else:pending.extend(item.values())
         elif type(item)is list:pending.extend(item)
+    if deadline_monotonic is not None:_require_quote_source_time(deadline_monotonic)
     if len(result)>128:raise ValueError('bounded original selected source dependency edges')
     return result
 
 _DEBUG_PROPERTY=builtins.property
+_register_futures_market_capture(sys.modules[__name__])

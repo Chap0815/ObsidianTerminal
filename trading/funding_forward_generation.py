@@ -27,7 +27,8 @@ POLICY_FILES = (
     "trading/historical_futures_evidence.py", "trading/execution_cost_model.py",
     "trading/file_paths.py",
     "trading/sim_evidence_availability.py", "trading/sim_trade_fragment_availability.py",
-    "trading/candidate_feature_evidence.py", "trading/funding_evidence.py",
+    "trading/observed_futures_sim_campaign.py",
+    "trading/candidate_feature_evidence.py", "trading/futures_sim_entry_build.py", "trading/funding_evidence.py",
     "trading/funding_forward_corpus.py", "trading/profit_research_runner.py",
     "trading/exit_evidence.py", "tools/native_funding_snapshot.py",
     "trading/capture_replay_validation.py", "core/database.py", "core/constants.py",
@@ -140,49 +141,18 @@ def _source_for_campaign(connection, *, symbol, opened_ms, closed_ms):
 
 
 def _collect_inputs(connection, entry_id, policy, *, source_set_id=None, source_cache=None):
-    from core.database import read_candidate_feature_evidence, read_sim_feature_entry_binding
-    from trading.sim_evidence_availability import read_sim_availability_facts, validate_sim_availability_proof, sim_availability_facts_digest
-    from trading.sim_trade_fragment_availability import read_trade_fragment_facts, trade_fragment_facts_digest, validate_trade_fragment_proof
-    from trading.settled_funding_model import diagnose_campaign, MAX_FRAGMENTS
-    from trading.profit_research_runner import _complete_expectancy_campaign
     from trading.exit_evidence import is_strategy_exit
+    from trading.observed_futures_sim_campaign import FuturesSimJournalUnavailable, read_futures_sim_journal
+    from trading.settled_funding_model import diagnose_campaign
+    from trading.sim_evidence_availability import sim_availability_facts_digest
 
-    if not connection.in_transaction:
-        raise ValueError("funding_generation_requires_read_snapshot")
-    feature = read_candidate_feature_evidence(connection, entry_id)
-    binding = read_sim_feature_entry_binding(connection, entry_id)
-    if feature is None or binding is None:
-        raise FundingCorpusUnavailable("missing_prefill_feature_evidence")
+    try:
+        journal = read_futures_sim_journal(connection, entry_id)
+    except FuturesSimJournalUnavailable as exc:
+        raise FundingCorpusUnavailable(str(exc)) from exc
+    feature, binding = journal["feature"], journal["binding"]
     fact, capsule = feature["fact"], binding["capsule"]
-    entry_facts = read_sim_availability_facts(connection, entry_id, "entry_pair")
-    entry_proof = _one(connection, "SELECT * FROM sim_execution_availability WHERE entry_id=? AND fact_key='entry_pair'", (entry_id,))
-    if entry_proof is None or entry_proof.get("state") == "PENDING":
-        raise FundingCorpusUnavailable("missing_entry_commit_availability")
-    reason = validate_sim_availability_proof(entry_proof, entry_facts)
-    if reason:
-        raise ValueError(reason)
-    identities = connection.execute("SELECT id FROM trades WHERE entry_id=? ORDER BY sell_time,id LIMIT ?",
-                                    (entry_id, MAX_FRAGMENTS + 1)).fetchall()
-    if not identities:
-        raise FundingCorpusUnavailable("missing_closed_campaign")
-    if len(identities) > MAX_FRAGMENTS:
-        raise ValueError("funding_generation_fragment_budget_exceeded")
-    campaign, fragments, times = [], [], [_availability(feature["proof"]), _availability(binding["proof"]), _availability(entry_proof)]
-    for row in identities:
-        fragment = read_trade_fragment_facts(connection, row[0])
-        proof = _one(connection, "SELECT * FROM sim_trade_fragment_availability WHERE trade_id=?", (row[0],))
-        if proof is None or proof.get("state") == "PENDING":
-            raise FundingCorpusUnavailable("missing_fragment_commit_availability")
-        reason = validate_trade_fragment_proof(proof, fragment)
-        if reason:
-            raise ValueError(reason)
-        campaign.append({**fragment["trade"], "_row_id": row[0]})
-        fragments.append({"trade_id": row[0], "facts_sha256": trade_fragment_facts_digest(fragment),
-                          "available_by_ms": _availability(proof)})
-        times.append(_availability(proof))
-    complete, reason = _complete_expectancy_campaign(campaign, normalized_bot="FUTURES", expected_is_sim=1)
-    if reason or complete is None:
-        raise FundingCorpusUnavailable(reason or "incomplete_funding_campaign")
+    complete = journal["complete"]
     if not is_strategy_exit(complete["terminal_reason"]):
         raise FundingCorpusUnavailable("non_strategy_funding_exit")
     if _stamp(fact["candidate_time"]) > complete["closed_at"]:
@@ -216,26 +186,26 @@ def _collect_inputs(connection, entry_id, policy, *, source_set_id=None, source_
     event = {"entry_id": entry_id, "symbol": fact["context"]["symbol"],
              "candidate_time": _stamp(fact["candidate_time"]), "features": fact["features"]}
     try:
-        result = diagnose_campaign(connection, provider, campaign, event)
+        result = diagnose_campaign(connection, provider, journal["campaign"], event)
     except ValueError as exc:
         # Eligibility/model limitations only; cryptographic/SQLite checks above
         # remain hard errors and must never turn into a partial training set.
         if str(exc) not in _MODEL_ELIGIBILITY_VETOES:
             raise
         raise FundingCorpusUnavailable(str(exc)) from exc
-    times.extend((_availability(source_proof), complete["closed_at"].timestamp() * 1000))
     base = {"schema_version": 1, "kind": "funding_forward_generation", "policy": policy,
             "entry_id": entry_id, "source_set_id": source_set_id,
             "source_available_by_ms": _availability(source_proof),
             "feature_fact": fact, "feature_receipt": feature["receipt"],
-            "feature_binding": binding["binding"], "entry_facts_sha256": sim_availability_facts_digest(entry_facts),
-            "entry_available_by_ms": _availability(entry_proof), "fragments": fragments,
+            "feature_binding": binding["binding"],
+            "entry_facts_sha256": sim_availability_facts_digest(journal["entry_facts"]),
+            "entry_available_by_ms": _availability(journal["entry_proof"]), "fragments": journal["fragments"],
             "candidate_time": fact["candidate_time"], "actual_closed_time": complete["closed_at"].isoformat(),
             "decision_lower_ms": capsule["prefill"]["decision_lower_ms"],
             "decision_upper_ms": capsule["prefill"]["decision_upper_ms"],
             "invested_usdt": complete["invested"], "net_return_bps": result.net_profit / complete["invested"] * 10_000,
             "diagnostic": {name: getattr(result, name) for name in result.__dataclass_fields__},
-            "minimum_available_by_ms": max(times)}
+            "minimum_available_by_ms": max(journal["available_by_ms"], _availability(source_proof))}
     if not math.isfinite(base["net_return_bps"]):
         raise ValueError("invalid_funding_model_return")
     return base
@@ -507,7 +477,7 @@ def read_funding_forward_labels(connection, *, policy_id, as_of, include_consume
             from trading.candidate_feature_evidence import feature_fact_sha256, normalize_feature_context
 
             context = normalize_feature_context(body["feature_fact"]["context"])
-            observed = context["schema_version"] == 2
+            observed = context["schema_version"] in (2, 3)
             projected = {"entry_id": entry_id, "generation_id": identity,
                          "feature_fact_sha256": feature_fact_sha256(body["feature_fact"]),
                          "feature_context": context,

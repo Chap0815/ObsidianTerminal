@@ -1567,6 +1567,8 @@ class ObsidianApp(ctk.CTk):
         return self.MAX_CARD_COLUMNS
 
     def _build_main(self):
+        from research_serving import current_binding
+
         workspace = ctk.CTkFrame(self, fg_color="transparent")
         workspace.grid(row=1, column=1, sticky="nsew", padx=20, pady=(14, 20))
         workspace.grid_columnconfigure(0, weight=1)
@@ -1603,12 +1605,15 @@ class ObsidianApp(ctk.CTk):
 
         for col, bot in enumerate(BOT_ORDER):
             self.cards[bot] = self._build_bot_card(main, bot, col)
+        can_start_worker = current_binding() is None
         self.training_panel = TrainingStatusPanel(
             main, compact=True, on_research_start=self._start_research,
             on_spot_research_start=lambda: self._start_research(bot="SPOT"),
             on_research_evaluate=self._evaluate_research,
             on_research_finish=self._research_finished,
-            on_research_cancel=self._cancel_research)
+            on_research_cancel=self._cancel_research,
+            on_observed_worker_start=self._start_observed_sim_worker if can_start_worker else None,
+            on_observed_worker_stop=self._stop_observed_sim_worker if can_start_worker else None)
         self.training_panel.set_cards(training_status_cards(None))
         # CTk scrollbars flush pending geometry during construction. Place
         # cards only once the viewport and persisted visibility are known.
@@ -1728,6 +1733,60 @@ class ObsidianApp(ctk.CTk):
         if not getattr(self, "_ui_dispatch_closed", False):
             self.after(0, self._refresh_training_status)
 
+    def _start_observed_sim_worker(self):
+        from tkinter import messagebox
+
+        from launcher.core.observed_sim_worker import ObservedSimWorker
+        from launcher.ui.dialogs.observed_sim_worker import ask_observed_sim_worker
+        from research_serving import current_binding
+
+        if current_binding() is not None or self._ui_dispatch_closed:
+            return
+        worker = getattr(self, "_observed_sim_worker", None)
+        if worker is not None and worker.snapshot()["active"]:
+            return
+        settings = ask_observed_sim_worker(self, initial=getattr(self, "_observed_sim_worker_settings", None))
+        if settings is None or self._ui_dispatch_closed:
+            return
+        worker = getattr(self, "_observed_sim_worker", None)
+        try:
+            if worker is None:
+                worker = ObservedSimWorker(self.tool_processes, python=_get_python_exe(), project_root=PROJECT_ROOT)
+                self._observed_sim_worker = worker
+            worker.start(settings)
+        except (OSError, RuntimeError, ValueError) as exc:
+            messagebox.showerror("FUTURES SIM worker", str(exc), parent=self)
+            return
+        self._observed_sim_worker_settings = dict(settings)
+        self.training_panel.set_observed_worker_active(True)
+        self._refresh_training_status()
+
+    def _stop_observed_sim_worker(self):
+        from launcher.core.bot_controller import _start_critical_worker
+
+        worker = getattr(self, "_observed_sim_worker", None)
+        target = worker.stop_target() if worker is not None else None
+        if target is None:
+            return
+
+        def stop():
+            try:
+                stopped = worker.stop(target)
+            except (OSError, RuntimeError):
+                stopped = False
+
+            def publish():
+                if not stopped:
+                    self.status_text.set("FUTURES SIM worker did not stop. Retry before updating.")
+                self._refresh_training_status()
+
+            self.post_ui(publish)
+
+        try:
+            _start_critical_worker(self, stop, name="stop-futures-sim-worker")
+        except RuntimeError:
+            self.status_text.set("FUTURES SIM worker stop could not be started.")
+
     def _refresh_training_status(self):
         """Bounded read-only I/O off Tcl's event thread; never start training."""
         from research_serving import current_binding
@@ -1748,6 +1807,7 @@ class ObsidianApp(ctk.CTk):
 
         def read_status():
             research_snapshot = None
+            worker_snapshot = None
             try:
                 from trading.training_status import read_training_ui_status
                 status = read_training_ui_status(PROJECT_ROOT)
@@ -1767,6 +1827,14 @@ class ObsidianApp(ctk.CTk):
                             status["original_model_review"] = review
             except Exception:
                 status = None
+            worker = getattr(self, "_observed_sim_worker", None)
+            if worker is not None:
+                try:
+                    worker_snapshot = worker.snapshot()
+                except (OSError, RuntimeError):
+                    status = dict(status or {}, observed_sim_worker={"state": "unavailable"})
+                else:
+                    status = dict(status or {}, observed_sim_worker=worker_snapshot)
             cards = training_status_cards(status)
 
             def publish():
@@ -1774,6 +1842,8 @@ class ObsidianApp(ctk.CTk):
                 self.training_panel.set_cards(cards)
                 if research_snapshot is not None:
                     self.training_panel.set_research_state(research_snapshot)
+                if worker_snapshot is not None:
+                    self.training_panel.set_observed_worker_active(worker_snapshot["active"])
 
             if not self.post_ui(publish):
                 # A saturated best-effort UI queue must not disable future
