@@ -17544,6 +17544,24 @@ def _cross_epoch_has_activity(conn) -> bool:
     ).fetchone() is not None
 
 
+def cross_live_epoch_is_first_run(conn) -> bool:
+    """Read the absence of a prior CROSS epoch or durable CROSS activity."""
+    return conn.execute(
+        """SELECT 1 FROM bot_params WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           AND UPPER(TRIM(param_name))='REBALANCE_STATE_V2'
+           UNION ALL SELECT 1 FROM cross_rebalance_operations
+           UNION ALL SELECT 1 FROM trades WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           UNION ALL SELECT 1 FROM daily_pnl WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           AND (trade_count<>0 OR total_profit<>0 OR is_paused<>0)
+           UNION ALL SELECT 1 FROM learning_log WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           UNION ALL SELECT 1 FROM order_intents WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           UNION ALL SELECT 1 FROM portfolio_reservations WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           UNION ALL SELECT 1 FROM bot_open_positions WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           UNION ALL SELECT 1 FROM futures_state WHERE UPPER(TRIM(bot_name)) IN ('CROSS','CROSS (SIM)')
+           LIMIT 1"""
+    ).fetchone() is None
+
+
 def _cross_sim_genesis_matches(conn, row, scope: str, current_slot: int) -> bool:
     import hashlib
     from core.cross_bot import _encode_rebalance_state
@@ -17612,6 +17630,7 @@ def reset_cross_risk_epoch(
     native_evidence: dict | None = None,
     bootstrap_new_sim_db: bool = False,
     expected_initial_sim_slot: int | None = None,
+    expected_first_live_scope: str | None = None,
 ) -> None:
     """Administrative epoch reset, never historical-return reconstruction.
 
@@ -17624,6 +17643,7 @@ def reset_cross_risk_epoch(
     import hashlib
     from core.cross_bot import _decode_rebalance_state
     from trading.cross_rebalance_evidence import (
+        CROSS_LIVE_EPOCH_EVIDENCE_MAX_AGE_SECONDS,
         cross_epoch_local_blockers, read_empty_cross_state_evidence,
         validate_risk_evidence,
     )
@@ -17640,6 +17660,10 @@ def reset_cross_risk_epoch(
             or risk["pending"] is not None or risk["reentry_slot"] is not None
             or not risk["scope"].startswith("SIM:" if mode_is_sim else "LIVE:")):
         raise ValueError("epoch reset requires a new empty risk history")
+    if expected_first_live_scope is not None and (
+        mode_is_sim or expected_first_live_scope != risk["scope"]
+    ):
+        raise ValueError("CROSS LIVE onboarding scope does not match the epoch")
     if expected_initial_sim_slot is not None and (
         bootstrap_new_sim_db or type(expected_initial_sim_slot) is not int
         or expected_initial_sim_slot != slot + 1
@@ -17660,6 +17684,18 @@ def reset_cross_risk_epoch(
         raise ValueError("expected file-state evidence is invalid")
     reason = _required_text_db(reason, "epoch reset reason", max_length=400)
 
+    def require_first_live_context():
+        if expected_first_live_scope is None:
+            return
+        from bot_utils.sim_flag import read_simulation_flag
+        from core.paths import PROJECT_ROOT
+        from trading.cross_rebalance_evidence import configured_risk_scope
+        from update_barrier import update_marker_exists
+
+        if (update_marker_exists(PROJECT_ROOT) or read_simulation_flag("CROSS") is not False
+                or configured_risk_scope(simulation=False) != expected_first_live_scope):
+            raise ValueError("CROSS LIVE onboarding context changed")
+
     def require_native_freshness():
         if mode_is_sim:
             if native_evidence is not None:
@@ -17673,7 +17709,7 @@ def reset_cross_risk_epoch(
         now = _steady_monotonic()
         if (type(observed) not in (int, float) or not math.isfinite(observed)
                 or type(now) not in (int, float) or not math.isfinite(now)
-                or not 0 <= now - observed <= 5.0):
+                or not 0 <= now - observed <= CROSS_LIVE_EPOCH_EVIDENCE_MAX_AGE_SECONDS):
             raise ValueError("LIVE reset evidence is stale")
 
     require_native_freshness()
@@ -17682,6 +17718,8 @@ def reset_cross_risk_epoch(
         raise ValueError("epoch reset requires an independent transaction")
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if expected_first_live_scope is not None and not cross_live_epoch_is_first_run(conn):
+            raise ValueError("CROSS LIVE onboarding requires unused local history")
         old_row = conn.execute(
             """SELECT LENGTH(param_value) AS n,SUBSTR(param_value,1,65537) AS param_value,reason
                FROM bot_params WHERE bot_name='CROSS' AND param_name='REBALANCE_STATE_V2'""",
@@ -17737,6 +17775,9 @@ def reset_cross_risk_epoch(
         if read_empty_cross_state_evidence() != expected_state:
             raise ValueError("file-state evidence changed before commit")
         with _PARAM_CACHE_LOCK:
+            require_first_live_context()
+            if expected_first_live_scope is not None:
+                require_native_freshness()
             key = ("CROSS", "REBALANCE_STATE_V2")
             _PARAM_CACHE_EPOCHS[key] = _PARAM_CACHE_EPOCHS.get(key, 0) + 1
             _PARAM_CACHE.pop(key, None)

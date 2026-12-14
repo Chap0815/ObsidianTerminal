@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 
 MAX_CLOSED_TRADES = 1000
+CROSS_LIVE_EPOCH_EVIDENCE_MAX_AGE_SECONDS = 5.0
 _EARLY_CLOSE_REASONS = frozenset({
     "Cross disaster-stop", "Cross daily-loss killswitch", "Cross neutrality-guard",
 })

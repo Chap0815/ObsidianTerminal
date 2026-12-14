@@ -1,8 +1,8 @@
 {
-  "build_id": "cd4271c78d5a33fc",
-  "created_at": "2026-12-14 14:20:39",
+  "build_id": "7357f1cef76e77c6",
+  "created_at": "2026-12-14 16:31:49",
   "source": "update_deploy_manifest.py",
-  "file_count": 522,
+  "file_count": 523,
   "files": [
     {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
@@ -326,8 +326,8 @@
     },
     {
       "path": "core/database.py",
-      "sha256": "50e5c491e8acc95c90fb23f7a3c788d253cad401cee55bba5dcd2edaa27f09c1",
-      "bytes": 1040966
+      "sha256": "c415fb4a402d7a0c64cb009d98144e00f5e8c83495029bb3e779bf27dad5c9bd",
+      "bytes": 1043470
     },
     {
       "path": "core/event_bus.py",
@@ -626,8 +626,8 @@
     },
     {
       "path": "core/pre_start_check.py",
-      "sha256": "596981d1b3f63d5f276556344b1c35ece2693ed672eaca179f54e7393c7933cc",
-      "bytes": 62365
+      "sha256": "219e9a0efc288205b3bf027d5bd67e4d95bf30609d638d02f82c7f2d56e0f42f",
+      "bytes": 63053
     },
     {
       "path": "core/process_identity.py",
@@ -726,8 +726,8 @@
     },
     {
       "path": "launcher/core/bot_controller.py",
-      "sha256": "23995b02a5f4c222fdb89da118f86541aa4e9322dbe29f10c98de78939bc91a7",
-      "bytes": 68490
+      "sha256": "083f2581f8b4c693014d4c99c52a9de0bf45636e8dbd3d34c9b82f8586b5989f",
+      "bytes": 69696
     },
     {
       "path": "launcher/core/metrics_service.py",
@@ -781,8 +781,8 @@
     },
     {
       "path": "launcher/tool_processes.py",
-      "sha256": "2f262d6b890346b6a2b9755d638185d337d0ec30723c73a64971d5282a2003a2",
-      "bytes": 24748
+      "sha256": "0443e7b946d0615d14fad4ac9318d0af5c5a94af91da86a29f773a19c4816954",
+      "bytes": 24787
     },
     {
       "path": "launcher/ui/__init__.py",
@@ -791,8 +791,8 @@
     },
     {
       "path": "launcher/ui/app.py",
-      "sha256": "bce510440fa88a032d3b3cc1de5cc3efaeeb25d858be935e1ef80f3726066814",
-      "bytes": 310269
+      "sha256": "663ce68b780f8e2b4d9903dc9fd916b8dfcf93a4eb3bbd7d93f25657a4e36bba",
+      "bytes": 314588
     },
     {
       "path": "launcher/ui/cadence.py",
@@ -1155,6 +1155,11 @@
       "bytes": 63451
     },
     {
+      "path": "tools/cross_live_setup_launcher.py",
+      "sha256": "04bd831a1acb051497155bc6ff5a3d535a0466e6ff7f5f65ec5e922a92411cfc",
+      "bytes": 5251
+    },
+    {
       "path": "tools/cross_receipt_adapter.py",
       "sha256": "8e386394c973ad5db9aea753cde8d0e0ba1b0f953e8157d068e5419c3d4ae5f3",
       "bytes": 49748
@@ -1286,13 +1291,13 @@
     },
     {
       "path": "tools/release_requirements.py",
-      "sha256": "2c89c7dcf0d2450e8251fc84ef9e36d19c47c37ff648692963713a0fa922e9a0",
-      "bytes": 31016
+      "sha256": "f775bf132570cc58cc8d236d413419f69fa24cca438bfe8fca60133f6a67c559",
+      "bytes": 31145
     },
     {
       "path": "tools/reset_cross_risk_epoch.py",
-      "sha256": "9b691a8d53c0035e62b194bff5815eb75802e1733ec74b4996823d6c0663f79d",
-      "bytes": 42274
+      "sha256": "aba705761aa0aa8af53eff8cfbe9862032088f60c1f90fec3df68c86009e9009",
+      "bytes": 47252
     },
     {
       "path": "tools/selftest.py",
@@ -1476,8 +1481,8 @@
     },
     {
       "path": "trading/cross_rebalance_evidence.py",
-      "sha256": "d6c8014093e60aa7bcc437ef816b8d36b3a08a9e330f0d0aaa33fb411fe3b6b2",
-      "bytes": 13555
+      "sha256": "3220974fd9607a31ecd7abcc68addb92209edf1d3a6e2cfb6a0bd0da5d3758f0",
+      "bytes": 13604
     },
     {
       "path": "trading/cross_rebalance_journal.py",
