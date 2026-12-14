@@ -827,6 +827,8 @@ def _handoff_venv_runner(args: argparse.Namespace) -> None:
             cmd.append("--restart")
         if getattr(args, "progress_ui", False):
             cmd.append("--progress-ui")
+        if getattr(args, "require_install_lease", False):
+            cmd.append("--require-install-lease")
         successor = subprocess.Popen(cmd, cwd=str(ROOT), **_hidden_kwargs())
         transferred = True
         try:
@@ -1093,10 +1095,12 @@ def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
     raise last_error
 
 
-def _wait_for_launcher_exit(parent_pid: int, timeout: float = 45.0, *, cross_setup=False) -> None:
+def _wait_for_launcher_exit(parent_pid: int, timeout: float = 45.0, *, cross_setup=False) -> bool:
+    """Return whether the updater must prove exclusion under its lifecycle lock."""
     deadline = time.monotonic() + timeout
     incomplete = None
     observed = set()
+    require_install_lease = False
     while time.monotonic() < deadline:
         if not _pid_alive(parent_pid):
             try:
@@ -1104,24 +1108,24 @@ def _wait_for_launcher_exit(parent_pid: int, timeout: float = 45.0, *, cross_set
             except _IncompleteLauncherScan as exc:
                 incomplete = exc
                 active = exc.confirmed
+                require_install_lease |= exc.unreadable_python_only
             else:
                 incomplete = None
-            if cross_setup:
-                # A previously identified direct launcher or wizard must
-                # actually exit, even if its command line becomes unreadable.
-                observed = {pid for pid in observed if _pid_alive(pid)}
-                observed.update(int(item.removeprefix("pid ")) for item in active)
+            # A previously identified direct launcher or wizard must actually
+            # exit, even if its command line becomes unreadable.
+            observed = {pid for pid in observed if _pid_alive(pid)}
+            observed.update(int(item.removeprefix("pid ")) for item in active)
             if not active and not observed and time.monotonic() < deadline:
                 if incomplete is None:
-                    return
-                if cross_setup and incomplete.unreadable_python_only:
-                    # Only the guided setup can demand stronger exclusion
-                    # instead. The updater still needs a complete inventory.
-                    raise incomplete
+                    return require_install_lease
+                if incomplete.unreadable_python_only:
+                    if cross_setup:
+                        raise incomplete
+                    return True
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(0.5, remaining))
-    if incomplete is not None and not (cross_setup and incomplete.unreadable_python_only):
+    if incomplete is not None and not incomplete.unreadable_python_only:
         raise incomplete
     raise RuntimeError(
         "Launcher wurde nicht vollstaendig beendet. Update abgebrochen; bitte Launcher schliessen."
@@ -1166,7 +1170,7 @@ def _responsive_launcher_child(supervisor, children: dict[int, float]) -> int | 
     return responsive[0] if responsive else None
 
 
-def _restart_launcher(*, cross_setup_parent=None) -> dict:
+def _restart_launcher(*, cross_setup_parent=None, update_parent=None) -> dict:
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
@@ -1174,18 +1178,22 @@ def _restart_launcher(*, cross_setup_parent=None) -> dict:
     process = None
     try:
         with process_start_guard(ROOT):
-            if cross_setup_parent is not None:
-                if _pid_alive(cross_setup_parent):
+            parent = cross_setup_parent if cross_setup_parent is not None else update_parent
+            if parent is not None:
+                if _pid_alive(parent):
                     raise RuntimeError("Der bisherige Launcher läuft noch.")
                 try:
                     active = _launcher_processes()
                 except _IncompleteLauncherScan as exc:
                     if not exc.unreadable_python_only or exc.confirmed:
                         raise
-                    from tools.reset_cross_risk_epoch import _first_live_install_lease
+                    if cross_setup_parent is not None:
+                        from tools.reset_cross_risk_epoch import _first_live_install_lease as lease
+                    else:
+                        from tools.update_from_git import verified_install_lease as lease
                     # Release before the supervisor takes its shared handle.
                     # Keep the ordinary start guard through Popen.
-                    with _first_live_install_lease(ROOT):
+                    with lease(ROOT):
                         active = []
                 if active:
                     raise RuntimeError("Ein Launcher dieser Installation läuft bereits.")
@@ -1256,7 +1264,7 @@ def _record_restart(args: argparse.Namespace, outcome: dict, install_status: dic
             pass
 
 
-def _run_update() -> int:
+def _run_update(*, require_install_lease=False) -> int:
     _write_status("running", "Sichere Update-Runtime wird vorbereitet")
     with tempfile.TemporaryDirectory(
         prefix="obsidian_update_python_",
@@ -1269,6 +1277,8 @@ def _run_update() -> int:
         external_venv = runtime_copy is None and _external_venv_console() == Path(update_python)
         flags = ["-I", "-B"] if external_venv else []
         cmd = [update_python, *flags, str(ROOT / "tools" / "update_from_git.py")]
+        if require_install_lease:
+            cmd.append("--require-install-lease")
         _append_log("Starte Update: " + " ".join(cmd))
         proc = run_bounded_capture(
             cmd,
@@ -1359,6 +1369,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--parent-pid", type=int, required=True)
     parser.add_argument("--restart", action="store_true")
     parser.add_argument("--progress-ui", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--require-install-lease", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--remote", default="", help=argparse.SUPPRESS)
     parser.add_argument("--branch", default="", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -1382,7 +1393,8 @@ def _main_impl(args: argparse.Namespace) -> int:
         )
         _append_log("=" * 72)
         _append_log(f"Runner gestartet, pid={os.getpid()}, parent pid={args.parent_pid}")
-        _wait_for_launcher_exit(args.parent_pid)
+        if _wait_for_launcher_exit(args.parent_pid):
+            args.require_install_lease = True
         launcher_exited = True
         if _running_from_update_venv():
             _handoff_venv_runner(args)
@@ -1392,7 +1404,8 @@ def _main_impl(args: argparse.Namespace) -> int:
             before_update = _read_status_snapshot()[1]
         except (OSError, ValueError, RuntimeError):
             before_update = None
-        rc = _run_update()
+        rc = (_run_update(require_install_lease=True)
+              if getattr(args, "require_install_lease", False) else _run_update())
         if before_update is not None:
             install_status = _finish_install_status(rc, before_update)
         args._progress_status = install_status or {"status": "success" if rc == 0 else "failed"}
@@ -1419,7 +1432,8 @@ def _main_impl(args: argparse.Namespace) -> int:
         if restart and launcher_exited and not marker_retained:
             _record_restart(args, {"state": "starting", "message": "Launcher startet neu."}, install_status)
             try:
-                outcome = _restart_launcher()
+                outcome = (_restart_launcher(update_parent=args.parent_pid)
+                           if getattr(args, "require_install_lease", False) else _restart_launcher())
             except Exception as exc:
                 outcome = {"state": "failed", "message": _redact_text(f"Launcher-Neustart fehlgeschlagen ({exc}).")}
             _record_restart(args, outcome, install_status)

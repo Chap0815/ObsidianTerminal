@@ -1397,12 +1397,6 @@ def _running_launchers_via_cim() -> list[str]:
 DashboardTarget = tuple[int, str, float]
 
 
-def _dashboard_scope_matches(raw_name, raw_exe, raw_cmdline, raw_cwd) -> bool:
-    from core.process_identity import dashboard_process_scope
-
-    return dashboard_process_scope(raw_cmdline, ROOT, raw_cwd) == "root"
-
-
 def _running_dashboard_processes() -> list[DashboardTarget]:
     from core.process_identity import dashboard_process_scope
     try:
@@ -1684,6 +1678,8 @@ def _running_dashboard_processes_via_cim() -> list[DashboardTarget]:
 
 
 def _dashboard_target_is_current(target: DashboardTarget) -> bool:
+    from core.process_identity import dashboard_process_scope
+
     pid, _label, expected_create_time = target
     try:
         import psutil  # type: ignore
@@ -1697,10 +1693,12 @@ def _dashboard_target_is_current(target: DashboardTarget) -> bool:
     try:
         proc = psutil.Process(pid)
         create_time = float(proc.create_time())
+        if not 0.0 < create_time < float("inf"):
+            raise ValueError("invalid process creation time")
+        if abs(create_time - expected_create_time) > 1e-3:
+            return False
         cmdline = proc.cmdline()
         cwd = proc.cwd()
-        name = proc.name()
-        exe = proc.exe()
     except tuple(
         cls
         for cls in (
@@ -1714,10 +1712,13 @@ def _dashboard_target_is_current(target: DashboardTarget) -> bool:
         raise RuntimeError(
             f"dashboard identity could not be revalidated for pid {pid}"
         ) from exc
-    return (
-        abs(create_time - expected_create_time) <= 1e-3
-        and _dashboard_scope_matches(name, exe, cmdline, cwd)
-    )
+    if (not isinstance(cmdline, (list, tuple)) or not cmdline
+            or not all(isinstance(arg, str) for arg in cmdline) or not cmdline[0].strip()):
+        raise IncompleteRuntimeProcessScan("dashboard command line unreadable", confirmed=(target,))
+    scope = dashboard_process_scope(cmdline, ROOT, cwd)
+    if scope == "unknown":
+        raise IncompleteRuntimeProcessScan("dashboard root no longer verifiable", confirmed=(target,))
+    return scope == "root"
 
 
 def _run_dashboard_taskkill(pid: int, *, force: bool) -> None:
@@ -1742,27 +1743,39 @@ def _terminate_dashboard_processes() -> list[str]:
     targets = _running_dashboard_processes()
     if not targets:
         return []
+    pending = dict.fromkeys(targets)
+
+    def still_current(target: DashboardTarget) -> bool:
+        current = _scan_preserving_confirmed(
+            lambda: _dashboard_target_is_current(target), pending, merge_complete=False,
+        )
+        if current:
+            pending[target] = None
+        else:
+            pending.pop(target, None)
+        return current
+
     stopped: list[str] = []
     for target in targets:
         pid, label, _create_time = target
-        if not _dashboard_target_is_current(target):
+        if not still_current(target):
             stopped.append(label)
             continue
         _run_dashboard_taskkill(pid, force=False)
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            if not _dashboard_target_is_current(target):
+            if not still_current(target):
                 break
             time.sleep(0.05)
-        if _dashboard_target_is_current(target):
+        if still_current(target):
             # PID, creation time and root scope must still match immediately
             # before the destructive force-kill boundary.
-            if not _dashboard_target_is_current(target):
+            if not still_current(target):
                 stopped.append(label)
                 continue
             _run_dashboard_taskkill(pid, force=True)
         stopped.append(label)
-    remaining = _running_dashboard_processes()
+    remaining = _scan_preserving_confirmed(_running_dashboard_processes, pending, merge_complete=False)
     if remaining:
         labels = ", ".join(label for _pid, label, _created in remaining)
         raise RuntimeError(f"dashboard processes still running: {labels}")
@@ -2944,6 +2957,39 @@ def _verify_deploy_manifest_hashes_at(
 
 def _verify_deploy_manifest_hashes() -> None:
     _verify_deploy_manifest_hashes_at(ROOT, required_paths=tuple(SMOKE_FILES))
+
+
+def _verify_runtime_presence_contract(root: Path) -> None:
+    """Only an intact, root-bound installation can substitute Windows exclusion for unreadable argv."""
+    from core import paths
+    from launcher.tool_processes import KNOWN_TOOL_MODULES
+
+    # In a release source without tests, selftest deliberately skips the guard.
+    unguarded_selftest = root.name.endswith("_Release") and not (root / "tests").is_dir()
+    if (root != ROOT or root != paths.PROJECT_ROOT or paths.LOGS_DIR != root / "logs"
+            or paths.DB_PATH != root / "data/trading_bot.db" or unguarded_selftest):
+        raise RuntimeError("Installation und Laufzeitpfade stimmen nicht überein.")
+    # Runtime entry points hold a shared installation handle until exit.
+    # Maintenance helpers serialize through the enclosing lifecycle lock.
+    required = (
+        "update_barrier.py", "launcher.pyw", "setup_wizard.pyw", "launcher/main.py",
+        "launcher/supervisor.py", "launcher/tool_processes.py", "tools/dashboard.py",
+        "bots/_bootstrap.py", "tools/reset_cross_risk_epoch.py",
+        "tools/update_launcher.py", "tools/update_from_git.py",
+        *(f"bots/main_bot_{name}.py" for name in ("aggressive", "balanced", "cross", "futures", "trendfut")),
+        *(module.replace(".", "/") + ".py" for module in KNOWN_TOOL_MODULES),
+    )
+    _verify_deploy_manifest_hashes_at(root, required_paths=required)
+
+
+@contextmanager
+def verified_install_lease(root: Path):
+    """Call under the lifecycle lock, before touching the installed payload."""
+    from update_barrier import exclusive_install_presence
+
+    _verify_runtime_presence_contract(root)
+    with exclusive_install_presence(root):
+        yield
 
 
 def _verify_update_source_tree(source_root: Path) -> None:
@@ -4440,6 +4486,59 @@ def _execute_sqlite_storage(plan_path: str, *, expected_sha256: str,
         return 1
 
 
+def _require_update_quiescence(leases: ExitStack, *, require_install_lease: bool) -> None:
+    """A valid inventory with unreadable Python argv still needs positive exclusion."""
+    incomplete = False
+
+    def scan_role(scan):
+        nonlocal incomplete
+        try:
+            return scan()
+        except IncompleteRuntimeProcessScan as exc:
+            # Inspect every role. A confirmed actor wins even when a different
+            # pid is unreadable or just one inventory backend saw the actor.
+            incomplete = True
+            return exc.confirmed
+
+    running = scan_role(_running_bots)
+    if running:
+        raise RuntimeError(
+            "Update abgebrochen: Bots laufen noch. Stoppe zuerst alle Bots:\n  "
+            + "\n  ".join(running)
+        )
+    launchers = scan_role(_running_launchers)
+    if launchers:
+        raise RuntimeError(
+            "Update abgebrochen: Launcher ist noch geoeffnet. "
+            "Schliesse alle Launcher-Fenster und starte das Update danach wieder ueber den Launcher:\n  "
+            + "\n  ".join(launchers)
+        )
+    running_tools = scan_role(_running_tool_processes)
+    if running_tools:
+        raise RuntimeError(
+            "Update abgebrochen: Analyse-Tools laufen noch. "
+            "Beende zuerst alle Optimizer-, Backtester- oder Selftest-Laeufe:\n  "
+            + "\n  ".join(running_tools)
+        )
+    if incomplete:
+        # A partial inventory never grants authority to terminate a process.
+        dashboards = scan_role(_running_dashboard_processes)
+    else:
+        try:
+            stopped = _terminate_dashboard_processes()
+        except IncompleteRuntimeProcessScan as exc:
+            incomplete = True
+            dashboards = exc.confirmed
+        else:
+            dashboards = ()
+            if stopped:
+                _print("Dashboard fuer Update beendet: " + ", ".join(stopped))
+    if dashboards:
+        raise RuntimeError("Update abgebrochen: Schließe zuerst das Dashboard.")
+    if incomplete or require_install_lease:
+        leases.enter_context(verified_install_lease(UPDATE_MARKER.parent))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Update Obsidian from the official Git repository.")
     parser.add_argument(
@@ -4448,6 +4547,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Nur einen verwaisten Update-Marker kontrolliert uebernehmen.",
     )
     parser.add_argument("--quiet", action="store_true", help="Weniger Ausgabe fuer Batch-Aufruf.")
+    parser.add_argument("--require-install-lease", action="store_true", help=argparse.SUPPRESS)
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--sqlite-storage-plan", metavar="SELECTION_JSON",
                          help="Nur einen privaten, lesenden SQLite-Speicherplan vorbereiten; kein Update.")
@@ -4465,6 +4565,8 @@ def main(argv: list[str] | None = None) -> int:
     if storage_route is not None:
         if not storage_route.strip():
             parser.error("Eine SQLite-Speicherroute verlangt eine explizite JSON-Datei")
+        if args.require_install_lease:
+            parser.error("Die Installationssperre des Updaters ist keine SQLite-Speicherroute.")
         if args.force:
             parser.error("--force ist mit SQLite-Speicheroperationen nicht kombinierbar")
         if args.sqlite_storage_plan is not None:
@@ -4488,32 +4590,10 @@ def main(argv: list[str] | None = None) -> int:
     target_branch = ""
 
     try:
-        with update_lifecycle_lock(UPDATE_MARKER.parent):
+        with update_lifecycle_lock(UPDATE_MARKER.parent), ExitStack() as leases:
             claim = _claim_update_marker(force=args.force)
             try:
-                running = _running_bots()
-                launchers = _running_launchers()
-                if launchers:
-                    raise RuntimeError(
-                        "Update abgebrochen: Launcher ist noch geoeffnet. "
-                        "Schliesse alle Launcher-Fenster und starte das Update danach wieder ueber den Launcher:\n  "
-                        + "\n  ".join(launchers)
-                    )
-                if running:
-                    raise RuntimeError(
-                        "Update abgebrochen: Bots laufen noch. Stoppe zuerst alle Bots:\n  "
-                        + "\n  ".join(running)
-                    )
-                running_tools = _running_tool_processes()
-                if running_tools:
-                    raise RuntimeError(
-                        "Update abgebrochen: Analyse-Tools laufen noch. "
-                        "Beende zuerst alle Optimizer-, Backtester- oder Selftest-Laeufe:\n  "
-                        + "\n  ".join(running_tools)
-                    )
-                stopped_dashboards = _terminate_dashboard_processes()
-                if stopped_dashboards:
-                    _print("Dashboard fuer Update beendet: " + ", ".join(stopped_dashboards))
+                _require_update_quiescence(leases, require_install_lease=args.require_install_lease)
 
                 repo_url, branch = _load_update_config()
                 target_branch = branch
