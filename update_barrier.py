@@ -115,7 +115,7 @@ def assert_root_bound_lock_handle(
         )
 
 
-def _open_windows_install_presence(path: Path) -> int:
+def _open_windows_install_presence(path: Path, *, exclusive: bool = False) -> int:
     from ctypes import POINTER, Structure, WinDLL, WinError, byref, c_void_p, get_last_error
     from ctypes import wintypes as win
 
@@ -142,7 +142,10 @@ def _open_windows_install_presence(path: Path) -> int:
     # GENERIC_READ + FILE_SHARE_READ allows other runtimes, but no exclusive
     # Setup/Uninstall opener. OPEN_ALWAYS inherits the installation's file ACL.
     # OPEN_REPARSE_POINT prevents the last path component from redirecting us.
-    handle = open_file(str(path), 0x80000000, 0x1, None, 4, 0x00200080, None)
+    # A maintenance caller must find the existing runtime file (OPEN_EXISTING)
+    # and deny all sharing, as the Windows installer does.
+    handle = open_file(str(path), 0x80000000, 0 if exclusive else 0x1,
+                       None, 3 if exclusive else 4, 0x00200080, None)
     if handle in {None, c_void_p(-1).value}:
         raise WinError(get_last_error())
     try:
@@ -151,10 +154,35 @@ def _open_windows_install_presence(path: Path) -> int:
             raise WinError(get_last_error())
         if info.attributes & 0x410 or info.links != 1:
             raise UpdateInProgressError('Installationssperre ist keine eindeutige regulaere Datei.')
+        if exclusive:
+            current = path.stat(follow_symlinks=False)
+            index = (info.index_high << 32) | info.index_low
+            # BY_HANDLE_FILE_INFORMATION carries only the low DWORD of the
+            # 64-bit NTFS volume serial reported by Python 3.12.
+            if not index or (current.st_dev & 0xffffffff, current.st_ino) != (info.volume, index):
+                raise UpdateInProgressError('Installationssperre wurde beim Öffnen ausgetauscht.')
     except BaseException:
         close(handle)
         raise
     return handle
+
+
+@contextmanager
+def exclusive_install_presence(project_root: str | Path) -> Iterator[None]:
+    """Exclude every Windows runtime holding the shared installation file."""
+    if sys.platform != "win32":
+        raise UpdateInProgressError("Windows-Installationssperre nicht verfügbar.")
+    import _winapi
+
+    try:
+        path = prepare_root_bound_lock_path(project_root, INSTALL_LOCK_RELATIVE)
+        handle = _open_windows_install_presence(path, exclusive=True)
+    except OSError as exc:
+        raise UpdateInProgressError("Installationssperre belegt oder nicht verfügbar.") from exc
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
 
 
 def ensure_runtime_install_lock(project_root: str | Path) -> int | None:

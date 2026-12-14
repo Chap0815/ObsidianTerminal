@@ -1,6 +1,6 @@
 {
-  "build_id": "7357f1cef76e77c6",
-  "created_at": "2026-12-14 16:31:49",
+  "build_id": "0673b6ca628a9dd8",
+  "created_at": "2026-12-14 17:19:45",
   "source": "update_deploy_manifest.py",
   "file_count": 523,
   "files": [
@@ -791,8 +791,8 @@
     },
     {
       "path": "launcher/ui/app.py",
-      "sha256": "663ce68b780f8e2b4d9903dc9fd916b8dfcf93a4eb3bbd7d93f25657a4e36bba",
-      "bytes": 314588
+      "sha256": "e7ccf8b86d3bd114bec4330bd4b44f55cb5ea6df08c68f8e1485311ba7c11c93",
+      "bytes": 315220
     },
     {
       "path": "launcher/ui/cadence.py",
@@ -1156,8 +1156,8 @@
     },
     {
       "path": "tools/cross_live_setup_launcher.py",
-      "sha256": "04bd831a1acb051497155bc6ff5a3d535a0466e6ff7f5f65ec5e922a92411cfc",
-      "bytes": 5251
+      "sha256": "e7113799fa245295949021b2ad4adbffb17ac48de386ccac8799fc0cccee9ba8",
+      "bytes": 8110
     },
     {
       "path": "tools/cross_receipt_adapter.py",
@@ -1296,8 +1296,8 @@
     },
     {
       "path": "tools/reset_cross_risk_epoch.py",
-      "sha256": "aba705761aa0aa8af53eff8cfbe9862032088f60c1f90fec3df68c86009e9009",
-      "bytes": 47252
+      "sha256": "61f82374931613bed18077ad298cf7519455c3075088cc304d6e1faae5c5479d",
+      "bytes": 50685
     },
     {
       "path": "tools/selftest.py",
@@ -1341,13 +1341,13 @@
     },
     {
       "path": "tools/update_from_git.py",
-      "sha256": "86b6f3cb0c24e228b749b84bfca2c3b1829e5fe0164f644c2e806ff22e9f1390",
-      "bytes": 176952
+      "sha256": "7e402c972914ded96836314dd89537ad1abac20b2c8b5d158cb7159d99c6a4b2",
+      "bytes": 180895
     },
     {
       "path": "tools/update_launcher.py",
-      "sha256": "3618ec80c015b2ae34b8aaf5c4e91b570e7249c056f10e813f850ea48114c365",
-      "bytes": 65163
+      "sha256": "e31cd373fc5d3dbea27b6f3eba3eed5c60a5354fde0df3bd14c00a2ac015107c",
+      "bytes": 67823
     },
     {
       "path": "tools/xsec_momentum.py",
@@ -2611,8 +2611,8 @@
     },
     {
       "path": "update_barrier.py",
-      "sha256": "9eb8a8c9b5066a740cb06d414066c8c1ef51c2e0acb4bfb6958e3408136a3293",
-      "bytes": 10541
+      "sha256": "88b182bc204b10eeb9de7bd17f096e2bda186e1e8a084e379ce37c60154331a7",
+      "bytes": 11913
     },
     {
       "path": "UPDATE_SETUP.md",

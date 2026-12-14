@@ -15,6 +15,7 @@ import math
 import os
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from types import FunctionType, MethodType
@@ -738,18 +739,65 @@ def _own_setup_redirector_pid() -> int | None:
 
 def _require_processes_stopped():
     from tools.update_from_git import (
-        _running_bots, _running_launchers, _running_tool_processes,
+        IncompleteRuntimeProcessScan, _running_bots, _running_launchers, _running_tool_processes,
         _running_dashboard_processes,
     )
-    if _running_bots() or _running_launchers():
+    incomplete = None
+    for scan in (_running_bots, _running_launchers, _running_tool_processes, _running_dashboard_processes):
+        try:
+            active = scan()
+        except IncompleteRuntimeProcessScan as exc:
+            # Continue through every role. A confirmed actor always wins over
+            # missing argv, including one found by the other inventory backend.
+            incomplete = exc
+            active = exc.confirmed
+        if not active:
+            continue
+        if scan is _running_tool_processes:
+            redirector = _own_setup_redirector_pid()
+            if redirector is not None and list(active) == [f"tool tools.cross_live_setup_launcher pid {redirector}"]:
+                continue
         raise ResetVeto("project_processes_running")
-    tools = _running_tool_processes()
-    if tools:
-        redirector = _own_setup_redirector_pid()
-        if redirector is None or tools != [f"tool tools.cross_live_setup_launcher pid {redirector}"]:
-            raise ResetVeto("project_processes_running")
-    if _running_dashboard_processes():
-        raise ResetVeto("project_processes_running")
+    if incomplete is not None:
+        raise incomplete
+
+
+@contextmanager
+def _first_live_install_lease(root):
+    """Require a complete installed release and its existing Windows presence file."""
+    from core import paths
+    from launcher.tool_processes import KNOWN_TOOL_MODULES
+    from tools import update_from_git
+    from update_barrier import exclusive_install_presence, UpdateInProgressError
+
+    root = Path(root)
+    # tools/selftest.py intentionally skips the installation guard only for
+    # immutable release sources with no test suite.
+    unguarded_selftest = root.name.endswith("_Release") and not (root / "tests").is_dir()
+    if (root != ROOT or root != paths.PROJECT_ROOT or root != update_from_git.ROOT
+            or paths.LOGS_DIR != root / "logs" or paths.DB_PATH != root / "data/trading_bot.db"
+            or unguarded_selftest):
+        raise ResetVeto("cross_installation_unverified")
+    # Runtime entry points hold the shared installation handle until exit.
+    # Setup helpers exclude each other through the enclosing lifecycle lock.
+    required = (
+        "update_barrier.py", "launcher.pyw", "setup_wizard.pyw", "launcher/main.py",
+        "launcher/supervisor.py", "launcher/tool_processes.py", "tools/dashboard.py",
+        "bots/_bootstrap.py", "tools/reset_cross_risk_epoch.py",
+        "tools/update_launcher.py", "tools/update_from_git.py",
+        *(f"bots/main_bot_{name}.py" for name in ("aggressive", "balanced", "cross", "futures", "trendfut")),
+        *(module.replace(".", "/") + ".py" for module in KNOWN_TOOL_MODULES),
+    )
+    try:
+        update_from_git._verify_deploy_manifest_hashes_at(root, required_paths=required)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ResetVeto("cross_installation_unverified") from exc
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(exclusive_install_presence(root))
+        except UpdateInProgressError as exc:
+            raise ResetVeto("cross_installation_busy") from exc
+        yield
 
 
 def _local_snapshot(*, simulation, first_live=False):
@@ -782,15 +830,17 @@ def _local_snapshot(*, simulation, first_live=False):
         conn.rollback()
 
 
-def run_first_live_epoch(expected_scope: str):
+def run_first_live_epoch(expected_scope: str, *, require_install_lease=False):
     """Create the first CROSS LIVE epoch for the credential binding approved in the GUI."""
     if type(expected_scope) is not str or not expected_scope.startswith("LIVE:"):
         raise ResetVeto("cross_live_first_run_scope_changed")
     return run(simulation=False, reset=True, expected_old_sha256=hashlib.sha256(b"").hexdigest(),
-               reason="CROSS LIVE first-run setup approved in launcher", _first_live_scope=expected_scope)
+               reason="CROSS LIVE first-run setup approved in launcher", _first_live_scope=expected_scope,
+               _require_install_lease=require_install_lease)
 
 
-def run(*, simulation, reset=False, expected_old_sha256=None, reason="", _first_live_scope=None):
+def run(*, simulation, reset=False, expected_old_sha256=None, reason="", _first_live_scope=None,
+        _require_install_lease=False):
     from bot_utils.sim_flag import read_simulation_flag
     from config.exchange_config import get_futures_exchange_connection
     from trading.cross_rebalance_evidence import configured_risk_scope
@@ -799,6 +849,7 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason="", _first_
     from core.cross_bot import CrossBot, _encode_rebalance_state
     from core.paths import PROJECT_ROOT
     from update_barrier import update_lifecycle_lock, update_marker_exists
+    from tools.update_from_git import IncompleteRuntimeProcessScan
 
     first_live = _first_live_scope is not None
 
@@ -817,11 +868,29 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason="", _first_
     if reset and (type(reason) is not str or not reason.strip()
                   or len(reason) > 400 or expected_old_sha256 is None):
         raise ResetVeto("explicit_epoch_reason_and_expected_hash_required")
-    with update_lifecycle_lock(PROJECT_ROOT, fail_when_locked=True, timeout=0.0):
+    with update_lifecycle_lock(PROJECT_ROOT, fail_when_locked=True, timeout=0.0), ExitStack() as leases:
         if read_simulation_flag("CROSS") is not simulation:
             raise ResetVeto("configured_mode_mismatch")
         require_first_live_context()
-        _require_processes_stopped()
+        leased = False
+
+        def check_processes(*, initial_check=False):
+            nonlocal leased
+            try:
+                _require_processes_stopped()
+            except IncompleteRuntimeProcessScan:
+                if not first_live or simulation or not reset:
+                    raise
+                if not leased:
+                    if not initial_check:
+                        raise  # a late lease would not have covered the probe
+                    leases.enter_context(_first_live_install_lease(PROJECT_ROOT))
+                    leased = True
+
+        if _require_install_lease:
+            leases.enter_context(_first_live_install_lease(PROJECT_ROOT))
+            leased = True
+        check_processes(initial_check=True)
         initial = _local_snapshot(simulation=simulation, first_live=first_live)
         if reset and expected_old_sha256 != initial["old_sha256"]:
             raise ResetVeto("expected_old_payload_mismatch")
@@ -848,7 +917,7 @@ def run(*, simulation, reset=False, expected_old_sha256=None, reason="", _first_
                 # A Windows process scan can outlast the 5 s freshness limit.
                 # Recheck processes before extending the last order window
                 # and rereading current orders and positions, never afterwards.
-                native = _live_flat_evidence(exchange, before_final_read=_require_processes_stopped)
+                native = _live_flat_evidence(exchange, before_final_read=check_processes)
                 scope = native["scope"]
                 if first_live and scope != _first_live_scope:
                     raise ResetVeto("cross_live_first_run_scope_changed")
