@@ -884,6 +884,8 @@ class ObsidianApp(ctk.CTk):
         self._set_content_minsize()
         self._refresh_tick()
         self._pulse()
+        if os.path.isfile(os.path.join(PROJECT_ROOT, "logs", "cross_live_setup_status.json")):
+            self.after_idle(self._show_recent_cross_live_setup_result)
         serving_binding = current_binding()
         if serving_binding is None or serving_binding.role != "gui":
             self.after(2500, self._check_for_updates_async)
@@ -4317,6 +4319,16 @@ class ObsidianApp(ctk.CTk):
                 pass
         except Exception:
             pass
+
+    def _show_recent_cross_live_setup_result(self) -> None:
+        from launcher.ui.logging_panel import log_to_card
+        from tools.cross_live_setup_launcher import read_recent_setup_outcome
+
+        card = self.cards.get("CROSS")
+        result = read_recent_setup_outcome()
+        if card is not None and result is not None and not self._ui_dispatch_closed:
+            ok, message = result
+            log_to_card(card, "info" if ok else "error", message)
 
     def _offer_cross_live_first_run(self, bot, card, snapshot) -> None:
         from tkinter import messagebox

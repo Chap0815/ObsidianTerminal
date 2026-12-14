@@ -62,6 +62,11 @@ _STDLIB_THREAD_TYPE = threading.Thread
 class _IncompleteLauncherScan(RuntimeError):
     """The process inventory returned an unidentified candidate."""
 
+    def __init__(self, message, *, confirmed=(), unreadable_python_only=False):
+        super().__init__(message)
+        self.confirmed = tuple(confirmed)
+        self.unreadable_python_only = unreadable_python_only
+
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -923,7 +928,12 @@ def _launcher_processes() -> list[str]:
     if not saw_current_pid:
         scan_incomplete = True
     if scan_incomplete:
-        return _launcher_processes_via_cim()
+        try:
+            fallback = _launcher_processes_via_cim()
+        except _IncompleteLauncherScan as exc:
+            exc.confirmed = tuple(dict.fromkeys((*out, *exc.confirmed)))
+            raise
+        return list(dict.fromkeys((*out, *fallback)))
     return out
 
 
@@ -983,7 +993,7 @@ def _launcher_processes_via_cim() -> list[str]:
         "if (-not $name) { "
         "'runtime process scan unknown (pid ' + $_.ProcessId + ')' "
         "} elseif ($pythonLike -and [string]::IsNullOrWhiteSpace($line)) { "
-        "'runtime process scan unknown (pid ' + $_.ProcessId + ')' "
+        "'runtime process scan python unreadable (pid ' + $_.ProcessId + ')' "
         "} elseif ($pythonLike -and "
         "-not [string]::IsNullOrWhiteSpace($line)) { "
         "$norm=$line.ToLower().Replace('\\','/'); "
@@ -1025,6 +1035,7 @@ def _launcher_processes_via_cim() -> list[str]:
     seen: set[int] = set()
     current = os.getpid()
     incomplete = False
+    unreadable = set()
     for text in lines[:-1]:
         if re.fullmatch(
             r"runtime process scan unknown \(pid [1-9][0-9]*\)",
@@ -1032,17 +1043,27 @@ def _launcher_processes_via_cim() -> list[str]:
         ):
             incomplete = True
             continue
+        gap = re.fullmatch(r"runtime process scan python unreadable \(pid ([1-9][0-9]*)\)", text)
+        if gap:
+            pid = int(gap.group(1))
+            if pid == current or pid > 0xFFFFFFFF or pid in seen or pid in unreadable:
+                raise RuntimeError("launcher scan returned malformed CIM output")
+            unreadable.add(pid)
+            continue
         match = re.fullmatch(r"pid ([1-9][0-9]*)", text)
         if match is None:
             raise RuntimeError("launcher scan returned malformed CIM output")
         pid = int(match.group(1))
-        if pid == current:
+        if pid == current or pid > 0xFFFFFFFF or pid in unreadable:
             raise RuntimeError("launcher scan returned malformed CIM output")
         if pid not in seen:
             seen.add(pid)
             out.append(text)
-    if incomplete:
-        raise _IncompleteLauncherScan("launcher scan returned incomplete CIM output")
+    if incomplete or unreadable:
+        if unreadable and len(seen) + len(unreadable) + 3 > int(sentinel.group(1)):
+            raise RuntimeError("launcher scan returned malformed CIM output")
+        raise _IncompleteLauncherScan("launcher scan returned incomplete CIM output",
+                                      confirmed=out, unreadable_python_only=not incomplete)
     return out
 
 
@@ -1072,25 +1093,35 @@ def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
     raise last_error
 
 
-def _wait_for_launcher_exit(parent_pid: int, timeout: float = 45.0) -> None:
+def _wait_for_launcher_exit(parent_pid: int, timeout: float = 45.0, *, cross_setup=False) -> None:
     deadline = time.monotonic() + timeout
     incomplete = None
+    observed = set()
     while time.monotonic() < deadline:
         if not _pid_alive(parent_pid):
             try:
                 active = _launcher_processes()
             except _IncompleteLauncherScan as exc:
-                # A process can disappear between the two inventory backends.
-                # Require a fresh complete scan before proceeding.
                 incomplete = exc
+                active = exc.confirmed
             else:
                 incomplete = None
-                if not active and time.monotonic() < deadline:
+            if cross_setup:
+                # A previously identified direct launcher or wizard must
+                # actually exit, even if its command line becomes unreadable.
+                observed = {pid for pid in observed if _pid_alive(pid)}
+                observed.update(int(item.removeprefix("pid ")) for item in active)
+            if not active and not observed and time.monotonic() < deadline:
+                if incomplete is None:
                     return
+                if cross_setup and incomplete.unreadable_python_only:
+                    # Only the guided setup can demand stronger exclusion
+                    # instead. The updater still needs a complete inventory.
+                    raise incomplete
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(0.5, remaining))
-    if incomplete is not None:
+    if incomplete is not None and not (cross_setup and incomplete.unreadable_python_only):
         raise incomplete
     raise RuntimeError(
         "Launcher wurde nicht vollstaendig beendet. Update abgebrochen; bitte Launcher schliessen."
@@ -1135,7 +1166,7 @@ def _responsive_launcher_child(supervisor, children: dict[int, float]) -> int | 
     return responsive[0] if responsive else None
 
 
-def _restart_launcher() -> dict:
+def _restart_launcher(*, cross_setup_parent=None) -> dict:
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
@@ -1143,6 +1174,21 @@ def _restart_launcher() -> dict:
     process = None
     try:
         with process_start_guard(ROOT):
+            if cross_setup_parent is not None:
+                if _pid_alive(cross_setup_parent):
+                    raise RuntimeError("Der bisherige Launcher läuft noch.")
+                try:
+                    active = _launcher_processes()
+                except _IncompleteLauncherScan as exc:
+                    if not exc.unreadable_python_only or exc.confirmed:
+                        raise
+                    from tools.reset_cross_risk_epoch import _first_live_install_lease
+                    # Release before the supervisor takes its shared handle.
+                    # Keep the ordinary start guard through Popen.
+                    with _first_live_install_lease(ROOT):
+                        active = []
+                if active:
+                    raise RuntimeError("Ein Launcher dieser Installation läuft bereits.")
             process = subprocess.Popen(_launcher_restart_command(), cwd=str(ROOT), env=env, **_hidden_kwargs())
         return _observe_launcher_restart(process)
     except Exception as exc:

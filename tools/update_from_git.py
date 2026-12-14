@@ -972,7 +972,7 @@ def _running_bots() -> list[str]:
             if status in LIVE_STATUSES and matches_bot:
                 seen_pids.add(pid)
                 out.append(f"{bot} (pid {pid}, status {status})")
-    for item in _running_bot_processes():
+    for item in _scan_preserving_confirmed(_running_bot_processes, out, merge_complete=False):
         try:
             marker = "pid "
             pid_text = item.split(marker, 1)[1].split(")", 1)[0] if marker in item else ""
@@ -1048,11 +1048,31 @@ def _running_bot_processes() -> list[str]:
     if not saw_current_pid:
         scan_incomplete = True
     if scan_incomplete:
-        return _running_bot_processes_via_cim()
+        return _scan_preserving_confirmed(_running_bot_processes_via_cim, out)
     return out
 
 
-def _cim_python_process_rows(role: str, *, include_creation: bool = False):
+class IncompleteRuntimeProcessScan(RuntimeError):
+    """A valid inventory contains Python processes with unreadable argv."""
+
+    def __init__(self, message, *, confirmed=()):
+        super().__init__(message)
+        self.confirmed = tuple(confirmed)
+
+
+def _scan_preserving_confirmed(scan, confirmed, *, merge_complete=True):
+    """Keep positive runtime evidence even when the fallback is incomplete."""
+    try:
+        result = scan()
+    except IncompleteRuntimeProcessScan as exc:
+        exc.confirmed = tuple(dict.fromkeys((*confirmed, *exc.confirmed)))
+        raise
+    if merge_complete and confirmed:
+        return list(dict.fromkeys((*confirmed, *result)))
+    return result
+
+
+def _cim_python_process_rows(role: str, *, include_creation: bool = False, unreadable=None):
     """Project bounded CIM evidence; interpret targets with the shared argv parser."""
     from core.process_identity import commandline_argv
 
@@ -1079,8 +1099,10 @@ def _cim_python_process_rows(role: str, *, include_creation: bool = False):
         "-and $_.ProcessId -ne $scanPid -and $_.ProcessId -ne $capturePid } | "
         "ForEach-Object { $name=[string]$_.Name; $line=[string]$_.CommandLine; "
         "$pythonLike=($name.ToLower() -match '^python(?:w|[0-9.]*)?\\.exe$'); "
-        "if (-not $name -or ($pythonLike -and [string]::IsNullOrWhiteSpace($line))) { "
+        "if (-not $name) { "
         "'process scan unknown (pid ' + $_.ProcessId + ')' "
+        "} elseif ($pythonLike -and [string]::IsNullOrWhiteSpace($line)) { "
+        "'process scan python unreadable (pid ' + $_.ProcessId + ')' "
         "} elseif ($pythonLike) { "
         "$encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($line)); "
         f"$creation=$({creation_output}); "
@@ -1099,17 +1121,25 @@ def _cim_python_process_rows(role: str, *, include_creation: bool = False):
         raise RuntimeError(f"{role} process scan returned malformed CIM output")
     out = []
     seen = {}
+    missing = set()
     pattern = r"python pid ([1-9][0-9]*) cmd ([A-Za-z0-9+/]+={0,2})"
     if include_creation:
         pattern += r"\|([0-9]+(?:\.[0-9]+)?)"
     for text in lines[:-1]:
         if re.fullmatch(r"process scan unknown \(pid [1-9][0-9]*\)", text):
             raise RuntimeError(f"{role} process scan returned incomplete CIM output")
+        gap = re.fullmatch(r"process scan python unreadable \(pid ([1-9][0-9]*)\)", text)
+        if gap:
+            pid = int(gap.group(1))
+            if pid == os.getpid() or pid > 0xFFFFFFFF or pid in seen or pid in missing:
+                raise RuntimeError(f"{role} process scan returned malformed CIM output")
+            missing.add(pid)
+            continue
         match = re.fullmatch(pattern, text)
         if match is None:
             raise RuntimeError(f"{role} process scan returned malformed CIM output")
         pid = int(match.group(1))
-        if pid == os.getpid() or pid > 0xFFFFFFFF:
+        if pid == os.getpid() or pid > 0xFFFFFFFF or pid in missing:
             raise RuntimeError(f"{role} process scan returned malformed CIM output")
         try:
             commandline = base64.b64decode(match.group(2), validate=True).decode("utf-16-le")
@@ -1126,6 +1156,12 @@ def _cim_python_process_rows(role: str, *, include_creation: bool = False):
             continue
         seen[pid] = identity
         out.append((pid, argv, created))
+    if missing:
+        if len(seen) + len(missing) + 3 > int(sentinel.group(1)):
+            raise RuntimeError(f"{role} process scan returned malformed CIM output")
+        if unreadable is None:
+            raise RuntimeError(f"{role} process scan returned incomplete CIM output")
+        unreadable.update(missing)
     return out
 
 
@@ -1133,7 +1169,8 @@ def _running_bot_processes_via_cim() -> list[str]:
     from core.process_identity import bot_process_scope
     from launcher.config.settings import BOT_META
 
-    rows = _cim_python_process_rows("bot")
+    unreadable = set()
+    rows = _cim_python_process_rows("bot", unreadable=unreadable)
     out = []
     for pid, argv, _created in rows:
         scope = bot_process_scope(argv, ROOT, BOT_META)
@@ -1141,6 +1178,8 @@ def _running_bot_processes_via_cim() -> list[str]:
             raise RuntimeError(f"bot process root scope unavailable for pid {pid}")
         if scope == "root":
             out.append(f"bot process (pid {pid})")
+    if unreadable:
+        raise IncompleteRuntimeProcessScan("bot process scan returned incomplete CIM output", confirmed=out)
     return out
 
 
@@ -1224,7 +1263,7 @@ def _running_launchers() -> list[str]:
     if not saw_current_pid:
         scan_incomplete = True
     if scan_incomplete:
-        return _running_launchers_via_cim()
+        return _scan_preserving_confirmed(_running_launchers_via_cim, out)
     return out
 
 
@@ -1284,7 +1323,7 @@ def _running_launchers_via_cim() -> list[str]:
         "if (-not $name) { "
         "'runtime process scan unknown (pid ' + $_.ProcessId + ')' "
         "} elseif ($pythonLike -and [string]::IsNullOrWhiteSpace($line)) { "
-        "'runtime process scan unknown (pid ' + $_.ProcessId + ')' "
+        "'runtime process scan python unreadable (pid ' + $_.ProcessId + ')' "
         "} elseif ($pythonLike -and "
         "-not [string]::IsNullOrWhiteSpace($line)) { "
         "$norm=$line.ToLower().Replace('\\','/'); "
@@ -1325,21 +1364,33 @@ def _running_launchers_via_cim() -> list[str]:
     out: list[str] = []
     seen: set[int] = set()
     current = os.getpid()
+    missing = set()
     for text in lines[:-1]:
         if re.fullmatch(
             r"runtime process scan unknown \(pid [1-9][0-9]*\)",
             text,
         ):
             raise RuntimeError("launcher scan returned incomplete CIM output")
+        gap = re.fullmatch(r"runtime process scan python unreadable \(pid ([1-9][0-9]*)\)", text)
+        if gap:
+            pid = int(gap.group(1))
+            if pid == current or pid > 0xFFFFFFFF or pid in seen or pid in missing:
+                raise RuntimeError("launcher scan returned malformed CIM output")
+            missing.add(pid)
+            continue
         match = re.fullmatch(r"launcher pid ([1-9][0-9]*)", text)
         if match is None:
             raise RuntimeError("launcher scan returned malformed CIM output")
         pid = int(match.group(1))
-        if pid == current:
+        if pid == current or pid > 0xFFFFFFFF or pid in missing:
             raise RuntimeError("launcher scan returned malformed CIM output")
         if pid not in seen:
             seen.add(pid)
             out.append(text)
+    if missing:
+        if len(seen) + len(missing) + 3 > int(sentinel.group(1)):
+            raise RuntimeError("launcher scan returned malformed CIM output")
+        raise IncompleteRuntimeProcessScan("launcher scan returned incomplete CIM output", confirmed=out)
     return out
 
 
@@ -1418,7 +1469,12 @@ def _running_dashboard_processes() -> list[DashboardTarget]:
     if not saw_current_pid:
         scan_incomplete = True
     if scan_incomplete:
-        return _running_dashboard_processes_via_cim()
+        # Only the final CIM identities can be returned as termination
+        # targets. A contradictory positive instead blocks the operation.
+        targets = _scan_preserving_confirmed(_running_dashboard_processes_via_cim, out, merge_complete=False)
+        if {item[0] for item in out}.difference(item[0] for item in targets):
+            raise RuntimeError("dashboard process scan returned conflicting process inventories")
+        return targets
     return out
 
 
@@ -1499,7 +1555,7 @@ def _running_tool_processes() -> list[str]:
     if not saw_current_pid:
         scan_incomplete = True
     if scan_incomplete:
-        return _running_tool_processes_via_cim()
+        return _scan_preserving_confirmed(_running_tool_processes_via_cim, out)
     return out
 
 
@@ -1527,7 +1583,7 @@ def _running_tool_processes_via_cim() -> list[str]:
         "if (-not $name) { "
         "'runtime process scan unknown (pid ' + $_.ProcessId + ')' "
         "} elseif ($pythonLike -and [string]::IsNullOrWhiteSpace($line)) { "
-        "'runtime process scan unknown (pid ' + $_.ProcessId + ')' "
+        "'runtime process scan python unreadable (pid ' + $_.ProcessId + ')' "
         "} elseif ($pythonLike) { "
         "$bytes=[Text.Encoding]::Unicode.GetBytes($line); "
         "$encoded=[Convert]::ToBase64String($bytes); "
@@ -1557,9 +1613,17 @@ def _running_tool_processes_via_cim() -> list[str]:
     out: list[str] = []
     seen: set[int] = set()
     current = os.getpid()
+    identities = {}
     for text in lines[:-1]:
         if re.fullmatch(r"runtime process scan unknown \(pid [1-9][0-9]*\)", text):
             raise RuntimeError("tool process scan returned incomplete CIM output")
+        gap = re.fullmatch(r"runtime process scan python unreadable \(pid ([1-9][0-9]*)\)", text)
+        if gap:
+            pid = int(gap.group(1))
+            if pid == current or pid > 0xFFFFFFFF or pid in identities:
+                raise RuntimeError("tool process scan returned malformed CIM output")
+            identities[pid] = None
+            continue
         match = re.fullmatch(
             r"python pid ([1-9][0-9]*) cmd ([A-Za-z0-9+/]+={0,2})",
             text,
@@ -1567,8 +1631,10 @@ def _running_tool_processes_via_cim() -> list[str]:
         if match is None:
             raise RuntimeError("tool process scan returned malformed CIM output")
         pid = int(match.group(1))
-        if pid == current:
+        if (pid == current or pid > 0xFFFFFFFF
+                or (pid in identities and identities[pid] != match.group(2))):
             raise RuntimeError("tool process scan returned malformed CIM output")
+        identities[pid] = match.group(2)
         try:
             commandline = base64.b64decode(match.group(2), validate=True).decode(
                 "utf-16-le"
@@ -1593,13 +1659,18 @@ def _running_tool_processes_via_cim() -> list[str]:
         if pid not in seen:
             seen.add(pid)
             out.append(f"tool {module} pid {pid}")
+    if None in identities.values():
+        if len(identities) + 3 > int(sentinel.group(1)):
+            raise RuntimeError("tool process scan returned malformed CIM output")
+        raise IncompleteRuntimeProcessScan("tool process scan returned incomplete CIM output", confirmed=out)
     return out
 
 
 def _running_dashboard_processes_via_cim() -> list[DashboardTarget]:
     from core.process_identity import dashboard_process_scope
 
-    rows = _cim_python_process_rows("dashboard", include_creation=True)
+    unreadable = set()
+    rows = _cim_python_process_rows("dashboard", include_creation=True, unreadable=unreadable)
     out = []
     for pid, argv, created in rows:
         scope = dashboard_process_scope(argv, ROOT)
@@ -1607,6 +1678,8 @@ def _running_dashboard_processes_via_cim() -> list[DashboardTarget]:
             raise RuntimeError(f"dashboard process root scope unavailable for pid {pid}")
         if scope == "root":
             out.append((pid, f"dashboard pid {pid}", created))
+    if unreadable:
+        raise IncompleteRuntimeProcessScan("dashboard process scan returned incomplete CIM output", confirmed=out)
     return out
 
 
