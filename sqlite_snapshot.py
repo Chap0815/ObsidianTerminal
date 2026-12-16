@@ -23,11 +23,13 @@ from sqlite_safety import (
 from trading.file_paths import checked_path, io_path, sqlite_file_uri
 
 
-def _identity(info):
-    if (not stat.S_ISREG(info.st_mode) or not info.st_ino
+def _identity(info, *, directory=False):
+    valid_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not valid_type(info.st_mode) or not info.st_ino
             or getattr(info, 'st_file_attributes', 0)
                & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)):
-        raise SQLiteWritePolicyError('snapshot needs a regular owned file identity')
+        kind = 'directory' if directory else 'file'
+        raise SQLiteWritePolicyError(f'snapshot needs a regular owned {kind} identity')
     return info.st_dev, info.st_ino
 
 
@@ -92,8 +94,9 @@ def _digest_file(handle, deadline):
 
 
 @contextmanager
-def _owned_windows_delete_handle(path, expected):
-    """Lock the actual owned object before publish/cleanup, not stat->unlink."""
+def _owned_windows_delete_handle(path, expected, *, directory=False, remove=True, links=None,
+                                 remove_on_error=True):
+    """Bind the native object and optionally delete it through that same handle."""
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -109,15 +112,19 @@ def _owned_windows_delete_handle(path, expected):
     close = kernel.CloseHandle
     close.argtypes = [wintypes.HANDLE]
     close.restype = wintypes.BOOL
-    # Read/delete ownership; exclude both writes and deletion/replacement.
-    handle = create(str(io_path(path)), 0x80010080, 1, None, 3, 0x00200000, None)
+    # Do not share deletion/replacement. Directories permit ordinary child I/O.
+    flags = 0x02200000 if directory else 0x00200000
+    handle = create(str(io_path(path)), 0x80010080, 3 if directory else 1, None, 3, flags, None)
     if not handle or int(handle) == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     descriptor, owned, primary = None, False, None
     try:
         descriptor = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
-        if _identity(os.fstat(descriptor)) != expected:
-            raise SQLiteWritePolicyError('snapshot cleanup refuses a substituted file')
+        info = os.fstat(descriptor)
+        if (_identity(info, directory=directory) != expected
+                or (links is not None and info.st_nlink != links)):
+            kind = 'directory' if directory else 'file'
+            raise SQLiteWritePolicyError(f'snapshot cleanup refuses a substituted {kind}')
         owned = True
         yield descriptor
     except BaseException as error:
@@ -125,7 +132,7 @@ def _owned_windows_delete_handle(path, expected):
         raise
     finally:
         errors = []
-        if owned:
+        if owned and remove and (primary is None or (remove_on_error and not directory)):
             delete = wintypes.BOOL(True)
             if not disposition(handle, 4, ctypes.byref(delete), ctypes.sizeof(delete)):
                 errors.append(ctypes.WinError(ctypes.get_last_error()))
@@ -166,6 +173,7 @@ def copy_sqlite_snapshot(source_path, destination_path, *, timeout=30.0):
     temporary = target.with_name('.sqlite-copy-' + uuid4().hex + '.tmp')
     lease = guard = source = destination = reader = None
     expected, primary, stage_deleted = None, None, False
+    published = False
     try:
         # Attribute-only CREATE_NEW lease blocks replacement while allowing the
         # sole native SQLite writer. It need not retain ordinary WRITE access.
@@ -250,11 +258,18 @@ def copy_sqlite_snapshot(source_path, destination_path, *, timeout=30.0):
             remaining_sqlite_timeout(deadline)
             _require_empty_target_namespace(target)
             os.link(io_path(temporary), io_path(target))
+            published = True
             _same_path_identity(target, expected)
             _require_empty_target_namespace(target, include_main=False)
         stage_deleted = True
         from bot_utils.atomic_publish import _sync_directory
         _sync_directory(io_path(target.parent))
+        with _windows_file_lease(target, access=0x80000080, share=1, creation=3) as final_bytes:
+            info = os.fstat(final_bytes.fileno())
+            if (_identity(info) != expected or info.st_nlink != 1
+                    or _digest_file(final_bytes, deadline) != committed_digest):
+                raise SQLiteWritePolicyError('snapshot changed after publication')
+            _require_empty_target_namespace(target, include_main=False)
         remaining_sqlite_timeout(deadline)
         return {'kind': 'new_sqlite_snapshot_v1', 'journal_mode': 'delete',
                 'destination_sqlite_synchronous': 3, 'source_readonly': True,
@@ -275,6 +290,20 @@ def copy_sqlite_snapshot(source_path, destination_path, *, timeout=30.0):
                 if io_path(temporary).exists():
                     with _owned_windows_delete_handle(temporary, expected):
                         pass
+            except BaseException as error:
+                cleanup.append(error)
+        if primary is not None and published:
+            try:
+                # A concurrent replacement or write may already own this
+                # name. Remove only our unchanged, single-linked copy.
+                with _owned_windows_delete_handle(target, expected, links=1, remove_on_error=False) as descriptor:
+                    with os.fdopen(os.dup(descriptor), 'rb', buffering=0) as published_bytes:
+                        digest = _digest_file(published_bytes, max(deadline, time.monotonic() + 1.0))
+                    if digest != committed_digest:
+                        raise SQLiteWritePolicyError('snapshot changed after publication')
+                from bot_utils.atomic_publish import _sync_directory
+
+                _sync_directory(io_path(target.parent))
             except BaseException as error:
                 cleanup.append(error)
         if cleanup:

@@ -110,7 +110,7 @@ def _digest(raw):
 
 
 class _Owner:
-    __slots__ = ('host', 'exchange', 'scope', 'nonce', 'pid', 'thread', 'lease', 'active', 'authority', 'snapshot_operation_id', 'snapshot_generation', 'snapshot_verified', 'snapshot_reconciled', 'close_mutation_generation', 'snapshot_close_generation', 'sim_rank_observation', 'sim_slot_schedule')
+    __slots__ = ('host', 'exchange', 'scope', 'nonce', 'pid', 'thread', 'lease', 'active', 'authority', 'snapshot_operation_id', 'snapshot_generation', 'snapshot_verified', 'snapshot_reconciled', 'close_mutation_generation', 'snapshot_close_generation', 'sim_rank_observation', 'sim_slot_schedule', 'sim_boundary_observation')
     def __init__(self, seal, host, scope, lease):
         if seal is not _SEAL:
             raise TypeError('live original CROSS kernel owner required')
@@ -119,6 +119,7 @@ class _Owner:
         self.authority = None
         self.sim_rank_observation = None
         self.sim_slot_schedule = None
+        self.sim_boundary_observation = None
         self.snapshot_operation_id=None;self.snapshot_generation=None;self.snapshot_verified=False;self.snapshot_reconciled=False
         self.close_mutation_generation=0;self.snapshot_close_generation=-1
         self.pid, self.thread, self.active = os.getpid(), threading.get_ident(), True
@@ -341,7 +342,13 @@ def read_operation(connection, operation_id):
     if value['plan']['kind']!=pending['kind']:
         raise RecoveryConflict('original CROSS journal operation kind differs')
     if value['phase'] == 'SUPERSEDED':
-        _check_topup_supersession(value)
+        legs = _progress(value['progress_json'])['legs']
+        if 'superseded_by_resolved_zero_fill' in legs:
+            _check_opening_restriction_supersession(value, resolved_zero_fill=True)
+        elif 'superseded_by_opening_restriction' in legs:
+            _check_opening_restriction_supersession(value)
+        else:
+            _check_topup_supersession(value)
     return value
 
 
@@ -435,6 +442,45 @@ def _check_topup_supersession(row):
             raise RecoveryConflict('original CROSS supersession snapshot digest required')
 
 
+def _check_opening_restriction_supersession(row, *, resolved_zero_fill=False):
+    progress = _progress(row['progress_json'])
+    if resolved_zero_fill:
+        receipt = 'superseded_by_resolved_zero_fill'
+        no_fill = 'resolved_entry_ids'
+        plan = row['plan']
+        if (set(progress['legs']) != {receipt} or plan['kind'] != 'rebalance'
+                or plan['closes'] or plan['retained'] or row['open_budget_json'] is None):
+            raise RecoveryConflict('original CROSS resolved zero-fill basket required')
+    else:
+        receipt = 'superseded_by_opening_restriction'
+        no_fill = 'rejected_entry_ids'
+    proof = progress['legs'][receipt]
+    lists = (no_fill, 'unsent_entry_ids', 'closed_entry_ids')
+    digests = ('claims_sha256', 'state_sha256')
+    if (type(proof) is not dict or set(proof) != set(lists + digests + ('closed_trade_ids',))
+            or progress['unknown_seen'] or not progress['mutation_attempted']
+            or resolved_zero_fill and proof['closed_entry_ids'] != []):
+        raise RecoveryConflict('CROSS opening restriction supersession proof required')
+    covered = []
+    for key in lists:
+        ids = proof[key]
+        if type(ids) is not list or any(type(identity) is not str for identity in ids) or ids != sorted(set(ids)):
+            raise RecoveryConflict('CROSS restricted basket generations differ')
+        covered.extend(ids)
+    if not proof[no_fill] or sorted(covered) != sorted(leg['entry_id'] for leg in row['plan']['entries']):
+        raise RecoveryConflict('CROSS restricted basket requires all planned generations')
+    trade_ids = proof['closed_trade_ids']
+    if (type(trade_ids) is not dict or set(trade_ids) != set(proof['closed_entry_ids'])
+            or any(type(identity) is not int or not 0 < identity <= (1 << 63) - 1 for identity in trade_ids.values())
+            or len(set(trade_ids.values())) != len(trade_ids)):
+        raise RecoveryConflict('CROSS restricted basket terminal trades differ')
+    for key in digests:
+        value = proof[key]
+        if type(value) is not str or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+            raise RecoveryConflict('CROSS restricted basket snapshot digest required')
+    return proof
+
+
 def _advance(connection,owner,row,*,phase,budget,progress,transaction):
     revision=row['revision']+1
     pending=_risk(row['pending_risk'])
@@ -467,6 +513,16 @@ class _Commit:
     owner_nonce: str
 
 
+def _require_strategy_arm(owner, plan):
+    from core.cross_bot import CrossBot
+
+    research = CrossBot._uses_research_slot_evidence(owner.host)
+    strategy = 'retention_buffer3' if getattr(owner.host, '_cross_retention_buffer3', False) is True else 'baseline'
+    if ((plan['version'] == 3) != research
+            or research and plan['sim_retention']['strategy'] != strategy):
+        raise RecoveryConflict('CROSS strategy arm differs from operation plan')
+
+
 def begin(connection, owner, *, before_risk, pending_risk, target_risk, plan):
     old, pending, target = _risk(before_risk), _risk(pending_risk), _risk(target_risk)
     intent = pending['risk']['pending']
@@ -484,6 +540,7 @@ def begin(connection, owner, *, before_risk, pending_risk, target_risk, plan):
         raise RecoveryConflict('CROSS operation exact plan required')
     from trading.cross_rebalance_recovery import frozen_inputs
     frozen_inputs(dict(plan=plan,operation_id=intent['id'],target_risk=target_risk))
+    _require_strategy_arm(owner, plan)
     if (pending!={**old,'risk':{**old['risk'],'pending':intent}}
             or target['slot']<old['slot'] or intent['kind']=='topup' and target_risk!=before_risk
             or plan['kind']!=intent['kind'] or pending['slot']!=old['slot']
@@ -513,6 +570,7 @@ def claim(connection, owner, *, operation_id, expected_revision):
         if (row is None or row['scope'] != owner.scope or row['revision'] != expected_revision
                 or row['phase'] not in _ACTIVE or _raw_risk(connection) != row['pending_risk']):
             raise RecoveryConflict('CROSS recovery admission differs')
+        _require_strategy_arm(owner, row['plan'])
         # A new owner exists only after the old kernel scope is released, never
         # because a wall-clock lease expired. This is a new current-call ACK.
         _advance(connection,owner,row,phase=row['phase'],budget=row['open_budget_json'],
@@ -617,7 +675,7 @@ def read_committed_slot_basis(connection, scope, risk_bytes):
         "WHERE scope=? AND phase='COMMITTED' AND target_risk=? ORDER BY rowid DESC LIMIT 1",
         (_MAX_PROGRESS, scope, risk_bytes),
     ).fetchone()
-    if row is None or row[1] != 2:
+    if row is None or row[1] not in (2, 3):
         return None
     if row[0] is None:
         raise RecoveryConflict("bounded CROSS committed slot progress required")
@@ -672,7 +730,7 @@ def finish(connection,owner,*,operation_id,revision,unchanged=False,preflight_at
                     raise RecoveryConflict('current completed CROSS claims changed')
             result=row['before_risk'] if unchanged else row['target_risk']
             progress_raw = row["progress_json"]
-            if not unchanged and row["plan"]["version"] == 2:
+            if not unchanged and row["plan"]["version"] in (2, 3):
                 from trading.cross_slot_returns import extend_slot_basis
 
                 new_slot = _risk(result)["slot"] > _risk(row["before_risk"])["slot"]
@@ -684,6 +742,16 @@ def finish(connection,owner,*,operation_id,revision,unchanged=False,preflight_at
                 progress = _progress(progress_raw)
                 progress["legs"]["slot_return_basis_v2"] = basis
                 progress_raw = _plain(progress, limit=_MAX_PROGRESS)
+                if row["plan"]["version"] == 3 and owner.host.simulation is True:
+                    from trading.cross_sim_slot_time import publish_slot_commit, sample_slot_clock
+
+                    slot_commit_before = sample_slot_clock()
+                    if slot_commit_before is not None:
+                        progress["legs"]["retention_slot_commit_floor_ms"] = slot_commit_before[0]
+                        try:
+                            progress_raw = _plain(progress, limit=_MAX_PROGRESS)
+                        except ValueError:
+                            slot_commit_before = None  # Optional evidence must not prevent the original commit.
             _write_risk_cas(transaction,row['pending_risk'],result,
                 'cross risk intent cleared without mutation' if unchanged else 'cross risk apply committed')
             phase='UNCHANGED' if unchanged else 'COMMITTED'
@@ -720,6 +788,7 @@ def supersede_topup(connection, owner, *, operation_id, expected_revision, state
                     or row['revision'] != expected_revision
                     or _raw_risk(connection) != row['pending_risk']):
                 raise RecoveryConflict('CROSS top-up recovery admission differs')
+            _require_strategy_arm(owner, row['plan'])
             if (row['phase'] != 'APPLYING' or row['plan']['kind'] != 'topup'
                     or row['target_risk'] != row['before_risk'] or row['plan']['closes']):
                 return None
@@ -753,6 +822,110 @@ def supersede_topup(connection, owner, *, operation_id, expected_revision, state
             if changed != 1:
                 raise RecoveryConflict('CROSS top-up supersession CAS refused')
     return _Commit(operation_id, expected_revision + 1, owner.nonce)
+
+
+def supersede_for_opening_restriction(
+    connection, owner, *, operation_id, expected_revision, state_proof, resolved_zero_fill=False,
+):
+    """Release the operation without consuming its slot or advancing cash history."""
+    from trading.cross_rebalance_recovery import (
+        opening_restriction_supersession_proof, resolved_zero_fill_open_orders_clear,
+    )
+
+    host = owner.host
+
+    def snapshot_is_current():
+        return (not host._shutdown_event.is_set() and (host.safe_mode is None or not host.safe_mode.is_active())
+                and host._cross_risk_snapshot_ok is True and owner.snapshot_reconciled is True
+                and owner.snapshot_verified is True and owner.snapshot_operation_id == operation_id
+                and owner.snapshot_close_generation == owner.close_mutation_generation
+                and owner.snapshot_generation == getattr(host, '_entry_recovery_generation', None))
+
+    if resolved_zero_fill:
+        from core.cross_bot import CrossBot
+
+        owner.check(host)
+        candidate = read_operation(connection, operation_id)
+        if (candidate is None or candidate['scope'] != owner.scope
+                or candidate['revision'] != expected_revision or candidate['phase'] != 'APPLYING'):
+            return None
+        if not resolved_zero_fill_open_orders_clear(owner.exchange, candidate['plan']['entries']):
+            return None
+        # An order can fill just before the open-orders read. Take the final
+        # authenticated position snapshot afterwards, outside the writer.
+        if not CrossBot._cross_refresh_owner_snapshot(host, operation_id):
+            return None
+        position_snapshot = host._entry_recovery_position_snapshot
+        state_proof = CrossBot._cross_rebalance_state_proof(host)
+        if state_proof is None:
+            return None
+
+    with ExitStack() as stable:
+        with _writer(connection, owner) as transaction:
+            row = read_operation(connection, operation_id)
+            if (row is None or row['scope'] != owner.scope or row['revision'] != expected_revision
+                    or _raw_risk(connection) != row['pending_risk']):
+                raise RecoveryConflict('CROSS restricted operation changed before supersession')
+            _require_strategy_arm(owner, row['plan'])
+            progress = _progress(row['progress_json'])
+            if (row['phase'] != 'APPLYING' or host.simulation is not False or progress['unknown_seen']
+                    or not progress['mutation_attempted'] or not snapshot_is_current()):
+                return None
+            if resolved_zero_fill and (progress['legs'] or row['open_budget_json'] is None
+                    or row['plan_sha256'] != candidate['plan_sha256']
+                    or host._entry_recovery_position_snapshot is not position_snapshot):
+                return None
+            state_sha = _digest(state_proof)
+            stable.enter_context(_stable_state(host, state_sha))
+            snapshot = host._entry_recovery_position_snapshot
+            state = json.loads(state_proof)
+            if resolved_zero_fill:
+                proof = opening_restriction_supersession_proof(connection, host, row, state, resolved_zero_fill=True)
+                receipt = 'superseded_by_resolved_zero_fill'
+                reason = 'CROSS resolved zero-fill superseded'
+            else:
+                proof = opening_restriction_supersession_proof(connection, host, row, state)
+                receipt = 'superseded_by_opening_restriction'
+                reason = 'CROSS opening restriction superseded'
+            if (proof is None or host._entry_recovery_position_snapshot is not snapshot
+                    or not snapshot_is_current()):
+                return None
+            progress['legs'][receipt] = {**proof, 'state_sha256': state_sha}
+            raw_progress = _plain(progress, limit=_MAX_PROGRESS)
+            _check_opening_restriction_supersession({**row, 'progress_json': raw_progress},
+                                                     resolved_zero_fill=resolved_zero_fill)
+            _write_risk_cas(transaction, row['pending_risk'], row['before_risk'], reason)
+            changed = connection.execute(
+                "UPDATE main.cross_rebalance_operations SET phase='SUPERSEDED',owner_nonce=?,"
+                'revision=revision+1,progress_json=? WHERE operation_id=? AND revision=? AND owner_nonce=?',
+                (owner.nonce, raw_progress, operation_id, expected_revision, row['owner_nonce']),
+            ).rowcount
+            if changed != 1:
+                raise RecoveryConflict('CROSS opening restriction supersession CAS refused')
+    return _Commit(operation_id, expected_revision + 1, owner.nonce)
+
+
+def all_moves_from_superseded_openings(connection, scope, moves):
+    """Check early-close rows against the exact retired operation receipt."""
+    pending = set(moves)
+    if not pending or None in {entry for _, entry in pending}:
+        return False
+    candidates = connection.execute(
+        """SELECT operation_id FROM main.cross_rebalance_operations
+           WHERE scope=? AND phase='SUPERSEDED' AND length(CAST(progress_json AS BLOB))<=?
+             AND CASE WHEN json_valid(progress_json) THEN
+                   json_type(progress_json, '$.legs.superseded_by_opening_restriction.closed_trade_ids')='object'
+                 ELSE 0 END
+           ORDER BY rowid DESC LIMIT 256""",
+        (scope, _MAX_PROGRESS),
+    ).fetchall()
+    for (operation_id,) in candidates:
+        row = read_operation(connection, operation_id)
+        proof = _check_opening_restriction_supersession(row)
+        pending.difference_update((trade, entry) for entry, trade in proof['closed_trade_ids'].items())
+        if not pending:
+            return True
+    return False
 
 
 def persist_without_operation(connection, owner, *, expected_risk, target_risk):

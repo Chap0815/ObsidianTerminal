@@ -30,6 +30,7 @@ KNOWN_TOOL_MODULES = (
     "tools.futures_capture_phase2",
     "tools.futures_capture_train",
     "tools.optimizer",
+    "tools.profit_research",
     "tools.selftest",
     "tools.trend_check",
     "tools.trend_leverage_check",

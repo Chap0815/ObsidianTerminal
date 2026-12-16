@@ -263,7 +263,7 @@ class TrainingStatusPanel(ctk.CTkFrame):
     def __init__(self, parent, *, compact=False, on_research_start=None,
                  on_research_evaluate=None, on_research_finish=None,
                  on_research_cancel=None, on_spot_research_start=None,
-                 on_observed_worker_start=None, on_observed_worker_stop=None):
+                 on_observed_worker_start=None, on_cross_worker_start=None, on_observed_worker_stop=None):
         super().__init__(parent, fg_color=COLORS["panel" if compact else "panel_alt"],
                          corner_radius=14 if compact else 12,
                          border_width=1, border_color=COLORS["border"])
@@ -349,15 +349,20 @@ class TrainingStatusPanel(ctk.CTkFrame):
             self.set_research_state({})
 
         self.observed_worker_start_button = None
+        self.cross_worker_start_button = None
         self.observed_worker_stop_button = None
-        if on_observed_worker_start is not None or on_observed_worker_stop is not None:
+        if any(action is not None for action in (on_observed_worker_start, on_cross_worker_start, on_observed_worker_stop)):
             actions = ctk.CTkFrame(self, fg_color="transparent")
             actions.grid(row=3, column=0, columnspan=2, sticky="ew", padx=12, pady=(0, 8))
             if on_observed_worker_start is not None:
                 self.observed_worker_start_button = keyboard_button(
-                    actions, text="Start FUTURES SIM worker", width=160,
+                    actions, text="Train FUTURES SIM", width=134,
                     command=on_observed_worker_start, **action_style)
                 self.observed_worker_start_button.pack(side="left", fill="x", expand=compact)
+            if on_cross_worker_start is not None:
+                self.cross_worker_start_button = keyboard_button(
+                    actions, text="Train CROSS SIM", width=124, command=on_cross_worker_start, **action_style)
+                self.cross_worker_start_button.pack(side="left", fill="x", padx=(6, 0), expand=compact)
             if on_observed_worker_stop is not None:
                 self.observed_worker_stop_button = keyboard_button(
                     actions, text="Stop worker", width=86,
@@ -368,6 +373,8 @@ class TrainingStatusPanel(ctk.CTkFrame):
     def set_observed_worker_active(self, active: bool):
         if self.observed_worker_start_button is not None:
             self.observed_worker_start_button.configure(state="disabled" if active else "normal")
+        if self.cross_worker_start_button is not None:
+            self.cross_worker_start_button.configure(state="disabled" if active else "normal")
         if self.observed_worker_stop_button is not None:
             self.observed_worker_stop_button.configure(state="normal" if active else "disabled")
 

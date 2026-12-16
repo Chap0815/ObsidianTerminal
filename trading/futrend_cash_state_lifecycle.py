@@ -221,6 +221,9 @@ def retained_restore_preimage(candidate, *, symbol, runtime_scope):
         cursor = cursor.f_back
     if observed is None:
         return None
+    normalized = observed.f_locals.get('normalized')
+    if type(normalized) is not dict or RESTORE_FIELD not in normalized:
+        return None
     frame = _frame('bot_utils.trade_state', 'TradeState._registry_upsert')
     if frame is not observed:
         raise ValueError('another registry frame was borrowed for restore')

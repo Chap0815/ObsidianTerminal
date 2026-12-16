@@ -34,6 +34,20 @@ def _hex_digest(value):
     return type(value) is str and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
 
 
+def _aggregate_campaign_digest(value, *, deadline):
+    """Hash a bounded set of verified partitions without serializing a new export."""
+    from sqlite_safety import remaining_sqlite_timeout
+
+    encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    digest_stream = sha256()
+    for index, text in enumerate(encoder.iterencode(value)):
+        if index % 1024 == 0:
+            remaining_sqlite_timeout(deadline)
+        digest_stream.update(text.encode('utf-8'))
+    remaining_sqlite_timeout(deadline)
+    return digest_stream.hexdigest()
+
+
 def _export_file(path, maximum):
     path = io_path(checked_path(path, label='SPOT SIM campaign export file'))
     with path.open('rb') as stream:
@@ -792,7 +806,7 @@ def _read_closed_sim_campaign_corpus(exports, *, bot, expected_scope, as_of_ms, 
         as_of_ms=as_of_ms, raw_policy_sha256=raw_policy_sha256, export_sha256s=sorted(export_digests),
         campaign_projections=projections, unavailable_campaign_count=len(entries) - len(projections),
         training_qualified=False, serving_authorized=False)
-    cohort['dataset_sha256'] = sha256(_campaign_manifest_bytes(cohort)).hexdigest()
+    cohort['dataset_sha256'] = _aggregate_campaign_digest(cohort, deadline=deadline)
     remaining_sqlite_timeout(deadline)
     return cohort, raw_rows
 
@@ -828,7 +842,7 @@ def read_closed_sim_campaign_fit_data(exports, *, expected_scope, as_of_ms, dead
     corpus = dict(scope=cohort['scope'], state='sim_campaigns_recorded' if labels else 'unready',
         target_domain=target, raw_policy_sha256=cohort['raw_policy_sha256'],
         raw_rows=[raw_by_entry[row.entry_id] for row in labels], campaign_projections=projections,
-        dataset_sha256=sha256(_campaign_manifest_bytes(dataset)).hexdigest(),
+        dataset_sha256=_aggregate_campaign_digest(dataset, deadline=deadline),
         coverage=dict(unknown_rows=cohort['unavailable_campaign_count']))
     selected = _selected_basis(labels, corpus, None) if labels else None
     remaining_sqlite_timeout(deadline)

@@ -40,6 +40,7 @@ import random as _random
 import statistics
 import threading
 import uuid
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -83,7 +84,7 @@ from tools.simulation_workspace import (
     read_dataset_market_identity,
     split_boundaries,
 )
-from trading.promotion_assembly import seal_promotion_fragment
+from trading.promotion_assembly import FRAGMENT_SCHEMA, seal_promotion_fragment
 from core.logger import log_separator
 
 #  Deterministic optimizer runs (fixed seed)
@@ -326,7 +327,30 @@ def _logit(x: float) -> float:
     return math.log(x / (1.0 - x))
 
 
+MIN_PBO_TIME_BLOCKS = 8
 MAX_PBO_CSCV_FOLDS = 12
+PBO_ROUNDING_STRESS_POLICY = "adjacent_float_v1"
+
+
+def _pbo_partition_rounding_bounds(lower, upper, is_idx, oos_idx):
+    """Bound the below-median vote when each block moves one representable step."""
+    best_lower = max(statistics.mean(row[j] for j in is_idx) for row in lower)
+    potential_winners = [
+        candidate for candidate, row in enumerate(upper)
+        if statistics.mean(row[j] for j in is_idx) >= best_lower
+    ]
+    oos_lower = [statistics.mean(row[j] for j in oos_idx) for row in lower]
+    oos_upper = [statistics.mean(row[j] for j in oos_idx) for row in upper]
+    sorted_lower = sorted(oos_lower)
+    sorted_upper = sorted(oos_upper)
+    median_rank = (len(lower) + 1) / 2
+    # Count each plausible winner even if the bounding ranks cannot all
+    # occur simultaneously. This produces conservative partition bounds.
+    always_below = all(bisect_right(sorted_lower, oos_upper[c]) <= median_rank
+                       for c in potential_winners)
+    possibly_below = any(1 + bisect_left(sorted_upper, oos_lower[c]) <= median_rank
+                         for c in potential_winners)
+    return always_below, possibly_below
 
 
 def probability_of_backtest_overfitting(perf_matrix: list) -> dict:
@@ -375,12 +399,19 @@ def probability_of_backtest_overfitting(perf_matrix: list) -> dict:
                 }
             normalized_row.append(number)
         normalized_matrix.append(normalized_row)
+    if len({tuple(row) for row in normalized_matrix}) != n_cfg:
+        # Equivalent candidates would otherwise occupy multiple ranks and
+        # change the OOS median of the registered grid.
+        return {"pbo": None, "n_partitions": 0, "reason": "duplicate_candidate_return_paths"}
     half = k // 2
     if half < 1:
         return {"pbo": None, "n_partitions": 0, "reason": "too_few_folds"}
     all_folds = list(range(k))
     logits = []
     below_median = 0.0
+    lower_votes = upper_votes = 0
+    lower = [[math.nextafter(value, -sys.float_info.max) for value in row] for row in normalized_matrix]
+    upper = [[math.nextafter(value, sys.float_info.max) for value in row] for row in normalized_matrix]
     try:
         for is_idx in itertools.combinations(all_folds, half):
             is_set = set(is_idx)
@@ -420,6 +451,9 @@ def probability_of_backtest_overfitting(perf_matrix: list) -> dict:
             ]
             logits.append(statistics.mean(_logit(rank) for rank in rel_ranks))
             below_median += statistics.mean(rank <= 0.5 for rank in rel_ranks)
+            always_below, possibly_below = _pbo_partition_rounding_bounds(lower, upper, is_idx, oos_idx)
+            lower_votes += always_below
+            upper_votes += possibly_below
     except (ArithmeticError, OverflowError, ValueError):
         return {"pbo": None, "n_partitions": 0, "reason": "invalid_summary"}
     n_part = len(logits)
@@ -443,6 +477,11 @@ def probability_of_backtest_overfitting(perf_matrix: list) -> dict:
         "config_count": n_cfg,
         "fold_count": k,
         "evidence_valid": True,
+        "rounding_stress": {
+            "pbo_lower": lower_votes / n_part,
+            "pbo_upper": upper_votes / n_part,
+            "ambiguous_partitions": upper_votes - lower_votes,
+        },
     }
 
 
@@ -557,7 +596,10 @@ QUICK_SPACE = {
 def _finite_optimizer_number(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
 
 
@@ -1170,8 +1212,11 @@ def _invalid_monte_carlo_result(
     }
 
 
+OPTIMIZER_MONTE_CARLO_RUNS = 100
+
+
 def monte_carlo_perturbation(
-    s_full: dict, n_runs: int = 100, seed: int | None = None
+    s_full: dict, n_runs: int = OPTIMIZER_MONTE_CARLO_RUNS, seed: int | None = None
 ) -> dict:
     """Block-bootstrap the REAL per-position net returns and report the share of
     resampled equity paths that end positive.
@@ -1727,7 +1772,28 @@ def _holdout_aggregates_consistent(
     )
 
 
-def _holdout_position_outcomes(stats: dict) -> tuple[list[float], list[float]] | None:
+def _position_fills_match_summary(fragments: list[dict], summary: dict) -> bool:
+    first = fragments[0]
+    symbol, side = first.get("symbol"), first.get("side")
+    entry_time = _optimizer_time_number(first.get("entry_time"))
+    if (not isinstance(symbol, str) or not symbol.strip() or side not in ("LONG", "SHORT")
+            or entry_time is None or summary.get("symbol") != symbol
+            or _optimizer_time_number(summary.get("entry_time")) != entry_time):
+        return False
+    previous_exit = entry_time
+    for fill in fragments:
+        exit_time = _optimizer_time_number(fill.get("exit_time"))
+        if (fill.get("symbol") != symbol or fill.get("side") != side
+                or _optimizer_time_number(fill.get("entry_time")) != entry_time
+                or exit_time is None or exit_time < previous_exit):
+            return False
+        previous_exit = exit_time
+    return _optimizer_time_number(summary.get("exit_time")) == previous_exit
+
+
+def _holdout_position_outcomes(
+    stats: dict, *, verify_fill_identity: bool = False
+) -> tuple[list[float], list[float]] | None:
     """Rebuild independent position returns from partial and terminal fills."""
     trades = stats.get("closed_trades")
     net_trades = stats.get("net_trades")
@@ -1812,7 +1878,9 @@ def _holdout_position_outcomes(stats: dict) -> tuple[list[float], list[float]] |
         summary_net = _finite_holdout_number(summary.get("net"))
         summary_pct = _finite_holdout_number(summary.get("net_pct"))
         if (
-            summary.get("position_id") != position_id
+            type(summary.get("position_id")) is not int
+            or summary["position_id"] != position_id
+            or (verify_fill_identity and not _position_fills_match_summary(groups[position_id], summary))
             or reported_net is None
             or summary_net is None
             or summary_pct is None
@@ -1822,6 +1890,33 @@ def _holdout_position_outcomes(stats: dict) -> tuple[list[float], list[float]] |
         ):
             return None
     return position_pcts, position_nets
+
+
+def _verified_position_nets(stats: dict) -> list[float] | None:
+    if not isinstance(stats, dict) or stats.get("invalid_reason") is not None:
+        return None
+    totals = _holdout_trade_totals(stats)
+    if totals is None or not _holdout_aggregates_consistent(stats, totals):
+        return None
+    outcomes = _holdout_position_outcomes(stats, verify_fill_identity=True)
+    if outcomes is None:
+        return None
+    _, nets = outcomes
+    count = stats.get("trade_count")
+    if type(count) is not int or count != len(nets):
+        return None
+    try:
+        reconstructed_net = math.fsum(nets)
+    except (OverflowError, ValueError):
+        return None
+    return nets if _holdout_values_match(reconstructed_net, totals[2]) else None
+
+
+def _optimizer_checkpoint_monte_carlo(stats: dict, *, seed: int) -> dict:
+    nets = _verified_position_nets(stats)
+    if nets is None:
+        return _invalid_monte_carlo_result("invalid_position_evidence", requested_runs=OPTIMIZER_MONTE_CARLO_RUNS)
+    return monte_carlo_perturbation({"position_net_trades": nets}, seed=seed)
 
 
 def _holdout_full_trade_count(stats: dict) -> int | None:
@@ -2036,6 +2131,20 @@ def freeze_and_evaluate_final_holdout(
                 f"{type(holdout).__name__}, expected mapping"
             )
             holdout = {}
+    assessment, holdout_pass = _assess_final_holdout(
+        holdout, attempted=holdout_evaluation_attempted, error=holdout_evaluation_error,
+        min_trades=min_trades,
+    )
+    final_pass = bool(holdout_pass and winner.get("kfold", {}).get("robust") is True and deep_validation_complete)
+    winner.update(assessment, holdout=holdout, final_holdout_pass=final_pass, deployment_validated=final_pass)
+    return winner
+
+
+def _assess_final_holdout(
+    holdout: dict, *, attempted: bool = True, error: str | None = None,
+    min_trades: int = FINAL_HOLDOUT_MIN_TRADES,
+) -> tuple[dict, bool]:
+    """Recompute the accounting and standalone holdout decision from raw fills."""
     holdout_net = _finite_holdout_number(holdout.get("net"))
     trade_number = _finite_holdout_number(holdout.get("trades"))
     trade_count_valid = bool(
@@ -2065,8 +2174,8 @@ def freeze_and_evaluate_final_holdout(
         and _holdout_values_match(holdout_net, trade_totals[2])
     )
     holdout_evidence_valid = bool(
-        holdout_evaluation_attempted
-        and holdout_evaluation_error is None
+        attempted
+        and error is None
         and isinstance(skipped, bool)
         and not skipped
         and holdout_net is not None
@@ -2079,28 +2188,28 @@ def freeze_and_evaluate_final_holdout(
         and holdout_net_consistent
     )
     if (
-        holdout_evaluation_attempted
-        and holdout_evaluation_error is None
+        attempted
+        and error is None
         and not holdout_evidence_valid
     ):
         if not holdout_trade_accounting_valid:
-            holdout_evaluation_error = (
+            error = (
                 "InvalidEvidence: inconsistent per-trade holdout accounting"
             )
         elif not holdout_aggregates_consistent:
-            holdout_evaluation_error = (
+            error = (
                 "InvalidEvidence: inconsistent aggregate holdout accounting"
             )
         elif not holdout_sample_consistent:
-            holdout_evaluation_error = (
+            error = (
                 "InvalidEvidence: inconsistent holdout full-trade sample"
             )
         elif not holdout_outcomes_consistent:
-            holdout_evaluation_error = (
+            error = (
                 "InvalidEvidence: inconsistent holdout outcome summary"
             )
         else:
-            holdout_evaluation_error = (
+            error = (
                 "InvalidEvidence: incomplete holdout trade evidence"
             )
     cost_stress_pass = bool(
@@ -2117,49 +2226,49 @@ def freeze_and_evaluate_final_holdout(
         and holdout_full_trade_count is not None
         and holdout_full_trade_count >= min_trades
         and cost_stress_pass
-        and winner.get("kfold", {}).get("robust") is True
-        and deep_validation_complete
     )
-    winner["holdout"] = holdout
-    winner["holdout_evaluation_attempted"] = holdout_evaluation_attempted
-    winner["holdout_evaluation_error"] = holdout_evaluation_error
-    winner["holdout_evidence_valid"] = holdout_evidence_valid
-    winner["holdout_trade_accounting_valid"] = holdout_trade_accounting_valid
-    winner["holdout_aggregates_consistent"] = holdout_aggregates_consistent
-    winner["holdout_sample_consistent"] = holdout_sample_consistent
-    winner["holdout_outcomes_consistent"] = holdout_outcomes_consistent
-    winner["holdout_net"] = holdout_net
-    winner["holdout_net_consistent"] = holdout_net_consistent
-    winner["holdout_trades"] = trades
-    winner["holdout_full_trades"] = holdout_full_trade_count or 0
-    winner["cost_stress_pass"] = cost_stress_pass
-    winner["final_holdout_pass"] = final_pass
-    winner["deployment_validated"] = final_pass
-    return winner
+    return {
+        "holdout_evaluation_attempted": attempted,
+        "holdout_evaluation_error": error,
+        "holdout_evidence_valid": holdout_evidence_valid,
+        "holdout_trade_accounting_valid": holdout_trade_accounting_valid,
+        "holdout_aggregates_consistent": holdout_aggregates_consistent,
+        "holdout_sample_consistent": holdout_sample_consistent,
+        "holdout_outcomes_consistent": holdout_outcomes_consistent,
+        "holdout_net": holdout_net,
+        "holdout_net_consistent": holdout_net_consistent,
+        "holdout_trades": trades,
+        "holdout_full_trades": holdout_full_trade_count or 0,
+        "cost_stress_pass": cost_stress_pass,
+    }, final_pass
 
 
 def build_pbo_block_matrix(
-    results: list[dict], *, minimum_blocks: int = 8
+    results: list[dict], *, minimum_blocks: int = 8, expected_boundaries=None
 ) -> list[list[float]]:
     """Build aligned, time-ordered return blocks for CSCV/PBO.
 
     Aggregating each fold to one number leaves only six CSCV partitions with
     four folds. Split every fold's ordered trade returns into contiguous blocks
-    and exclude candidates without enough observations rather than padding.
+    and require the same complete set of candidates across all periods.
     """
     prepared = []
     for result in results:
-        folds = result.get("kfold", {}).get("fold_results") or []
-        if not folds:
-            continue
+        kfold = result.get("kfold")
+        folds = kfold.get("fold_results") if isinstance(kfold, dict) else None
+        if not isinstance(folds, (list, tuple)) or not folds:
+            return []
         per_fold = max(1, math.ceil(minimum_blocks / len(folds)))
         blocks = []
         boundaries = []
         complete = True
         for fold in folds:
+            if not isinstance(fold, dict):
+                return []
             start = _optimizer_time_number(fold.get("period_start_ts"))
             end = _optimizer_time_number(fold.get("period_end_ts"))
             positions = fold.get("closed_positions") or []
+            position_nets = fold.get("position_net_trades")
             if (
                 start is None
                 or end is None
@@ -2169,8 +2278,13 @@ def build_pbo_block_matrix(
             ):
                 complete = False
                 break
-            fold_blocks = [0.0] * per_fold
-            for position in positions:
+            verified_nets = None
+            if expected_boundaries is not None:
+                verified_nets = _verified_position_nets(fold)
+                if verified_nets is None:
+                    return []
+            fold_blocks = [[] for _ in range(per_fold)]
+            for index, position in enumerate(positions):
                 if not isinstance(position, dict):
                     complete = False
                     break
@@ -2190,25 +2304,89 @@ def build_pbo_block_matrix(
                 ):
                     complete = False
                     break
+                if verified_nets is not None:
+                    entry_time = _optimizer_time_number(position.get("entry_time"))
+                    if entry_time is None or entry_time < start or _finite_optimizer_number(position_nets[index]) != net:
+                        return []
+                    net = verified_nets[index]
                 if exit_time >= end:
                     block_index = per_fold - 1
                 else:
                     block_index = int(
                         (exit_time - start) * per_fold / (end - start)
                     )
-                fold_blocks[block_index] += net
+                fold_blocks[block_index].append(net)
             if not complete:
                 break
+            try:
+                blocks.extend(math.fsum(returns) for returns in fold_blocks)
+            except (OverflowError, ValueError):
+                return []
             boundaries.append((start, end))
-            blocks.extend(fold_blocks)
-        if complete and len(blocks) >= minimum_blocks:
-            prepared.append((tuple(boundaries), blocks))
+        if not complete or len(blocks) < minimum_blocks:
+            return []
+        prepared.append((tuple(boundaries), blocks))
     if not prepared:
         return []
-    reference_boundaries = prepared[0][0]
-    if any(boundaries != reference_boundaries for boundaries, _ in prepared[1:]):
+    reference_boundaries = prepared[0][0] if expected_boundaries is None else expected_boundaries
+    if any(boundaries != reference_boundaries for boundaries, _ in prepared):
         return []
     return [blocks for _, blocks in prepared]
+
+
+def _grid_trial_sharpe(stats, values):
+    """Retain an invalid operand for a trial whose Sharpe cannot be verified."""
+    if not isinstance(stats, dict):
+        return None
+    reported = _finite_optimizer_number(stats.get("sharpe"))
+    if values is None or len(values) < 2 or reported is None:
+        return None
+    try:
+        deviation = statistics.stdev(values)
+        if deviation <= 0 or not math.isfinite(deviation):
+            return None
+        actual = statistics.mean(values) / deviation
+    except (ArithmeticError, ValueError):
+        return None
+    return actual if math.isclose(actual, reported, rel_tol=1e-9, abs_tol=1e-12) else None
+
+
+def _grid_multiple_testing_diagnostics(results, selected, planned_parameters, planned_folds):
+    total = len(planned_parameters)
+    if (len(results) != total or not any(result is selected for result in results)
+            or any(type(result.get("candidate_index")) is not int
+                   or result["candidate_index"] != index or result.get("params") != params
+                   for index, (result, params) in enumerate(zip(results, planned_parameters)))):
+        return (_invalid_dsr_result("incomplete_candidate_grid", n_trials=total, invalid_trial_count=total),
+                {"pbo": None, "n_partitions": 0, "reason": "incomplete_candidate_grid"})
+
+    return _grid_diagnostics_from_ordered_records(results, selected["candidate_index"], planned_folds)
+
+
+def _grid_diagnostics_from_ordered_records(records, selected_index, planned_folds):
+    boundaries = tuple((_optimizer_time_number(period[0]), _optimizer_time_number(period[-1]))
+                       if period else (None, None) for period in planned_folds)
+    trial_sharpes = []
+    selected_nets = []
+    matrix = []
+    complete = True
+    for index, result in enumerate(records):
+        stats = result.get("stats")
+        nets = _verified_position_nets(stats)
+        trial_sharpes.append(_grid_trial_sharpe(stats, nets))
+        if index == selected_index:
+            selected_nets = nets or []
+        if complete:
+            block_row = build_pbo_block_matrix([result], minimum_blocks=MIN_PBO_TIME_BLOCKS,
+                                               expected_boundaries=boundaries)
+            matrix.extend(block_row)
+            complete = bool(block_row)
+    skew, kurt = _sample_skew_kurt(selected_nets)
+    dsr = deflated_sharpe_ratio(trial_sharpes, trial_sharpes[selected_index], len(selected_nets),
+                               skew=skew, kurt=kurt)
+    pbo = (probability_of_backtest_overfitting(matrix) if complete else
+           {"pbo": None, "n_partitions": 0, "reason": "incomplete_candidate_folds"})
+    return dsr, pbo
 
 
 #  Sensitivitts-Analyse
@@ -2239,35 +2417,38 @@ def sensitivity_check(
     *,
     variants=None,
 ) -> dict:
-    """
-    Variiert jeden Parameter um 1 Schritt im Suchraum.
-    Berechnet wie stark sich Netto-PnL dabei ndert.
+    """Simulate neighboring parameter values and compare their net PnL to the base."""
+    base_net = _finite_optimizer_net(simulate_fast(indexed, all_times, strategy, use_maker, base_params))
+    if variants is None:
+        variants = _sensitivity_variants(base_params, search_space)
+    samples = ((variant, _finite_optimizer_net(simulate_fast(indexed, all_times, strategy, use_maker, variant[-1])))
+               for variant in variants)
+    return _sensitivity_summary(base_net, samples)
 
-    Niedrige Standardabweichung = robust
-    Hohe Standardabweichung     = fragil (overfit)
-    """
-    base_s = simulate_fast(indexed, all_times, strategy, use_maker, base_params)
-    base_net_value = _finite_optimizer_net(base_s)
-    base_net_valid = base_net_value is not None
+
+def _sensitivity_checkpoint_net(stats: dict) -> float | None:
+    if _verified_position_nets(stats) is None:
+        return None
+    return _finite_optimizer_net(stats)
+
+
+def _sensitivity_from_grid(base_params: dict, variants: list, nets: dict) -> dict:
+    samples = ((variant, nets.get(canonical_evidence_sha256(variant[-1]))) for variant in variants)
+    return _sensitivity_summary(nets.get(canonical_evidence_sha256(base_params)), samples)
+
+
+def _sensitivity_summary(base_net_value, samples) -> dict:
+    base_net_valid = base_net_value is not None and base_net_value != 0.0
     base_net = base_net_value if base_net_valid else 0.0
 
     perturbations = []  # (param_name, delta, new_net, change_pct)
-
-    if variants is None:
-        variants = _sensitivity_variants(base_params, search_space)
-    for param, base_val, varied_value, delta, new_params in variants:
-        s = simulate_fast(indexed, all_times, strategy, use_maker, new_params)
-        new_net_value = _finite_optimizer_net(s)
+    for (param, base_val, varied_value, delta, _params), new_net_value in samples:
         new_net_valid = new_net_value is not None
         new_net = new_net_value if new_net_valid else 0.0
         change_pct = None
         if base_net_valid and new_net_valid:
             try:
-                change = (
-                    ((new_net - base_net) / abs(base_net) * 100)
-                    if base_net != 0
-                    else 0.0
-                )
+                change = (new_net - base_net) / abs(base_net) * 100
             except ArithmeticError:
                 change = float("nan")
             if math.isfinite(change):
@@ -2362,6 +2543,23 @@ def _promotion_count(value, name: str, *, positive: bool = False) -> int:
     return value
 
 
+def _promotion_pbo_value(pbo: dict) -> float:
+    point = _promotion_number(pbo.get("pbo"), "pbo")
+    if "rounding_stress" not in pbo:
+        return point
+    stress = pbo["rounding_stress"]
+    if type(stress) is not dict:
+        raise ValueError("PBO rounding stress evidence is invalid")
+    lower = _promotion_number(stress.get("pbo_lower"), "PBO lower bound")
+    upper = _promotion_number(stress.get("pbo_upper"), "PBO upper bound")
+    ambiguous = _promotion_count(stress.get("ambiguous_partitions"), "PBO ambiguous partitions")
+    partitions = _promotion_count(pbo.get("n_partitions"), "PBO partitions", positive=True)
+    if (not 0.0 <= lower <= point <= upper <= 1.0
+            or not math.isclose(upper - lower, ambiguous / partitions, abs_tol=1e-12)):
+        raise ValueError("PBO rounding stress evidence is inconsistent")
+    return upper
+
+
 def build_optimizer_promotion_fragment(
     *,
     strategy: str,
@@ -2370,24 +2568,26 @@ def build_optimizer_promotion_fragment(
     candidate_fingerprint: str,
     dsr: dict,
     pbo: dict,
-    outlier: dict,
     monte_carlo: dict,
     sensitivity: dict,
+    fragment_schema: int = FRAGMENT_SCHEMA,
+    outlier: dict | None = None,
 ) -> dict:
     """Seal structurally complete optimizer evidence without inventing defaults."""
     sources = {
         "dsr": dsr,
         "pbo": pbo,
-        "outlier": outlier,
         "monte_carlo": monte_carlo,
         "sensitivity": sensitivity,
     }
     if any(not isinstance(value, dict) for value in sources.values()):
         raise ValueError("optimizer promotion evidence must contain objects")
+    if fragment_schema != 1 and outlier is not None:
+        raise ValueError("OOS outlier evidence belongs to validation")
     if dsr.get("evidence_valid") is not True or pbo.get("evidence_valid") is not True:
         raise ValueError("multiple-testing evidence is incomplete")
     dsr_value = _promotion_number(dsr.get("dsr"), "dsr")
-    pbo_value = _promotion_number(pbo.get("pbo"), "pbo")
+    pbo_value = _promotion_pbo_value(pbo)
     trials = _promotion_count(dsr.get("n_trials"), "n_trials", positive=True)
     valid_trials = _promotion_count(dsr.get("valid_trial_count"), "valid_trial_count")
     invalid_trials = _promotion_count(
@@ -2407,6 +2607,8 @@ def build_optimizer_promotion_fragment(
     config_count = _promotion_count(
         pbo.get("config_count"), "PBO config count", positive=True
     )
+    if config_count != trials:
+        raise ValueError("DSR and PBO candidate scopes differ")
     fold_count = _promotion_count(
         pbo.get("fold_count"), "PBO fold count", positive=True
     )
@@ -2492,6 +2694,36 @@ def build_optimizer_promotion_fragment(
     ):
         raise ValueError("parameter sensitivity evidence is incomplete")
 
+    fields = {
+        "dsr": dsr_value,
+        "pbo": pbo_value,
+        "parameter_stability_passed": sensitivity["robust"],
+        "multiple_testing_adjusted": True,
+        "experiment_trials": trials,
+        "monte_carlo_passed": monte_carlo["robust"],
+        "monte_carlo_runs": runs,
+        "monte_carlo_positive_share": positive_share,
+        "parameter_perturbation_count": perturbation_count,
+        "parameter_sensitivity_avg_change_pct": avg_change,
+        "parameter_sensitivity_max_change_pct": max_change,
+    }
+    if fragment_schema == 1:
+        fields.update(_legacy_optimizer_outlier_fields(outlier))
+    return seal_promotion_fragment(
+        source_type="optimizer",
+        strategy=strategy,
+        candidate_fingerprint=candidate_fingerprint,
+        source_run_id=run_id,
+        dataset_fingerprint=dataset_fingerprint,
+        fields=fields,
+        fragment_schema=fragment_schema,
+    )
+
+
+def _legacy_optimizer_outlier_fields(outlier: dict | None) -> dict:
+    """Reconstruct archived optimizer-owned fields for reading legacy artifacts."""
+    if not isinstance(outlier, dict):
+        raise ValueError("optimizer promotion evidence must contain objects")
     normal = outlier.get("scenarios", {}).get("remove_top_1")
     stressed = outlier.get("stressed_scenario")
     position_count = _promotion_count(
@@ -2538,33 +2770,14 @@ def build_optimizer_promotion_fragment(
     ):
         raise ValueError("outlier summary is inconsistent")
 
-    fields = {
-        "dsr": dsr_value,
-        "pbo": pbo_value,
+    return {
         "tail_risk_passed": bool(
             normal["still_positive"] and stressed["still_positive"]
         ),
-        "parameter_stability_passed": sensitivity["robust"],
-        "multiple_testing_adjusted": True,
-        "experiment_trials": trials,
-        "monte_carlo_passed": monte_carlo["robust"],
-        "monte_carlo_runs": runs,
-        "monte_carlo_positive_share": positive_share,
-        "parameter_perturbation_count": perturbation_count,
-        "parameter_sensitivity_avg_change_pct": avg_change,
-        "parameter_sensitivity_max_change_pct": max_change,
         "oos_outlier_position_count": position_count,
         "oos_net_after_best_position_removed": normal_adjusted,
         "stressed_oos_net_after_best_position_removed": stressed_adjusted,
     }
-    return seal_promotion_fragment(
-        source_type="optimizer",
-        strategy=strategy,
-        candidate_fingerprint=candidate_fingerprint,
-        source_run_id=run_id,
-        dataset_fingerprint=dataset_fingerprint,
-        fields=fields,
-    )
 
 
 def persist_optimizer_promotion_artifact(
@@ -4324,9 +4537,13 @@ def run_optimizer(
                 "status": "PLANNED",
                 "baseline_sha256": canonical_evidence_sha256(baseline_params),
                 "ordered_grid_sha256": [canonical_evidence_sha256(params) for params in p_list],
+                "parameter_axis_order": keys,
                 "baseline_and_grid_checks": ["tuning", "chronological_bar_folds"],
                 "adaptive_stages": ["deep_validation", "final_holdout", "sensitivity"],
                 "grid_diagnostics": ["deflated_sharpe_ratio", "pbo_cscv"],
+                "monte_carlo_runs": OPTIMIZER_MONTE_CARLO_RUNS,
+                "pbo_minimum_blocks": MIN_PBO_TIME_BLOCKS,
+                "pbo_rounding_stress": PBO_ROUNDING_STRESS_POLICY,
             },
             "requested_parallel_backend": backend,
             "effective_executor": effective_executor,
@@ -4542,7 +4759,7 @@ def run_optimizer(
                         indexed, tune_times, strategy, use_maker, params
                     ),
                     "monte_carlo": (
-                        lambda result=r: monte_carlo_perturbation(
+                        lambda result=r: _optimizer_checkpoint_monte_carlo(
                             result["stats"], seed=run_seed
                         )
                     ),
@@ -4654,22 +4871,10 @@ def run_optimizer(
     # deflates it by the expected maximum under the null; PBO (via CSCV over
     # the k folds) estimates the probability the apparent edge is overfit. Both
     # are diagnostics layered ON TOP of the robust gate  they do NOT change it.
-    sr_list = [
-        r["stats"].get("sharpe", 0.0)
-        for r in results
-        if r["stats"].get("trade_count")
-    ]
-    sr_best = bs.get("sharpe", 0.0)
-    best_nets = list(bs.get("position_net_trades") or [])
-    n_obs = len(best_nets)
-    skew_b, kurt_b = _sample_skew_kurt(best_nets)
-    dsr = deflated_sharpe_ratio(sr_list, sr_best, n_obs, skew=skew_b, kurt=kurt_b)
-    # PBO matrix: at least eight time-ordered return blocks. Four aggregate
-    # fold totals yield only six CSCV partitions and are too coarse.
-    perf_matrix = build_pbo_block_matrix(results, minimum_blocks=8)
-    pbo = probability_of_backtest_overfitting(perf_matrix)
+    dsr, pbo = _grid_multiple_testing_diagnostics(results, best, p_list, folds)
     dsr_val = dsr.get("dsr")
     pbo_val = pbo.get("pbo")
+    pbo_upper = _promotion_pbo_value(pbo) if pbo_val is not None else None
     deployment_trustworthy = bool(
         bkf["robust"]
         and best.get("deep_validation_complete") is True
@@ -4677,9 +4882,11 @@ def run_optimizer(
         and best.get("cost_stress_pass") is True
         and dsr_val is not None
         and dsr_val >= 0.95
-        and pbo_val is not None
-        and pbo_val <= 0.25
+        and pbo_upper is not None
+        and pbo_upper <= 0.25
+        and dsr.get("evidence_valid") is True
         and pbo.get("evidence_valid") is True
+        and dsr.get("n_trials") == pbo.get("config_count") == len(p_list)
     )
     best["dsr"] = dsr
     best["pbo"] = pbo
@@ -4711,11 +4918,14 @@ def run_optimizer(
     else:
         print(f"  DSR:  ({dsr.get('reason', 'n/a')})")
     if pbo_val is not None:
+        stress = pbo["rounding_stress"]
         print(
             f"     PBO (CSCV):   {pbo_val:.3f}  "
             f"({' 0.5' if pbo_val <= 0.5 else ' >0.5  overfit'})"
             f"  [{pbo.get('n_partitions', 0)} Partitionen]"
         )
+        print(f"     PBO Rundungsstress: {stress['pbo_lower']:.3f}–{stress['pbo_upper']:.3f}"
+              f"  [{stress['ambiguous_partitions']} mehrdeutige Partitionen]")
     else:
         print(f"  PBO (CSCV):  ({pbo.get('reason', 'n/a')})")
     print(
@@ -4843,21 +5053,25 @@ def run_optimizer(
         sensitivity_variants = [list(_sensitivity_variants(params, space)) for params in sensitivity_params]
         reproducible_run.record_evaluation_plan("sensitivity", {
             "scope": "tuning",
+            "source": "grid_checkpoints",
             "candidates": [
                 {"base": params, "variants": [variant[-1] for variant in variants]}
                 for params, variants in zip(sensitivity_params, sensitivity_variants)
             ],
         })
-        best_sensitivity = sensitivity_check(
-            indexed, tune_times, optimizer_candidate_params, strategy, use_maker, space,
-            variants=sensitivity_variants[0],
-        )
+        needed = {canonical_evidence_sha256(params) for params in sensitivity_params}
+        needed.update(canonical_evidence_sha256(variant[-1]) for variants in sensitivity_variants for variant in variants)
+        sensitivity_nets = {}
+        ordered_grid = reproducible_run.spec["config"]["evaluation_plan"]["ordered_grid_sha256"]
+        for candidate, fingerprint in zip(results, ordered_grid, strict=True):
+            if fingerprint in needed:
+                sensitivity_nets[fingerprint] = _sensitivity_checkpoint_net(candidate["stats"])
+        best_sensitivity = _sensitivity_from_grid(optimizer_candidate_params, sensitivity_variants[0], sensitivity_nets)
     optimizer_promotion_fragment = None
     optimizer_promotion_fragment_error = None
     optimizer_promotion_inputs = {
         "dsr": dsr,
         "pbo": pbo,
-        "outlier": ot,
         "monte_carlo": mc,
         "sensitivity": best_sensitivity,
     }
@@ -4877,8 +5091,18 @@ def run_optimizer(
         )
     except (TypeError, ValueError, OverflowError) as exc:
         optimizer_promotion_fragment_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+    optimizer_grid_scope = None
+    if reproducible_run is not None and dsr.get("evidence_valid") is True and pbo.get("evidence_valid") is True:
+        optimizer_grid_scope = {
+            "run_spec": reproducible_run.spec,
+            "evaluated_grid_sha256": canonical_evidence_sha256([
+                canonical_evidence_sha256(result["params"]) for result in results
+            ]),
+            "selected_candidate_index": best["candidate_index"],
+            "diagnostics_sha256": canonical_evidence_sha256({"dsr": dsr, "pbo": pbo}),
+        }
     best_payload = {
-        "optimizer_artifact_schema": 1,
+        "optimizer_artifact_schema": 2,
         "strategy": strategy,
         "research_only": True,
         "promotion_eligible": False,
@@ -4894,6 +5118,8 @@ def run_optimizer(
         "optimizer_candidate_params": optimizer_candidate_params,
         "optimizer_candidate_fingerprint": optimizer_candidate_fingerprint,
         "optimizer_promotion_inputs": optimizer_promotion_inputs,
+        "optimizer_grid_scope": optimizer_grid_scope,
+        "optimizer_run_root": str(reproducible_run.root) if reproducible_run is not None else None,
         "optimizer_promotion_fragment": optimizer_promotion_fragment,
         "optimizer_promotion_fragment_error": optimizer_promotion_fragment_error,
         "min_pump": float(bp.get("min_pump", 0)),
@@ -4960,7 +5186,8 @@ def run_optimizer(
     )
     best_payload["optimizer_promotion_artifact_path"] = optimizer_artifact_path
     best_payload["optimizer_promotion_artifact_error"] = optimizer_artifact_error
-    print(f"\n<<<BEST_CONFIG>>>{_json.dumps(best_payload)}<<<END_BEST_CONFIG>>>\n")
+    marker = {key: value for key, value in best_payload.items() if key not in {"optimizer_grid_scope", "optimizer_run_root"}}
+    print(f"\n<<<BEST_CONFIG>>>{_json.dumps(marker)}<<<END_BEST_CONFIG>>>\n")
 
     # Sensitivitts-Analyse fr Top 3
     if do_sensitivity and len(sorted_results) > 0:
@@ -4970,10 +5197,7 @@ def run_optimizer(
             sens = (
                 best_sensitivity
                 if rank == 0
-                else sensitivity_check(
-                    indexed, tune_times, cfg["params"], strategy, use_maker, space,
-                    variants=sensitivity_variants[rank],
-                )
+                else _sensitivity_from_grid(cfg["params"], sensitivity_variants[rank], sensitivity_nets)
             )
             print(f"  Rang {rank + 1}: {_label(cfg['params'], strategy)}")
             print(f"    Bewertung:        {sens['rating']}")

@@ -14,12 +14,14 @@ from bot_utils.api_budget import (
     try_consume_api_call,
 )
 from bot_utils.futures_order import (
+    FuturesAccountOpeningRestricted,
     FuturesOrderNotSubmitted,
     FuturesOrderOutcomeUnknown,
     _TradeRecoveryOrder,
     _exchange_id,
     _explicit_client_order_ids,
     _explicit_order_ids,
+    _mexc_contract_action,
     _order_confirmed_terminal_zero_fill,
     _order_client_id_conflicts,
     _order_request_conflicts,
@@ -265,6 +267,40 @@ def _fill_contract_size(exchange, symbol: str | None) -> float | None:
         return None
     from bot_utils.futures_order import futures_contract_size_or_none
     return futures_contract_size_or_none(exchange, symbol)
+
+
+def _cross_terminal_full_entry(order, intent, persisted, exchange, expected_side):
+    """Project a single unmerged terminal fill for booked-leg reconciliation."""
+    if (type(order) is not dict
+            or intent.get("mode") != "LIVE" or intent.get("fallback_client_order_id")
+            or persisted.get("status") != "RECOVERY_REQUIRED"
+            or _external_text(order.get("status")) not in {"closed", "filled"}):
+        return None
+    cid, oid = intent["client_order_id"], persisted.get("exchange_order_id")
+    symbol, direction = intent["symbol"], intent["direction"]
+    raw = order.get("info")
+    opening = order.get("reduceOnly") is False or (
+        _exchange_id(exchange) == "mexc" and order.get("reduceOnly") is None
+        and type(raw) is dict
+        and _mexc_contract_action(raw.get("side")) == (expected_side, direction.lower(), False)
+    )
+    amount = _number(persisted.get("filled_amount"))
+    if (not cid or not oid or not opening
+            or _explicit_client_order_ids(order) != {cid} or _explicit_order_ids(order) != {oid}
+            or order.get("symbol") != symbol or order.get("side") != expected_side
+            or _order_request_conflicts(order, symbol, expected_side, direction.lower(), _exchange_id(exchange),
+                                        expected_reduce_only=False, allow_one_way_position_side=True,
+                                        expected_client_id=cid)
+            or not (0 < amount == _number(intent.get("target_amount"))
+                    == _number(order.get("amount")) == _number(order.get("filled")))):
+        return None
+    notional = _recovered_fill_notional(order, amount, exchange=exchange, symbol=symbol)
+    fee, fee_known = _fee_usdt_known(order)
+    if (notional is None or notional <= 0 or notional != persisted.get("filled_notional")
+            or not fee_known or fee != persisted.get("fee_usdt")):
+        return None
+    return dict(client_order_id=cid, exchange_order_id=oid, filled_amount=amount,
+                target_amount=amount, filled_notional=notional, fee_usdt=fee)
 
 
 def _recovered_fill_notional(order: dict, filled: float, *,
@@ -713,6 +749,25 @@ def _legacy_budget_denial_proves_not_submitted(intent: Mapping) -> bool:
             )
         )
         and intent.get("fallback_notional_complete") in (0, False)
+    )
+
+
+def is_persisted_mexc_cross_opening_rejection(intent: Mapping | None) -> bool:
+    return (
+        intent is not None
+        and intent.get("bot_name") == "CROSS"
+        and intent.get("mode") == "LIVE"
+        and intent.get("status") in {"RECOVERY_REQUIRED", "CANCELED", "FINALIZED"}
+        and intent.get("last_error") == f"entry order not submitted: {FuturesAccountOpeningRestricted.reason}"
+        and intent.get("pre_submit_deadline_epoch") is None
+        and intent.get("fallback_notional_complete") == 0
+        and all(intent.get(field) is None for field in (
+            "exchange_order_id", "fallback_client_order_id", "fallback_exchange_order_id",
+        ))
+        and all(type(intent.get(field)) in (int, float) and intent[field] == 0 for field in (
+            "filled_amount", "filled_notional", "fee_usdt", "fallback_filled_amount",
+            "fallback_filled_notional", "fallback_fee_usdt",
+        ))
     )
 
 
@@ -1330,7 +1385,8 @@ def execute_entry_order(
                 intent_id,
                 exc,
                 current_status="SUBMITTING",
-                reject_before_dispatch=bool(prepare_options) and order is None,
+                reject_before_dispatch=(bool(prepare_options) and order is None
+                                        and not isinstance(exc, FuturesAccountOpeningRestricted)),
             )
             raise
         except Exception as exc:
@@ -1922,7 +1978,8 @@ def execute_entry_order(
                 if fallback_not_submitted_fields is not None
                 else "SUBMITTING"
             ),
-            reject_before_dispatch=bool(prepare_options) and maker_order is None,
+            reject_before_dispatch=(bool(prepare_options) and maker_order is None
+                                    and not isinstance(exc, FuturesAccountOpeningRestricted)),
             **resolution_fields,
         )
         if (
@@ -2114,6 +2171,15 @@ def recover_nonterminal_order_intents(
                 except Exception:
                     pass
             unresolved.append(persisted_snapshot(intent_id, intent))
+            continue
+        if _exchange_id(exchange) == "mexc" and is_persisted_mexc_cross_opening_rejection(intent):
+            try:
+                if current == "RECOVERY_REQUIRED":
+                    transition_order_intent(intent_id, "CANCELED", resume_mexc_cross_rejection=True)
+                transition_order_intent(intent_id, "FINALIZED", release_terminal_zero_claim=True,
+                                        resume_mexc_cross_rejection=True)
+            except (TypeError, ValueError):
+                unresolved.append(persisted_snapshot(intent_id, intent))
             continue
         fallback_client_order_id = intent.get("fallback_client_order_id")
         lookup_client_order_id = (
@@ -2840,6 +2906,12 @@ def recover_nonterminal_order_intents(
                 except ValueError:
                     pass
                 persisted_intent = persisted_snapshot(intent_id, intent)
+            report_item = recovery_report.get(intent_id) if recovery_report is not None else None
+            if (status == "FILLED" and bot_name == "CROSS" and report_item is not None
+                    and report_item["evidence_state"] == "found" and not report_item["budget_denied"]):
+                terminal = _cross_terminal_full_entry(native_response, intent, persisted_intent, exchange, expected_side)
+                if terminal is not None:
+                    report_item["terminal_full"] = terminal
             unresolved.append(persisted_intent)
             continue
         unresolved.append(intent)

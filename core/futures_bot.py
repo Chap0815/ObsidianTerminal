@@ -145,7 +145,16 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
 
     #  Lifecycle 
 
-    def __init__(self, simulation: bool = True):
+    def __init__(self, simulation: bool = True, *, research_entry_cost_filter: bool = False):
+        if type(research_entry_cost_filter) is not bool:
+            raise ValueError("FUTURES entry-cost research policy requires an explicit boolean")
+        if research_entry_cost_filter:
+            from core.paths import PROJECT_ROOT
+            from research_runtime import research_runtime_paths
+
+            if self.BOT_NAME != "FUTURES" or simulation is not True or research_runtime_paths(PROJECT_ROOT) is None:
+                raise ValueError("entry-cost research policy requires an isolated FUTURES SIM runtime")
+        self._research_entry_cost_filter = research_entry_cost_filter
         self.simulation = simulation
         # Isolate SIM state from LIVE state: redirect ALL state/cooldown file
         # usage (load, TradeState, exit-path cooldowns) to a .sim variant by
@@ -2427,6 +2436,12 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
             except Exception:
                 self._cross_sim_entry_build = self._cross_sim_exit_build = self._cross_sim_booking_build = None
                 self._cross_sim_partial_exit_build = None
+            try:
+                from trading.cross_sim_slot_ranking import bind_cross_rank_build
+
+                self._cross_sim_rank_build = bind_cross_rank_build(self, PROJECT_ROOT, build_info)
+            except Exception:
+                self._cross_sim_rank_build = None
         write_runtime_status = partial(
             write_runtime_status, build_info=build_info
         )
@@ -2685,7 +2700,11 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 self._log_error("startup-cleanup", e)
 
             #  Startup reconciliation (in mixin) 
-            if not self.simulation:
+            if not self.simulation and self.BOT_NAME == "CROSS":
+                self._cross_reconcile_runtime_entries(
+                    phase="startup", startup_cutoff=now_utc().strftime("%Y-%m-%d %H:%M:%S"),
+                )
+            elif not self.simulation:
                 startup_recovery_cutoff = now_utc().strftime("%Y-%m-%d %H:%M:%S")
                 recovery_ok, recovery_generation = self._refresh_entry_recovery_barrier(
                     log_event,
@@ -2794,6 +2813,10 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
                 self._markout_started_monotonic = time.monotonic()
             if self._venue_recorder_thread is not None:
                 self._venue_started_monotonic = time.monotonic()
+            if self.BOT_NAME == "FUTURES":
+                from trading.screener import prepare_screener_executor_retirement
+
+                prepare_screener_executor_retirement()
             start_threads_or_shutdown(
                 (
                     thread
@@ -3343,30 +3366,36 @@ class FuturesBot(FuturesExitsMixin, FuturesScanMixin,
         self._shutdown_entry_flat_verified = False
         if time.monotonic() < getattr(self, "_shutdown_entry_recovery_retry_at", 0.0):
             return False
-        from core.logger import log_event
 
+        complete = False
         try:
-            recovery_ok, generation = self._refresh_entry_recovery_barrier(
-                log_event, context="shutdown",
-            )
-            reconciled = self._startup_reconciliation(
-                telemetry_phase="reconcile", during_shutdown=True,
-            )
-            if reconciled:
-                recovery_ok = self._finalize_qualified_zero_fill_recoveries(
-                    log_event, reconciliation_ok=True,
-                )
-            complete = self._complete_entry_recovery_barrier(
-                generation, recovery_ok=recovery_ok, reconciliation_ok=reconciled,
-            )
+            complete = self._reconcile_shutdown_entries()
             if not complete or self.state.count() != 0 or self._shutdown_entry_recovery_pending():
                 return False
             self._mark_shutdown_entry_flat()
             return True
         finally:
-            self._shutdown_entry_recovery_retry_at = (
-                time.monotonic() + self._entry_recovery_retry_wait_seconds()
+            retry_seconds = self._entry_recovery_retry_wait_seconds()
+            if complete is None:  # The CROSS owner is busy and no attempt was claimed.
+                retry_seconds = min(2.0, retry_seconds)
+            self._shutdown_entry_recovery_retry_at = time.monotonic() + retry_seconds
+
+    def _reconcile_shutdown_entries(self) -> bool | None:
+        from core.logger import log_event
+
+        recovery_ok, generation = self._refresh_entry_recovery_barrier(
+            log_event, context="shutdown",
+        )
+        reconciled = self._startup_reconciliation(
+            telemetry_phase="reconcile", during_shutdown=True,
+        )
+        if reconciled:
+            recovery_ok = self._finalize_qualified_zero_fill_recoveries(
+                log_event, reconciliation_ok=True,
             )
+        return self._complete_entry_recovery_barrier(
+            generation, recovery_ok=recovery_ok, reconciliation_ok=reconciled,
+        )
 
     def _mark_shutdown_entry_flat(self) -> None:
         with self._shutdown_lock:

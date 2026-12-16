@@ -60,7 +60,9 @@ import portalocker
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bot_utils.subprocess_capture import process_inventory_wrapper_python, run_bounded_capture  # noqa: E402
+from bot_utils.subprocess_capture import (  # noqa: E402
+    cim_inventory_count, process_inventory_wrapper_python, run_bounded_capture,
+)
 from trading.file_paths import io_path  # noqa: E402
 
 try:
@@ -91,6 +93,7 @@ except ModuleNotFoundError:
     )
 
 from update_barrier import (  # noqa: E402 - root bootstrap above
+    exclusive_install_presence,
     update_lifecycle_lock,
     update_marker_exists,
 )
@@ -1053,7 +1056,7 @@ def _running_bot_processes() -> list[str]:
 
 
 class IncompleteRuntimeProcessScan(RuntimeError):
-    """A valid inventory contains Python processes with unreadable argv."""
+    """An inventory has unreadable processes or an interrupted check with confirmed actors."""
 
     def __init__(self, message, *, confirmed=()):
         super().__init__(message)
@@ -1067,6 +1070,10 @@ def _scan_preserving_confirmed(scan, confirmed, *, merge_complete=True):
     except IncompleteRuntimeProcessScan as exc:
         exc.confirmed = tuple(dict.fromkeys((*confirmed, *exc.confirmed)))
         raise
+    except RuntimeError as exc:
+        if not confirmed:
+            raise
+        raise IncompleteRuntimeProcessScan(str(exc), confirmed=confirmed) from exc
     if merge_complete and confirmed:
         return list(dict.fromkeys((*confirmed, *result)))
     return result
@@ -1110,14 +1117,14 @@ def _cim_python_process_rows(role: str, *, include_creation: bool = False, unrea
         "'process scan ok (count ' + $all.Count + ')'"
     )
     try:
-        result = _run_cim_process_scan(script)
+        result = _run_cim_process_scan(script, footer="process scan ok")
     except Exception as exc:
         raise RuntimeError(f"{role} process scan unavailable via CIM") from exc
     if result.returncode != 0 or (result.stderr or "").strip():
         raise RuntimeError(f"{role} process scan unavailable via CIM (returncode {result.returncode})")
     lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
-    sentinel = re.fullmatch(r"process scan ok \(count ([1-9][0-9]*)\)", lines[-1]) if lines else None
-    if sentinel is None or int(sentinel.group(1)) < 3:
+    count = cim_inventory_count(lines, footer="process scan ok")
+    if count is None:
         raise RuntimeError(f"{role} process scan returned malformed CIM output")
     out = []
     seen = {}
@@ -1157,7 +1164,7 @@ def _cim_python_process_rows(role: str, *, include_creation: bool = False, unrea
         seen[pid] = identity
         out.append((pid, argv, created))
     if missing:
-        if len(seen) + len(missing) + 3 > int(sentinel.group(1)):
+        if len(seen) + len(missing) + 3 > count:
             raise RuntimeError(f"{role} process scan returned malformed CIM output")
         if unreadable is None:
             raise RuntimeError(f"{role} process scan returned incomplete CIM output")
@@ -1183,8 +1190,8 @@ def _running_bot_processes_via_cim() -> list[str]:
     return out
 
 
-def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
-    """Run one read-only CIM scan with bounded output and one safe retry."""
+def _run_cim_process_scan(script: str, *, footer: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Retry a failed capture or a textual scan that did not finish its inventory."""
     last_result: subprocess.CompletedProcess[str] | None = None
     last_error: BaseException | None = None
     for _attempt in range(_CIM_SCAN_ATTEMPTS):
@@ -1202,7 +1209,11 @@ def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
             continue
         last_result = result
         if result.returncode == 0 and not (result.stderr or "").strip():
-            return result
+            if footer is None:
+                return result
+            lines = (result.stdout or "").rstrip().splitlines()
+            if cim_inventory_count(lines, footer=footer) is not None:
+                return result
     if last_result is not None:
         return last_result
     assert last_error is not None
@@ -1337,7 +1348,7 @@ def _running_launchers_via_cim() -> list[str]:
         "'runtime process scan ok (count ' + $all.Count + ')'"
     )
     try:
-        r = _run_cim_process_scan(script)
+        r = _run_cim_process_scan(script, footer="runtime process scan ok")
     except Exception as exc:
         raise RuntimeError("launcher scan unavailable") from exc
     if r.returncode != 0:
@@ -1351,15 +1362,8 @@ def _running_launchers_via_cim() -> list[str]:
         for line in (r.stdout or "").splitlines()
         if line.strip()
     ]
-    sentinel = (
-        re.fullmatch(
-            r"runtime process scan ok \(count ([1-9][0-9]*)\)",
-            lines[-1],
-        )
-        if lines
-        else None
-    )
-    if sentinel is None or int(sentinel.group(1)) < 3:
+    count = cim_inventory_count(lines, footer="runtime process scan ok")
+    if count is None:
         raise RuntimeError("launcher scan returned malformed CIM output")
     out: list[str] = []
     seen: set[int] = set()
@@ -1388,7 +1392,7 @@ def _running_launchers_via_cim() -> list[str]:
             seen.add(pid)
             out.append(text)
     if missing:
-        if len(seen) + len(missing) + 3 > int(sentinel.group(1)):
+        if len(seen) + len(missing) + 3 > count:
             raise RuntimeError("launcher scan returned malformed CIM output")
         raise IncompleteRuntimeProcessScan("launcher scan returned incomplete CIM output", confirmed=out)
     return out
@@ -1586,7 +1590,7 @@ def _running_tool_processes_via_cim() -> list[str]:
         "'runtime process scan ok (count ' + $all.Count + ')'"
     )
     try:
-        result = _run_cim_process_scan(script)
+        result = _run_cim_process_scan(script, footer="runtime process scan ok")
     except Exception as exc:
         raise RuntimeError("tool process scan unavailable via CIM") from exc
     if result.returncode != 0:
@@ -1597,12 +1601,8 @@ def _running_tool_processes_via_cim() -> list[str]:
     if (result.stderr or "").strip():
         raise RuntimeError("tool process scan unavailable via CIM")
     lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
-    sentinel = (
-        re.fullmatch(r"runtime process scan ok \(count ([1-9][0-9]*)\)", lines[-1])
-        if lines
-        else None
-    )
-    if sentinel is None or int(sentinel.group(1)) < 3:
+    count = cim_inventory_count(lines, footer="runtime process scan ok")
+    if count is None:
         raise RuntimeError("tool process scan returned malformed CIM output")
     out: list[str] = []
     seen: set[int] = set()
@@ -1654,7 +1654,7 @@ def _running_tool_processes_via_cim() -> list[str]:
             seen.add(pid)
             out.append(f"tool {module} pid {pid}")
     if None in identities.values():
-        if len(identities) + 3 > int(sentinel.group(1)):
+        if len(identities) + 3 > count:
             raise RuntimeError("tool process scan returned malformed CIM output")
         raise IncompleteRuntimeProcessScan("tool process scan returned incomplete CIM output", confirmed=out)
     return out
@@ -2985,10 +2985,8 @@ def _verify_runtime_presence_contract(root: Path) -> None:
 @contextmanager
 def verified_install_lease(root: Path):
     """Call under the lifecycle lock, before touching the installed payload."""
-    from update_barrier import exclusive_install_presence
-
-    _verify_runtime_presence_contract(root)
     with exclusive_install_presence(root):
+        _verify_runtime_presence_contract(root)
         yield
 
 
@@ -4537,6 +4535,10 @@ def _require_update_quiescence(leases: ExitStack, *, require_install_lease: bool
         raise RuntimeError("Update abgebrochen: Schließe zuerst das Dashboard.")
     if incomplete or require_install_lease:
         leases.enter_context(verified_install_lease(UPDATE_MARKER.parent))
+    elif sys.platform == "win32":
+        # Setup and Uninstall share this filesystem barrier even when the
+        # runtime process inventory was complete.
+        leases.enter_context(exclusive_install_presence(UPDATE_MARKER.parent, create_missing=True))
 
 
 def main(argv: list[str] | None = None) -> int:

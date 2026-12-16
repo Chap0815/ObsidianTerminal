@@ -61,7 +61,7 @@ def _positive_float_or_none(value) -> float | None:
 
 
 def _zero_fill_close_conflict(row: dict) -> bool:
-    from core.futures_bot_exits import _futures_exit_intent_schema_status
+    from trading.futures_partial_exit_policy import futures_exit_intent_fields_present
 
     return (
         _finite_float_or_none(row.get("pending_close_filled_amount", 0)) != 0.0
@@ -75,8 +75,8 @@ def _zero_fill_close_conflict(row: dict) -> bool:
             "emergency_exit_outcome_uncertain", "launcher_exit_client_order_id",
             "launcher_exit_requested_amount", "launcher_exit_outcome_uncertain",
         ))
-        or _futures_exit_intent_schema_status(row, "full")[0]
-        or _futures_exit_intent_schema_status(row, "partial")[0]
+        or futures_exit_intent_fields_present(row, "full")
+        or futures_exit_intent_fields_present(row, "partial")
     )
 
 
@@ -230,8 +230,11 @@ def _restore_futrend_owned_claim(bot, sym, claim, position, *, snapshot_complete
 def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, foreign_bases, *, snapshot_complete=True):
     """Restore an owned entry-basis or verified flat close claim."""
     from bot_utils.trade_state import add_position_if_absent
-    from core.database import _base_symbol, get_open_positions_db
+    from core.database import _base_symbol, get_connection, get_open_positions_db
     from core.symbol_locks import close_lock
+    from trading.cross_close_evidence import (
+        DISASTER_CLOSE_CHAIN, FIELD as cross_close_field, FLAT_CLOSE_INTENT, validate_flat_close_intent,
+    )
     from trading.original_position_identity import MEXC_OBSERVATION_FIELD
     from trading.position_activity import MEXC_TERMINAL_REDUCTIONS
     from trading.position_cash_runtime import MEXC_CLOSE_CID_FIELD
@@ -256,6 +259,44 @@ def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, fore
             bot.BOT_NAME == "FUTURES" and info.get("verified_flat_pending_accounting") is True
             and isinstance(info.get("verified_flat_full_exit_v1"), dict)
         )
+        scoped_cross_intent = False
+        if FLAT_CLOSE_INTENT in info:
+            from core.cross_bot import CrossBot
+
+            if (bot.BOT_NAME != "CROSS" or bot.simulation is not False or len(records) != 1
+                    or records[0].get("state") != "OPEN"
+                    or snapshot_complete is not True or exchange_open.get(sym) is not None):
+                continue
+            claim = records[0]
+            basis = {**info, "buy_time": claim.get("buy_time"),
+                     "position_type": claim.get("position_type"), "amount": claim.get("amount")}
+            try:
+                validate_flat_close_intent(info[FLAT_CLOSE_INTENT], basis,
+                                           symbol=sym, scope=CrossBot._cross_risk_scope(bot))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            scoped_cross_intent = True
+        chain = info.get(DISASTER_CLOSE_CHAIN)
+        if chain is not None:
+            from core.cross_bot import CrossBot
+
+            if bot.BOT_NAME != "CROSS" or bot.simulation is not False:
+                continue
+            try:
+                if chain["scope"] != CrossBot._cross_risk_scope(bot):
+                    continue
+            except ValueError:
+                continue
+        scoped_cross_flat = isinstance(chain, dict) and chain.get("complete") is True
+        if scoped_cross_flat:
+            if (snapshot_complete is not True or exchange_open.get(sym) is not None
+                    or info.get("verified_flat_pending_accounting") is not True):
+                continue
+            if info.get("accounting_pending") and info.get("accounting_pending_exchange_order_id") != chain["close_oid"]:
+                continue
+            single = info.get(cross_close_field)
+            if single is not None and any(single[key] != chain[key] for key in ("scope", "close_cid", "close_oid")):
+                continue
         scoped_mexc_flat = (bot.BOT_NAME in ("FUTURES", "CROSS")
             and snapshot_complete is True and exchange_open.get(sym) is None
             and getattr(getattr(bot, 'ex', None), 'id', None) == 'mexc'
@@ -272,7 +313,8 @@ def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, fore
         if carries_mexc_close:
             restore_allowed = scoped_mexc_flat or scoped_mexc_remainder
         else:
-            restore_allowed = unpriced or scoped_flat
+            restore_allowed = (unpriced or scoped_flat or scoped_cross_intent
+                               or (scoped_cross_flat and not info.get("accounting_pending")))
         if (len(records) != 1 or sym in foreign_bases or not restore_allowed
                 or any(info.get(key) is True for key in (
                     "claim_release_pending", "claim_recovery_invalid", "partial_claim_recovery_invalid",
@@ -366,6 +408,11 @@ def _restore_futures_basis_claims(bot, claim_rows, metadata, exchange_open, fore
                     if _base_symbol(row.get("symbol")) == sym
                 ]
                 if len(current_claims) != 1 or current_claims[0] != claim:
+                    continue
+                if scoped_cross_intent and get_connection().execute(
+                    "SELECT 1 FROM trades WHERE entry_id=? LIMIT 1",
+                    (info["entry_id"],),
+                ).fetchone():
                     continue
                 add_position_if_absent(bot.state, sym, restored)
         except Exception:
@@ -743,9 +790,11 @@ def _defer_offline_accounting_retry(
     )
     retry_at = _recovery_leaf('source.time_time', time.time, (), {}) + delay
     try:
-        if expected_fields is None and row.get("buy_time"):
-            expected_fields = {"buy_time": row["buy_time"]}
-        guarded = {} if expected_fields is None else {"expected_fields": expected_fields}
+        if expected_fields is None:
+            expected_fields = {"buy_time": row["buy_time"]} if row.get("buy_time") else {}
+            if row.get("position_type") in ("LONG", "SHORT"):
+                expected_fields["position_type"] = row["position_type"]
+        guarded = {"expected_fields": expected_fields} if expected_fields else {}
         fields = {"accounting_retry_attempts": attempts, "accounting_retry_next_at": retry_at}
         if funding_scope_conflict is not None:
             binding = funding_scope_conflict['binding']
@@ -770,7 +819,15 @@ def _persist_offline_accounting_replay(
 ) -> bool:
     getter = _recovery_attr('resolve.state.get', state, "get", None)
     buy_time = row.get("buy_time")
-    guarded = {"expected_fields": {"buy_time": buy_time}} if buy_time else {}
+    position_type = row.get("position_type")
+    expected = {"buy_time": buy_time} if buy_time else {}
+    if position_type in ("LONG", "SHORT"):
+        expected["position_type"] = position_type
+    guarded = {"expected_fields": expected} if expected else {}
+    if buy_time and "cross_disaster_close_chain_v1" in row:
+        from trading.cross_close_evidence import disaster_close_replay_fields
+
+        guarded["expected_fields"].update(disaster_close_replay_fields(row))
     if callable(getter):
         from bot_utils.trade_state import (
             same_position_generation,
@@ -778,7 +835,8 @@ def _persist_offline_accounting_replay(
         )
 
         current = _recovery_call('state.get', getter, (sym,), {})
-        if not isinstance(current, dict) or current.get("buy_time") != buy_time:
+        if (not isinstance(current, dict) or current.get("buy_time") != buy_time
+                or current.get("position_type") != position_type):
             return False
         if not _recovery_call('service.same_position_generation', same_position_generation, (current, row,), {}) and current != row:
             return False
@@ -792,7 +850,8 @@ def _persist_offline_accounting_replay(
         if not replay(update_many_if_current, state, sym, fields, row, **guarded):
             return False
         current = _recovery_call('state.get', getter, (sym,), {})
-        if not isinstance(current, dict) or current.get("buy_time") != buy_time:
+        if (not isinstance(current, dict) or current.get("buy_time") != buy_time
+                or current.get("position_type") != position_type):
             return False
         if not _recovery_call('service.same_position_generation', same_position_generation, (current, row,), {}) and current != {
             **row,
@@ -2340,7 +2399,7 @@ class FuturesReconcileMixin:
         log_event,
         *,
         context: str,
-        terminal_partials: dict | None = None,
+        terminal_entries: dict | None = None,
     ) -> tuple[bool, int]:
         lock = getattr(self, "_entry_recovery_lock", None)
         if lock is None:
@@ -2411,10 +2470,12 @@ class FuturesReconcileMixin:
                             item.get("complete_negative") is True
                         ),
                     )
-                    if recorded and terminal_partials is not None and "terminal_partial" in item:
-                        terminal_partials[row["intent_id"]] = {
-                            **item["terminal_partial"], "attempt_count": row["recovery_attempt_count"],
-                        }
+                    if recorded and terminal_entries is not None:
+                        terminal = item.get("terminal_full") or item.get("terminal_partial")
+                        if terminal is not None:
+                            terminal_entries[row["intent_id"]] = {
+                                **terminal, "attempt_count": row["recovery_attempt_count"],
+                            }
             health = order_intent_recovery_health(
                 self.BOT_NAME,
                 max_retry_seconds=int(getattr(
@@ -2437,8 +2498,8 @@ class FuturesReconcileMixin:
                     )),
                 )
         except Exception as exc:
-            if terminal_partials is not None:
-                terminal_partials.clear()
+            if terminal_entries is not None:
+                terminal_entries.clear()
             try:
                 from core.database import record_order_intent_recovery_evidence
 
@@ -2611,7 +2672,6 @@ class FuturesReconcileMixin:
             from core.database import (
                 _base_symbol,
                 _strict_claim_extra_object,
-                finalize_qualified_zero_fill_order_intent,
                 get_open_positions_db,
                 get_order_intent,
                 list_qualified_zero_fill_order_intents,
@@ -2631,9 +2691,8 @@ class FuturesReconcileMixin:
                     if row is None:
                         if self._still_open_on_exchange(base):
                             continue
-                        resolved = finalize_qualified_zero_fill_order_intent(
-                            item["intent_id"], bot_name=self.BOT_NAME,
-                            expected_attempt_count=attempt, allow_released_claim=True,
+                        resolved = self.state.finalize_absent_zero_fill(
+                            base, intent_id=item["intent_id"], expected_attempt_count=attempt,
                         )
                     else:
                         intent = get_order_intent(item["intent_id"])
@@ -3794,12 +3853,19 @@ class FuturesReconcileMixin:
                         )
                         unadoptable.append(base)
                         continue
-                    if recovered_metadata.get("verified_flat_full_exit_v1") is not None:
+                    cross_chain = recovered_metadata.get("cross_disaster_close_chain_v1")
+                    if (recovered_metadata.get("verified_flat_full_exit_v1") is not None
+                            or recovered_metadata.get("cross_flat_close_intent_v1") is not None
+                            or isinstance(cross_chain, dict) and cross_chain.get("complete") is True):
                         log_event(
                             f" Reconciliation: {base} has a flat close claim "
                             "and an open venue position; adoption deferred",
                             "ERROR",
                         )
+                        unadoptable.append(base)
+                        continue
+                    if cross_chain is not None:
+                        log_event(f" Reconciliation: {base} scoped CROSS close claim could not be restored", "ERROR")
                         unadoptable.append(base)
                         continue
                     if 'mexc_terminal_close_orders_v1' in recovered_metadata:
@@ -4649,7 +4715,7 @@ class FuturesReconcileMixin:
                         "open_bases": frozenset(exchange_open),
                         "ambiguous_bases": frozenset(ambiguous_exchange_bases),
                     }
-                    if telemetry_phase == "cross_operation" and self.BOT_NAME == "CROSS":
+                    if self.BOT_NAME == "CROSS":
                         from threading import get_ident
 
                         position_snapshot["cross_thread"] = get_ident()
@@ -5117,9 +5183,16 @@ class FuturesReconcileMixin:
             mae_pct = min(0.0, close_move_pct, mae_pct or 0.0)
             giveback_pct = max(0.0, mfe_pct - close_move_pct)
 
-            reason = str(
-                state_row.get("accounting_pending_reason")
-                or f"Offline close ({close_source})")
+            durable_close_reason = (
+                state_row.get("verified_flat_reason")
+                if live_futures and close_source == "durable_full_receipt" else None
+            )
+            if live_futures and close_source == "durable_full_receipt" and cid:
+                from trading.futures_partial_exit_policy import full_exit_reason
+
+                durable_close_reason = full_exit_reason(state_row) or durable_close_reason
+            reason = str(state_row.get("accounting_pending_reason")
+                         or durable_close_reason or f"Offline close ({close_source})")
 
             if not all(math.isfinite(v) for v in (
                 entry, amount, lev, margin, initial_entry_fee, funding_total,
@@ -5217,9 +5290,13 @@ class FuturesReconcileMixin:
                     funding_cs = _recovery_call('service.futures_contract_size_or_none', futures_contract_size_or_none, (_recovery_attr('resolve.host.ex', self, 'ex'), symbol_full,), {})
                 funding_pd, funding_evidence = _recovery_call('service.sim_fragment_funding', sim_fragment_funding, (_recovery_attr('resolve.host.ex', self, 'ex'),), {'bot_name': self.BOT_NAME, 'symbol': sym, 'row': state_row, 'sell_time': sell_time, 'closed_amount': amount, 'contract_size': funding_cs, 'exchange_order_id': accounting_exchange_order_id})
                 net_pnl = round(gross_pnl - entry_fee - close_fee - funding_pd, 4)
-            from trading.cross_close_evidence import FIELD as cross_close_field, validate_close_evidence
+            from trading.cross_close_evidence import (
+                DISASTER_CLOSE_CHAIN, DISASTER_CLOSE_FILL, FIELD as cross_close_field, disaster_close_hours,
+                validate_close_evidence, validate_disaster_close_chain,
+            )
 
             close_evidence = state_row.get(cross_close_field)
+            receipt_disaster_hours = None
             if close_evidence is not None:
                 from core.cross_bot import CrossBot
 
@@ -5228,7 +5305,29 @@ class FuturesReconcileMixin:
                     return False
                 validate_close_evidence(close_evidence, symbol=sym, entry_id=state_row.get("entry_id"),
                     buy_time=buy_time, position_side=pos_type, contracts=amount,
-                    exchange_order_id=accounting_exchange_order_id, scope=CrossBot._cross_risk_scope(self))
+                    exchange_order_id=accounting_exchange_order_id, scope=CrossBot._cross_risk_scope(self),
+                    market=symbol_full)
+                if not pending_accounting and close_source == "durable_full_receipt":
+                    receipt_disaster_hours = disaster_close_hours(state_row, DISASTER_CLOSE_FILL, close_evidence["close_cid"])
+                    if receipt_disaster_hours is not None:
+                        reason = "Cross disaster-stop"
+            chain = state_row.get(DISASTER_CLOSE_CHAIN)
+            if (self.BOT_NAME == "CROSS" and not accounting_mode_is_sim and not pending_accounting
+                    and close_evidence is None and chain is not None and chain.get("complete") is True):
+                from core.cross_bot import CrossBot
+
+                contracts, notional, fee = validate_disaster_close_chain(
+                    chain, state_row, market=symbol_full, scope=CrossBot._cross_risk_scope(self),
+                )
+                if (close_source != "durable_full_receipt" or chain["close_oid"] != accounting_exchange_order_id
+                        or not math.isclose(contracts, amount, rel_tol=1e-9, abs_tol=1e-12)
+                        or not math.isclose(notional, raw_amount * raw_price, rel_tol=1e-9, abs_tol=1e-12)
+                        or not math.isclose(fee, raw_fee, rel_tol=1e-9, abs_tol=1e-12)):
+                    return False
+                receipt_disaster_hours = disaster_close_hours(state_row, DISASTER_CLOSE_FILL, chain["close_cid"])
+                if receipt_disaster_hours != chain["blacklist_hours"]:
+                    return False
+                reason = "Cross disaster-stop"
             replay_fields = {
                 "accounting_pending": True,
                 "accounting_pending_sell_price": close_price,
@@ -5259,6 +5358,15 @@ class FuturesReconcileMixin:
             if self.BOT_NAME == "CROSS" and (
                     not pending_accounting or "accounting_pending_liquidation_price" in state_row):
                 replay_fields["accounting_pending_liquidation_price"] = trade_liquidation_price
+            cross_booking = {}
+            blacklist_field = "accounting_pending_cross_disaster_blacklist_hours"
+            if self.BOT_NAME == "CROSS" and pending_accounting and blacklist_field in state_row:
+                hours = state_row[blacklist_field]
+                replay_fields[blacklist_field] = hours
+                cross_booking["cross_disaster_blacklist_hours"] = hours
+            elif receipt_disaster_hours is not None:
+                replay_fields[blacklist_field] = receipt_disaster_hours
+                cross_booking["cross_disaster_blacklist_hours"] = receipt_disaster_hours
             if close_evidence is not None:
                 replay_fields[cross_close_field] = close_evidence
             if mexc_whole_cash and mexc_close_cid is not None:
@@ -5300,7 +5408,7 @@ class FuturesReconcileMixin:
             if (self.BOT_NAME == "FUTREND" and accounting_mode_is_sim
                     and close_source == "accounting_pending" and reason.startswith("Trend ")):
                 trade_liquidation_price = None
-            saved = _recovery_call('service.save_trade_db', save_trade_db, (), {'bot_name': self.BOT_NAME, 'mode_is_sim': accounting_mode_is_sim, 'symbol': sym, 'buy_price': entry, 'sell_price': close_price, 'buy_time': buy_time, 'sell_time': sell_time, 'profit_pct': price_move_pct, 'profit_usdt': net_pnl, 'invested_usdt': margin, 'reason': reason, 'is_futures': True, 'position_type': pos_type, 'leverage': lev, 'liquidation_price': trade_liquidation_price, 'funding_paid': funding_pd, 'funding_evidence': funding_evidence, 'fees_usdt': entry_fee + close_fee, 'exchange_order_id': accounting_exchange_order_id, 'mfe_pct': mfe_pct, 'mae_pct': mae_pct, 'giveback_pct': giveback_pct, 'entry_quality_score': entry_quality_score, 'entry_quality_label': entry_quality_label, 'entry_quality_reasons': entry_quality_reasons, 'entry_id': state_row.get("entry_id"), **({"cross_close_evidence": close_evidence} if close_evidence is not None else {})})
+            saved = _recovery_call('service.save_trade_db', save_trade_db, (), {'bot_name': self.BOT_NAME, 'mode_is_sim': accounting_mode_is_sim, 'symbol': sym, 'buy_price': entry, 'sell_price': close_price, 'buy_time': buy_time, 'sell_time': sell_time, 'profit_pct': price_move_pct, 'profit_usdt': net_pnl, 'invested_usdt': margin, 'reason': reason, 'is_futures': True, 'position_type': pos_type, 'leverage': lev, 'liquidation_price': trade_liquidation_price, 'funding_paid': funding_pd, 'funding_evidence': funding_evidence, 'fees_usdt': entry_fee + close_fee, 'exchange_order_id': accounting_exchange_order_id, 'mfe_pct': mfe_pct, 'mae_pct': mae_pct, 'giveback_pct': giveback_pct, 'entry_quality_score': entry_quality_score, 'entry_quality_label': entry_quality_label, 'entry_quality_reasons': entry_quality_reasons, 'entry_id': state_row.get("entry_id"), **({"cross_close_evidence": close_evidence} if close_evidence is not None else {}), **cross_booking})
             if saved is not True:
                 retry_delay = _recovery_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (self, sym, state_row,), {})
                 _recovery_leaf('service.log_event', log_event, (f" {sym}: offline-close DB save failed  state kept "
@@ -5326,6 +5434,8 @@ class FuturesReconcileMixin:
     #  Periodic reconcile thread 
 
     def _reconcile_loop(self) -> None:
+        cross_live = (getattr(self, 'BOT_NAME', None) == 'CROSS'
+                      and getattr(self, 'simulation', None) is False)
         cash_worker = (getattr(self, 'BOT_NAME', None) == 'FUTREND'
                        and getattr(self, 'simulation', None) is False)
         if cash_worker:
@@ -5383,11 +5493,15 @@ class FuturesReconcileMixin:
                 "INFO"
             )
 
+            cross_owner_busy = False
+
             def reconciliation_wait_seconds():
                 interval = float(self.RECONCILE_INTERVAL_SEC)
                 if bool(getattr(self, "_entry_recovery_blocked", False)):
                     interval = min(interval,
                         FuturesReconcileMixin._entry_recovery_retry_wait_seconds(self))
+                if cross_owner_busy:
+                    interval = min(interval, 2.0)
                 return interval
 
             last_gc = 0.0
@@ -5437,7 +5551,19 @@ class FuturesReconcileMixin:
                         pass
 
                 # Cash polls preserve the absolute original retry/interval deadline.
-                if run_reconciliation:
+                if run_reconciliation and cross_live:
+                    try:
+                        completed = self._cross_reconcile_runtime_entries(
+                            phase="reconcile", last_reconciliation=last_reconciliation,
+                        )
+                        cross_owner_busy = completed is None
+                        if completed:
+                            last_reconciliation = time.monotonic()
+                    except Exception as e:
+                        cross_owner_busy = False
+                        self._entry_recovery_blocked = True
+                        self._log_error("periodic CROSS reconciliation", e)
+                elif run_reconciliation:
                     # Drift check (same logic as startup)
                     try:
                         recovery_ok, recovery_generation = (

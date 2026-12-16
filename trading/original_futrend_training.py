@@ -1558,6 +1558,10 @@ def train_original_futrend(connections, *, scope, as_of, cost_policy, fit=False,
     purge_seconds, ridge = _number(purge_seconds), _number(ridge)
     if purge_seconds < 0 or ridge < 0:
         raise ValueError("training purge and ridge must be nonnegative")
+    try:
+        purge = timedelta(seconds=purge_seconds)
+    except OverflowError as exc:
+        raise ValueError("training purge exceeds timedelta range") from exc
     validate_trial_registry_options(registry_root, trial_id)
     if fit and registry_root is None:
         raise ValueError("original fit requires an explicit registry root and trial id")
@@ -1602,6 +1606,8 @@ def train_original_futrend(connections, *, scope, as_of, cost_policy, fit=False,
         report.update(schema_version=2, raw_training=corpus['raw_training'])
     observed_fit = None
     if fit:
+        if len(labels) < min_train + test_size:
+            raise ValueError("insufficient labeled candidates for walk-forward")
         dataset = {"sha256": corpus["dataset_sha256"], "scope": corpus["scope"],
                    "label_basis": LABEL_BASIS, "cost_policy": cost_policy}
         if raw_feature_mode != 'legacy':
@@ -1634,7 +1640,7 @@ def train_original_futrend(connections, *, scope, as_of, cost_policy, fit=False,
             from trading.native_training_qualification import _fit_native_training
             fitter, fitter_args = _fit_native_training, (qualification, labels)
         result = fitter(*fitter_args, feature_order=FEATURE_ORDER,
-            min_train=min_train, test_size=test_size, purge=timedelta(seconds=purge_seconds),
+            min_train=min_train, test_size=test_size, purge=purge,
             ridge=ridge, calibration_fraction=calibration_fraction, min_calibration=min_calibration,
             final_as_of=_utc(as_of), skip_unready_folds=True, grouping_policy=GROUPED_UTC_DAY_POLICY)
         if fit_observation_callback is not None:

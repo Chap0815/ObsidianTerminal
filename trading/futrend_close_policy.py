@@ -52,7 +52,8 @@ def run_futrend_close_position(host, services, base: str, d: dict, reason: str, 
         if not same_generation and (protective_mark_deadline is not None or d_live != d):
             return
         physical_scope = is_futrend_physical_scope(host)
-        if physical_scope and d_live.get('buy_time') != d.get('buy_time'):
+        if (d_live.get('position_type') != d.get('position_type')
+                or d_live.get('buy_time') != d.get('buy_time')):
             return
         if ((protective_mark_deadline is not None
                 and _close_call('clock.protective_close_monotonic', time.monotonic, ()) >= protective_mark_deadline)
@@ -65,6 +66,7 @@ def run_futrend_close_position(host, services, base: str, d: dict, reason: str, 
                 if (type(refreshed) is not dict
                         or not _close_call('service.same_position_generation', same_position_generation, (refreshed, d_live), {})
                         or refreshed.get('buy_time') != d_live.get('buy_time')
+                        or refreshed.get('position_type') != d_live.get('position_type')
                         or _close_call('service._has_futures_partial_exit_intent', _has_futures_partial_exit_intent, (refreshed,), {})):
                     return
                 d_live = refreshed
@@ -381,12 +383,16 @@ def run_futrend_close_inner(host, services, base, d, reason, calc_unrealized_pnl
             pending_close.update(_close_call('service._futures_full_exit_clear_fields', _futures_full_exit_clear_fields, (), {}))
         same_position_generation = _close_attr('resolve.service.same_position_generation', services, 'same_position_generation')
         update_many_if_current = _close_attr('resolve.service.update_many_if_current', services, 'update_many_if_current')
+        opening_fields = {key: d[key] for key in ('buy_time', 'position_type') if key in d}
+        opening_guard = {'expected_fields': opening_fields} if opening_fields else {}
         try:
-            pending_persisted = _close_call('service.update_many_if_current', update_many_if_current, (_close_attr('resolve.host.state', host, 'state'), base, pending_close, d,), {})
+            pending_persisted = _close_call('service.update_many_if_current', update_many_if_current, (_close_attr('resolve.host.state', host, 'state'), base, pending_close, d,), opening_guard)
             getter = getattr(_close_attr('resolve.host.state', host, 'state'), 'get', None)
             if pending_persisted and callable(getter):
                 current = _close_call('state.get', getter, (base,), {})
-                pending_persisted = bool((_close_call('service.same_position_generation', same_position_generation, (current, d,), {}) or current == {**d, **pending_close}) and isinstance(current, dict) and all((current.get(key) == value for key, value in pending_close.items())))
+                pending_persisted = bool((_close_call('service.same_position_generation', same_position_generation, (current, d,), {}) or current == {**d, **pending_close}) and isinstance(current, dict)
+                                         and all(current.get(key) == value for key, value in opening_fields.items())
+                                         and all((current.get(key) == value for key, value in pending_close.items())))
         except Exception as state_err:
             pending_persisted = False
             _close_leaf('host._log_error', host._log_error, (f'trend full accounting write-ahead {base}', state_err,), {})
@@ -464,6 +470,8 @@ def recover_futrend_pending_partial_exit(host, services, base: str, snapshot: di
 
 def cleanup_futrend_accounted_close_state(host, services, base: str, d: dict, log_event=None) -> bool:
     """Remove FUTREND dashboard/local state after close accounting exists."""
+    from bot_utils.shutdown_control import close_position_direction_guard
+
     if is_futrend_physical_scope(host) and 'futures_physical_close_pending_v1' in d:
         # New carrier cleanup requires the finance owner's exact records/anchor
         # transaction. The old bool/booked marker cannot release this generation.
@@ -485,21 +493,25 @@ def cleanup_futrend_accounted_close_state(host, services, base: str, d: dict, lo
     if _close_call('host._maybe_blacklist_bad_symbol', host._maybe_blacklist_bad_symbol, (base, d.get('accounting_pending_reason') or d.get('accounting_booked_reason') or '', d.get('accounting_pending_profit_usdt', 0.0), d.get('accounting_pending_profit_pct', 0.0),), {'log_event': log_event, 'recovery_row': d}) is False:
         return False
     restore = {'accounting_already_booked': True, 'accounting_booked_sell_time': d.get('accounting_booked_sell_time') or d.get('sell_time'), 'accounting_booked_exchange_order_id': d.get('accounting_booked_exchange_order_id') or d.get('exchange_order_id'), 'accounting_booked_reason': d.get('accounting_booked_reason') or d.get('accounting_pending_reason') or d.get('reason') or 'Trend close'}
+    direction_guard = close_position_direction_guard(d)
+    opening_guard = {}
+    if direction_guard:
+        opening_guard['expected_fields'] = {'buy_time': d['buy_time'], 'position_type': d['position_type']}
     try:
-        _close_call('service.remove_futures_state', remove_futures_state, (base, host.BOT_NAME,), {'mode_is_sim': getattr(host, 'simulation', None), 'expected_opened_at': d.get('buy_time'), 'expected_entry_id': d.get('entry_id')})
+        _close_call('service.remove_futures_state', remove_futures_state, (base, host.BOT_NAME,), {'mode_is_sim': getattr(host, 'simulation', None), 'expected_opened_at': d.get('buy_time'), 'expected_entry_id': d.get('entry_id'), **direction_guard})
     except Exception as exc:
         _close_leaf('host._log_error', host._log_error, (f'trend remove_futures_state accounted {base}', exc,), {})
         try:
             keep = dict(restore)
             keep['futures_state_cleanup_pending'] = True
-            _close_call('service.update_many_if_current', update_many_if_current, (_close_attr('resolve.host.state', host, 'state'), base, keep, d,), {})
+            _close_call('service.update_many_if_current', update_many_if_current, (_close_attr('resolve.host.state', host, 'state'), base, keep, d,), opening_guard)
         except Exception as state_exc:
             _close_leaf('host._log_error', host._log_error, (f'trend mark cleanup pending {base}', state_exc,), {})
         retry_delay = _close_call('service._defer_offline_accounting_retry', _defer_offline_accounting_retry, (host, base, d,), {})
         _close_leaf('service.log_event', log_event, (f'[{host.BOT_NAME}] {base}: close already booked, but futures_state cleanup failed; state kept for retry in {retry_delay:.0f}s', 'WARN',), {})
         return False
     try:
-        ok = _close_call('service.remove_with_restore_fields', remove_with_restore_fields, (_close_attr('resolve.host.state', host, 'state'), base, restore,), {'expected_row': d})
+        ok = _close_call('service.remove_with_restore_fields', remove_with_restore_fields, (_close_attr('resolve.host.state', host, 'state'), base, restore,), {'expected_row': d, **opening_guard})
     except Exception as exc:
         ok = False
         _close_leaf('host._log_error', host._log_error, (f'trend remove accounted state {base}', exc,), {})

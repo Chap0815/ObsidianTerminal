@@ -1925,17 +1925,24 @@ class Phase2PublicationBusy(OSError):
 
 
 @contextmanager
-def _publication_lock(directory):
-    """Crash-released OS lock; a busy publisher asks the caller to retry."""
-    boundary = _windows_phase2_publication_boundary(directory / "latest.json")[0] if os.name == "nt" else None
-    io_path(directory).mkdir(parents=True, exist_ok=True)
-    _absolute_without_links(directory, label="phase-2 publication namespace")
-    _sync_phase2_publication_chain(directory, stop_at=boundary)
+def _publication_lock(directory, *, existing_only=False):
+    """Coordinate publication or read an existing generation without write access."""
+    if not existing_only:
+        boundary = _windows_phase2_publication_boundary(directory / "latest.json")[0] if os.name == "nt" else None
+        io_path(directory).mkdir(parents=True, exist_ok=True)
+        _absolute_without_links(directory, label="phase-2 publication namespace")
+        _sync_phase2_publication_chain(directory, stop_at=boundary)
     path = _absolute_without_links(directory / "publication.lock", label="phase-2 publication lock")
-    try:
-        stream = io_path(path).open("xb")
-    except FileExistsError:
-        stream = io_path(path).open("r+b")
+    if existing_only:
+        try:
+            stream = io_path(path).open("rb")
+        except FileNotFoundError as exc:
+            raise ValueError("observed SIM started trial has no publication lock") from exc
+    else:
+        try:
+            stream = io_path(path).open("xb")
+        except FileExistsError:
+            stream = io_path(path).open("r+b")
     locked = False
     try:
         info = os.fstat(stream.fileno())
@@ -1951,7 +1958,8 @@ def _publication_lock(directory):
                 msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_mode = fcntl.LOCK_SH if existing_only else fcntl.LOCK_EX
+                fcntl.flock(stream.fileno(), lock_mode | fcntl.LOCK_NB)
         except OSError as exc:
             import errno
 
@@ -1959,7 +1967,11 @@ def _publication_lock(directory):
                 raise Phase2PublicationBusy(exc.errno, "phase-2 publication lock is busy") from exc
             raise
         locked = True
-        yield
+        if existing_only:
+            current = io_path(path).stat(follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise ValueError("phase-2 publication lock generation changed")
+        yield (info.st_dev, info.st_ino)
     finally:
         try:
             if locked:

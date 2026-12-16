@@ -11,6 +11,7 @@ import json
 import math
 import threading
 from pathlib import Path
+from sqlite_safety import remaining_sqlite_timeout
 
 REPORT_KIND='original_spot_sim_research_training_v1'
 REPORT_SCHEMA=3
@@ -30,9 +31,21 @@ def _plain(value):
     return value
 
 
+def _canonical_json(value):
+    return json.dumps(_plain(value),sort_keys=True,ensure_ascii=False,
+        separators=(',',':'),allow_nan=False).encode('utf8')
+
+
 def _hash(value):
-    return hashlib.sha256(json.dumps(_plain(value),sort_keys=True,ensure_ascii=False,
-        separators=(',',':'),allow_nan=False).encode('utf8')).hexdigest()
+    return hashlib.sha256(_canonical_json(value)).hexdigest()
+
+
+def encode_original_sim_report(report):
+    """Measure and write the same JSON bytes under the report budget."""
+    raw = _canonical_json(report)
+    if len(raw) > MAX_REPORT_BYTES:
+        raise ValueError('original SIM report exceeds bounded size')
+    return raw
 
 
 def _utc_ms(value):
@@ -312,6 +325,9 @@ def train_original_spot_sim(connections,*,subjects,scope,as_of_ms,deadline,close
                 actual_UTC_day_groups=groups,minimum_necessary_groups=3,
                 reason='insufficient_real_campaign_rows_or_UTC_day_groups'))
         else:
+            # Reject a corpus already over budget before preparing a trial.
+            encode_original_sim_report(report)
+            remaining_sqlite_timeout(deadline)
             from trading.native_training_qualification import _plan_native_training
             report['trial_registration']=_plan_native_training(run,registry_root,trial_id,
                 experiment_name='original_spot_sim_grouped_training',sources=sources,
@@ -332,7 +348,8 @@ def train_original_spot_sim(connections,*,subjects,scope,as_of_ms,deadline,close
                 predictions=[asdict(item)for item in result.predictions],calibration=asdict(result.calibration))
     if _sources()!=sources:raise ValueError('original SIM source closure changed during training')
     report=_plain(report);report['experiment_sha256']=_hash(report)
-    if len(json.dumps(report,allow_nan=False).encode())>MAX_REPORT_BYTES:raise ValueError('original SIM report exceeds bounded size')
+    encode_original_sim_report(report)
+    remaining_sqlite_timeout(deadline)
     if result is not None:
         from trading.native_training_qualification import _complete_native_training
         _complete_native_training(run,report,result)

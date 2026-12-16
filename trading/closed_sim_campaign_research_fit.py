@@ -41,15 +41,22 @@ def _same_file(left, right):
 
 
 def _fold_prediction_support(fitted):
-    """Count exact out-of-sample outputs within each chronological fold."""
+    """Report exact counts and sizes of out-of-sample score differences."""
     summaries = []
     offset = 0
     for fold in fitted.folds:
         end = offset + fold.test_rows
         predictions = fitted.predictions[offset:end]
+        if not predictions:
+            raise ValueError('original SIM prediction count differs from the completed folds')
+        net_scores = {row.predicted_net_bps for row in predictions}
+        probabilities = {row.probability_positive for row in predictions}
+        net_span = max(net_scores) - min(net_scores)
         summaries.append(dict(test_start=fold.test_start, test_rows=fold.test_rows,
-            distinct_net_scores=len({row.predicted_net_bps for row in predictions}),
-            distinct_positive_probabilities=len({row.probability_positive for row in predictions})))
+            distinct_net_scores=len(net_scores),
+            distinct_positive_probabilities=len(probabilities),
+            net_score_span_bps=net_span if math.isfinite(net_span) else None,
+            positive_probability_span=max(probabilities) - min(probabilities)))
         offset = end
     if offset != len(fitted.predictions):
         raise ValueError('original SIM prediction count differs from the completed folds')

@@ -37,6 +37,7 @@ from trading.futures_market_observation import (
 )
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
+from queue import SimpleQueue
 from concurrent.futures import (
     CancelledError,
     Future,
@@ -100,20 +101,26 @@ class _BoundedFailureCache:
         self._max = maxsize
         self._lock = threading.Lock()
 
-    def get(self, key):
-        with self._lock:
+    def get(self, key, *, deadline_monotonic=None):
+        with receipt_admission_lock(self._lock, deadline_monotonic) as acquired:
+            if not acquired:
+                raise _FailureCacheDeadlineExpired
             return self._d.get(key)
 
-    def set(self, key, expiry):
-        with self._lock:
+    def set(self, key, expiry, *, deadline_monotonic=None):
+        with receipt_admission_lock(self._lock, deadline_monotonic) as acquired:
+            if not acquired:
+                raise _FailureCacheDeadlineExpired
             if key in self._d:
                 self._d.move_to_end(key)
             self._d[key] = expiry
             while len(self._d) > self._max:
                 self._d.popitem(last=False)
 
-    def pop(self, key, default=None):
-        with self._lock:
+    def pop(self, key, default=None, *, deadline_monotonic=None):
+        with receipt_admission_lock(self._lock, deadline_monotonic) as acquired:
+            if not acquired:
+                raise _FailureCacheDeadlineExpired
             return self._d.pop(key, default)
 
 
@@ -570,7 +577,7 @@ _MIN_LISTING_AGE_H = 24
 _MIN_LISTING_AGE_MS = _MIN_LISTING_AGE_H * 3600 * 1000
 
 
-def _is_too_new(symbol: str, markets: dict = None) -> bool:
+def _is_too_new(symbol: str, markets: dict = None, *, deadline_monotonic=None) -> bool:
     """Skip symbols listed < 24h ago (no candle history yet)."""
     if not markets:
         return False
@@ -601,10 +608,13 @@ def _is_too_new(symbol: str, markets: dict = None) -> bool:
     try:
         from core.clock import now_ms as _clock_now_ms
 
-        current_time_ms = float(_clock_now_ms())
+        clock_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+        current_time_ms = float(_clock_now_ms(**clock_options))
         if not math.isfinite(current_time_ms):
             return True
-    except Exception:
+    except Exception as exc:
+        if deadline_monotonic is not None and isinstance(exc, TimeoutError):
+            raise
         # The listing-age check is an entry gate.  If its exchange-anchored
         # time base is unavailable, keep that gate closed instead of falling
         # back to a potentially shifted OS clock.
@@ -657,7 +667,7 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name, *, deadline_monotoni
         if first_failure:
             _record_indicator_fail(symbol, timeframe, **failure_options)
         _symbol_failure_cache.set(
-            (symbol, timeframe), time.monotonic() + _HARD_FAILURE_TTL
+            (symbol, timeframe), time.monotonic() + _HARD_FAILURE_TTL, **failure_options
         )
         if first_failure:
             log_event(
@@ -670,7 +680,7 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name, *, deadline_monotoni
 
     if is_rate_limited(e):
         _symbol_failure_cache.set(
-            (symbol, timeframe), time.monotonic() + _SOFT_FAILURE_TTL
+            (symbol, timeframe), time.monotonic() + _SOFT_FAILURE_TTL, **failure_options
         )
         return
 
@@ -687,7 +697,7 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name, *, deadline_monotoni
     )
     if is_network:
         _symbol_failure_cache.set(
-            (symbol, timeframe), time.monotonic() + _SOFT_FAILURE_TTL // 2
+            (symbol, timeframe), time.monotonic() + _SOFT_FAILURE_TTL // 2, **failure_options
         )
         return
 
@@ -704,9 +714,14 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name, *, deadline_monotoni
     hard = _record_indicator_fail(symbol, timeframe, **failure_options)
     base_sym = symbol.split("/")[0]
     scan_key = (bot_name, base_sym)
-    with _sym_scan_lock:
+    with receipt_admission_lock(_sym_scan_lock, deadline_monotonic) as acquired:
+        if not acquired:
+            raise _FailureCacheDeadlineExpired
         tf_fails = _sym_scan_fails.get(scan_key, 0) + 1
-        _sym_scan_fails[scan_key] = tf_fails
+        if tf_fails >= 2:
+            _sym_scan_fails.pop(scan_key, None)
+        else:
+            _sym_scan_fails[scan_key] = tf_fails
 
     # 2+ timeframes fail  likely new listing or dead
     if tf_fails >= 2:
@@ -714,10 +729,8 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name, *, deadline_monotoni
             for _ in range(3):
                 _record_indicator_fail(symbol, _tf, **failure_options)
             _symbol_failure_cache.set(
-                (symbol, _tf), time.monotonic() + _HARD_FAILURE_TTL
+                (symbol, _tf), time.monotonic() + _HARD_FAILURE_TTL, **failure_options
             )
-        with _sym_scan_lock:
-            _sym_scan_fails.pop(scan_key, None)
         if not in_grace:
             log_event(
                 f"Symbol {symbol}: no candle data on multiple timeframes "
@@ -728,7 +741,7 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name, *, deadline_monotoni
 
     if hard:
         _symbol_failure_cache.set(
-            (symbol, timeframe), time.monotonic() + _HARD_FAILURE_TTL
+            (symbol, timeframe), time.monotonic() + _HARD_FAILURE_TTL, **failure_options
         )
         if not in_grace:
             log_event(
@@ -738,7 +751,7 @@ def _handle_ohlcv_exception(symbol, timeframe, e, bot_name, *, deadline_monotoni
         entry = _fail_cache.get(f"{symbol}|{timeframe}", {})
         count = entry.get("count", 0)
         ttl = _SOFT_FAILURE_TTL if count <= 1 else _SOFT_FAILURE_TTL * 3
-        _symbol_failure_cache.set((symbol, timeframe), time.monotonic() + ttl)
+        _symbol_failure_cache.set((symbol, timeframe), time.monotonic() + ttl, **failure_options)
         # KEIN WARN-LOG bei erster/zweiter Failure  kein WARN-Spam mehr
 
 
@@ -761,12 +774,12 @@ def _safe_get_indicators(
             result = {}
             return result
         cache_key = (symbol, timeframe)
-        expiry = _symbol_failure_cache.get(cache_key)
+        expiry = _symbol_failure_cache.get(cache_key, **failure_options)
         if expiry is not None:
             if time.monotonic() < expiry:
                 result={}
                 return result
-            _symbol_failure_cache.pop(cache_key, None)
+            _symbol_failure_cache.pop(cache_key, None, **failure_options)
         if _is_hard_suppressed(symbol, timeframe, **failure_options):
             result={}
             return result
@@ -822,11 +835,23 @@ def _safe_get_indicators(
                     bars = original_ohlcv_fetch(
                         symbol, timeframe=timeframe, limit=SCREENER_OHLCV_LIMIT
                     )
+                    if not isinstance(bars, list):
+                        raise TypeError("screener OHLCV returned no candle list")
                     from core.clock import now_ms
                     from trading.ohlcv_validation import validate_recent_ohlcv
-                    last_closed = validate_recent_ohlcv(bars, timeframe, now_ms=now_ms())
-            if not isinstance(bars, list):
-                raise TypeError("screener OHLCV returned no candle list")
+                    try:
+                        observed_ms = now_ms(**budget_options)
+                    except TimeoutError:
+                        if scan_deadline is None:
+                            raise
+                        # The SDK already returned. A local clock timeout is
+                        # neither an API failure nor a bad symbol.
+                        result = {}
+                        return result
+                    if scan_deadline is not None and time.monotonic() >= scan_deadline:
+                        result = {}
+                        return result
+                    last_closed = validate_recent_ohlcv(bars, timeframe, now_ms=observed_ms)
             if any(
                 not isinstance(bar, (list, tuple)) or len(bar) < 5
                 for bar in bars
@@ -867,12 +892,12 @@ def _safe_get_indicators(
             in_grace = is_in_grace_period(symbol, **failure_options)
             if in_grace:
                 _symbol_failure_cache.set(
-                    cache_key, time.monotonic() + _SOFT_FAILURE_TTL * 3
+                    cache_key, time.monotonic() + _SOFT_FAILURE_TTL * 3, **failure_options
                 )
             else:
                 _record_indicator_fail(symbol, timeframe, **failure_options)
                 _symbol_failure_cache.set(
-                    cache_key, time.monotonic() + _SOFT_FAILURE_TTL
+                    cache_key, time.monotonic() + _SOFT_FAILURE_TTL, **failure_options
                 )
             result={}
             return result
@@ -898,7 +923,7 @@ def _safe_get_indicators(
             return result
         except Exception as e:
             _symbol_failure_cache.set(
-                cache_key, time.monotonic() + _SOFT_FAILURE_TTL
+                cache_key, time.monotonic() + _SOFT_FAILURE_TTL, **failure_options
             )
             # Computation failure ist real-Bug-Indikator  WARN beibehalten
             log_event(f"Indicator computation failed for {symbol} {timeframe}: {e}", "WARN")
@@ -1032,6 +1057,16 @@ def _close_clone(clone) -> bool:
 
 # Module-level clone pool, reused across calls so we don't churn sockets
 # (each clone holds its own HTTP connection pool).
+class _ScreenerScanLease:
+    __slots__ = ("checkout_return", "pending_builds", "displaced_clones", "executor_return")
+
+    def __init__(self):
+        self.checkout_return = None
+        self.pending_builds = []
+        self.displaced_clones = []
+        self.executor_return = None
+
+
 _CLONE_POOL: list = []
 _CLONE_POOL_LOCK = threading.RLock()
 _CLONE_BUILD_LOCK = threading.RLock()
@@ -1041,25 +1076,87 @@ _CLONE_POOL_TERMINAL = False
 _CLONE_CLOSE_RETRY: list = []
 _CLONE_RETIREMENTS: set[object] = set()
 _CLONE_EXECUTOR_DRAINS: dict[object, dict] = {}
+# Admit a replacement while the previous scan still owns its clones. An
+# admitted scan can hand over a displaced pool as well as its own executor.
+_SCREENER_GENERATION_CAPACITY = 2
+_SCREENER_RETIREMENT_DISPATCHER = None
+_NATIVE_THREAD_START = threading.Thread.start
 _SCREENER_ADMISSION_LOCK = threading.Lock()
-_SCREENER_ACTIVE_SCANS = 0
+_SCREENER_ACTIVE_SCANS: set[_ScreenerScanLease] = set()
 _SCREENER_STARTUP_OWNER = None
 _SCREENER_SCAN_LOCAL = threading.local()
 _CLONE_DEFERRED_CLOSE: list = []
 _SCREENER_SHUTDOWN_STATE: dict[str, object] | None = None
 
 
-def _begin_screener_scan() -> bool:
-    """Atomically admit one scan before any exchange or API work starts."""
-    global _SCREENER_ACTIVE_SCANS
-    with _SCREENER_ADMISSION_LOCK:
+def _drain_screener_scan_returns_locked(*, wait_for_pool=False) -> bool:
+    """Transfer completed leases while Admission is held, then release ownership."""
+    returned = [lease for lease in _SCREENER_ACTIVE_SCANS if lease.checkout_return is not None]
+    if not returned:
+        return True
+    if not _CLONE_POOL_LOCK.acquire(blocking=wait_for_pool):
+        return False
+    try:
+        registered_drain = False
+        for lease in returned:
+            (checkout,) = lease.checkout_return
+            if lease.executor_return is not None:
+                _register_executor_drain_locked(*lease.executor_return)
+                lease.executor_return = None
+                registered_drain = True
+            elif checkout is not None:
+                generation, clones = checkout
+                if generation is _CLONE_POOL_KEY["generation"]:
+                    pool = list(clones)
+                    pool.extend(existing for existing in _CLONE_POOL
+                                if not any(existing is clone for clone in clones))
+                    _retain_clone_close_retries_locked(pool[SCREENER_MAX_PARALLEL_WORKERS:])
+                    _CLONE_POOL[:] = pool[:SCREENER_MAX_PARALLEL_WORKERS]
+                else:
+                    _retain_clone_close_retries_locked(clones)
+            for clones in lease.pending_builds:
+                _retain_clone_close_retries_locked(clones)
+            # The displaced generation can still be used by another scan.
+            _CLONE_DEFERRED_CLOSE.extend(lease.displaced_clones)
+            lease.displaced_clones.clear()
+            _SCREENER_ACTIVE_SCANS.discard(lease)
+        if not _SCREENER_ACTIVE_SCANS:
+            _retain_clone_close_retries_locked(_CLONE_DEFERRED_CLOSE)
+            _CLONE_DEFERRED_CLOSE.clear()
+        if registered_drain:
+            _wake_retirement_dispatcher_locked()
+    finally:
+        _CLONE_POOL_LOCK.release()
+    return True
+
+
+def _retain_clone_close_retries_locked(clones) -> None:
+    # The managed shutdown worker owns socket closes that cannot run on a
+    # deadline-bound scout's return path.
+    for clone in clones:
+        if not any(clone is prior for prior in _CLONE_CLOSE_RETRY):
+            _CLONE_CLOSE_RETRY.append(clone)
+
+
+def _begin_screener_scan(*, deadline_monotonic=None) -> bool | None:
+    """Admit a scan before exchange work, subject to the deadline and owned capacity."""
+    with receipt_admission_lock(_SCREENER_ADMISSION_LOCK, deadline_monotonic) as acquired:
+        if not acquired:
+            return None
         if _CLONE_POOL_TERMINAL:
             return False
+        if not _drain_screener_scan_returns_locked(wait_for_pool=deadline_monotonic is None):
+            return None
+        if not _screener_retirement_capacity_available(deadline_monotonic):
+            return None
         if not hasattr(_SCREENER_SCAN_LOCAL, "outer_checkouts"):
             _SCREENER_SCAN_LOCAL.outer_checkouts = []
-        _SCREENER_SCAN_LOCAL.outer_checkouts.append(getattr(_SCREENER_SCAN_LOCAL, "checkout", None))
+        _SCREENER_SCAN_LOCAL.outer_checkouts.append((getattr(_SCREENER_SCAN_LOCAL, "checkout", None),
+                                                     getattr(_SCREENER_SCAN_LOCAL, "lease", None)))
         _SCREENER_SCAN_LOCAL.checkout = None
-        _SCREENER_ACTIVE_SCANS += 1
+        lease = _ScreenerScanLease()
+        _SCREENER_ACTIVE_SCANS.add(lease)
+        _SCREENER_SCAN_LOCAL.lease = lease
         _SCREENER_SCAN_LOCAL.active = True
         return True
 
@@ -1070,15 +1167,34 @@ def _finish_clone_retirement(retirement: object) -> None:
         _CLONE_RETIREMENTS_CHANGED.notify_all()
 
 
-def _retire_clones_async(clones: list) -> None:
+def _retire_clones_async(clones: list, *, include_retries=False, displaced=None, deadline_monotonic=None) -> None:
     """Close a detached generation without blocking the scan that released it."""
     clones = list(clones)
-    if not clones:
+    if not clones and not include_retries and not displaced:
         return
     retirement = object()
     claimed = False
-    with _CLONE_POOL_LOCK:
-        _CLONE_RETIREMENTS.add(retirement)
+    with receipt_admission_lock(_CLONE_POOL_LOCK, deadline_monotonic) as acquired:
+        if not acquired:
+            return
+        if include_retries:
+            clones.extend(_CLONE_CLOSE_RETRY)
+        if displaced is not None:
+            clones.extend(displaced)
+        if not clones:
+            return
+        if deadline_monotonic is None:
+            _CLONE_RETIREMENTS.add(retirement)
+        else:
+            _register_executor_drain_locked(retirement, _executor_drain(None, clones, cancel_futures=False,
+                                                                        deferred=True))
+        if include_retries:
+            _CLONE_CLOSE_RETRY.clear()
+        if displaced is not None:
+            displaced.clear()
+        if deadline_monotonic is not None:
+            _wake_retirement_dispatcher_locked()
+            return
 
     def _close_generation() -> None:
         nonlocal claimed
@@ -1087,8 +1203,7 @@ def _retire_clones_async(clones: list) -> None:
                 return
             claimed = True
         try:
-            for clone in clones:
-                _close_clone_or_queue(clone)
+            _close_detached_clones(clones)
         finally:
             _finish_clone_retirement(retirement)
 
@@ -1105,19 +1220,30 @@ def _retire_clones_async(clones: list) -> None:
         with _CLONE_POOL_LOCK:
             if claimed:
                 return
-            for clone in clones:
-                if not any(clone is prior for prior in _CLONE_CLOSE_RETRY):
-                    _CLONE_CLOSE_RETRY.append(clone)
+            _retain_clone_close_retries_locked(clones)
             _finish_clone_retirement(retirement)
 
 
-def _end_screener_scan() -> None:
+def _end_screener_scan(*, deadline_monotonic=None) -> None:
     """Release one scan lease and retire deferred source generations."""
-    global _SCREENER_ACTIVE_SCANS
+    lease = _SCREENER_SCAN_LOCAL.lease
     checkout = getattr(_SCREENER_SCAN_LOCAL, "checkout", None)
-    outer_checkouts = getattr(_SCREENER_SCAN_LOCAL, "outer_checkouts", [])
-    _SCREENER_SCAN_LOCAL.checkout = outer_checkouts.pop() if outer_checkouts else None
+    deferred = (deadline_monotonic is not None or lease.executor_return is not None
+                or any(lease.pending_builds) or bool(lease.displaced_clones))
+    if deferred:
+        # Publish once on the already registered lease without waiting on
+        # Admission or the pool. Shutdown still sees the lease until transfer.
+        lease.checkout_return = (checkout,)
+    outer_checkouts = _SCREENER_SCAN_LOCAL.outer_checkouts
+    _SCREENER_SCAN_LOCAL.checkout, _SCREENER_SCAN_LOCAL.lease = outer_checkouts.pop()
     _SCREENER_SCAN_LOCAL.active = bool(outer_checkouts)
+    if deferred:
+        if _SCREENER_ADMISSION_LOCK.acquire(blocking=False):
+            try:
+                _drain_screener_scan_returns_locked()
+            finally:
+                _SCREENER_ADMISSION_LOCK.release()
+        return
     if checkout is not None:
         generation, clones = checkout
         with _CLONE_POOL_LOCK:
@@ -1127,9 +1253,8 @@ def _end_screener_scan() -> None:
                 del _CLONE_POOL[SCREENER_MAX_PARALLEL_WORKERS:]
         _retire_clones_async(clones)
     with _SCREENER_ADMISSION_LOCK:
-        if _SCREENER_ACTIVE_SCANS > 0:
-            _SCREENER_ACTIVE_SCANS -= 1
-        if _SCREENER_ACTIVE_SCANS == 0 and _CLONE_DEFERRED_CLOSE:
+        _SCREENER_ACTIVE_SCANS.discard(lease)
+        if not _SCREENER_ACTIVE_SCANS and _CLONE_DEFERRED_CLOSE:
             deferred = list(_CLONE_DEFERRED_CLOSE)
             _CLONE_DEFERRED_CLOSE.clear()
             # Publish retirement ownership before active=0 becomes visible to
@@ -1145,6 +1270,17 @@ def _close_clone_or_queue(clone) -> bool:
             if not any(clone is prior for prior in _CLONE_CLOSE_RETRY):
                 _CLONE_CLOSE_RETRY.append(clone)
     return closed is not False
+
+
+def _close_detached_clones(clones: list) -> None:
+    """Retain the unfinished part of a managed close batch on interruption."""
+    for index, clone in enumerate(clones):
+        try:
+            _close_clone_or_queue(clone)
+        except BaseException:
+            with _CLONE_POOL_LOCK:
+                _retain_clone_close_retries_locked(clones[index:])
+            return
 
 
 def _shutdown_clone_pool() -> None:
@@ -1169,7 +1305,7 @@ def _run_screener_shutdown_generation(state: dict[str, object]) -> None:
     try:
         with _CLONE_POOL_LOCK:
             retries = [retirement for retirement, drain in _CLONE_EXECUTOR_DRAINS.items()
-                       if drain["worker"] is None]
+                       if _executor_drain_needs_worker(drain)]
             for retirement in retries:
                 _CLONE_EXECUTOR_DRAINS[retirement]["worker"] = threading.current_thread()
         for retirement in retries:
@@ -1198,11 +1334,8 @@ def _run_screener_shutdown_generation(state: dict[str, object]) -> None:
                 _CLONE_DEFERRED_CLOSE.extend(deferred)
             return
 
-        failed = [clone for clone in clones if _close_clone(clone) is False]
+        _close_detached_clones(clones)
         with _CLONE_POOL_LOCK:
-            for clone in failed:
-                if not any(clone is prior for prior in _CLONE_CLOSE_RETRY):
-                    _CLONE_CLOSE_RETRY.append(clone)
             clones_closed = not _CLONE_CLOSE_RETRY and not _CLONE_RETIREMENTS
 
         # The failure backoff is part of the screener's restart behavior.
@@ -1264,14 +1397,18 @@ def shutdown_screener_resources(timeout: float = 1.0) -> bool:
         if not _CLONE_POOL_TERMINAL:
             _SCREENER_SHUTDOWN_STATE = None
         _CLONE_POOL_TERMINAL = True
+        _drain_screener_scan_returns_locked()
         if _SCREENER_ACTIVE_SCANS or _SCREENER_STARTUP_OWNER is not None:
             return False
+        dispatcher = _SCREENER_RETIREMENT_DISPATCHER
+        if dispatcher is not None:
+            dispatcher.request_stop()
 
         state = _SCREENER_SHUTDOWN_STATE
         if state is not None:
             if not _screener_shutdown_state_unresolved(state):
                 if state.get("result") is True:
-                    return True
+                    return _retirement_dispatcher_stopped(dispatcher)
                 _SCREENER_SHUTDOWN_STATE = None
                 state = None
 
@@ -1334,6 +1471,7 @@ def shutdown_screener_resources(timeout: float = 1.0) -> bool:
             _SCREENER_SHUTDOWN_STATE is state
             and state.get("result") is True
             and not _screener_shutdown_state_unresolved(state)
+            and _retirement_dispatcher_stopped(dispatcher)
         )
     finally:
         _SCREENER_ADMISSION_LOCK.release()
@@ -1408,7 +1546,9 @@ def _complete_executor_retirement(retirement: object) -> None:
             return
         drain["running"] = True
     try:
-        drain["executor"].shutdown(wait=True, cancel_futures=drain["cancel_futures"])
+        executor = drain["executor"]
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=drain["cancel_futures"])
         while drain["clones"]:
             _close_clone_or_queue(drain["clones"][-1])
             drain["clones"].pop()
@@ -1422,32 +1562,168 @@ def _complete_executor_retirement(retirement: object) -> None:
         _finish_clone_retirement(retirement)
 
 
-def _retire_clones_after_executor(clones: list, executor, *, cancel_futures=True, handoff=None) -> None:
-    """Drain an executor which may own a submission absent from the Future map."""
-    if not clones and handoff is None:
+def _register_executor_drain_locked(retirement, drain) -> None:
+    _CLONE_RETIREMENTS.add(retirement)
+    _CLONE_EXECUTOR_DRAINS[retirement] = drain
+
+
+def _executor_drain(executor, clones, *, cancel_futures, deferred) -> dict:
+    return {"executor": executor, "clones": clones, "worker": None, "running": False,
+            "cancel_futures": cancel_futures, "deferred": deferred}
+
+
+def _executor_drain_needs_worker(drain) -> bool:
+    worker = drain["worker"]
+    return not drain["running"] and (worker is None or worker is drain.get("failed_worker"))
+
+
+def _start_executor_retirement(retirement, *, wait_for_pool) -> None:
+    if not _CLONE_POOL_LOCK.acquire(blocking=wait_for_pool):
         return
-    retirement = object()
-    drain = {"executor": executor, "clones": list(clones), "worker": None, "running": False,
-             "cancel_futures": cancel_futures}
-    with _CLONE_POOL_LOCK:
-        _CLONE_RETIREMENTS.add(retirement)
-        _CLONE_EXECUTOR_DRAINS[retirement] = drain
-        if handoff is not None:
-            handoff[0] = True
+    try:
+        drain = _CLONE_EXECUTOR_DRAINS.get(retirement)
+        if drain is None or not _executor_drain_needs_worker(drain):
+            return
         try:
             worker = threading.Thread(target=_complete_executor_retirement, args=(retirement,),
                                       name="screener-executor-retirement", daemon=True)
         except Exception:
             return  # The owned shutdown worker can retry an unstarted drain.
         drain["worker"] = worker
+        drain.pop("failed_worker", None)
+    finally:
+        _CLONE_POOL_LOCK.release()
     try:
         worker.start()
     except BaseException as error:
-        with _CLONE_POOL_LOCK:
-            if drain["worker"] is worker and not drain["running"]:
-                drain["worker"] = None
+        # Only a worker which has not claimed this exact drain can be replaced.
+        # Publish the start failure while preserving the exact worker identity.
+        drain["failed_worker"] = worker
         if not isinstance(error, Exception):
             raise
+
+
+class _RetirementDispatcher:
+    def __init__(self):
+        self.wake = SimpleQueue()
+        self.done = threading.Event()
+        self.scheduled = True
+        self.stopping = False
+        self.stop_signalled = False
+        self.thread = threading.Thread(target=self.run, name="screener-retirement-dispatch", daemon=True)
+        self.wake.put(None)
+
+    def request_stop(self) -> None:
+        self.stopping = True
+        if not self.stop_signalled and not self.done.is_set():
+            self.wake.put(None)
+            self.stop_signalled = True
+
+    def run(self) -> None:
+        try:
+            while True:
+                self.wake.get()
+                with _CLONE_POOL_LOCK:
+                    self.scheduled = False
+                    if self.stopping:
+                        return
+                    pending = [retirement for retirement, drain in _CLONE_EXECUTOR_DRAINS.items()
+                               if drain["deferred"] and _executor_drain_needs_worker(drain)]
+                for retirement in pending:
+                    if self.stopping:
+                        return
+                    try:
+                        _start_executor_retirement(retirement, wait_for_pool=True)
+                    except BaseException:
+                        # The registry retains the failed start for a retry or shutdown.
+                        log_event("Screener executor retirement start interrupted", "WARN")
+        finally:
+            self.done.set()
+
+
+def prepare_screener_executor_retirement() -> None:
+    """Start the process-owned dispatcher before the deadline-bound scanner."""
+    global _SCREENER_RETIREMENT_DISPATCHER
+    with _SCREENER_ADMISSION_LOCK:
+        if _CLONE_POOL_TERMINAL or _SCREENER_RETIREMENT_DISPATCHER is not None:
+            return
+        dispatcher = _RetirementDispatcher()
+        _SCREENER_RETIREMENT_DISPATCHER = dispatcher
+    start = dispatcher.thread.start
+    try:
+        start()
+    except BaseException as error:
+        if (isinstance(error, Exception) and getattr(start, "__func__", None) is _NATIVE_THREAD_START
+                and thread_definitely_never_started(dispatcher.thread)):
+            dispatcher.done.set()
+        raise
+
+
+def _wake_retirement_dispatcher_locked() -> None:
+    dispatcher = _SCREENER_RETIREMENT_DISPATCHER
+    if dispatcher is not None and not dispatcher.stopping and not dispatcher.scheduled and not dispatcher.done.is_set():
+        dispatcher.wake.put(None)
+        dispatcher.scheduled = True
+
+
+def _retirement_dispatcher_stopped(dispatcher) -> bool:
+    return dispatcher is None or (dispatcher.done.is_set() and not dispatcher.thread.is_alive())
+
+
+def _retire_screener_executor(exchange, clones, executor, *, cancel_futures=True, handoff=None) -> None:
+    """Transfer an executor, including submissions absent from the Future map."""
+    lease = getattr(_SCREENER_SCAN_LOCAL, "lease", None) if handoff is not None else None
+    checkout = getattr(_SCREENER_SCAN_LOCAL, "checkout", None)
+    deferred = lease is not None and checkout is not None and checkout[1] is clones
+    retired = clones if deferred else _detach_clone_pool_generation(clones, exchange)
+    if not retired and handoff is None:
+        return
+    retirement = object()
+    drain = _executor_drain(executor, list(retired), cancel_futures=cancel_futures, deferred=deferred)
+    if deferred:
+        # This lease was registered before the executor could acquire a clone.
+        # Publish its drain before removing the checkout from the return path.
+        lease.executor_return = (retirement, drain)
+        _SCREENER_SCAN_LOCAL.checkout = None
+        handoff[0] = True
+    if not _CLONE_POOL_LOCK.acquire(blocking=not deferred):
+        try_signal_executor_shutdown(executor)
+        return
+    try:
+        _register_executor_drain_locked(retirement, drain)
+        if deferred:
+            lease.executor_return = None
+            _wake_retirement_dispatcher_locked()
+        elif handoff is not None:
+            handoff[0] = True
+    finally:
+        _CLONE_POOL_LOCK.release()
+    if not deferred:
+        _start_executor_retirement(retirement, wait_for_pool=True)
+
+
+def _screener_retirement_capacity_available(deadline_monotonic) -> bool:
+    """Account for active leases and detached drains while holding Admission."""
+    bounded = deadline_monotonic is not None
+    active = len(_SCREENER_ACTIVE_SCANS)
+    if not _CLONE_EXECUTOR_DRAINS:
+        return not bounded or active < _SCREENER_GENERATION_CAPACITY
+    if not _CLONE_POOL_LOCK.acquire(blocking=False):
+        return not bounded
+    try:
+        drains = _CLONE_EXECUTOR_DRAINS.values()
+        dispatcher = _SCREENER_RETIREMENT_DISPATCHER
+        if dispatcher is None or dispatcher.done.is_set():
+            # Without a dispatcher, deferred work belongs to managed shutdown.
+            if bounded and any(drain["deferred"] for drain in drains):
+                return False
+        elif not bounded or time.monotonic() < deadline_monotonic:
+            if any(drain["deferred"] and _executor_drain_needs_worker(drain) for drain in drains):
+                # A rejected scan can still retry a failed worker start.
+                _wake_retirement_dispatcher_locked()
+        return not bounded or active + len(_CLONE_EXECUTOR_DRAINS) < _SCREENER_GENERATION_CAPACITY
+    finally:
+        _CLONE_POOL_LOCK.release()
 
 
 def _begin_startup_clone_pool(owner):
@@ -1455,6 +1731,7 @@ def _begin_startup_clone_pool(owner):
     if not _SCREENER_ADMISSION_LOCK.acquire(blocking=False):
         return False
     try:
+        _drain_screener_scan_returns_locked()
         if _CLONE_POOL_TERMINAL or _SCREENER_ACTIVE_SCANS or _SCREENER_STARTUP_OWNER is not None:
             return False
         _SCREENER_STARTUP_OWNER = owner
@@ -1517,8 +1794,10 @@ def _get_clone_pool(exchange, n_workers: int, *, deadline_monotonic: float | Non
     """
     old = []
     abandoned = []
+    retire_retries = False
     build_error = None
     selected = []
+    lease = getattr(_SCREENER_SCAN_LOCAL, "lease", None) if deadline_monotonic is not None else None
     # An already admitted public scan remains entitled to finish after the
     # terminal transition. Direct/private pool admission after shutdown does
     # not acquire that lease and is rejected.
@@ -1544,6 +1823,8 @@ def _get_clone_pool(exchange, n_workers: int, *, deadline_monotonic: float | Non
         # Constructors can perform substantial SDK work. An admitted scan
         # returning a lease must remain able to take the pool lock here.
         built = []
+        if lease is not None and needed:
+            lease.pending_builds.append(built)
         try:
             for _ in range(needed):
                 if not has_scan_time():
@@ -1552,11 +1833,17 @@ def _get_clone_pool(exchange, n_workers: int, *, deadline_monotonic: float | Non
         except Exception as exc:
             build_error = exc
         except BaseException:
-            with _CLONE_POOL_LOCK:
-                _CLONE_CLOSE_RETRY.extend(built)
+            if lease is None:
+                with _CLONE_POOL_LOCK:
+                    _CLONE_CLOSE_RETRY.extend(built)
             raise
 
-        with _CLONE_POOL_LOCK:
+        publish_deadline = deadline_monotonic if lease is not None else None
+        with receipt_admission_lock(_CLONE_POOL_LOCK, publish_deadline) as may_publish:
+            if not may_publish:
+                if build_error is not None:
+                    raise build_error
+                return []
             current = (source is _CLONE_POOL_KEY["source"] and generation is _CLONE_POOL_KEY["generation"]
                        and (not _CLONE_POOL_TERMINAL or getattr(_SCREENER_SCAN_LOCAL, "active", False)))
             if not current:
@@ -1573,17 +1860,46 @@ def _get_clone_pool(exchange, n_workers: int, *, deadline_monotonic: float | Non
             else:
                 # A scan may have returned clones while we built the extension.
                 slots = max(0, n_workers - len(_CLONE_POOL))
-                _CLONE_POOL.extend(built[:slots])
-                abandoned = built[slots:]
+                if has_scan_time():
+                    _CLONE_POOL.extend(built[:slots])
+                    abandoned = built[slots:]
+                else:
+                    abandoned = built
 
             if current and build_error is None and has_scan_time():
+                # Rebuilding the pool also drains completed clones which a
+                # deadline-bound lease could not retire on its return path.
+                retire_retries = bool(built and _CLONE_CLOSE_RETRY)
                 selected = list(_CLONE_POOL[:n_workers])
                 if selected and getattr(_SCREENER_SCAN_LOCAL, "active", False):
                     del _CLONE_POOL[:len(selected)]
                     _SCREENER_SCAN_LOCAL.checkout = (_CLONE_POOL_KEY["generation"], selected)
-    if abandoned and deadline_monotonic is not None:
-        _retire_clones_async(abandoned)
+            if lease is not None:
+                built[:] = abandoned
+                lease.displaced_clones.extend(old)
+    if lease is not None:
+        displaced = None
+        if lease.displaced_clones and _SCREENER_ADMISSION_LOCK.acquire(blocking=False):
+            try:
+                if len(_SCREENER_ACTIVE_SCANS) == 1:
+                    # Further admissions can only see the new generation.
+                    displaced = lease.displaced_clones
+            finally:
+                _SCREENER_ADMISSION_LOCK.release()
+        if retire_retries or displaced:
+            _retire_clones_async([], include_retries=retire_retries, displaced=displaced,
+                                 deadline_monotonic=deadline_monotonic)
+        if build_error is not None:
+            raise build_error
+        return selected if has_scan_time() else []
+    if deadline_monotonic is not None and abandoned:
+        if retire_retries:
+            _retire_clones_async(abandoned, include_retries=True)
+        else:
+            _retire_clones_async(abandoned)
         abandoned = []
+    elif retire_retries:
+        _retire_clones_async([], include_retries=True)
     for clone in abandoned:
         _close_clone_or_queue(clone)
     if build_error is not None:
@@ -1592,7 +1908,7 @@ def _get_clone_pool(exchange, n_workers: int, *, deadline_monotonic: float | Non
     # Hold those clones until every admitted scan has released its lease.
     if old:
         with _SCREENER_ADMISSION_LOCK:
-            if _SCREENER_ACTIVE_SCANS > 1:
+            if len(_SCREENER_ACTIVE_SCANS) > 1:
                 _CLONE_DEFERRED_CLOSE.extend(old)
                 old = []
             elif deadline_monotonic is not None:
@@ -1754,6 +2070,8 @@ def _score_candidates(
     top_coins: "pd.DataFrame",
     bot_name: str,
     direction: str,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> "pd.DataFrame":
     """Composite scoring (vol + RSI + history).  Direction-aware RSI bracket
     AND direction-filtered historical win-rate."""
@@ -1772,7 +2090,11 @@ def _score_candidates(
                 list(top_coins["symbol"]),
                 days=30,
                 direction=direction.upper(),
+                **({"deadline_monotonic": deadline_monotonic} if deadline_monotonic is not None else {}),
             )
+
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return pd.DataFrame()
 
         if direction == "long":
 
@@ -1811,6 +2133,8 @@ def _score_candidates(
             "INFO",
         )
     except Exception as score_err:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return pd.DataFrame()
         log_event(f"Symbol scoring skipped ({score_err})", "WARN")
 
     return top_coins
@@ -1884,7 +2208,9 @@ def _get_top_momentum_coins_impl(
         exchange = get_spot_exchange_connection()
 
     # Reset per-scan per-bot fail counter
-    with _sym_scan_lock:
+    with receipt_admission_lock(_sym_scan_lock, deadline_monotonic) as acquired:
+        if not acquired:
+            return pd.DataFrame()
         keys_to_drop = [k for k in _sym_scan_fails if k[0] == bot_name]
         for k in keys_to_drop:
             _sym_scan_fails.pop(k, None)
@@ -2000,6 +2326,8 @@ def _get_top_momentum_coins_impl(
     rej_no_vol = rej_no_pct = rej_volume = rej_stock = rej_new = 0
 
     for symbol, ticker in tickers.items():
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return pd.DataFrame()
         seen_total += 1
         if not _is_usdt_pair(symbol):
             continue
@@ -2009,11 +2337,19 @@ def _get_top_momentum_coins_impl(
             record_seen(symbol, **budget_options)
         except SymbolTrackerDeadlineExpired:
             return pd.DataFrame()
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return pd.DataFrame()
 
         if _is_stock_token(symbol, markets) or _is_noncrypto(symbol):
             rej_stock += 1
             continue
-        if _is_too_new(symbol, markets):
+        try:
+            too_new = _is_too_new(symbol, markets, **budget_options)
+        except TimeoutError:
+            return pd.DataFrame()
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return pd.DataFrame()
+        if too_new:
             rej_new += 1
             continue
 
@@ -2058,6 +2394,9 @@ def _get_top_momentum_coins_impl(
             if -MAX_24H_PUMP <= chg <= -min_pump:
                 short_data.append(entry)
 
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return pd.DataFrame()
+
     #  Build candidate DataFrames
     pre_limit = min(
         max(limit * SCREENER_PRE_LIMIT_MULT, SCREENER_PRE_LIMIT_MIN),
@@ -2071,6 +2410,8 @@ def _get_top_momentum_coins_impl(
         return df.sort_values("change_percent", ascending=asc).head(pre_limit).copy()
 
     long_candidates = _make_candidates(long_data, asc=False)  # top pumpers
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return pd.DataFrame()
     short_candidates = _make_candidates(short_data, asc=True)  # top dumpers
 
     if long_candidates.empty and short_candidates.empty:
@@ -2232,13 +2573,12 @@ def _get_top_momentum_coins_impl(
             # Running futures cannot be cancelled safely. Detach this pool so
             # the next scan gets fresh sessions, but close it only after every
             # worker has actually returned.
-            retired = _detach_clone_pool_generation(clones, exchange)
             if deadline_monotonic is None:
-                _retire_clone_pool_after(retired, future_map)
+                _retire_clone_pool_after(_detach_clone_pool_generation(clones, exchange), future_map)
             else:
                 # A Future that becomes terminal at the gather timeout runs
                 # add_done_callback inline. Keep clone closure off this scan.
-                _retire_clones_after_executor(retired, pool, handoff=executor_handoff)
+                _retire_screener_executor(exchange, clones, pool, handoff=executor_handoff)
             clones_retired = True
         elif deadline_monotonic is not None:
             flush_queued = _queue_fail_cache_flush(
@@ -2249,24 +2589,23 @@ def _get_top_momentum_coins_impl(
         # started. They must not remain attached to the reusable clone pool.
         if not clones_retired and not (executor_handoff and executor_handoff[0]):
             checkout = getattr(_SCREENER_SCAN_LOCAL, "checkout", None)
-            for future in future_map:
-                try:
-                    future.cancel()
-                except Exception:
-                    pass
-            retired = _detach_clone_pool_generation(clones, exchange)
-            if bounded_futures or (checkout is not None and retired is checkout[1]):
-                _retire_clones_after_executor(retired, pool, handoff=executor_handoff)
+            if not bounded_futures:
+                for future in future_map:
+                    try:
+                        future.cancel()
+                    except Exception:
+                        pass
+            if bounded_futures or (checkout is not None and clones is checkout[1]):
+                _retire_screener_executor(exchange, clones, pool, handoff=executor_handoff)
             else:
-                _retire_clone_pool_after(retired, future_map)
+                _retire_clone_pool_after(_detach_clone_pool_generation(clones, exchange), future_map)
         raise
     finally:
         if not (executor_handoff and executor_handoff[0]):
             handled = try_signal_executor_shutdown(pool) if bounded_futures else None
             if handled is False:
-                retired = _detach_clone_pool_generation(clones, exchange)
-                _retire_clones_after_executor(
-                    retired, pool, cancel_futures=not flush_queued, handoff=executor_handoff,
+                _retire_screener_executor(
+                    exchange, clones, pool, cancel_futures=not flush_queued, handoff=executor_handoff,
                 )
             elif handled is None:
                 try:
@@ -2293,12 +2632,18 @@ def _get_top_momentum_coins_impl(
             quiet_market=quiet_market,
         )
         if not top_long.empty:
-            top_long = _score_candidates(top_long, bot_name, "long")
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return pd.DataFrame()
+            top_long = _score_candidates(top_long, bot_name, "long", **budget_options)
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return pd.DataFrame()
             top_long = top_long.head(limit).copy()
             top_long["screener_direction"] = "LONG"
             result_frames.append(top_long)
 
     if not short_candidates.empty:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return pd.DataFrame()
         top_short = _apply_quality_filters(
             short_candidates,
             results,
@@ -2307,12 +2652,16 @@ def _get_top_momentum_coins_impl(
             quiet_market=quiet_market,
         )
         if not top_short.empty:
-            top_short = _score_candidates(top_short, bot_name, "short")
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return pd.DataFrame()
+            top_short = _score_candidates(top_short, bot_name, "short", **budget_options)
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return pd.DataFrame()
             top_short = top_short.head(limit).copy()
             top_short["screener_direction"] = "SHORT"
             result_frames.append(top_short)
 
-    if not result_frames:
+    if not result_frames or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
         return pd.DataFrame()
 
     if len(result_frames) == 1:
@@ -2322,6 +2671,8 @@ def _get_top_momentum_coins_impl(
     # appears in both pipelines (unlikely but possible with volatile alts),
     # keep BOTH rows so the bot's direction logic can pick the stronger.
     combined = pd.concat(result_frames, ignore_index=True)
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return pd.DataFrame()
     return combined
 
 
@@ -2336,7 +2687,10 @@ def get_top_momentum_coins(
     deadline_monotonic: float | None = None,
 ) -> "pd.DataFrame":
     """Run one terminally admitted market scan with an owned resource lease."""
-    if not _begin_screener_scan():
+    admitted = _begin_screener_scan(deadline_monotonic=deadline_monotonic)
+    if admitted is None:
+        return pd.DataFrame()
+    if not admitted:
         log_event("Screener scan skipped: resources are shutting down", "WAIT")
         return pd.DataFrame()
     try:
@@ -2350,4 +2704,4 @@ def get_top_momentum_coins(
             deadline_monotonic=deadline_monotonic,
         )
     finally:
-        _end_screener_scan()
+        _end_screener_scan(deadline_monotonic=deadline_monotonic)

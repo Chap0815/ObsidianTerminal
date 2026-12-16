@@ -667,6 +667,25 @@ def _runtime_monotonic_age(rs: dict, *, now: float | None = None) -> float | Non
     return (time.monotonic() if now is None else now) - mono
 
 
+def _runtime_card_status_label(bot: str, rs: dict, status: str, *, live_verified: bool) -> str:
+    if bot == "CROSS" and rs.get("bot") == bot and live_verified and status == "degraded":
+        health = rs.get("strategy_health")
+        if (isinstance(health, dict) and health.get("ok") is False
+                and health.get("reason") == "mexc_account_opening_restricted"):
+            return "MEXC 6009 · Entry blocked"
+        recovery = rs.get("entry_recovery_health")
+        if (isinstance(recovery, dict) and recovery.get("component") == "entry_recovery"
+                and recovery.get("ok") is False and recovery.get("state") == "blocked"
+                and positive_int_or_zero(recovery.get("unresolved_count")) > 0):
+            reason = recovery.get("reason")
+            if reason == "source_unavailable":
+                return "Order lookup unavailable"
+            if reason in ("unresolved_intents", "position_confirmation_pending"):
+                return "Entry recovery pending"
+    build = str(rs.get("build_id") or "")
+    return f"{status.title()} - {build[:8]}" if build and build != "unknown" else status.title()
+
+
 def _runtime_card_led_color(
     status,
     *,
@@ -1608,6 +1627,9 @@ class ObsidianApp(ctk.CTk):
         for col, bot in enumerate(BOT_ORDER):
             self.cards[bot] = self._build_bot_card(main, bot, col)
         can_start_worker = current_binding() is None
+        can_start_cross_worker = can_start_worker and all((Path(PROJECT_ROOT) / source).is_file() for source in (
+            "tools/cross_observed_sim_training.py", "tools/cross_retention_holdout.py", "trading/observed_cross_sim_campaign.py",
+        ))
         self.training_panel = TrainingStatusPanel(
             main, compact=True, on_research_start=self._start_research,
             on_spot_research_start=lambda: self._start_research(bot="SPOT"),
@@ -1615,6 +1637,7 @@ class ObsidianApp(ctk.CTk):
             on_research_finish=self._research_finished,
             on_research_cancel=self._cancel_research,
             on_observed_worker_start=self._start_observed_sim_worker if can_start_worker else None,
+            on_cross_worker_start=(lambda: self._start_observed_sim_worker(bot="CROSS")) if can_start_cross_worker else None,
             on_observed_worker_stop=self._stop_observed_sim_worker if can_start_worker else None)
         self.training_panel.set_cards(training_status_cards(None))
         # CTk scrollbars flush pending geometry during construction. Place
@@ -1735,7 +1758,7 @@ class ObsidianApp(ctk.CTk):
         if not getattr(self, "_ui_dispatch_closed", False):
             self.after(0, self._refresh_training_status)
 
-    def _start_observed_sim_worker(self):
+    def _start_observed_sim_worker(self, *, bot="FUTURES"):
         from tkinter import messagebox
 
         from launcher.core.observed_sim_worker import ObservedSimWorker
@@ -1747,7 +1770,8 @@ class ObsidianApp(ctk.CTk):
         worker = getattr(self, "_observed_sim_worker", None)
         if worker is not None and worker.snapshot()["active"]:
             return
-        settings = ask_observed_sim_worker(self, initial=getattr(self, "_observed_sim_worker_settings", None))
+        remembered = getattr(self, "_observed_sim_worker_settings", {})
+        settings = ask_observed_sim_worker(self, bot=bot, initial=remembered.get(bot))
         if settings is None or self._ui_dispatch_closed:
             return
         worker = getattr(self, "_observed_sim_worker", None)
@@ -1757,9 +1781,9 @@ class ObsidianApp(ctk.CTk):
                 self._observed_sim_worker = worker
             worker.start(settings)
         except (OSError, RuntimeError, ValueError) as exc:
-            messagebox.showerror("FUTURES SIM worker", str(exc), parent=self)
+            messagebox.showerror(f"{bot} SIM worker", str(exc), parent=self)
             return
-        self._observed_sim_worker_settings = dict(settings)
+        self._observed_sim_worker_settings = {**remembered, bot: dict(settings)}
         self.training_panel.set_observed_worker_active(True)
         self._refresh_training_status()
 
@@ -1778,16 +1802,16 @@ class ObsidianApp(ctk.CTk):
                 stopped = False
 
             def publish():
-                if not stopped:
-                    self.status_text.set("FUTURES SIM worker did not stop. Retry before updating.")
+                if not stopped and worker.snapshot()["state"] == "stop_unconfirmed":
+                    self.status_text.set("SIM training worker did not stop. Retry before updating.")
                 self._refresh_training_status()
 
             self.post_ui(publish)
 
         try:
-            _start_critical_worker(self, stop, name="stop-futures-sim-worker")
+            _start_critical_worker(self, stop, name="stop-observed-sim-worker")
         except RuntimeError:
-            self.status_text.set("FUTURES SIM worker stop could not be started.")
+            self.status_text.set("SIM training worker stop could not be started.")
 
     def _refresh_training_status(self):
         """Bounded read-only I/O off Tcl's event thread; never start training."""
@@ -1830,6 +1854,7 @@ class ObsidianApp(ctk.CTk):
             except Exception:
                 status = None
             worker = getattr(self, "_observed_sim_worker", None)
+            worker_target = worker.stop_target() if worker is not None else None
             if worker is not None:
                 try:
                     worker_snapshot = worker.snapshot()
@@ -1841,6 +1866,11 @@ class ObsidianApp(ctk.CTk):
 
             def publish():
                 self._training_status_busy = False
+                current_worker = getattr(self, "_observed_sim_worker", None)
+                if (current_worker is not worker
+                        or worker is not None and worker.stop_target() is not worker_target):
+                    self._refresh_training_status()
+                    return
                 self.training_panel.set_cards(cards)
                 if research_snapshot is not None:
                     self.training_panel.set_research_state(research_snapshot)
@@ -5595,6 +5625,10 @@ class ObsidianApp(ctk.CTk):
             if changed:
                 button.configure(**changed)
 
+        def set_changed(variable, value):
+            if variable.get() != value:
+                variable.set(value)
+
         now_ts = time.time()
         now_monotonic = time.monotonic()
         # Share a soft wall-clock budget across cards. Rotate the first card so
@@ -5716,21 +5750,20 @@ class ObsidianApp(ctk.CTk):
                         else {}
                     )
                     run_id = str(getattr(self.bots[bot], "run_id", "") or "")
-                    if str(rs.get("run_id") or "") == run_id:
+                    if run_id and str(rs.get("run_id") or "") == run_id:
                         stale_age = _runtime_monotonic_age(rs)
                         runtime_status_value = str(
                             rs.get("status") or "starting"
                         ).strip().lower()
-                        status_label = runtime_status_value.title()
-                        build = str(rs.get("build_id") or "")
-                        if build and build != "unknown":
-                            status_label += f" - {build[:8]}"
                         runtime_sim = _runtime_simulation_flag(rs)
                         if (runtime_sim is not None
                                 and stale_age is not None
                                 and -5.0 <= stale_age <= 45.0):
                             _is_sim = runtime_sim
                             runtime_mode_label = "SIM" if runtime_sim else "LIVE"
+                        status_label = _runtime_card_status_label(
+                            bot, rs, runtime_status_value, live_verified=runtime_mode_label == "LIVE",
+                        )
                         if stale_age is not None and stale_age > 45.0:
                             status_label = f"Stale {int(stale_age)}s"
                     else:
@@ -5738,9 +5771,8 @@ class ObsidianApp(ctk.CTk):
                 except Exception:
                     status_label = "Active"
                 # Health-at-a-glance: green = running LIVE, cyan = running SIM.
-                card["status"].set("Active - MODE UNKNOWN")
                 try:
-                    card["status"].set(
+                    set_changed(card["status"],
                         status_label + " - " + (runtime_mode_label or "MODE UNKNOWN"))
                     self._set_card_led_color(
                         card,
@@ -5772,16 +5804,16 @@ class ObsidianApp(ctk.CTk):
                     if external_sim is not None:
                         _is_sim = external_sim
                         runtime_mode_label = "SIM" if external_sim else "LIVE"
-                    status_label = str(external_rs.get("status") or "running").title()
-                    build = str(external_rs.get("build_id") or "")
-                    if build and build != "unknown":
-                        status_label += f" - {build[:8]}"
-                    card["status"].set(
+                    status_label = _runtime_card_status_label(
+                        bot, external_rs, str(external_rs.get("status") or "running").strip().lower(),
+                        live_verified=external_sim is False,
+                    )
+                    set_changed(card["status"],
                         f"External {status_label} - "
                         f"{runtime_mode_label or 'MODE UNKNOWN'}")
                     self._set_card_led_color(card, COLORS["warning"])
                 except Exception:
-                    card["status"].set("External Active")
+                    set_changed(card["status"], "External Active")
                 configure_changed(card["start_btn"], state="disabled",
                                               fg_color=COLORS["border"],
                                               border_width=2,
@@ -5867,41 +5899,40 @@ class ObsidianApp(ctk.CTk):
             stats = cache.get("stats", {}).get(bot, {"pnl": None, "total": None, "wr": None,
                                                           "today_pnl": None, "today_cnt": None})
             if metrics_error:
-                card["pnl_var"].set(
+                set_changed(card["pnl_var"],
                     "STATE ERR" if cache.get("metrics_error_scope") == "bot"
                     else "DB ERR"
                 )
                 configure_changed(card["pnl_lbl"], text_color=COLORS["warning"])
-                card["total_var"].set("--")
-                card["today_var"].set("--")
+                set_changed(card["total_var"], "--")
+                set_changed(card["today_var"], "--")
                 if card.get("today_observed_var") is not None:
-                    card["today_observed_var"].set("")
-                card["wr_var"].set("")
-                card["open_var"].set(
+                    set_changed(card["today_observed_var"], "")
+                set_changed(card["wr_var"], "")
+                set_changed(card["open_var"],
                     str(_ui_nonnegative_int(cache.get("open", {}).get(bot)))
                     if cache.get("metrics_error_scope") == "bot" else "--"
                 )
             else:
                 pnl_text, pnl_color = _ui_pnl_presentation(stats.get("pnl"))
-                card["pnl_var"].set(pnl_text)
+                set_changed(card["pnl_var"], pnl_text)
                 configure_changed(card["pnl_lbl"], text_color=pnl_color)
                 position_count = _ui_position_total([stats])
-                card["total_var"].set("OFFEN" if position_count is None else str(position_count))
+                set_changed(card["total_var"], "OFFEN" if position_count is None else str(position_count))
                 today_text, _today_color = _ui_today_presentation(bot, stats, cache)
-                card["today_var"].set(today_text)
+                set_changed(card["today_var"], today_text)
                 if card.get("today_observed_var") is not None:
-                    card["today_observed_var"].set(_ui_observed_day_caption(bot, stats, cache))
+                    set_changed(card["today_observed_var"], _ui_observed_day_caption(bot, stats, cache))
                 win_rate = _ui_finite_float(stats.get("wr"), default=None)
                 if position_count is not None and position_count > 0 and win_rate is not None:
-                    card["wr_var"].set(f"{win_rate:.0f}%")
+                    set_changed(card["wr_var"], f"{win_rate:.0f}%")
                 else:
-                    card["wr_var"].set("OFFEN" if position_count is None or win_rate is None else "")
-                card["open_var"].set(str(_ui_nonnegative_int(
-                    cache.get("open", {}).get(bot))))
+                    set_changed(card["wr_var"], "OFFEN" if position_count is None or win_rate is None else "")
+                set_changed(card["open_var"], str(_ui_nonnegative_int(cache.get("open", {}).get(bot))))
 
             #  Sparkline (PnL-Trend) aktualisieren 
             try:
-                spark_vals = cache.get("sparkline", {}).get(bot, [])
+                spark_vals = [] if metrics_error else cache.get("sparkline", {}).get(bot, [])
                 card["sparkline"].set_values(spark_vals)
             except Exception:
                 pass
@@ -5916,20 +5947,20 @@ class ObsidianApp(ctk.CTk):
                 avg_win  = stats.get("avg_win", 0.0)
                 avg_loss = stats.get("avg_loss", 0.0)
                 if metrics_error:
-                    card["payoff_var"].set("")
+                    set_changed(card["payoff_var"], "")
                     configure_changed(card["payoff_lbl"], text_color=COLORS["warning"])
-                    card["payoff_detail"].set(
+                    set_changed(card["payoff_detail"],
                         "State unverified" if cache.get("metrics_error_scope") == "bot"
                         else "DB read failed"
                     )
                 elif any(stats.get(key) is None for key in ("total", "wr", "payoff", "avg_win", "avg_loss")):
-                    card["payoff_var"].set("OFFEN")
+                    set_changed(card["payoff_var"], "OFFEN")
                     configure_changed(card["payoff_lbl"], text_color=COLORS["warning"])
-                    card["payoff_detail"].set("Zuordnung offen")
+                    set_changed(card["payoff_detail"], "Zuordnung offen")
                 elif stats["total"] > 0 and avg_loss == 0:
-                    card["payoff_var"].set("N/A")
+                    set_changed(card["payoff_var"], "N/A")
                     configure_changed(card["payoff_lbl"], text_color=COLORS["text_dim"])
-                    card["payoff_detail"].set(
+                    set_changed(card["payoff_detail"],
                         f"+{avg_win:.2f} (0 Loss)" if avg_win > 0
                         else "No loss sample")
                 elif stats["total"] > 0:
@@ -5942,21 +5973,21 @@ class ObsidianApp(ctk.CTk):
                         pcol = COLORS["warning"]
                     else:
                         pcol = COLORS["danger"]
-                    card["payoff_var"].set(f"{payoff:.2f}")
+                    set_changed(card["payoff_var"], f"{payoff:.2f}")
                     configure_changed(card["payoff_lbl"], text_color=pcol)
                     # Detail-Zeile: nur die Seiten zeigen, die Daten haben
                     if avg_win > 0 and avg_loss < 0:
-                        card["payoff_detail"].set(f"+{avg_win:.2f}/{avg_loss:.2f}")
+                        set_changed(card["payoff_detail"], f"+{avg_win:.2f}/{avg_loss:.2f}")
                     elif avg_loss < 0:
-                        card["payoff_detail"].set(f"{avg_loss:.2f} (0 Wins)")
+                        set_changed(card["payoff_detail"], f"{avg_loss:.2f} (0 Wins)")
                     elif avg_win > 0:
-                        card["payoff_detail"].set(f"+{avg_win:.2f} (0 Loss)")
+                        set_changed(card["payoff_detail"], f"+{avg_win:.2f} (0 Loss)")
                     else:
-                        card["payoff_detail"].set("")
+                        set_changed(card["payoff_detail"], "")
                 else:
-                    card["payoff_var"].set("")
+                    set_changed(card["payoff_var"], "")
                     configure_changed(card["payoff_lbl"], text_color=COLORS["text_dim"])
-                    card["payoff_detail"].set("")
+                    set_changed(card["payoff_detail"], "")
             except Exception:
                 pass
 
@@ -5964,14 +5995,14 @@ class ObsidianApp(ctk.CTk):
             unr_val = _ui_finite_float(cache.get("unrealized", {}).get(bot))
             open_count = _ui_nonnegative_int(cache.get("open", {}).get(bot))
             if metrics_error:
-                card["unr_var"].set("--")
+                set_changed(card["unr_var"], "--")
                 configure_changed(card["unr_lbl"], text_color=COLORS["warning"])
             elif open_count == 0:
-                card["unr_var"].set("")
+                set_changed(card["unr_var"], "")
                 configure_changed(card["unr_lbl"], text_color=COLORS["text_muted"])
             else:
                 sign = "+" if unr_val >= 0 else ""
-                card["unr_var"].set(f"{sign}{unr_val:.2f}")
+                set_changed(card["unr_var"], f"{sign}{unr_val:.2f}")
                 unr_color = (COLORS["success"] if unr_val > 0
                               else COLORS["danger"] if unr_val < 0
                               else COLORS["text_muted"])
@@ -6579,6 +6610,9 @@ class ObsidianApp(ctk.CTk):
                     pass
                 return False
         try:
+            observed_worker = getattr(self, "_observed_sim_worker", None)
+            if observed_worker is not None and observed_worker.stop() is not True:
+                raise RuntimeError("the SIM training worker still needs a confirmed stop")
             registry = getattr(self, "tool_processes", None)
             if registry is not None and registry.stop_all() is not True:
                 raise RuntimeError("at least one launcher tool is still running")

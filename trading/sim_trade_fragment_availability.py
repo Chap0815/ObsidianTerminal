@@ -44,20 +44,25 @@ def _trade_id(value):
     return value
 
 
-def read_trade_fragment_facts(connection, trade_id, *, bot_name="FUTURES (SIM)"):
-    """Read one stable row in the caller's exact journal namespace."""
-    if type(bot_name) is not str or bot_name not in ("FUTURES (SIM)", "CROSS (SIM)"):
-        raise ValueError("trade fragment scope is unsupported")
+def read_bounded_trade_fragment_row(connection, trade_id, fields):
     identity = _trade_id(trade_id)
-    lengths = [f"COALESCE(length(CAST({field} AS BLOB)),0)" for field in TRADE_FIELDS]
+    lengths = [f"COALESCE(length(CAST({field} AS BLOB)),0)" for field in fields]
     bounds = " AND ".join(f"{length}<=?" for length in lengths)
-    sql = ("SELECT " + ",".join(TRADE_FIELDS) + " FROM trades WHERE id=? AND "
+    sql = ("SELECT " + ",".join(fields) + " FROM main.trades WHERE id=? AND "
            + bounds + " AND (" + "+".join(lengths) + ")<=? LIMIT 2")
     cursor = connection.execute(sql, (identity, *([MAX_FIELD_BYTES] * len(lengths)), MAX_FRAGMENT_BYTES))
     rows = cursor.fetchmany(2)
     if len(rows) != 1:
         raise ValueError("trade fragment is missing or exceeds read budget")
-    row = dict(zip(TRADE_FIELDS, rows[0]))
+    return dict(zip(fields, rows[0], strict=True))
+
+
+def read_trade_fragment_facts(connection, trade_id, *, bot_name="FUTURES (SIM)"):
+    """Read one stable row in the caller's exact journal namespace."""
+    if type(bot_name) is not str or bot_name not in ("FUTURES (SIM)", "CROSS (SIM)"):
+        raise ValueError("trade fragment scope is unsupported")
+    identity = _trade_id(trade_id)
+    row = read_bounded_trade_fragment_row(connection, identity, TRADE_FIELDS)
     if (_trade_id(row["id"]) != identity or row["bot_name"] != bot_name
             or type(row["is_sim"]) is not int or row["is_sim"] != 1
             or type(row["is_futures"]) is not int or row["is_futures"] != 1

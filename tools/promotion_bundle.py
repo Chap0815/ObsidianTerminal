@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
+import math
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
 from tools.simulation_workspace import _read_json as _read_workspace_json
-from tools.simulation_workspace import ReproducibleRun, canonical_evidence_sha256
-from trading.file_paths import checked_path
+from tools.simulation_workspace import RUN_SCHEMA_VERSION, ReproducibleRun, canonical_evidence_sha256
+from trading.file_paths import checked_path, io_path
 from trading.promotion_assembly import (
+    FRAGMENT_SCHEMA,
     assemble_promotion_envelope,
     verify_promotion_envelope,
     verify_promotion_fragment,
@@ -23,7 +27,8 @@ from trading.promotion_producers import load_forward_shadow_promotion_artifact
 MAX_PROMOTION_SOURCE_BYTES = 16 * 1024 * 1024
 MAX_PROMOTION_BUNDLE_BYTES = 16 * 1024 * 1024
 MAX_PROMOTION_APPLY_ARTIFACT_BYTES = 40 * 1024 * 1024
-OPTIMIZER_PROMOTION_ARTIFACT_SCHEMA = 1
+OPTIMIZER_PROMOTION_ARTIFACT_SCHEMA = 2
+PROMOTION_BUNDLE_SCHEMA = 5
 PROMOTION_APPLY_ARTIFACT_SCHEMA = 1
 PROMOTION_APPLY_ARTIFACT_KIND = "optimizer_promotion_apply"
 
@@ -127,12 +132,79 @@ def _load_unique_json_object(
     return value
 
 
+def _verify_optimizer_grid_scope(payload: dict, raw_inputs: dict) -> None:
+    from tools.optimizer import (
+        FULL_SPACE, MAX_PBO_CSCV_FOLDS, MIN_PBO_TIME_BLOCKS, PBO_ROUNDING_STRESS_POLICY, QUICK_SPACE,
+        _optimizer_time_number,
+    )
+
+    grid = payload.get("optimizer_grid_scope")
+    if type(grid) is not dict or set(grid) != {
+        "run_spec", "evaluated_grid_sha256", "selected_candidate_index", "diagnostics_sha256",
+    }:
+        raise ValueError("optimizer artifact lacks its planned candidate grid evidence")
+    spec = grid["run_spec"]
+    if (type(spec) is not dict or spec.get("schema_version") != RUN_SCHEMA_VERSION
+            or canonical_evidence_sha256(spec) != payload["reproducible_run_id"]
+            or spec.get("dataset_fingerprint") != payload["dataset_fingerprint"]):
+        raise ValueError("optimizer grid is not bound to its reproducible run")
+    config = spec.get("config")
+    plan = config.get("evaluation_plan") if type(config) is dict else None
+    if (type(plan) is not dict or plan.get("status") != "PLANNED"
+            or config.get("strategy") != payload["strategy"]):
+        raise ValueError("optimizer run has no matching planned grid")
+    planned = plan.get("ordered_grid_sha256")
+    strategy = config["strategy"]
+    maximum_candidates = max((math.prod(map(len, space[strategy].values()))
+                              for space in (FULL_SPACE, QUICK_SPACE) if strategy in space), default=0)
+    if (type(planned) is not list or not 2 <= len(planned) <= maximum_candidates
+            or any(type(item) is not str or re.fullmatch(r"[a-f0-9]{64}", item) is None for item in planned)
+            or len(set(planned)) != len(planned)
+            or canonical_evidence_sha256(planned) != grid["evaluated_grid_sha256"]):
+        raise ValueError("optimizer evaluated grid differs from the planned grid")
+    index = grid["selected_candidate_index"]
+    if (type(index) is not int or not 0 <= index < len(planned)
+            or planned[index] != payload["optimizer_candidate_fingerprint"]):
+        raise ValueError("optimizer selected candidate differs from the grid")
+    dsr, pbo = raw_inputs["dsr"], raw_inputs["pbo"]
+    if (type(dsr) is not dict or type(pbo) is not dict
+            or type(dsr.get("n_trials")) is not int or dsr["n_trials"] != len(planned)
+            or type(pbo.get("config_count")) is not int or pbo["config_count"] != len(planned)):
+        raise ValueError("optimizer diagnostic candidate scopes differ from the planned grid")
+    stress = plan.get("pbo_rounding_stress")
+    if (stress not in (None, PBO_ROUNDING_STRESS_POLICY)
+            or ("rounding_stress" in pbo) != (stress is not None)):
+        raise ValueError("optimizer PBO rounding stress differs from the planned grid")
+    splits = spec.get("splits")
+    folds = splits.get("validation_folds") if type(splits) is dict else None
+    minimum_blocks = plan.get("pbo_minimum_blocks")
+    if (type(folds) is not list or len(folds) < 2
+            or any(type(fold) is not dict or set(fold) != {"start", "end", "timestamps"} for fold in folds)
+            or type(minimum_blocks) is not int or minimum_blocks != MIN_PBO_TIME_BLOCKS
+            or type(pbo.get("fold_count")) is not int
+            or pbo["fold_count"] > MAX_PBO_CSCV_FOLDS
+            or pbo["fold_count"] != len(folds) * math.ceil(minimum_blocks / len(folds))):
+        raise ValueError("optimizer PBO block count differs from the planned validation folds")
+    previous_end = None
+    for fold in folds:
+        start, end = (_optimizer_time_number(fold[key]) for key in ("start", "end"))
+        if (start is None or end is None or start >= end or (previous_end is not None and start <= previous_end)
+                or type(fold["timestamps"]) is not int or fold["timestamps"] < 2):
+            raise ValueError("optimizer planned validation folds must be ordered and nonoverlapping")
+        previous_end = end
+    if canonical_evidence_sha256({"dsr": dsr, "pbo": pbo}) != grid["diagnostics_sha256"]:
+        raise ValueError("optimizer diagnostics differ from the evaluated grid evidence")
+
+
 def extract_optimizer_fragment(payload: Any) -> dict:
     if type(payload) is not dict:
         raise ValueError("optimizer artifact must be an object")
     fragment = verify_promotion_fragment(payload.get("optimizer_promotion_fragment"))
     params = payload.get("optimizer_candidate_params")
     raw_inputs = payload.get("optimizer_promotion_inputs")
+    expected_inputs = {"dsr", "pbo", "monte_carlo", "sensitivity"}
+    if fragment["fragment_schema"] == 1:
+        expected_inputs.add("outlier")
     if (
         type(payload.get("optimizer_artifact_schema")) is not int
         or payload.get("optimizer_artifact_schema")
@@ -143,8 +215,7 @@ def extract_optimizer_fragment(payload: Any) -> dict:
         or payload.get("optimizer_promotion_fragment_error") is not None
         or type(params) is not dict
         or type(raw_inputs) is not dict
-        or set(raw_inputs)
-        != {"dsr", "pbo", "outlier", "monte_carlo", "sensitivity"}
+        or set(raw_inputs) != expected_inputs
         or canonical_evidence_sha256(params)
         != payload.get("optimizer_candidate_fingerprint")
         or fragment["source_type"] != "optimizer"
@@ -155,6 +226,7 @@ def extract_optimizer_fragment(payload: Any) -> dict:
         != payload.get("optimizer_candidate_fingerprint")
     ):
         raise ValueError("optimizer fragment provenance does not match its artifact")
+    _verify_optimizer_grid_scope(payload, raw_inputs)
     from tools.optimizer import build_optimizer_promotion_fragment
 
     try:
@@ -163,6 +235,7 @@ def extract_optimizer_fragment(payload: Any) -> dict:
             run_id=payload.get("reproducible_run_id"),
             dataset_fingerprint=payload.get("dataset_fingerprint"),
             candidate_fingerprint=payload.get("optimizer_candidate_fingerprint"),
+            fragment_schema=fragment["fragment_schema"],
             **raw_inputs,
         )
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
@@ -174,7 +247,12 @@ def extract_optimizer_fragment(payload: Any) -> dict:
 
 def load_optimizer_fragment(source: str | Path) -> dict:
     payload = load_optimizer_promotion_artifact(source)
-    return extract_optimizer_fragment(payload)
+    fragment = payload["optimizer_promotion_fragment"]
+    if fragment["fragment_schema"] != FRAGMENT_SCHEMA:
+        raise ValueError("legacy optimizer fragment is research-only")
+    _verify_optimizer_checkpoint_grid(payload)
+    _verify_optimizer_holdout(payload)
+    return fragment
 
 
 def load_optimizer_promotion_artifact(source: str | Path) -> dict:
@@ -185,6 +263,239 @@ def load_optimizer_promotion_artifact(source: str | Path) -> dict:
     )
     extract_optimizer_fragment(payload)
     return payload
+
+
+def _optimizer_evidence_period(period) -> tuple[float, float]:
+    from tools.optimizer import _optimizer_time_number
+
+    if (type(period) is not dict or set(period) != {"start", "end", "timestamps"}
+            or type(period["timestamps"]) is not int or period["timestamps"] < 2):
+        raise ValueError("optimizer evidence period is incomplete")
+    start, end = (_optimizer_time_number(period[key]) for key in ("start", "end"))
+    if start is None or end is None or start >= end:
+        raise ValueError("optimizer evidence period is invalid")
+    return start, end
+
+
+def _optimizer_positions_within_period(positions: list[dict], bounds: tuple[float, float]) -> bool:
+    from tools.optimizer import _optimizer_time_number
+
+    start, end = bounds
+    for position in positions:
+        entry = _optimizer_time_number(position.get("entry_time"))
+        exit_time = _optimizer_time_number(position.get("exit_time"))
+        if entry is None or exit_time is None or not start <= entry <= exit_time <= end:
+            return False
+    return True
+
+
+def _optimizer_sensitivity_plan(root: Path, payload: dict) -> tuple[list, str]:
+    from tools.optimizer import _finite_optimizer_number, _sensitivity_variants
+
+    scope = payload["optimizer_grid_scope"]
+    config = scope["run_spec"]["config"]
+    plan = config["evaluation_plan"]
+    axes = plan.get("parameter_axis_order")
+    raw_space = config.get("parameter_space")
+    if (config.get("do_sensitivity") is not True or type(axes) is not list or not axes
+            or any(type(axis) is not str for axis in axes) or type(raw_space) is not dict
+            or len(axes) != len(raw_space) or set(axes) != set(raw_space)):
+        raise ValueError("optimizer run lacks its registered sensitivity axes")
+    space = {axis: raw_space[axis] for axis in axes}
+    if any(type(values) is not list or not values or any(_finite_optimizer_number(value) is None for value in values)
+           or len(set(values)) != len(values) for values in space.values()):
+        raise ValueError("optimizer sensitivity axes contain invalid grid values")
+
+    selected = payload["optimizer_candidate_params"]
+    fixed = {key: value for key, value in selected.items() if key not in space}
+    planned = plan["ordered_grid_sha256"]
+    if (math.prod(len(values) for values in space.values()) != len(planned)
+            or any(canonical_evidence_sha256({**fixed, **dict(zip(axes, values, strict=True))}) != expected
+                   for expected, values in zip(planned, itertools.product(*space.values()), strict=True))):
+        raise ValueError("optimizer registered sensitivity axes differ from its complete grid")
+
+    saved = _read_workspace_json(root / "evaluation_plans" / "sensitivity.json")
+    body = ReproducibleRun._verify_evidence(saved, label="optimizer sensitivity plan")
+    controls = body.get("controls")
+    if (body != {"kind": "optimizer_evaluation_plan_v1", "status": "PLANNED",
+                 "run_id": payload["reproducible_run_id"], "stage": "sensitivity", "controls": controls}
+            or type(controls) is not dict or set(controls) != {"scope", "source", "candidates"}
+            or controls["scope"] != "tuning" or controls["source"] != "grid_checkpoints"):
+        raise ValueError("optimizer sensitivity plan is not bound to the tuning grid")
+    candidates = controls["candidates"]
+    if type(candidates) is not list or not 1 <= len(candidates) <= min(3, len(planned)):
+        raise ValueError("optimizer sensitivity plan has an invalid candidate roster")
+    seen = set()
+    for index, row in enumerate(candidates):
+        if type(row) is not dict or set(row) != {"base", "variants"} or type(row["base"]) is not dict:
+            raise ValueError("optimizer sensitivity plan contains an invalid candidate")
+        base = row["base"]
+        fingerprint = canonical_evidence_sha256(base)
+        if fingerprint not in planned or fingerprint in seen or (index == 0 and fingerprint != planned[scope["selected_candidate_index"]]):
+            raise ValueError("optimizer sensitivity plan does not match its planned candidates")
+        seen.add(fingerprint)
+        variants = [variant[-1] for variant in _sensitivity_variants(base, space)]
+        if canonical_evidence_sha256(row["variants"]) != canonical_evidence_sha256(variants):
+            raise ValueError("optimizer sensitivity plan does not contain the complete ordered neighbors")
+    return list(_sensitivity_variants(selected, space)), saved["evidence_sha256"]
+
+
+def _optimizer_checkpoint_evidence(payload: dict) -> tuple[str, str]:
+    from tools.optimizer import (
+        OPTIMIZER_MONTE_CARLO_RUNS, _grid_diagnostics_from_ordered_records, _optimizer_checkpoint_monte_carlo,
+        _sensitivity_checkpoint_net, _sensitivity_from_grid,
+    )
+
+    root_value = payload.get("optimizer_run_root")
+    if (type(root_value) is not str or root_value.replace("\\", "/").startswith("//")
+            or not Path(root_value).is_absolute()):
+        raise ValueError("optimizer promotion requires a local absolute checkpoint run path")
+    root = checked_path(root_value, label="optimizer checkpoint run")
+    run_id = payload["reproducible_run_id"]
+    scope = payload["optimizer_grid_scope"]
+    spec = scope["run_spec"]
+    manifest = _read_workspace_json(root / "run_manifest.json")
+    if (root.name != run_id or manifest.get("run_id") != run_id
+            or canonical_evidence_sha256(manifest.get("run_spec")) != run_id):
+        raise ValueError("optimizer checkpoint run identity differs")
+
+    evaluation_plan = spec["config"]["evaluation_plan"]
+    seeds = spec.get("seeds")
+    seed = seeds.get("optimizer") if type(seeds) is dict else None
+    runs = evaluation_plan.get("monte_carlo_runs")
+    if type(seed) is not int or type(runs) is not int or runs != OPTIMIZER_MONTE_CARLO_RUNS:
+        raise ValueError("optimizer run lacks its registered Monte Carlo controls")
+    tune_bounds = _optimizer_evidence_period(spec["splits"].get("train_validation"))
+    selected_index = scope["selected_candidate_index"]
+    digests = []
+    planned = evaluation_plan["ordered_grid_sha256"]
+    variants, sensitivity_plan_digest = _optimizer_sensitivity_plan(root, payload)
+    sensitivity_candidates = {canonical_evidence_sha256(variant[-1]) for variant in variants}
+    sensitivity_candidates.add(planned[selected_index])
+    sensitivity_nets = {}
+
+    def ordered_records():
+        for index, candidate in enumerate(planned):
+            checkpoint = _read_workspace_json(root / "checkpoints" / f"{index:08d}.json")
+            sealed = ReproducibleRun._verify_evidence(checkpoint, label=f"optimizer checkpoint {index}")
+            record = sealed.get("record")
+            if (sealed.get("run_id") != run_id or type(sealed.get("candidate_index")) is not int
+                    or sealed["candidate_index"] != index or sealed.get("params_hash") != candidate
+                    or type(record) is not dict or type(record.get("candidate_index")) is not int
+                    or record["candidate_index"] != index or type(record.get("params")) is not dict
+                    or canonical_evidence_sha256(record["params"]) != candidate):
+                raise ValueError(f"optimizer checkpoint {index} differs from the planned candidate")
+            if index == selected_index:
+                stats = record.get("stats")
+                monte_carlo = _optimizer_checkpoint_monte_carlo(stats, seed=seed)
+                expected = payload["optimizer_promotion_inputs"]["monte_carlo"]
+                if (monte_carlo["evidence_valid"] is not True
+                        or canonical_evidence_sha256(monte_carlo) != canonical_evidence_sha256(expected)):
+                    raise ValueError("optimizer monte_carlo differs from the selected position checkpoint")
+                if not _optimizer_positions_within_period(stats["closed_positions"], tune_bounds):
+                    raise ValueError("optimizer Monte Carlo positions fall outside the registered tuning period")
+            if candidate in sensitivity_candidates:
+                stats = record.get("stats")
+                net = _sensitivity_checkpoint_net(stats)
+                if net is None or not _optimizer_positions_within_period(stats["closed_positions"], tune_bounds):
+                    raise ValueError("optimizer sensitivity lacks booked positions in its registered tuning period")
+                sensitivity_nets[candidate] = net
+            digests.append(checkpoint["evidence_sha256"])
+            yield record
+
+    periods = [[fold["start"], fold["end"]] for fold in spec["splits"]["validation_folds"]]
+    dsr, pbo = _grid_diagnostics_from_ordered_records(ordered_records(), selected_index, periods)
+    if evaluation_plan.get("pbo_rounding_stress") is None:
+        pbo.pop("rounding_stress", None)
+    if canonical_evidence_sha256({"dsr": dsr, "pbo": pbo}) != scope["diagnostics_sha256"]:
+        raise ValueError("optimizer diagnostics differ from the source checkpoints")
+    sensitivity = _sensitivity_from_grid(payload["optimizer_candidate_params"], variants, sensitivity_nets)
+    if canonical_evidence_sha256(sensitivity) != canonical_evidence_sha256(payload["optimizer_promotion_inputs"]["sensitivity"]):
+        raise ValueError("optimizer sensitivity differs from the planned tuning checkpoints")
+    return canonical_evidence_sha256(digests), sensitivity_plan_digest
+
+
+def _verify_optimizer_checkpoint_grid(payload: dict) -> None:
+    expected = payload.get("optimizer_checkpoint_grid_sha256")
+    if type(expected) is not str or re.fullmatch(r"[a-f0-9]{64}", expected) is None:
+        raise ValueError("optimizer artifact lacks its source checkpoint grid")
+    expected_plan = payload.get("optimizer_sensitivity_plan_sha256")
+    if type(expected_plan) is not str or re.fullmatch(r"[a-f0-9]{64}", expected_plan) is None:
+        raise ValueError("optimizer artifact lacks its original sensitivity plan commitment")
+    grid, plan = _optimizer_checkpoint_evidence(payload)
+    if grid != expected:
+        raise ValueError("optimizer artifact differs from its source checkpoint grid")
+    if plan != expected_plan:
+        raise ValueError("optimizer artifact differs from its original sensitivity plan")
+
+
+def _optimizer_final_holdout_directory(run_root: Path, strategy: str, dataset_fingerprint: str) -> Path:
+    scope = canonical_evidence_sha256({"strategy": strategy, "dataset_fingerprint": dataset_fingerprint})
+    return run_root.parent.parent / "final_holdouts" / scope
+
+
+def _optimizer_holdout_digest(payload: dict) -> str:
+    from tools.optimizer import _assess_final_holdout, _verified_position_nets
+
+    spec = payload["optimizer_grid_scope"]["run_spec"]
+    splits = spec["splits"]
+
+    start, end = _optimizer_evidence_period(splits.get("final_holdout"))
+    tune_start, tune_end = _optimizer_evidence_period(splits.get("train_validation"))
+    if tune_end >= start or any(fold_start < tune_start or fold_end > tune_end for fold_start, fold_end in
+                               map(_optimizer_evidence_period, splits["validation_folds"])):
+        raise ValueError("optimizer final holdout overlaps its tuning scope")
+
+    root = checked_path(payload["optimizer_run_root"], label="optimizer checkpoint run")
+    strategy, dataset = payload["strategy"], payload["dataset_fingerprint"]
+    directory = _optimizer_final_holdout_directory(root, strategy, dataset)
+    policy = _read_workspace_json(directory / "split_policy.json")
+    verified_policy = ReproducibleRun._verify_evidence(policy, label="optimizer split policy")
+    expected_policy = {
+        "kind": "optimizer_dataset_split_policy_v1",
+        "strategy": strategy, "dataset_fingerprint": dataset,
+        "splits": {key: splits[key] for key in ("train_validation", "final_holdout")},
+    }
+    if canonical_evidence_sha256(verified_policy) != canonical_evidence_sha256(expected_policy):
+        raise ValueError("optimizer final holdout differs from the reserved split policy")
+    subject = {"run_id": payload["reproducible_run_id"], "params_hash": payload["optimizer_candidate_fingerprint"]}
+    plan = _read_workspace_json(directory / "plan.json")
+    if ReproducibleRun._verify_evidence(plan, label="final holdout plan") != subject:
+        raise ValueError("final holdout was reserved for a different run or candidate")
+    result_path = directory / "result.json"
+    if not io_path(result_path).exists():
+        raise ValueError("final holdout evaluation was started without a durable result")
+    saved = _read_workspace_json(result_path)
+    outcome = ReproducibleRun._verify_evidence(saved, label="final holdout result")
+    result = outcome.pop("result", None)
+    if outcome != subject or type(result) is not dict:
+        raise ValueError("final holdout result differs from its plan")
+    assessment, passed = _assess_final_holdout(result)
+    if not assessment["holdout_evidence_valid"] or result.get("invalid_reason") is not None:
+        raise ValueError("optimizer final holdout lacks consistent booked results")
+    if _verified_position_nets(result) is None:
+        raise ValueError("optimizer final holdout fills do not reconcile with the position summary")
+    if not _optimizer_positions_within_period(result["closed_positions"], (start, end)):
+        raise ValueError("optimizer booked position falls outside its reserved holdout")
+    for key, value in assessment.items():
+        if key not in payload or canonical_evidence_sha256(payload[key]) != canonical_evidence_sha256(value):
+            raise ValueError(f"optimizer holdout claim differs from the booked result: {key}")
+    if payload.get("final_holdout_pass") is True and not passed:
+        raise ValueError("optimizer booked holdout does not meet the net, sample and cost stress requirements")
+    return canonical_evidence_sha256([record["evidence_sha256"] for record in (policy, plan, saved)])
+
+
+def _verify_optimizer_holdout(payload: dict, *, required: bool = False) -> None:
+    expected = payload.get("optimizer_holdout_sha256")
+    if required and (payload.get("final_holdout_pass") is not True or payload.get("deployment_validated") is not True):
+        raise ValueError("manual apply requires a passed optimizer final holdout")
+    if (not required and expected is None and payload.get("final_holdout_pass") is not True
+            and payload.get("holdout_evidence_valid") is not True):
+        return
+    if type(expected) is not str or re.fullmatch(r"[a-f0-9]{64}", expected) is None:
+        raise ValueError("optimizer artifact lacks its original final holdout evidence")
+    if _optimizer_holdout_digest(payload) != expected:
+        raise ValueError("optimizer artifact differs from its original final holdout evidence")
 
 
 def _read_validation_run_records(report: dict, cost_hash: str, profiles: dict) -> list[dict]:
@@ -361,6 +672,7 @@ def extract_validation_fragment(report: Any) -> dict:
             run_id=report.get("run_id"),
             dataset_fingerprint=dataset.get("dataset_fingerprint"),
             candidate_fingerprint=report.get("candidate_fingerprint"),
+            fragment_schema=fragment["fragment_schema"],
             **raw_inputs,
         )
     except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
@@ -370,21 +682,32 @@ def extract_validation_fragment(report: Any) -> dict:
     return fragment
 
 
-def load_validation_fragment(source: str | Path) -> dict:
-    report = _load_unique_json_object(
-        source,
+def _load_validation_artifact(source: str | Path) -> dict:
+    try:
+        path = checked_path(source, label="validation promotion artifact")
+    except ValueError as exc:
+        raise ValueError("validation promotion artifact must be a real file") from exc
+    return _load_unique_json_object(
+        path,
         maximum_bytes=MAX_PROMOTION_SOURCE_BYTES,
         label="validation promotion artifact",
     )
-    return extract_validation_fragment(report)
+
+
+def load_validation_fragment(source: str | Path) -> dict:
+    return extract_validation_fragment(_load_validation_artifact(source))
 
 
 def extract_forward_fragment(path: str | Path) -> dict:
-    artifact = load_forward_shadow_promotion_artifact(path)
-    fragment = verify_promotion_fragment(artifact["fragment"])
-    if fragment["source_type"] != "forward_shadow":
-        raise ValueError("forward artifact contains the wrong fragment source")
-    return fragment
+    return _load_forward_artifact(path)["fragment"]
+
+
+def _load_forward_artifact(source: str | Path) -> dict:
+    try:
+        path = checked_path(source, label="forward shadow promotion artifact")
+    except ValueError as exc:
+        raise ValueError("forward shadow promotion artifact must be a real file") from exc
+    return load_forward_shadow_promotion_artifact(path)
 
 
 def _canonical_bytes(value: Any) -> bytes:
@@ -510,6 +833,20 @@ def write_optimizer_promotion_artifact(
     """Verify and immutably persist one reproducible optimizer source artifact."""
     normalized = json.loads(_canonical_bytes(payload))
     extract_optimizer_fragment(normalized)
+    if "optimizer_run_root" in normalized:
+        digest, sensitivity_plan = _optimizer_checkpoint_evidence(normalized)
+        if normalized.get("optimizer_checkpoint_grid_sha256", digest) != digest:
+            raise ValueError("optimizer artifact differs from its source checkpoint grid")
+        normalized["optimizer_checkpoint_grid_sha256"] = digest
+        if normalized.get("optimizer_sensitivity_plan_sha256", sensitivity_plan) != sensitivity_plan:
+            raise ValueError("optimizer artifact differs from its original sensitivity plan")
+        normalized["optimizer_sensitivity_plan_sha256"] = sensitivity_plan
+        if (normalized.get("holdout_evidence_valid") is True or normalized.get("final_holdout_pass") is True
+                or "optimizer_holdout_sha256" in normalized):
+            digest = _optimizer_holdout_digest(normalized)
+            if normalized.get("optimizer_holdout_sha256", digest) != digest:
+                raise ValueError("optimizer artifact differs from its original final holdout evidence")
+            normalized["optimizer_holdout_sha256"] = digest
     _write_immutable_json(
         normalized,
         destination,
@@ -521,13 +858,17 @@ def write_optimizer_promotion_artifact(
 
 def _write_promotion_bundle(
     fragments: list[dict], destination: str | Path, *,
-    minimum_samples: int, manual_live_approval: bool,
+    minimum_samples: int, manual_live_approval: bool, optimizer_source_sha256: str,
+    optimizer_source_path: str, validation_source: dict, forward_source: dict,
 ) -> dict:
     envelope = assemble_promotion_envelope(
         fragments, minimum_samples=minimum_samples,
         manual_live_approval=manual_live_approval,
     )
-    artifact = {"artifact_schema": 1, "promotion_envelope": envelope}
+    artifact = {"artifact_schema": PROMOTION_BUNDLE_SCHEMA, "promotion_envelope": envelope,
+                "optimizer_source_sha256": optimizer_source_sha256, "optimizer_source_path": optimizer_source_path,
+                "validation_source": validation_source,
+                "forward_source": forward_source}
     _write_immutable_json(
         artifact,
         destination,
@@ -547,16 +888,34 @@ def write_promotion_bundle(
     manual_live_approval: bool,
 ) -> dict:
     """Verify all three source artifacts and atomically persist their envelope."""
+    optimizer_path = checked_path(optimizer_source, label="promotion optimizer artifact")
+    validation_path = checked_path(validation_source, label="promotion validation artifact")
+    forward_path = checked_path(forward_source, label="promotion forward shadow artifact")
+    if any(str(path).replace("\\", "/").startswith("//") for path in (optimizer_path, validation_path, forward_path)):
+        raise ValueError("promotion requires local optimizer, validation and forward shadow artifacts")
+    optimizer = load_optimizer_promotion_artifact(optimizer_path)
+    if optimizer["optimizer_promotion_fragment"]["fragment_schema"] != FRAGMENT_SCHEMA:
+        raise ValueError("legacy optimizer fragment is research-only")
+    _verify_optimizer_checkpoint_grid(optimizer)
+    _verify_optimizer_holdout(optimizer)
+    validation = _load_validation_artifact(validation_path)
+    validation_fragment = extract_validation_fragment(validation)
+    forward = _load_forward_artifact(forward_path)
+    _verify_forward_time_window(forward["raw_report"], validation, optimizer=optimizer)
     fragments = [
-        load_optimizer_fragment(optimizer_source),
-        load_validation_fragment(validation_source),
-        extract_forward_fragment(forward_source),
+        optimizer["optimizer_promotion_fragment"],
+        validation_fragment,
+        forward["fragment"],
     ]
     return _write_promotion_bundle(
         fragments,
         destination,
         minimum_samples=minimum_samples,
         manual_live_approval=manual_live_approval,
+        optimizer_source_sha256=canonical_evidence_sha256(optimizer),
+        optimizer_source_path=str(optimizer_path),
+        validation_source={"path": str(validation_path), "sha256": canonical_evidence_sha256(validation)},
+        forward_source={"path": str(forward_path), "sha256": canonical_evidence_sha256(forward)},
     )
 
 
@@ -569,37 +928,99 @@ def load_promotion_bundle(source: str | Path) -> dict:
     return _verify_promotion_bundle_artifact(artifact)
 
 
-def _verify_promotion_bundle_artifact(artifact: Any) -> dict:
-    if (
-        not isinstance(artifact, dict)
-        or set(artifact) != {"artifact_schema", "promotion_envelope"}
-        or type(artifact.get("artifact_schema")) is not int
-        or artifact["artifact_schema"] != 1
-    ):
+def _verify_promotion_bundle_artifact(artifact: Any, *, require_current: bool = False) -> dict:
+    if not isinstance(artifact, dict) or type(artifact.get("artifact_schema")) is not int:
         raise ValueError("promotion bundle structure is invalid")
-    rebuilt = verify_promotion_envelope(artifact.get("promotion_envelope"))
-    expected = {"artifact_schema": 1, "promotion_envelope": rebuilt}
+    schema = artifact["artifact_schema"]
+    if require_current and schema != PROMOTION_BUNDLE_SCHEMA:
+        raise ValueError("manual apply requires a bundle bound to its validation and forward shadow sources")
+    expected = {"artifact_schema": schema}
+    if schema in (2, 3, 4, PROMOTION_BUNDLE_SCHEMA):
+        optimizer_hash = artifact.get("optimizer_source_sha256")
+        if type(optimizer_hash) is not str or re.fullmatch(r"[a-f0-9]{64}", optimizer_hash) is None:
+            raise ValueError("promotion bundle lacks its optimizer source commitment")
+        expected["optimizer_source_sha256"] = optimizer_hash
+    elif schema != 1:
+        raise ValueError("promotion bundle structure is invalid")
+    if schema == PROMOTION_BUNDLE_SCHEMA or (schema == 4 and "optimizer_source_path" in artifact):
+        path = artifact.get("optimizer_source_path")
+        if type(path) is not str or path.replace("\\", "/").startswith("//") or not Path(path).is_absolute():
+            raise ValueError("promotion bundle optimizer source path is invalid")
+        expected["optimizer_source_path"] = path
+    reference_names = {3: ("validation_source",), 4: ("validation_source", "forward_source"),
+                       PROMOTION_BUNDLE_SCHEMA: ("validation_source", "forward_source")}
+    for name in reference_names.get(schema, ()):
+        reference = artifact.get(name)
+        if type(reference) is not dict or set(reference) != {"path", "sha256"}:
+            raise ValueError(f"promotion bundle lacks its {name.replace('_', ' ')} commitment")
+        path, digest = reference["path"], reference["sha256"]
+        if (type(path) is not str or path.replace("\\", "/").startswith("//") or not Path(path).is_absolute()
+                or type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}", digest) is None):
+            raise ValueError(f"promotion bundle {name.replace('_', ' ')} commitment is invalid")
+        expected[name] = reference
+    rebuilt = verify_promotion_envelope(artifact.get("promotion_envelope"), require_current=schema == PROMOTION_BUNDLE_SCHEMA)
+    expected["promotion_envelope"] = rebuilt
     if _canonical_bytes(artifact) != _canonical_bytes(expected):
         raise ValueError("promotion bundle does not match its sealed sources")
     return expected
+
+
+def _verify_bound_validation_fragment(bundle: dict) -> dict:
+    source = bundle["validation_source"]
+    validation = _load_validation_artifact(source["path"])
+    if canonical_evidence_sha256(validation) != source["sha256"]:
+        raise ValueError("promotion bundle is bound to a different validation source")
+    bundle_validation = next(fragment for fragment in bundle["promotion_envelope"]["source_fragments"]
+                             if fragment["source_type"] == "validation")
+    if _canonical_bytes(extract_validation_fragment(validation)) != _canonical_bytes(bundle_validation):
+        raise ValueError("promotion bundle validation differs from its original OOS positions")
+    return validation
+
+
+def _verify_forward_time_window(forward: dict, validation: dict, *, optimizer: dict) -> None:
+    latest_end = _optimizer_evidence_period(validation["splits"]["final_holdout"])[1]
+    splits = optimizer["optimizer_grid_scope"]["run_spec"]["splits"]
+    latest_end = max(latest_end, _optimizer_evidence_period(splits["train_validation"])[1])
+    if splits.get("final_holdout") is not None:
+        latest_end = max(latest_end, _optimizer_evidence_period(splits["final_holdout"])[1])
+    if forward["period_start"] <= latest_end:
+        raise ValueError("forward shadow must start after the optimizer and validation periods")
+
+
+def _verify_bound_forward_fragment(bundle: dict, validation: dict, *, optimizer: dict) -> None:
+    source = bundle["forward_source"]
+    forward = _load_forward_artifact(source["path"])
+    if canonical_evidence_sha256(forward) != source["sha256"]:
+        raise ValueError("promotion bundle is bound to a different forward shadow source")
+    bundle_forward = next(fragment for fragment in bundle["promotion_envelope"]["source_fragments"]
+                          if fragment["source_type"] == "forward_shadow")
+    if _canonical_bytes(forward["fragment"]) != _canonical_bytes(bundle_forward):
+        raise ValueError("promotion bundle forward shadow differs from its original raw report")
+    _verify_forward_time_window(forward["raw_report"], validation, optimizer=optimizer)
+
+
+def _verify_bound_optimizer_fragment(bundle: dict, optimizer: dict, *, require_holdout: bool) -> None:
+    if bundle["optimizer_source_sha256"] != canonical_evidence_sha256(optimizer):
+        raise ValueError("promotion bundle is bound to a different optimizer source")
+    bundle_optimizer = next(fragment for fragment in bundle["promotion_envelope"]["source_fragments"]
+                            if fragment["source_type"] == "optimizer")
+    if _canonical_bytes(extract_optimizer_fragment(optimizer)) != _canonical_bytes(bundle_optimizer):
+        raise ValueError("promotion bundle is bound to a different optimizer source")
+    _verify_optimizer_checkpoint_grid(optimizer)
+    _verify_optimizer_holdout(optimizer, required=require_holdout)
 
 
 def _build_promotion_apply_artifact(
     optimizer_source: dict, promotion_bundle: dict
 ) -> dict:
     normalized_optimizer = json.loads(_canonical_bytes(optimizer_source))
-    optimizer_fragment = extract_optimizer_fragment(normalized_optimizer)
     normalized_bundle = _verify_promotion_bundle_artifact(
-        json.loads(_canonical_bytes(promotion_bundle))
+        json.loads(_canonical_bytes(promotion_bundle)), require_current=True,
     )
+    _verify_bound_optimizer_fragment(normalized_bundle, normalized_optimizer, require_holdout=True)
     envelope = normalized_bundle["promotion_envelope"]
-    bundle_optimizer = next(
-        fragment
-        for fragment in envelope["source_fragments"]
-        if fragment["source_type"] == "optimizer"
-    )
-    if _canonical_bytes(optimizer_fragment) != _canonical_bytes(bundle_optimizer):
-        raise ValueError("promotion bundle is bound to a different optimizer source")
+    validation = _verify_bound_validation_fragment(normalized_bundle)
+    _verify_bound_forward_fragment(normalized_bundle, validation, optimizer=normalized_optimizer)
 
     from trading.profit_research_runner import check_promotion
 
@@ -733,7 +1154,7 @@ def _cli_summary(operation: str, artifact: dict) -> dict:
         "source_bundle_sha256": envelope["source_bundle_sha256"],
         "decision_input_sha256": envelope["decision_input_sha256"],
         "research_passed": decision["research_passed"],
-        "live_allowed": decision["live_allowed"],
+        "live_allowed": operation in {"finalize", "verify-apply"} and decision["live_allowed"],
         "deployment_performed": decision["deployment_performed"],
     }
 
@@ -799,6 +1220,12 @@ def main(argv: list[str] | None = None) -> int:
             summary = _cli_summary(args.command, artifact)
         elif args.command == "verify":
             artifact = load_promotion_bundle(args.bundle)
+            if artifact["artifact_schema"] == PROMOTION_BUNDLE_SCHEMA:
+                optimizer_path = checked_path(artifact["optimizer_source_path"], label="promotion optimizer artifact")
+                optimizer = load_optimizer_promotion_artifact(optimizer_path)
+                _verify_bound_optimizer_fragment(artifact, optimizer, require_holdout=False)
+                validation = _verify_bound_validation_fragment(artifact)
+                _verify_bound_forward_fragment(artifact, validation, optimizer=optimizer)
             summary = _cli_summary(args.command, artifact)
         elif args.command == "finalize":
             result = write_promotion_apply_artifact(

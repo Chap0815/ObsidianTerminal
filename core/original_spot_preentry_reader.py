@@ -96,6 +96,41 @@ def _evidence(result):
         namespace_identity_ref_sha256=result['namespace_identity_sha256'])
 
 
+def _check_regime_cache_joins(nodes, receipt_links, owners):
+    from core.constants import MARKET_FILTER_CACHE_TTL_SECONDS
+
+    for node in nodes.values():
+        inputs = node['inputs']
+        if node['kind'] != 'spot_regime' or inputs.get('cache_hit') is not True:
+            continue
+        dependencies = node['dependencies']
+        if len(dependencies) != 1 or inputs.get('source_node_ref') != dependencies[0]:
+            raise ValueError('original SPOT regime cache dependency differs')
+        identity = dependencies[0]['node_id']
+        source = nodes.get(identity)
+        if source is None:
+            continue  # The ordinary missing-receipt checks withhold qualification.
+        previous = source['interval']['after']
+        before, after = node['interval']['before'], node['interval']['after']
+        created = inputs.get('cache_created_monotonic')
+        expires = inputs.get('cache_expires_monotonic')
+        observed = inputs.get('cache_observed_monotonic_ns')
+        ttl = inputs.get('cache_ttl_seconds')
+        nonce = previous['clock'].get('process_nonce')
+        if (source['kind'] != 'spot_regime' or source['inputs'].get('cache_hit') is True
+                or source['dependencies'] or source['node_sha256'] != dependencies[0]['node_sha256']
+                or source['symbol'] != node['symbol'] or source['outputs'] != node['outputs']
+                or inputs.get('source_producer_ref') != receipt_links[identity]
+                or owners[identity] != owners[node['node_id']] or nonce is None
+                or before['clock'].get('process_nonce') != nonce or after['clock'].get('process_nonce') != nonce
+                or any(type(x) not in (int, float) or not math.isfinite(x) for x in (created, expires, ttl))
+                or ttl != MARKET_FILTER_CACHE_TTL_SECONDS or type(observed) is not int
+                or not math.isclose(expires - created, ttl, rel_tol=0, abs_tol=1e-6)
+                or not previous['monotonic_ns'] <= round(created * 1e9) <= observed < round(expires * 1e9)
+                or not before['monotonic_ns'] <= observed <= after['monotonic_ns']):
+            raise ValueError('original SPOT regime cache lineage differs')
+
+
 def read_original_spot_preentry_features(connections,*,feature_reference,upstream_reference,
         producer_references,expected_scope,expected_invocation_id,entry_id,cutoff_ms,deadline):
     """Read exact sealed producer bodies and real first-COMMIT witnesses.
@@ -124,6 +159,7 @@ def read_original_spot_preentry_features(connections,*,feature_reference,upstrea
         ('trading.original_raw_training','original_spot_feature_domain'),
         ('core.original_spot_preentry_reader','_same'),
         ('core.original_spot_preentry_reader','_same_feature_scalar'),
+        ('core.original_spot_preentry_reader','_check_regime_cache_joins'),
         ('core.native_finance_receipt_reader','_snapshot'),
         ('core.native_finance_receipt_reader','_borrow_native_entry_snapshot'),
         ('trading.expectancy_contract_codec','normalize_original_spot_feature_observation'),
@@ -131,7 +167,7 @@ def read_original_spot_preentry_features(connections,*,feature_reference,upstrea
     compiled={};heads={role:_origin(*role,compiled=compiled)for role in roles};profile_heads={}
     aliases=(_read_original_observation_receipt,read_original_spot_receipt,validate_public_node,validate_upstream_graph,public_node_link,
         _static_policy,inspect_native_finance_receipt_delivery,_read,_profiles_current,_evidence,
-        _clock_upper,original_spot_feature_domain,_same,_same_feature_scalar,_snapshot,_borrow_native_entry_snapshot,
+        _clock_upper,original_spot_feature_domain,_same,_same_feature_scalar,_check_regime_cache_joins,_snapshot,_borrow_native_entry_snapshot,
         normalize_original_spot_feature_observation,decode_original_feature_observation)
     if any(alias is not heads[role][0]for role,alias in zip(roles,aliases,strict=True)):
         raise ValueError('original spot consumed reader/validator alias changed')
@@ -194,6 +230,10 @@ def read_original_spot_preentry_features(connections,*,feature_reference,upstrea
         if reference.record_id not in selected:raise ValueError('unselected public receipt supplied')
         supplied[reference.record_id]=reference
     links={node['node_id']:node for node in graph['nodes']};nodes={};reads=[f,u];node_refs={};bounds=[];good_nodes=set()
+    regime_origins = {dep['node_id'] for link in links.values() if link['producer_kind'] == 'spot_regime'
+                      and link['input_descriptor'].get('cache_hit') is True for dep in link['dependencies']}
+    receipt_links = {link['node_id']: link for link in graph['producer_refs']}
+    producer_owners = {}
     for identity,ref in selected.items():
         reference=supplied.get(identity)
         read=None if reference is None else load(reference)
@@ -204,8 +244,11 @@ def read_original_spot_preentry_features(connections,*,feature_reference,upstrea
         same_fn(public['observation_id'],ref['observation_id']);same_fn(digest(public),ref['observation_sha256'])
         same_fn(node['node_id'],ref['node_id']);same_fn(node['node_sha256'],ref['node_sha256'])
         same_fn(heads[('trading.spot_upstream_capture','public_node_link')][0](node),links[node['node_id']])
-        # Only a genuine cached daily dependency may belong to an earlier pass.
-        if node['kind']!='trend_daily_source':same_fn(public['invocation_id'],graph['scan_id'])
+        prior_regime = (node['kind'] == 'spot_regime' and node['node_id'] in regime_origins
+                        and node['inputs'].get('cache_hit') is not True)
+        if node['kind'] != 'trend_daily_source' and not prior_regime:
+            same_fn(public['invocation_id'], graph['scan_id'])
+        producer_owners[node['node_id']] = (read['record']['producer_id'], read['namespace_identity_sha256'])
         runtime=node['inputs'].get('runtime_invocation_id')
         if runtime is not None:same_fn(runtime,expected_invocation_id)
         if node['interval']['after']['monotonic_ns']>feature['observed_interval']['monotonic_after_ns']:
@@ -222,7 +265,9 @@ def read_original_spot_preentry_features(connections,*,feature_reference,upstrea
         if(read['original_first_ack_verified']and read['available_at_cutoff']and profiles_current
                 and not node['reason_codes']and upper is not None):good_nodes.add(node['node_id'])
     if set(nodes)!=set(links):missing.add('$/exact_selected_producer_closure')
-    if set(nodes)==set(links):same_fn(heads[('trading.spot_upstream_capture','_static_policy')][0](expected_scope['bot'],list(nodes.values())),graph['policy'])
+    if set(nodes)==set(links):
+        heads[('core.original_spot_preentry_reader','_check_regime_cache_joins')][0](nodes, receipt_links, producer_owners)
+        same_fn(heads[('trading.spot_upstream_capture','_static_policy')][0](expected_scope['bot'],list(nodes.values())),graph['policy'])
     for read in reads:
         if not read['original_first_ack_verified']or read['state']!='RECORDED':missing.add('$/native_first_commit_witness')
         available=read['available_by_ms']

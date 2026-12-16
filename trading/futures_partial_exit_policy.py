@@ -31,6 +31,33 @@ _FULL_EXIT_BASE_FILLED = "full_exit_base_filled_amount"
 _FULL_EXIT_BASE_NOTIONAL = "full_exit_base_notional_sum"
 _FULL_EXIT_BASE_FEE = "full_exit_base_fee"
 _FULL_EXIT_CREATED_AT = "full_exit_created_at"
+FULL_EXIT_REASON = "full_exit_reason_v1"
+
+
+def full_exit_reason(row: dict) -> str | None:
+    value = row.get(FULL_EXIT_REASON)
+    if (type(value) is not dict or set(value) != {"client_order_id", "reason"}
+            or row.get(_FULL_EXIT_MODE) != "LIVE" or type(row.get(_FULL_EXIT_CLIENT_ID)) is not str
+            or not row[_FULL_EXIT_CLIENT_ID] or value["client_order_id"] != row[_FULL_EXIT_CLIENT_ID]):
+        return None
+    reason = value["reason"]
+    if type(reason) is str and 0 < len(reason) <= 160 and reason.isprintable() and reason == reason.strip():
+        return reason
+    return None
+
+_EXIT_INTENT_FIELDS = {
+    "partial": (_PARTIAL_EXIT_CLIENT_ID, _PARTIAL_EXIT_AMOUNT, _PARTIAL_EXIT_SIDE,
+                _PARTIAL_EXIT_MODE, _PARTIAL_EXIT_OBSERVED_FILLED, _PARTIAL_EXIT_CREATED_AT),
+    "full": (_FULL_EXIT_CLIENT_ID, _FULL_EXIT_AMOUNT, _FULL_EXIT_SIDE,
+             _FULL_EXIT_MODE, _FULL_EXIT_BASE_FILLED, _FULL_EXIT_CREATED_AT,
+             _FULL_EXIT_BASE_NOTIONAL, _FULL_EXIT_BASE_FEE),
+}
+
+
+def futures_exit_intent_fields_present(row: dict, leg: str) -> bool:
+    """Check persisted field presence without consulting the exchange clock."""
+    return any(row.get(key) not in (None, "") for key in _EXIT_INTENT_FIELDS[leg])
+
 
 def _futures_order_lookup_since_ms(value, *, services=None) -> int | None:
     services = _resolve_services(services)
@@ -195,61 +222,10 @@ def _futures_exit_intent_schema_status(row: dict, leg: str, *, services=None) ->
 
         return False, False
 
-    if leg == "partial":
-
-        client_id_key = _PARTIAL_EXIT_CLIENT_ID
-
-        amount_key = _PARTIAL_EXIT_AMOUNT
-
-        side_key = _PARTIAL_EXIT_SIDE
-
-        mode_key = _PARTIAL_EXIT_MODE
-
-        progress_key = _PARTIAL_EXIT_OBSERVED_FILLED
-
-        created_at_key = _PARTIAL_EXIT_CREATED_AT
-
-    else:
-
-        client_id_key = _FULL_EXIT_CLIENT_ID
-
-        amount_key = _FULL_EXIT_AMOUNT
-
-        side_key = _FULL_EXIT_SIDE
-
-        mode_key = _FULL_EXIT_MODE
-
-        progress_key = _FULL_EXIT_BASE_FILLED
-
-        created_at_key = _FULL_EXIT_CREATED_AT
-
-    fields = (
-
-        client_id_key,
-
-        amount_key,
-
-        side_key,
-
-        mode_key,
-
-        progress_key,
-
-        created_at_key,
-
-    )
-
-    if leg == "full":
-
-        fields += (_FULL_EXIT_BASE_NOTIONAL, _FULL_EXIT_BASE_FEE)
-
-    present = any(row.get(key) not in (None, "") for key in fields)
-
-    if not present:
-
+    if not futures_exit_intent_fields_present(row, leg):
         return False, True
 
-
+    client_id_key, amount_key, side_key, mode_key, progress_key, created_at_key = _EXIT_INTENT_FIELDS[leg][:6]
 
     client_id = order_id_text_or_none(row.get(client_id_key))
 
@@ -744,10 +720,14 @@ def _persist_full_exit_intent_generation(state, sym, row, fields, *, services=No
     same_position_generation, update_many_if_current = services.resolve('bot_utils.trade_state', 'same_position_generation', 'update_many_if_current')
     buy_time = row.get("buy_time")
     opening_guard = {"expected_fields": {"buy_time": buy_time}} if buy_time else {}
+    bound_reason_change = FULL_EXIT_REASON in fields
+    if bound_reason_change:
+        opening_guard["require_unchanged_row"] = True
 
 
 
     getter = getattr(state, "get", None)
+    expected = row
 
     if callable(getter):
 
@@ -757,13 +737,20 @@ def _persist_full_exit_intent_generation(state, sym, row, fields, *, services=No
                 or (not same_position_generation(current, row) and current != row)):
 
             return False
+        if bound_reason_change:
+            if any(current.get(key) != row.get(key) for key in (_FULL_EXIT_CLIENT_ID, FULL_EXIT_REASON)):
+                return False
+            expected = current
 
     from trading.original_futures_state_capture import invoke_original_futures_state_active_update
 
-    if not invoke_original_futures_state_active_update(
-        update_many_if_current, state, sym, fields, row, **opening_guard,
-    ):
-
+    if bound_reason_change:
+        persisted = update_many_if_current(state, sym, fields, expected, **opening_guard)
+    else:
+        persisted = invoke_original_futures_state_active_update(
+            update_many_if_current, state, sym, fields, expected, **opening_guard,
+        )
+    if not persisted:
         return False
 
     if callable(getter):
@@ -2881,6 +2868,13 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
             pass  # Physical fill remains on the original recovery path.
 
     updates["accounting_pending_partials"] = pending
+    frozen_schedule = None
+    if self.simulation is True and self.BOT_NAME == "CROSS":
+        from trading.cross_sim_funding_schedule import freeze_schedule, partial_schedule_wal_fields
+
+        if funding_schedule:
+            frozen_schedule = freeze_schedule(getattr(self.ex, "id", None), funding_evidence, funding_schedule)
+        updates.update(partial_schedule_wal_fields(d, pending, fresh=frozen_schedule))
     if mexc_position_cash:
         updates[MEXC_TERMINAL_PARTIAL_FILL] = None
 
@@ -2919,9 +2913,11 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
                 from trading.cross_sim_exit_depth import publish_exit_depth
 
                 _, levels, opposite, receipt, observed_at = cross_partial_depth
-                publish_exit_depth(self, partial_trade, symbol=symbol_full, side=cross_side, amount=cross_amount,
-                                   depth=levels, opposite=opposite, receipt=receipt, filled_ms=observed_at,
-                                   entry_fee=prop_entry_fee, fee_rate=simulated_fee_rate)
+                origin = publish_exit_depth(self, partial_trade, symbol=symbol_full, side=cross_side,
+                                            amount=cross_amount, depth=levels, opposite=opposite, receipt=receipt,
+                                            filled_ms=observed_at, entry_fee=prop_entry_fee, fee_rate=simulated_fee_rate)
+                if origin is not None:
+                    partial_trade["cross_sim_exit_origin"] = origin
             except Exception:
                 pass  # Optional evidence cannot veto accounting.
         if state_persisted is True and getattr(self, "_futures_sim_close_build", None) is not None:
@@ -2931,13 +2927,10 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
                 publish_futures_sim_close_origin(self, partial_trade, is_partial=True)
             except Exception:
                 pass  # Optional process evidence cannot veto accounting.
-        if state_persisted is True and funding_schedule:
-            try:
-                from trading.cross_sim_funding_schedule import publish_schedule
-                publish_schedule(self.ex.id, funding_evidence, funding_schedule)
-            except Exception:
-                pass  # Optional evidence cannot veto partial accounting.
-        accounting_ok = invoke_original_port(self, 'service.save_partial_trade', save_trade_db, (), partial_trade) is True
+        booking_trade = partial_trade
+        if state_persisted is True and frozen_schedule is not None:
+            booking_trade = dict(partial_trade, cross_sim_funding_schedule=frozen_schedule)
+        accounting_ok = invoke_original_port(self, 'service.save_partial_trade', save_trade_db, (), booking_trade) is True
 
     except Exception as e:
 
@@ -2951,11 +2944,14 @@ def execute_futures_partial_tp(self, sym, d, curr, move_pct, pnl_pct_margin, ent
 
             from trading.original_futures_state_capture import invoke_original_futures_state_update
 
+            clear_updates = {"accounting_pending_partials": pending[:-1]}
+            if self.simulation is True and self.BOT_NAME == "CROSS":
+                clear_updates.update(partial_schedule_wal_fields(updates, pending[:-1]))
             cleared = invoke_original_futures_state_update(self, 'partial_clear',
 
                 update_many_if_current, self.state, sym,
 
-                {"accounting_pending_partials": pending[:-1]}, d,
+                clear_updates, d,
 
                 port_role='state.clear_partial_accounting')
 

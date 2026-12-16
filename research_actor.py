@@ -1,4 +1,4 @@
-"""Provision the original TREND SIM host and own its isolated DEV resources.
+"""Provision original SIM hosts and own their isolated DEV resources.
 
 The caller configures research_runtime and cwd in a fresh dedicated child.
 Use actor.run() for the supported single original run. Direct host.run() is
@@ -38,6 +38,13 @@ _POLICY = {
     'COOLDOWN_AFTER_SL': (int,), 'SCAN_INTERVAL': (int,),
     'MONITOR_INTERVAL': (int,), 'PORTFOLIO_RISK_MODE': (str,),
     'NET_EXPECTANCY_MODE': (str,), 'MAKER_FIRST_MODE': (str,),
+}
+_CROSS_OVERRIDES = {
+    'XSEC_LOOKBACK_HOURS': (int,), 'XSEC_REBALANCE_HOURS': (int, float),
+    'XSEC_K': (int, float), 'XSEC_UNIVERSE_SIZE': (int, float),
+    'CRASH_FILTER': (int,), 'CRASH_WINDOW': (int,),
+    'MIN_VOLUME': (int, float), 'LEVERAGE': (int, float),
+    'BASE_CAPITAL_USDT': (int, float), 'MAX_GROSS_EXPOSURE_PCT': (int, float),
 }
 _RUNTIME_ONLY = frozenset(('COOLDOWN_AFTER_SL', 'SCAN_INTERVAL',
                            'MONITOR_INTERVAL', 'MAKER_FIRST_MODE'))
@@ -83,6 +90,8 @@ def _defaults(source, bot='TREND'):
     module, class_name = {
         'SPOT': ('main_bot_aggressive.py', 'AggressiveBot'),
         'TREND': ('main_bot_balanced.py', 'BalancedBot'),
+        'CROSS': ('main_bot_cross.py', 'CrossMomentumBot'),
+        'FUTURES': ('main_bot_futures.py', 'FuturesExchangeBot'),
     }[bot]
     path = source / 'bots' / module
     with path.open('rb') as stream:
@@ -112,10 +121,11 @@ def _config(defaults, overrides, bot='TREND'):
     if type(overrides) is not dict:
         raise ValueError('plain override dictionary required')
     result = dict(defaults)
+    policy = _POLICY | _CROSS_OVERRIDES if bot == 'CROSS' else _POLICY
     for key, value in overrides.items():
-        if (type(key) is not str or key not in _POLICY
+        if (type(key) is not str or key not in policy
                 or key not in defaults and key not in _RUNTIME_ONLY
-                or type(value) not in _POLICY[key]):
+                or type(value) not in policy[key]):
             raise ValueError('unsupported key or exact primitive override type')
         if type(value) in (int, float) and not math.isfinite(value):
             raise ValueError('finite numeric override required')
@@ -249,6 +259,10 @@ class OwnedActor:
                 if self not in _KEEP_ALIVE:
                     _KEEP_ALIVE.append(self)
                 return False
+            if getattr(host, 'BOT_NAME', None) in ('CROSS', 'FUTURES'):
+                # FuturesBot.run owns ticker and venue shutdown. Only its
+                # completed finalization can authorize closing this actor.
+                return self.close(deadline)
             from bot_utils.runtime_threads import finalize_runtime_shutdown, shared_runtime_resource_closers
             from core.runtime_status import write_runtime_status
             from core.logger import log_event
@@ -431,10 +445,10 @@ def provision_original_trend_sim_actor(*, runtime_root, registration_request_id,
 
 def provision_original_sim_actor(*, bot, runtime_root, registration_request_id,
         deadline, config_overrides=None, exchange_factory=None, pass_seconds=180.,
-        cleanup_seconds=60.) -> OwnedActor:
+        cleanup_seconds=60., cross_policy=None, futures_policy=None) -> OwnedActor:
     global _ATTEMPTED
-    if type(bot) is not str or bot not in ('SPOT', 'TREND'):
-        raise ValueError('SPOT or TREND research bot required')
+    if type(bot) is not str or bot not in ('SPOT', 'TREND', 'CROSS', 'FUTURES'):
+        raise ValueError('SPOT, TREND, CROSS or FUTURES research bot required')
     _quiet()
     _budget(deadline)
     if _ATTEMPTED:
@@ -443,6 +457,18 @@ def provision_original_sim_actor(*, bot, runtime_root, registration_request_id,
         raise RuntimeError('provision before backend imports')
     if exchange_factory is not None and type(exchange_factory) is not types.FunctionType:
         raise ValueError('genuine in-process Python callback required')
+    if bot == 'CROSS':
+        if (type(cross_policy) is not str or cross_policy not in ('baseline', 'retention_buffer3')
+                or exchange_factory is None):
+            raise ValueError('explicit CROSS research policy and exchange callback required')
+    elif cross_policy is not None:
+        raise ValueError('CROSS research policy only applies to CROSS')
+    if bot == 'FUTURES':
+        if (type(futures_policy) is not str or futures_policy not in ('baseline', 'spread5')
+                or exchange_factory is None):
+            raise ValueError('explicit FUTURES research policy and exchange callback required')
+    elif futures_policy is not None:
+        raise ValueError('FUTURES research policy only applies to FUTURES')
     if type(registration_request_id) is not str or not re.fullmatch(
             r'[A-Za-z0-9._:-]{1,128}', registration_request_id):
         raise ValueError('bounded explicit registration request id required')
@@ -480,7 +506,7 @@ def provision_original_sim_actor(*, bot, runtime_root, registration_request_id,
             raise RuntimeError('cwd changed before first write')
         if _backends_loaded():
             raise RuntimeError('backend imported during preflight')
-        if bot == 'SPOT':
+        if bot in ('SPOT', 'CROSS', 'FUTURES'):
             os.environ['BOT_NAME'] = bot
         with (root / 'bot_config.json').open('xb') as stream:
             stream.write(payload)
@@ -498,6 +524,10 @@ def provision_original_sim_actor(*, bot, runtime_root, registration_request_id,
         _budget(deadline)
         if bot == 'TREND':
             from bots.main_bot_balanced import BalancedBot as original_host
+        elif bot == 'CROSS':
+            from bots.main_bot_cross import CrossMomentumBot as original_host
+        elif bot == 'FUTURES':
+            from bots.main_bot_futures import FuturesExchangeBot as original_host
         else:
             from bots.main_bot_aggressive import AggressiveBot as original_host
             if exchange_factory is None:
@@ -511,7 +541,13 @@ def provision_original_sim_actor(*, bot, runtime_root, registration_request_id,
                 EXCHANGE_FACTORY = staticmethod(exchange_factory)
             host_type = LocalResearchBot
         actor._host = host_type.__new__(host_type)
-        host_type.__init__(actor._host, simulation=True)
+        if bot == 'CROSS':
+            host_type.__init__(actor._host, simulation=True, record_slot_boundaries=True,
+                               retention_buffer3=(cross_policy == 'retention_buffer3'))
+        elif bot == 'FUTURES':
+            host_type.__init__(actor._host, simulation=True, research_entry_cost_filter=(futures_policy == 'spread5'))
+        else:
+            host_type.__init__(actor._host, simulation=True)
         from core import database
         actor.database = database
         if database._INIT_DB_DONE:
@@ -551,6 +587,9 @@ def provision_original_sim_actor(*, bot, runtime_root, registration_request_id,
         owner = create_dev_owner_write_journal(main, journal_capability=registered.capability,
                                                deadline=deadline)
         actor.owner_journal_capability = owner
+        if bot in ('CROSS', 'FUTURES'):
+            _budget(deadline)
+            return actor
         from trading import original_trend_worker_capture as capture
         actor.capture = capture
         configure_capture = (capture.configure_dev_spot_worker_capture if bot == 'SPOT'

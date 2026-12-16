@@ -101,10 +101,13 @@ _CLAIM_EXTRA_FIELDS = frozenset((
     "accounting_pending_blacklist_decision", "accounting_pending_blacklist_checked",
     "pending_close_filled_amount", "pending_close_notional_sum", "pending_close_price",
     "pending_close_fee", "pending_close_order_id", "pending_close_reason",
-    "cross_terminal_close_v1", "verified_flat_full_exit_v1",
+    "cross_terminal_close_v1", "verified_flat_full_exit_v1", "cross_flat_close_intent_v1",
+    "cross_disaster_close_intent_v1", "cross_disaster_close_fill_v1",
+    "cross_disaster_close_chain_v1",
     "full_exit_client_order_id", "full_exit_requested_amount", "full_exit_position_side",
     "full_exit_mode", "full_exit_created_at", "full_exit_base_filled_amount",
     "full_exit_base_notional_sum", "full_exit_base_fee", "full_exit_outcome_uncertain",
+    "full_exit_reason_v1",
     "partial_exit_client_order_id", "partial_exit_requested_amount", "partial_exit_position_side",
     "partial_exit_mode", "partial_exit_created_at", "partial_exit_observed_filled",
     "partial_exit_outcome_uncertain", "emergency_exit_client_order_id",
@@ -115,6 +118,7 @@ _CLAIM_EXTRA_FIELDS = frozenset((
 _CROSS_BOOKING_FIELDS = frozenset((
     "accounting_pending_liquidation_price", "accounting_pending_entry_quality_score",
     "accounting_pending_entry_quality_label", "accounting_pending_entry_quality_reasons",
+    "accounting_pending_cross_disaster_blacklist_hours",
 ))
 
 
@@ -1466,7 +1470,12 @@ class TradeState:
 
         try:
             entry_id = row.get("entry_id")
-            receipt = get_committed_zero_fill_intent(self._bot_name, sym, entry_id)
+            opening = {}
+            if self._bot_name == "CROSS":
+                from trading.cross_rebalance_recovery import unfunded_cross_opening_time
+
+                opening["opening_time"] = unfunded_cross_opening_time(row)
+            receipt = get_committed_zero_fill_intent(self._bot_name, sym, entry_id, **opening)
             confirmed = _unsubmitted_provisional_generation(
                 row, receipt, retry_abort_reason=_ZERO_FILL_ABORT_REASON, intent_status="FINALIZED",
             )
@@ -2051,6 +2060,7 @@ class TradeState:
         *,
         expected_entry_id: Optional[str] = None,
         expected_buy_time: Optional[str] = None,
+        expected_position_type: Optional[str] = None,
     ) -> bool:
         if not self._bot_name:
             return True
@@ -2062,6 +2072,8 @@ class TradeState:
                 guards = {"expected_entry_id": expected_entry_id}
                 if expected_buy_time is not None:
                     guards["expected_buy_time"] = expected_buy_time
+                if expected_position_type is not None:
+                    guards["expected_position_type"] = expected_position_type
                 ok = remove_open_position(self._bot_name, sym, **guards)
             if ok is not True:
                 self._log_registry_warning(
@@ -2092,9 +2104,12 @@ class TradeState:
         if "expected_entry_id" in params or supports_keywords:
             guards = {"expected_entry_id": entry_id.strip()}
             buy_time = expected_row.get("buy_time")
-            if (self._bot_name in {"CROSS", "FUTURES"} and isinstance(buy_time, str) and buy_time
+            if (self._bot_name in {"CROSS", "FUTURES", "FUTREND"} and isinstance(buy_time, str) and buy_time
                     and ("expected_buy_time" in params or supports_keywords)):
                 guards["expected_buy_time"] = buy_time
+                if "expected_position_type" in params or supports_keywords:
+                    from bot_utils.shutdown_control import close_position_direction_guard
+                    guards.update(close_position_direction_guard(expected_row))
             return bool(remove(sym, **guards))
         return bool(remove(sym))
 
@@ -4026,6 +4041,17 @@ class TradeState:
         return self._retire_no_fill_state(sym, expected_row, lambda: finalize_qualified_zero_fill_order_intent(
             expected_row["entry_id"], bot_name=self._bot_name,
             expected_attempt_count=expected_attempt_count, expected_open_claim=expected_open_claim,
+        ))
+
+    def finalize_absent_zero_fill(self, sym: str, *, intent_id: str, expected_attempt_count: int) -> bool:
+        """Keep an empty local slot stable through the SQL retirement."""
+        from core.database import finalize_qualified_zero_fill_order_intent
+
+        if not self._is_futures or not self._bot_name:
+            return False
+        return self._retire_no_fill_state(sym, None, lambda: finalize_qualified_zero_fill_order_intent(
+            intent_id, bot_name=self._bot_name, expected_attempt_count=expected_attempt_count,
+            allow_released_claim=True,
         ))
 
     def retire_unprepared_futures_claim(self, sym, *, expected_row, expected_open_claim, intent_id, cid,

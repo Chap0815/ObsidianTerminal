@@ -208,9 +208,10 @@ def _finalize(value):
     return validate_original_model_review(value)
 
 
-def _report_sha(report):
+def _report_sha(report, *, compact=False):
     digest=hashlib.sha256();size=0;deadline=time.monotonic()+5
-    for text in json.JSONEncoder(sort_keys=True,ensure_ascii=False,allow_nan=False).iterencode(report):
+    separators=(',',':') if compact else None
+    for text in json.JSONEncoder(sort_keys=True,ensure_ascii=False,allow_nan=False,separators=separators).iterencode(report):
         raw=text.encode('utf8');size+=len(raw)
         if size>16*1024**2 or time.monotonic()>deadline:raise ValueError('bounded original report export required')
         digest.update(raw)
@@ -220,11 +221,14 @@ def _report_sha(report):
 def build_original_model_review(report, *, report_sha256, bound_result=None):
     """Project the actual original CLI export; never infer a model slot."""
     _digest(report_sha256)
-    if type(report) is not dict or _report_sha(report)!=report_sha256:raise ValueError('review report differs from actual export bytes')
+    if type(report) is not dict:raise ValueError('review report differs from actual export bytes')
+    sim_report=report.get('kind') in ('original_spot_sim_research_training_v1',
+            'original_spot_sim_closed_worker_research_training_v1', 'original_spot_sim_worker_corpus_v1')
+    compact_match=sim_report and _report_sha(report,compact=True)==report_sha256
+    if not compact_match and _report_sha(report)!=report_sha256:raise ValueError('review report differs from actual export bytes')
     from trading.original_futrend_artifact import _clone_report, _validate_report
     report=_clone_report(report)
-    if report.get('kind') in ('original_spot_sim_research_training_v1',
-            'original_spot_sim_closed_worker_research_training_v1', 'original_spot_sim_worker_corpus_v1'):
+    if sim_report:
         return _build_sim_model_review(report,report_sha256,bound_result)
     _validate_report(report)
     for key in ('research_only','promotion_eligible','runtime_model_changed','source_authority_verified','account_truth_verified'):

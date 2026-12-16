@@ -492,6 +492,10 @@ def _futures_dashboard_matches_json_generation(
     local_id = _causal_entry_id_or_none(raw_local_id)
     dashboard_id = _causal_entry_id_or_none(dashboard_row.get("entry_id"))
     buy_time = json_row.get("buy_time") or json_row.get("opened_at")
+    local_side = json_row.get("position_type")
+    dashboard_side = dashboard_row.get("position_type")
+    if local_side in ("LONG", "SHORT") and dashboard_side in ("LONG", "SHORT") and local_side != dashboard_side:
+        return False
     return (
         local_id is not None
         and dashboard_id == local_id
@@ -878,6 +882,13 @@ def _validated_launcher_pending_partial(
             or item_side != parent.get("position_type")
         ):
             return None
+    if is_futures and sim_only and bot_name == "CROSS":
+        from trading.cross_sim_funding_schedule import partial_schedule_from_wal
+
+        raw_state = parent.get("_raw_json_state")
+        schedule = partial_schedule_from_wal(raw_state if type(raw_state) is dict else parent, candidate)
+        if schedule is not None:
+            candidate["cross_sim_funding_schedule"] = schedule
     return candidate
 
 
@@ -1002,11 +1013,13 @@ def _unrepresented_cross_live_claims(json_rows: dict, futures_rows: list, *,
 
 
 def _same_close_opening(current: dict, expected: dict) -> bool:
-    from bot_utils.trade_state import same_position_generation
+    from bot_utils.shutdown_control import close_position_generation_key
 
+    expected_generation = close_position_generation_key(expected)
     return current == expected or (
         current.get("buy_time") == expected.get("buy_time")
-        and same_position_generation(current, expected)
+        and expected_generation is not None
+        and close_position_generation_key(current) == expected_generation
     )
 
 
@@ -2106,6 +2119,26 @@ def _direct_close_remaining_futures(
             log("error", f"{sym}: accounting lookup failed: {e}")
             return None
 
+    def _launcher_cooldown_fields(exit_reason, profit, sold_at):
+        if sim_only or bot_name != "FUTURES":
+            return {}
+        from types import SimpleNamespace
+        from bot_utils.config import get_live_value
+        from trading.cooldown_utils import exit_cooldown_fields
+
+        config = SimpleNamespace(C=lambda key, default: get_live_value(bot_name, key, default))
+        return exit_cooldown_fields(config, exit_reason, profit, sold_at)
+
+    def _booked_cooldown_fields(row):
+        if bot_name != "FUTURES" or sim_only or "accounting_pending_cooldown_until" in row:
+            return {}
+        reason = row.get("accounting_pending_reason") or row.get("accounting_booked_reason")
+        sold_at = row.get("accounting_pending_sell_time") or row.get("accounting_booked_sell_time")
+        profit = _finite_float(row.get("accounting_pending_profit_usdt"))
+        if isinstance(reason, str) and _valid_buy_time(sold_at) and profit is not None:
+            return _launcher_cooldown_fields(reason, profit, sold_at)
+        return {}
+
     def _cleanup_futures_state_then_claim(
             sym: str,
             row: dict,
@@ -2156,6 +2189,7 @@ def _direct_close_remaining_futures(
 
         if not sim_only:
             durable_retry = _retry_copy()
+            durable_retry.update(_booked_cooldown_fields(durable_retry))
             durable_retry["closing_retry_pending"] = True
             durable_retry["closing_retry_reason"] = reason
             durable_retry["accounting_already_booked"] = True
@@ -2176,9 +2210,27 @@ def _direct_close_remaining_futures(
                     "state/claim kept for review",
                 )
                 return False
+            cooldown_until = durable_retry.get("accounting_pending_cooldown_until")
+            if bot_name == "FUTURES" and cooldown_until is not None:
+                from trading.cooldown_utils import load_cooldown_state, set_cooldown_until
+
+                cooldown_file = os.path.join(os.path.dirname(trades_file), "cooldown.json")
+                try:
+                    saved_cooldown = set_cooldown_until(
+                        load_cooldown_state(cooldown_file), sym, cooldown_until, cooldown_file,
+                    )
+                except Exception:
+                    saved_cooldown = False
+                if not saved_cooldown:
+                    failed_syms.append(sym)
+                    failed_position_updates[sym] = durable_retry
+                    log("error", f"{sym}: stop cooldown could not be persisted; booked state and claim kept")
+                    return False
 
         entry_id = _causal_entry_id_or_none(row.get("entry_id"))
         opened_at = row.get("opened_at") or row.get("buy_time")
+        from bot_utils.shutdown_control import close_position_direction_guard
+        direction_guard = close_position_direction_guard(dict(row, buy_time=opened_at))
         try:
             if entry_id is None:
                 remove_futures_state(sym, bot_name, sim_only)
@@ -2189,6 +2241,7 @@ def _direct_close_remaining_futures(
                     sim_only,
                     expected_opened_at=opened_at,
                     expected_entry_id=entry_id,
+                    **direction_guard,
                 )
         except Exception as e:
             keep = _retry_copy()
@@ -2211,6 +2264,7 @@ def _direct_close_remaining_futures(
                     sim_only,
                     expected_opened_at=opened_at,
                     expected_entry_id=entry_id,
+                    **direction_guard,
                 )
             except Exception as e:
                 log("error", f"{sym}: final futures_state cleanup failed: {e}")
@@ -2227,6 +2281,7 @@ def _direct_close_remaining_futures(
                 sym,
                 expected_entry_id=entry_id,
                 **claim_guard,
+                **direction_guard,
             )
         except Exception as e:
             keep = _retry_copy()
@@ -2255,6 +2310,7 @@ def _direct_close_remaining_futures(
                 sim_only,
                 expected_opened_at=opened_at,
                 expected_entry_id=entry_id,
+                **direction_guard,
             )
         except Exception as e:
             log("error", f"{sym}: final futures_state cleanup failed: {e}")
@@ -2274,6 +2330,7 @@ def _direct_close_remaining_futures(
     if needs_sim_exchange:
         close_items.sort(key=lambda item: item[0] not in local_replays)
     for sym, p in close_items:
+        close_reason = reason
         if needs_sim_exchange and sym not in local_replays:
             # The factory may sync the venue clock. Keep it outside all symbol close locks.
             needs_sim_exchange = False
@@ -2333,7 +2390,13 @@ def _direct_close_remaining_futures(
                     and _valid_buy_time(current.get("accounting_pending_sell_time"))
                     and is_mexc_whole_position_cash(ex, current, bot_name=bot_name)
                 )
-                if flat_accounting_replay or (cross_live and any(current.get(field) is True for field in (
+                stop_cleanup_replay = (
+                    bot_name == "FUTURES" and current.get("claim_release_pending") is True
+                    and current.get("accounting_already_booked") is True
+                    and (current.get("accounting_pending_cooldown_until") is not None
+                         or bool(_booked_cooldown_fields(current)))
+                )
+                if flat_accounting_replay or stop_cleanup_replay or (cross_live and any(current.get(field) is True for field in (
                     "verified_flat_pending_accounting", "accounting_pending", "claim_release_pending",
                 ))):
                     from bot_utils.futures_order import verify_position_closed
@@ -2416,7 +2479,7 @@ def _direct_close_remaining_futures(
                             fresh = read_recovered_opening(current)
                             if fresh is None:
                                 continue
-                            if _cleanup_futures_state_then_claim(sym, {**p, **fresh}):
+                            if _cleanup_futures_state_then_claim(sym, {**p, **fresh, "_raw_json_state": dict(fresh)}):
                                 closed += 1
                                 booked_profit = _finite_float(fresh.get("accounting_pending_profit_usdt"))
                                 if booked_profit is not None:
@@ -2444,7 +2507,8 @@ def _direct_close_remaining_futures(
                             failed_position_updates[sym] = _failed_futures_state(p)
                             continue
                         p["amount"] = safe_qty
-                elif current.get("verified_flat_pending_accounting") and not flat_accounting_replay:
+                elif (current.get("verified_flat_pending_accounting")
+                        and not (flat_accounting_replay or stop_cleanup_replay)):
                     failed_syms.append(sym)
                     log("error", f"{sym}: verified flat; waiting for complete fill accounting")
                     continue
@@ -2761,7 +2825,7 @@ def _direct_close_remaining_futures(
                     profit_pct=pending_pct,
                     profit_usdt=pending_pnl,
                     invested_usdt=pending_margin,
-                    reason=p.get("accounting_pending_reason") or reason,
+                    reason=p.get("accounting_pending_reason") or close_reason,
                     is_futures=True,
                     position_type=p.get("position_type", "LONG"),
                     leverage=pending_leverage,
@@ -2780,8 +2844,17 @@ def _direct_close_remaining_futures(
                     for field in ("entry_quality_score", "entry_quality_label", "entry_quality_reasons"):
                         if "accounting_pending_" + field in pending_retry_state:
                             pending_kwargs[field] = pending_retry_state["accounting_pending_" + field]
+                if cross_sim:
+                    from trading.cross_sim_funding_schedule import PENDING_FIELD
+
+                    if PENDING_FIELD in pending_retry_state:
+                        pending_kwargs["cross_sim_funding_schedule"] = pending_retry_state[PENDING_FIELD]
                 if CROSS_CLOSE_FIELD in p:
                     pending_kwargs["cross_close_evidence"] = p[CROSS_CLOSE_FIELD]
+                if "accounting_pending_cooldown_until" not in pending_retry_state:
+                    pending_retry_state.update(_launcher_cooldown_fields(
+                        pending_kwargs["reason"], pending_pnl, pending_sell_time,
+                    ))
                 if not sim_only and not manual_state.update_many(
                     sym, pending_retry_state, expected_row=_failed_futures_state(p),
                 ):
@@ -2800,7 +2873,7 @@ def _direct_close_remaining_futures(
                 if not _cleanup_futures_state_then_claim(
                         sym,
                         p,
-                        retry_state=_json_state_from_futures_row(p),
+                        retry_state=pending_retry_state if not sim_only else _json_state_from_futures_row(p),
                 ):
                     continue
                 closed += 1
@@ -3096,6 +3169,10 @@ def _direct_close_remaining_futures(
                     log(level.lower(), message)
 
                 close_row = manual_state.get(sym)
+                if bot_name == "FUTURES" and isinstance(close_row, dict):
+                    from trading.futures_partial_exit_policy import full_exit_reason
+
+                    close_reason = full_exit_reason(close_row) or reason
                 try:
                     prior_amount, prior_price, prior_fee, prior_oid = pending_close_values(close_row)
                     tolerance = max(1e-12, amount * 1e-9)
@@ -3111,10 +3188,12 @@ def _direct_close_remaining_futures(
                         if flat:
                             if (abs(prior_amount - amount) > tolerance or prior_price <= 0
                                     or close_row.get("unpriced_external_partials")):
-                                _defer_verified_flat_close(owner, sym, close_row, reason, emit)
+                                _defer_verified_flat_close(owner, sym, close_row, close_reason, emit)
                                 failed_syms.append(sym)
                                 continue
                             evidence = (prior_amount, prior_price, prior_fee, prior_oid)
+                            if bot_name == "FUTURES" and isinstance(close_row.get("pending_close_reason"), str):
+                                close_reason = close_row["pending_close_reason"] or close_reason
                     if evidence is None:
                         close_side = "sell" if pos_type == "LONG" else "buy"
                         if close_row.get("full_exit_client_order_id"):
@@ -3154,7 +3233,7 @@ def _direct_close_remaining_futures(
                             close_amount=close_amt, close_price=fill_price,
                             price_known=source in {"order", "fetch_order", "trades"},
                             order_terminal=terminal, contract_size=contract_size,
-                            position_side=pos_type, reason=reason, log_event=emit,
+                            position_side=pos_type, reason=close_reason, log_event=emit,
                         )
                         if evidence is None:
                             failed_syms.append(sym)
@@ -3167,7 +3246,7 @@ def _direct_close_remaining_futures(
                             sym,
                             {
                                 "verified_flat_pending_accounting": True,
-                                "verified_flat_reason": reason,
+                                "verified_flat_reason": close_reason,
                                 "verified_flat_at": close_row.get("verified_flat_at") or _utc_now_str(),
                             },
                             expected_row=close_row,
@@ -3195,7 +3274,7 @@ def _direct_close_remaining_futures(
                                 expected_position_side=pos_type,
                             )
                             if flat:
-                                _defer_verified_flat_close(owner, sym, close_row, reason, emit)
+                                _defer_verified_flat_close(owner, sym, close_row, close_reason, emit)
                         except Exception as verify_error:
                             log("error", f"{sym}: flat verification unavailable: {verify_error}")
                     log("error", f"[LIVE] {sym}: close deferred: {exc}")
@@ -3296,7 +3375,7 @@ def _direct_close_remaining_futures(
                         **manual_operands,
                         "accounting_pending": True,
                         "accounting_pending_funding_unverified": True,
-                        "accounting_pending_reason": reason,
+                        "accounting_pending_reason": close_reason,
                         "accounting_pending_sell_price": curr,
                         "accounting_pending_sell_time": sell_time,
                         "accounting_pending_profit_pct": price_move,
@@ -3368,8 +3447,9 @@ def _direct_close_remaining_futures(
                 pnl_usdt = round(notional * price_move / 100.0 - entry_fee - exit_fee - funding_for_close, 2)
             trade_wal = {
                 **manual_operands,
+                **_launcher_cooldown_fields(close_reason, pnl_usdt, sell_time),
                 "accounting_pending": True,
-                "accounting_pending_reason": reason,
+                "accounting_pending_reason": close_reason,
                 "accounting_pending_sell_price": curr,
                 "accounting_pending_sell_time": sell_time,
                 "accounting_pending_profit_pct": price_move,
@@ -3400,7 +3480,7 @@ def _direct_close_remaining_futures(
                 buy_time=buy_time, sell_time=sell_time,
                 profit_pct=price_move, profit_usdt=pnl_usdt,
                 invested_usdt=margin,
-                reason=reason,
+                reason=close_reason,
                 is_futures=True, position_type=pos_type,
                 leverage=lev,
                 liquidation_price=p["liquidation_price"],

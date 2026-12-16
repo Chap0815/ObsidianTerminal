@@ -19,6 +19,7 @@ import shutil
 import stat
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -92,13 +93,14 @@ def _encode_planned_trial(sources, dataset, controls, baseline, split_policy):
 
 def _read_planned_trial_receipts(registry_root, experiment_name, plans, *, required, prospective_before=None):
     import sqlite3
-    from sqlite_safety import harden_sqlite_connection
+    from sqlite_safety import _preflight_write_file, harden_sqlite_connection
     from trading.capture_replay_validation import _finish_read_transaction
 
     project = _absolute_without_links(registry_root, label="explicit trial registry")
     path = _absolute_without_links(project / "data/trading_bot.db", label="trial registry database")
     if not io_path(path).is_file():
         raise FileNotFoundError(path)
+    _preflight_write_file(io_path(path), time.monotonic() + 1.0)
     conn = harden_sqlite_connection(sqlite3.connect(
         sqlite_file_uri(path, mode="ro"), uri=True, timeout=1))
     primary = None
@@ -282,11 +284,16 @@ def _same_file_object(left: tuple[int, ...], right: tuple[int, ...]) -> bool:
     return all(left[index] == right[index] for index in (0, 1, 2, 4, 5))
 
 
+class FileFingerprintChanged(ValueError):
+    pass
+
+
 def _stable_file_fingerprint(
     path: Path,
     *,
     public_path: str,
     label: str,
+    maximum_bytes: int = RUN_FINGERPRINT_FILE_MAX_BYTES,
 ) -> tuple[dict, dict]:
     """Hash one regular, link-free file and reject concurrent replacement/write."""
     try:
@@ -295,19 +302,19 @@ def _stable_file_fingerprint(
             before = os.fstat(identity_handle.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError(f"{label} must be a regular file")
-            if before.st_size > RUN_FINGERPRINT_FILE_MAX_BYTES:
+            if before.st_size > maximum_bytes:
                 raise ValueError(
-                    f"{label} exceeds {RUN_FINGERPRINT_FILE_MAX_BYTES} bytes"
+                    f"{label} exceeds {maximum_bytes} bytes"
                 )
             digest = _sha256_file(
-                verified_path, maximum_bytes=RUN_FINGERPRINT_FILE_MAX_BYTES
+                verified_path, maximum_bytes=maximum_bytes
             )
             identity_handle.seek(0)
             confirmed_digest = hashlib.sha256()
             confirmed_bytes = 0
             for chunk in iter(lambda: identity_handle.read(1024 * 1024), b""):
                 confirmed_bytes += len(chunk)
-                if confirmed_bytes > RUN_FINGERPRINT_FILE_MAX_BYTES:
+                if confirmed_bytes > maximum_bytes:
                     raise ValueError(
                         f"{label} exceeds {RUN_FINGERPRINT_FILE_MAX_BYTES} bytes"
                     )
@@ -318,7 +325,7 @@ def _stable_file_fingerprint(
     except (OSError, ValueError) as exc:
         if isinstance(exc, ValueError) and "exceeds" in str(exc):
             raise
-        raise ValueError(f"{label} changed during fingerprint") from exc
+        raise FileFingerprintChanged(f"{label} changed during fingerprint") from exc
     before_identity = _stat_identity(before)
     after_identity = _stat_identity(after)
     current_identity = _stat_identity(current)
@@ -329,7 +336,7 @@ def _stable_file_fingerprint(
         or confirmed_bytes != before.st_size
         or confirmed_digest.hexdigest() != digest
     ):
-        raise ValueError(f"{label} changed during fingerprint")
+        raise FileFingerprintChanged(f"{label} changed during fingerprint")
     public = {
         "path": public_path,
         "bytes": int(before.st_size),
@@ -451,7 +458,7 @@ def _mkdir_with_parent_fsync(path: Path) -> None:
         parent = parent.parent
 
 
-def _atomic_write(path: Path, raw: bytes, *, existing: str = "match") -> None:
+def _atomic_write(path: Path, raw: bytes, *, existing: str = "match", publish_link=None) -> None:
     """Publish immutable bytes; veto mode also rejects an identical race winner."""
     if type(existing) is not str or existing not in {"match", "veto"}:
         raise ValueError("unsupported immutable evidence reuse policy")
@@ -521,7 +528,7 @@ def _atomic_write(path: Path, raw: bytes, *, existing: str = "match") -> None:
                 except BaseException:
                     pass
         try:
-            os.link(io_path(temp), io_path(path))
+            (os.link if publish_link is None else publish_link)(io_path(temp), io_path(path))
         except FileExistsError as exc:
             if existing == "match" and existing_matches():
                 pass

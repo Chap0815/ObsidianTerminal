@@ -2793,6 +2793,9 @@ def _run_migrations(conn) -> None:
     )
     _ensure_sim_execution_availability_schema(conn)
     _ensure_sim_trade_fragment_availability_schema(conn)
+    _ensure_live_trade_fragment_availability_schema(conn)
+    from trading.live_candidate_timing import ensure_live_candidate_timing_schema
+    ensure_live_candidate_timing_schema(conn)
     _ensure_candidate_feature_availability_schema(conn)
     from trading.funding_forward_corpus import initialize_forward_corpus_schema
     initialize_forward_corpus_schema(conn)
@@ -3064,6 +3067,7 @@ _MAINT_STOP_EVENT = threading.Event()
 _MAINT_INTERVAL_SEC = 300.0
 _MAINT_LEASE_TTL_SEC = 600.0
 _MAINT_FOLLOWER_RETRY_SEC = 15.0
+_MAINT_LIVE_FRAGMENT_BATCH = 8
 
 LEARNING_LOG_RETENTION_DAYS = 180  # auto-tuner audit log retention
 
@@ -3072,26 +3076,35 @@ def _maintenance_loop() -> None:
     holder_id = f"maintenance-{os.getpid()}-{_time.time():.6f}"
     lease_held = False
     wait_seconds = _MAINT_INTERVAL_SEC
+    live_fragment_cursor = 0
     try:
         while not _MAINT_STOP_EVENT.wait(wait_seconds):
             conn = None
             try:
-                conn = open_sqlite_rw(DB_PATH, timeout=10.0)
-                acquired = _try_or_renew_advisory_lease(
-                    conn,
-                    _MAINTENANCE_LOCK_NAME,
-                    holder_id,
-                    ttl_sec=_MAINT_LEASE_TTL_SEC,
-                )
-                lease_held = lease_held or acquired
-                if acquired:
-                    _maintenance_cycle()
-                    wait_seconds = _MAINT_INTERVAL_SEC
-                else:
+                try:
+                    conn = open_sqlite_rw(DB_PATH, timeout=10.0)
+                    acquired = _try_or_renew_advisory_lease(
+                        conn,
+                        _MAINTENANCE_LOCK_NAME,
+                        holder_id,
+                        ttl_sec=_MAINT_LEASE_TTL_SEC,
+                    )
+                    lease_held = lease_held or acquired
+                    if acquired:
+                        _maintenance_cycle()
+                        wait_seconds = _MAINT_INTERVAL_SEC
+                    else:
+                        wait_seconds = _MAINT_FOLLOWER_RETRY_SEC
+                except Exception as exc:
+                    _log_db_background_failure("DB maintenance coordinator", exc)
                     wait_seconds = _MAINT_FOLLOWER_RETRY_SEC
-            except Exception as exc:
-                _log_db_background_failure("DB maintenance coordinator", exc)
-                wait_seconds = _MAINT_FOLLOWER_RETRY_SEC
+                # The general maintenance leader may have no measured clock.
+                # A follower may witness committed rows using the same CAS.
+                if conn is not None and not _MAINT_STOP_EVENT.is_set():
+                    try:
+                        live_fragment_cursor = _recover_pending_live_trade_fragments(conn, live_fragment_cursor)
+                    except Exception as exc:
+                        _log_db_background_failure("recover LIVE trade fragment availability", exc)
             finally:
                 if conn is not None:
                     try:
@@ -4260,8 +4273,16 @@ def save_trade_db(
     exchange_order_id=None, mfe_pct=None, mae_pct=None, giveback_pct=None,
     mode_is_sim=None, entry_quality_score=None, entry_quality_label=None,
     entry_quality_reasons=None, entry_id=None, funding_evidence=None,
-    *, spot_acquisition_record=None, cross_close_evidence=None,
+    *, spot_acquisition_record=None, cross_close_evidence=None, cross_sim_exit_origin=None,
+    cross_sim_funding_schedule=None, cross_disaster_blacklist_hours=None,
 ) -> bool:
+    if cross_sim_exit_origin is not None:
+        try:
+            from trading.cross_sim_exit_depth import take_deferred_exit_origin
+
+            cross_sim_exit_origin = take_deferred_exit_origin(cross_sim_exit_origin, is_partial=is_partial)
+        except Exception:
+            cross_sim_exit_origin = None  # Optional evidence cannot veto accounting.
     metadata_error = None
     if not isinstance(bot_name, str) or not bot_name.strip():
         metadata_error = "bot_name must be non-empty text"
@@ -4419,6 +4440,13 @@ def save_trade_db(
     sell_price    = _sanitize_float(sell_price, 0.0)
     profit_pct    = _sanitize_float(profit_pct, 0.0)
     profit_usdt   = _sanitize_float(profit_usdt, 0.0)
+    if cross_disaster_blacklist_hours is not None and (
+        type(cross_disaster_blacklist_hours) is not int
+        or not 0 <= cross_disaster_blacklist_hours <= _MAX_BLACKLIST_HOURS
+        or bot_name != "CROSS" or trade_is_sim != 0 or explicit_mode is not False
+        or not is_futures or is_partial or reason != "Cross disaster-stop"
+    ):
+        return False
     invested_usdt = _sanitize_float(invested_usdt, 0.0)
     funding_paid  = _sanitize_float(funding_paid, 0.0)
     fees_usdt     = _sanitize_float(fees_usdt, 0.0)
@@ -4558,6 +4586,9 @@ def save_trade_db(
     fragment_eligible = (bot_name in ("FUTURES (SIM)", "CROSS (SIM)") and trade_is_sim == 1
                          and is_futures_db == 1 and entry_id is not None)
     fragment_trade_id = fragment_pending = None
+    live_fragment_eligible = (bot_name in ("FUTURES", "CROSS") and trade_is_sim == 0
+                              and is_futures_db == 1 and entry_id is not None)
+    live_fragment_id = live_fragment_digest = None
     native_finance_capture_ticket = None
     try:
         from trading.spot_acquisition_basis import validate_journal_record
@@ -4640,8 +4671,11 @@ def save_trade_db(
                     _finish_sim_trade_fragment_availability(conn, existing_partial[-1], recovery=True)
                 if not matches:
                     _log_trade_dedup_conflict(bot_name, symbol, is_partial)
-                return matches and _spot_acquisition_committed_readback_db(
+                verified = matches and _spot_acquisition_committed_readback_db(
                     conn,existing_partial[-1],spot_record_json)
+                if verified and live_fragment_eligible:
+                    _finish_live_trade_fragment_availability(conn, existing_partial[-1])
+                return verified
         if not is_partial:
             if bot_name == "CROSS (SIM)" and trade_is_sim == 1 and is_futures_db == 1 and entry_id is not None:
                 # The paper position generation owns its terminal booking.
@@ -4741,8 +4775,11 @@ def save_trade_db(
                     _finish_sim_trade_fragment_availability(conn, existing_final[-1], recovery=True)
                 if not matches:
                     _log_trade_dedup_conflict(bot_name, symbol, is_partial)
-                return matches and _spot_acquisition_committed_readback_db(
+                verified = matches and _spot_acquisition_committed_readback_db(
                     conn,existing_final[-1],spot_record_json)
+                if verified and live_fragment_eligible:
+                    _finish_live_trade_fragment_availability(conn, existing_final[-1])
+                return verified
 
         if type(funding_evidence) is dict and funding_evidence.get('schema_version') == 2:
             from hashlib import sha256
@@ -4843,6 +4880,15 @@ def save_trade_db(
             except Exception:
                 pass
         if inserted:
+            if cross_disaster_blacklist_hours and profit_usdt < 0:
+                now = _utcnow()
+                blacklist_symbol, blacklist_bot = _validated_blacklist_key_db(_base_symbol(symbol), bot_name)
+                _increment_coin_blacklist_db(
+                    conn, blacklist_symbol, blacklist_bot, -profit_usdt,
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                    (now + timedelta(hours=cross_disaster_blacklist_hours)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "cross disaster-stop",
+                )
             # Accounting retries can cross local midnight. Bucket the result
             # by the validated economic event time, not by commit/retry time.
             trade_date = utc_to_local_date_str(sell_time) or sell_time[:10]
@@ -4873,6 +4919,13 @@ def save_trade_db(
                 fragment_trade_id = cur.lastrowid
                 fragment_pending = _stage_sim_trade_fragment_availability(
                     conn, fragment_trade_id, bot_name=bot_name, booking=booking,
+                    cross_sim_exit_origin=cross_sim_exit_origin,
+                    cross_sim_funding_schedule=cross_sim_funding_schedule,
+                )
+            if live_fragment_eligible:
+                live_fragment_id = cur.lastrowid
+                live_fragment_digest = _stage_feature_savepoint_db(
+                    conn, lambda: _stage_live_trade_fragment_availability(conn, live_fragment_id)
                 )
         else:
             existing = conn.execute(f"""
@@ -4904,6 +4957,8 @@ def save_trade_db(
                 return False
             if fragment_eligible:
                 fragment_trade_id = existing[-1]
+            if live_fragment_eligible:
+                live_fragment_id = existing[-1]
         accounting_recovery_read_prepared = None
         if not inserted:
             try:
@@ -4959,7 +5014,10 @@ def save_trade_db(
         if cross_record_json is not None and not _cross_terminal_close_matches_db(
                 conn, spot_record_trade_id, cross_record_json):
             return False
-        return _spot_acquisition_committed_readback_db(conn,spot_record_trade_id,spot_record_json)
+        verified = _spot_acquisition_committed_readback_db(conn,spot_record_trade_id,spot_record_json)
+        if verified and live_fragment_id is not None:
+            _finish_live_trade_fragment_availability(conn, live_fragment_id, live_fragment_digest)
+        return verified
     except sqlite3.IntegrityError:
         try:
             conn.rollback()
@@ -5187,6 +5245,7 @@ def save_expectancy_candidate(
     feature_fact_context: dict | None = None,
     feature_receipt_out: dict | None = None,
     deadline_monotonic: float | None = None,
+    observe_live_timing: bool = False,
 ) -> bool:
     """Persist an immutable entry vector and optional feature snapshot atomically."""
     if type(feature_receipt_out) is dict:
@@ -5304,6 +5363,17 @@ def save_expectancy_candidate(
     if feature_snapshot is not None and encoded_snapshot is None:
         return False
     bounded = deadline_monotonic is not None
+    live_candidate_interval = None
+    if observe_live_timing is True and normalized_mode == "LIVE" and normalized_bot in {"FUTURES", "CROSS"}:
+        try:
+            from core.clock import availability_time_interval_ms
+
+            observation_deadline = _time.monotonic() + 0.005
+            if bounded:
+                observation_deadline = min(observation_deadline, deadline_monotonic - 0.010)
+            live_candidate_interval = availability_time_interval_ms(deadline_monotonic=observation_deadline)
+        except Exception:
+            pass  # Optional timing does not replace the original telemetry write.
     if bounded:
         if (normalized_bot != "FUTURES" or normalized_mode not in {"LIVE", "SIM"}
                 or (normalized_mode == "LIVE" and feature_fact_context is not None)):
@@ -5528,6 +5598,13 @@ def save_expectancy_candidate(
                     return False
         if inserted_candidate and feature_fact is not None:
             feature_pending = _stage_candidate_feature_availability(conn, feature_fact, deadline=deadline_monotonic)
+        if inserted_candidate and live_candidate_interval is not None:
+            def stage_live_timing():
+                from trading.live_candidate_timing import stage_live_candidate_timing
+
+                stage_live_candidate_timing(conn, values, normalized_direction, live_candidate_interval)
+
+            _stage_feature_savepoint_db(conn, stage_live_timing)
         if not conn.in_transaction:
             raise sqlite3.OperationalError("original candidate transaction was lost before commit")
         try:
@@ -6735,9 +6812,13 @@ def _complete_trade_positions_from_snapshot(
         params.append(terminal_limit)
     terminal_rows = conn.execute(terminal_sql, params).fetchall()
     if terminal_predicate is not None:
-        terminal_rows = [
-            row for row in terminal_rows if terminal_predicate(row)
-        ]
+        selected = []
+        for row in terminal_rows:
+            if deadline_monotonic is not None:
+                remaining_sqlite_timeout(deadline_monotonic)
+            if terminal_predicate(row):
+                selected.append(row)
+        terminal_rows = selected
     if not terminal_rows:
         return []
 
@@ -6967,33 +7048,22 @@ def _complete_trade_positions(
     return positions
 
 
-def get_recent_trades(bot_name: str, limit: int = 60,
-                      days: Optional[int] = None,
-                      mode_is_sim=None, *, deadline_monotonic: float | None = None) -> list:
-    bot_name = _validated_metrics_bot_for_mode_db(bot_name, mode_is_sim)
-    conn = (get_connection() if deadline_monotonic is None else
-            _idle_tight_connection(deadline=deadline_monotonic, operation="recent trade history read"))
-    cutoff = (
-        None
-        if days is None
-        else (_utcnow() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    )
-    if deadline_monotonic is None:
-        return _complete_trade_positions(conn, bot_name, cutoff=cutoff, strict=False)[:limit]
-
+def _complete_trade_positions_before_deadline(conn, bot_name, *, cutoff, strict,
+                                              deadline_monotonic, terminal_predicate=None):
     def read():
         try:
             conn.execute("BEGIN").close()
             conn.set_progress_handler(lambda: int(_time.monotonic() >= deadline_monotonic), 1000)
             try:
                 positions = _complete_trade_positions_from_snapshot(
-                    conn, bot_name, cutoff=cutoff, strict=False, deadline_monotonic=deadline_monotonic,
+                    conn, bot_name, cutoff=cutoff, strict=strict, terminal_predicate=terminal_predicate,
+                    deadline_monotonic=deadline_monotonic,
                 )
             finally:
                 conn.set_progress_handler(None, 0)
             remaining_sqlite_timeout(deadline_monotonic)
             conn.commit()
-            return positions[:limit]
+            return positions
         except BaseException as exc:
             try:
                 _rollback_api_gate(conn)
@@ -7008,6 +7078,23 @@ def get_recent_trades(bot_name: str, limit: int = 60,
             raise
 
     return retry_sqlite_busy_before_deadline(conn, deadline_monotonic, read, in_transaction=False)
+
+
+def get_recent_trades(bot_name: str, limit: int = 60,
+                      days: Optional[int] = None,
+                      mode_is_sim=None, *, deadline_monotonic: float | None = None) -> list:
+    bot_name = _validated_metrics_bot_for_mode_db(bot_name, mode_is_sim)
+    conn = (get_connection() if deadline_monotonic is None else
+            _idle_tight_connection(deadline=deadline_monotonic, operation="recent trade history read"))
+    cutoff = None
+    if days is not None:
+        now = _utcnow() if deadline_monotonic is None else _utcnow(deadline=deadline_monotonic)
+        cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    if deadline_monotonic is None:
+        return _complete_trade_positions(conn, bot_name, cutoff=cutoff, strict=False)[:limit]
+    return _complete_trade_positions_before_deadline(
+        conn, bot_name, cutoff=cutoff, strict=False, deadline_monotonic=deadline_monotonic,
+    )[:limit]
 
 
 #  Futures state
@@ -7030,11 +7117,12 @@ def _live_futures_claim_owns_entry_db(
     symbol: str,
     entry_id: str,
     opened_at: str,
+    expected_exposure: tuple[float, float, float] | None,
 ) -> bool:
     """Whether exactly one active futures claim owns this entry generation."""
     base = _base_symbol(symbol)
     rows = conn.execute(
-        """SELECT extra_json, buy_time FROM bot_open_positions
+        """SELECT extra_json, buy_time, amount, invested_usdt FROM bot_open_positions
              WHERE bot_name=?
                AND UPPER(TRIM(COALESCE(state, '')))
                    NOT IN ('CLOSED', 'FLAT')
@@ -7056,18 +7144,28 @@ def _live_futures_claim_owns_entry_db(
         claim_buy_time, _ = _trade_timestamp_db(rows[0]["buy_time"], "claim buy_time")
     except (TypeError, ValueError):
         return False
-    return claim_entry_id == entry_id and claim_buy_time == opened_at
+    if claim_entry_id != entry_id or claim_buy_time != opened_at:
+        return False
+    if expected_exposure is None:
+        return True
+    from bot_utils.close_fragments import cross_remaining_exposure_fraction
+
+    amount, margin = rows[0]["amount"], rows[0]["invested_usdt"]
+    fraction = cross_remaining_exposure_fraction({**extra, "amount": amount})
+    return (amount, margin, fraction) == expected_exposure
 
 
 def upsert_futures_state(symbol, bot_name, position_type, entry_price,
                           current_price, leverage, margin_usdt,
                           position_size_usdt, unrealized_pnl, unrealized_pct,
                           liquidation_price, liq_distance_pct, funding_paid,
-                          opened_at, mode_is_sim=None, *, entry_id=None, expected_mirror=None) -> bool:
-    """Publish a dashboard row, optionally guarding the CROSS SIM mirror.
+                          opened_at, mode_is_sim=None, *, entry_id=None, expected_mirror=None,
+                          expected_claim_exposure=None) -> bool:
+    """Publish a dashboard row with optional CROSS mirror or claim guards.
 
     The observed mirror is identified by its entry ID, opening time, entry
     price and side. An empty tuple expects absence, and None disables the check.
+    Claim exposure contains the stored contracts, margin and remaining fraction.
     """
     validated_symbol = _required_text_db(symbol, "symbol", max_length=64)
     namespaced_bot = _validated_futures_state_bot_db(bot_name, mode_is_sim)
@@ -7080,6 +7178,15 @@ def upsert_futures_state(symbol, bot_name, position_type, entry_price,
         raise ValueError("expected mirror must identify an existing or absent CROSS SIM mirror")
     mirror_entry_id, mirror_opened_at, mirror_entry_price, mirror_side = expected_mirror or (None,) * 4
     normalized_entry_id = _causal_entry_id_db(entry_id, required=False)
+    if expected_claim_exposure is not None:
+        if (canonical_bot != "CROSS" or parsed_mode is not False or normalized_entry_id is None
+                or type(expected_claim_exposure) is not tuple or len(expected_claim_exposure) != 3):
+            raise ValueError("expected claim exposure requires a bound CROSS LIVE position")
+        expected_claim_exposure = tuple(_required_finite_float_db(value, field) for value, field in
+            zip(expected_claim_exposure, ("claim amount", "claim margin", "claim remaining fraction"), strict=True))
+        amount, margin, fraction = expected_claim_exposure
+        if amount <= 0 or margin <= 0 or not 0 < fraction <= 1:
+            raise ValueError("invalid expected claim exposure")
     validated_position_type = _required_text_db(
         position_type, "position_type", max_length=5
     ).upper()
@@ -7141,6 +7248,7 @@ def upsert_futures_state(symbol, bot_name, position_type, entry_price,
                 validated_symbol,
                 normalized_entry_id,
                 normalized_opened_at,
+                expected_claim_exposure,
             ):
                 conn.commit()
                 return False
@@ -7222,6 +7330,7 @@ def remove_futures_state(
     expected_opened_at=None,
     expected_entry_id=None,
     expected_mirror=None,
+    expected_position_type=None,
 ) -> bool:
     """Delete the live-state row for ONE bot's position.
 
@@ -7241,8 +7350,13 @@ def remove_futures_state(
     if expected_mirror is not None and (
         type(expected_mirror) is not tuple or len(expected_mirror) != 4
         or expected_opened_at is not None or expected_entry_id is not None
+        or expected_position_type is not None
     ):
         raise ValueError("expected mirror must identify one observed futures state row")
+    if expected_position_type is not None and (
+        expected_position_type not in ("LONG", "SHORT") or expected_entry_id is None or expected_opened_at is None
+    ):
+        raise ValueError("futures state direction requires an opening and entry ID")
     normalized_opened_at = None
     if expected_opened_at is not None:
         normalized_opened_at, _opened_at_dt = _trade_timestamp_db(
@@ -7262,13 +7376,16 @@ def remove_futures_state(
                 "AND entry_id IS ? AND opened_at IS ? AND entry_price IS ? AND position_type IS ?",
                 (validated_symbol, namespaced_bot, *expected_mirror),
             )
-        elif (namespaced_bot in {"CROSS", "CROSS (SIM)", "FUTURES", "FUTURES (SIM)"} and normalized_entry_id is not None
-                and normalized_opened_at is not None):
+        elif (normalized_entry_id is not None and normalized_opened_at is not None
+                and (expected_position_type is not None
+                     or namespaced_bot in {"CROSS", "CROSS (SIM)", "FUTURES", "FUTURES (SIM)"})):
             # A restored position can reuse an entry ID from an older close.
             cursor = conn.execute(
                 "DELETE FROM futures_state WHERE symbol=? AND bot_name=? "
-                "AND opened_at=? AND (entry_id=? OR entry_id IS NULL)",
-                (validated_symbol, namespaced_bot, normalized_opened_at, normalized_entry_id),
+                "AND opened_at=? AND (entry_id=? OR entry_id IS NULL) "
+                "AND (? IS NULL OR position_type=?)",
+                (validated_symbol, namespaced_bot, normalized_opened_at, normalized_entry_id,
+                 expected_position_type, expected_position_type),
             )
         elif normalized_entry_id is not None and normalized_opened_at is not None:
             cursor = conn.execute(
@@ -7575,11 +7692,17 @@ def _param_value_text_db(value) -> str:
     return text
 
 
-def _get_param_raw(bot_name: str, param_name: str):
+def _get_param_raw(bot_name: str, param_name: str, *, deadline_monotonic=None):
     validated_bot, validated_param = _validated_param_key_db(
         bot_name, param_name
     )
     key = (validated_bot, validated_param)
+    query = "SELECT param_value FROM bot_params WHERE bot_name=? AND param_name=?"
+    if deadline_monotonic is not None:
+        # The cache lock may be held by a writer through COMMIT.
+        conn = _idle_tight_connection(deadline=deadline_monotonic, operation="bot parameter read")
+        row = _read_risk_telemetry(conn, query, key, deadline=deadline_monotonic)
+        return row["param_value"] if row else None
     while True:
         now = _time.monotonic()
         with _PARAM_CACHE_LOCK:
@@ -7588,9 +7711,7 @@ def _get_param_raw(bot_name: str, param_name: str):
                 return cached[0]
             read_epoch = _PARAM_CACHE_EPOCHS.get(key, 0)
         conn = get_connection()
-        row = conn.execute(
-            "SELECT param_value FROM bot_params WHERE bot_name=? AND param_name=?",
-            key).fetchone()
+        row = conn.execute(query, key).fetchone()
         val = row["param_value"] if row else None
         with _PARAM_CACHE_LOCK:
             if _PARAM_CACHE_EPOCHS.get(key, 0) != read_epoch:
@@ -7610,8 +7731,8 @@ def get_param(bot_name: str, param_name: str, default: float) -> float:
     return parsed if math.isfinite(parsed) else default
 
 
-def get_param_text(bot_name: str, param_name: str, default: str = "") -> str:
-    raw = _get_param_raw(bot_name, param_name)
+def get_param_text(bot_name: str, param_name: str, default: str = "", *, deadline_monotonic=None) -> str:
+    raw = _get_param_raw(bot_name, param_name, deadline_monotonic=deadline_monotonic)
     if raw is None:
         return default
     try:
@@ -7776,6 +7897,18 @@ def cleanup_expired_blacklist() -> int:
     )
 
 
+def _increment_coin_blacklist_db(conn, symbol, bot_name, loss, now, until, reason):
+    conn.execute("""INSERT INTO coin_blacklist
+        (symbol, bot_name, loss_count, total_loss_usdt, blacklisted_at, blacklisted_until, reason)
+        VALUES (?, ?, 1, ?, ?, ?, ?)
+        ON CONFLICT(symbol, bot_name) DO UPDATE SET
+            loss_count = loss_count + 1,
+            total_loss_usdt = total_loss_usdt + excluded.total_loss_usdt,
+            blacklisted_at = excluded.blacklisted_at,
+            blacklisted_until = MAX(blacklisted_until, excluded.blacklisted_until),
+            reason = excluded.reason""", (symbol, bot_name, loss, now, until, reason))
+
+
 def add_to_blacklist(symbol: str, bot_name: str, loss_usdt: float,
                      hours: int = 72, reason: str = "",
                      incremental: bool = True, *, event_key: str | None = None) -> None:
@@ -7827,19 +7960,9 @@ def add_to_blacklist(symbol: str, bot_name: str, loss_usdt: float,
                 conn.commit()
                 return
         if incremental:
-            conn.execute("""
-            INSERT INTO coin_blacklist
-                (symbol, bot_name, loss_count, total_loss_usdt,
-                 blacklisted_at, blacklisted_until, reason)
-            VALUES (?, ?, 1, ?, ?, ?, ?)
-            ON CONFLICT(symbol, bot_name) DO UPDATE SET
-                loss_count        = loss_count + 1,
-                total_loss_usdt   = total_loss_usdt + excluded.total_loss_usdt,
-                blacklisted_at    = excluded.blacklisted_at,
-                blacklisted_until = MAX(blacklisted_until, excluded.blacklisted_until),
-                reason            = excluded.reason
-            """, (validated_symbol, validated_bot, loss_clean, now_s, until,
-                  validated_reason))
+            _increment_coin_blacklist_db(
+                conn, validated_symbol, validated_bot, loss_clean, now_s, until, validated_reason,
+            )
         else:
             conn.execute("""
             INSERT INTO coin_blacklist
@@ -8013,7 +8136,7 @@ def _position_matches_history_direction(row: dict, direction: str | None) -> boo
 
 
 def get_symbol_winrates(bot_name: str, symbols: list, days: int = 30,
-                          direction: str = None) -> dict:
+                        direction: str = None, *, deadline_monotonic: float | None = None) -> dict:
     """Return per-symbol historical win-rate for ``bot_name``.
 
     Parameters
@@ -8056,21 +8179,27 @@ def get_symbol_winrates(bot_name: str, symbols: list, days: int = 30,
     if any(not base for base in base_map.values()):
         raise ValueError("symbol must contain a base asset")
     result = {symbol: 0.5 for symbol in validated_symbols}
-    cutoff = (_utcnow() - timedelta(days=days)).strftime("%Y-%m-%d 00:00:00")
-    bases = sorted(set(base_map.values()))
+    bases = set(base_map.values())
+
+    def terminal_candidate(row):
+        return str(row["symbol"] or "").upper() in bases
 
     try:
-        rows = _complete_trade_positions(
-            get_connection(),
-            validated_bot,
-            cutoff=cutoff,
-            strict=True,
-            terminal_predicate=(
-                lambda row: str(row["symbol"] or "").upper() in bases
-            ),
-        )
+        now = _utcnow() if deadline_monotonic is None else _utcnow(deadline=deadline_monotonic)
+        cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%d 00:00:00")
+        if deadline_monotonic is None:
+            rows = _complete_trade_positions(get_connection(), validated_bot, cutoff=cutoff, strict=True,
+                                             terminal_predicate=terminal_candidate)
+        else:
+            conn = _idle_tight_connection(deadline=deadline_monotonic, operation="symbol win-rate read")
+            rows = _complete_trade_positions_before_deadline(
+                conn, validated_bot, cutoff=cutoff, strict=True, terminal_predicate=terminal_candidate,
+                deadline_monotonic=deadline_monotonic,
+            )
         counts = {}
         for r in rows:
+            if deadline_monotonic is not None:
+                remaining_sqlite_timeout(deadline_monotonic)
             b = str(r["symbol"] or "").upper()
             if b not in bases or not _position_matches_history_direction(
                 r, validated_direction
@@ -8084,7 +8213,10 @@ def get_symbol_winrates(bot_name: str, symbols: list, days: int = 30,
             total, wins = counts.get(base, [0, 0])
             result[sym] = (wins / total) if total >= 3 else 0.5
     except Exception:
-        return result
+        if deadline_monotonic is not None:
+            remaining_sqlite_timeout(deadline_monotonic)
+    if deadline_monotonic is not None:
+        remaining_sqlite_timeout(deadline_monotonic)
     return result
 
 
@@ -9073,9 +9205,16 @@ def upsert_open_position(bot_name, symbol, buy_price, buy_time, amount,
                 and type(safe_extra.get("futures_entry_observed_amount")) in (float, int)
                 and safe_extra["futures_entry_observed_amount"] == 0
                 and incoming_entry_id is not None):
-            terminal = get_committed_zero_fill_intent(normalized_bot, normalized_symbol, incoming_entry_id)
+            opening = {}
+            if normalized_bot == "CROSS":
+                from trading.cross_rebalance_recovery import unfunded_cross_opening_time
+
+                opening["opening_time"] = unfunded_cross_opening_time(dict(safe_extra, buy_time=buy_time))
+            terminal = get_committed_zero_fill_intent(normalized_bot, normalized_symbol, incoming_entry_id, **opening)
             cid = safe_extra.get("futures_entry_client_order_id")
-            if ((terminal is not None and terminal["client_order_id"] == cid)
+            if ((terminal is not None and terminal["client_order_id"] == cid
+                 and (not terminal["last_error"].startswith(CROSS_BOOKED_ENTRY_NO_SUBMIT)
+                      or terminal["direction"] == normalized_position_type))
                     or (normalized_bot == "FUTURES"
                         and get_unprepared_futures_release_cid(normalized_symbol, incoming_entry_id) is not None)):
                 conn.rollback()
@@ -9310,6 +9449,7 @@ def remove_open_position(
     expected_entry_id: str | None = None,
     expected_legacy_row: dict | None = None,
     expected_buy_time: str | None = None,
+    expected_position_type: str | None = None,
 ) -> bool:
     conn = None
     try:
@@ -9324,6 +9464,10 @@ def remove_open_position(
         validated_entry_id = None
         normalized_buy_time = None
         legacy_generation = None
+        if expected_position_type is not None and (
+            expected_position_type not in ("LONG", "SHORT") or expected_buy_time is None
+        ):
+            return False
         if expected_buy_time is not None:
             if expected_entry_id is None:
                 return False
@@ -9382,9 +9526,9 @@ def remove_open_position(
                     conn.rollback()
                     return False
                 if legacy_generation is None:
-                    matches = stored_entry_id == validated_entry_id and (
-                        normalized_buy_time is None or row["buy_time"] == normalized_buy_time
-                    )
+                    matches = (stored_entry_id == validated_entry_id
+                               and (normalized_buy_time is None or row["buy_time"] == normalized_buy_time)
+                               and (expected_position_type is None or row["position_type"] == expected_position_type))
                 else:
                     matches = stored_entry_id is None and _position_generation_key({
                         "buy_time": row["buy_time"], "buy_price": row["buy_price"],
@@ -9754,7 +9898,8 @@ def _try_claim(bot_name, symbol, position_type, claim_state,
                notional_usdt: float = 0.0, reservation_mode: str = "LIVE",
                contract_size: float | None = None,
                oversize_notional_ceiling: float | None = None,
-               reservation_ceiling_usdt: float | None = None) -> bool:
+               reservation_ceiling_usdt: float | None = None,
+               occupied_entry_ids: list[str] | None = None) -> bool:
     if not isinstance(bot_name, str) or not bot_name.strip():
         return False
     if not isinstance(symbol, str) or not symbol.strip():
@@ -9885,6 +10030,17 @@ def _try_claim(bot_name, symbol, position_type, claim_state,
         conn.execute("BEGIN IMMEDIATE")
         no_send_ticket = _observe_no_send_db('begin', conn, '_try_claim')
         now_str = claim_opened_at or _utcnow_str()
+        if bot_name == "CROSS" and validated_intent_id is not None:
+            from trading.cross_rebalance_recovery import _has_booked_entry_id, _mirrors_hold_entry_ids
+
+            # The frozen generation may have become occupied since the
+            # planner's read. Check it before creating its claim and reserve.
+            if (_has_booked_entry_id(conn, validated_intent_id)
+                    or _mirrors_hold_entry_ids(conn, (validated_intent_id,))):
+                conn.rollback()
+                if occupied_entry_ids is not None:
+                    occupied_entry_ids.append(validated_intent_id)
+                return False
         # Entry callers pre-check their bot-scoped blacklist for observability,
         # but only this write transaction can close the final check-to-claim
         # race. Exit paths persist blacklist rows before releasing their
@@ -10086,7 +10242,8 @@ def claim_symbol_for_entry(bot_name: str, symbol: str,
                            mode: str = "LIVE",
                            contract_size: float | None = None,
                            oversize_notional_ceiling: float | None = None,
-                           reservation_ceiling_usdt: float | None = None) -> bool:
+                           reservation_ceiling_usdt: float | None = None,
+                           occupied_entry_ids: list[str] | None = None) -> bool:
     """Atomic pre-order entry claim (INSERTWHERE NOT EXISTS, symbol+class scoped).
 
     SIM/LIVE design + a KNOWN, ACCEPTED limitation: callers gate this behind
@@ -10113,6 +10270,7 @@ def claim_symbol_for_entry(bot_name: str, symbol: str,
         contract_size=contract_size,
         oversize_notional_ceiling=oversize_notional_ceiling,
         reservation_ceiling_usdt=reservation_ceiling_usdt,
+        occupied_entry_ids=occupied_entry_ids,
     )
 
 
@@ -11161,6 +11319,7 @@ def transition_order_intent(
     deadline_monotonic: float | None = None,
     recover_before_submission: bool = False,
     reject_before_dispatch: bool = False,
+    resume_mexc_cross_rejection: bool = False,
 ) -> None:
     """Atomically apply one valid order-intent state transition."""
     validated_intent_id = _required_text_db(
@@ -11257,6 +11416,22 @@ def transition_order_intent(
         ).fetchone()
         if row is None:
             raise ValueError("order intent does not exist")
+        if resume_mexc_cross_rejection:
+            from trading.entry_executor import is_persisted_mexc_cross_opening_rejection
+
+            if (not is_persisted_mexc_cross_opening_rejection(dict(row))
+                    or (row["status"], target, release_terminal_zero_claim) not in {
+                        ("RECOVERY_REQUIRED", "CANCELED", False), ("CANCELED", "FINALIZED", True),
+                    }
+                    or reject_before_dispatch or recover_before_submission or bounded
+                    or any(value is not None for value in (
+                        exchange_order_id, fallback_client_order_id, filled_amount, filled_notional, fee_usdt, error,
+                    ))):
+                raise ValueError("persisted MEXC CROSS opening rejection changed before recovery")
+            error = row["last_error"]
+            if target == "CANCELED":
+                normalized_filled_amount = row["filled_amount"]
+                normalized_filled_notional = row["filled_notional"]
         if (bounded or recover_before_submission or reject_before_dispatch) and (
             row["bot_name"], row["mode"]
         ) != ("FUTURES", "LIVE"):
@@ -12784,16 +12959,30 @@ def list_qualified_zero_fill_order_intents(
 _ZERO_FILL_RESOLUTION_REASON = "automatic recovery: two complete negative MEXC zero-fill quorums"
 
 
-def get_committed_zero_fill_intent(bot_name: str, symbol: str, intent_id: str) -> dict | None:
+CROSS_BOOKED_ENTRY_NO_SUBMIT = "cross_entry_id_booked_before_submit:"
+
+
+def get_committed_zero_fill_intent(bot_name: str, symbol: str, intent_id: str, *, opening_time=None) -> dict | None:
     """Read the terminal receipt before re-mirroring a provisional JSON row."""
     base = _base_symbol(symbol)
+    cross_marker = CROSS_BOOKED_ENTRY_NO_SUBMIT + opening_time if type(opening_time) is str and opening_time else None
     row = get_connection().execute(
         """SELECT i.* FROM order_intents i
-             JOIN order_intent_zero_fill_quorum q USING (intent_id, bot_name)
+             LEFT JOIN order_intent_zero_fill_quorum q USING (intent_id, bot_name)
              JOIN portfolio_reservations r USING (intent_id, bot_name)
             WHERE i.intent_id=? AND i.bot_name=? AND i.status='FINALIZED'
-              AND i.mode='LIVE' AND i.last_error=? AND i.filled_amount=0
-              AND q.resolved_at IS NOT NULL AND r.status='RELEASED' AND r.mode='LIVE'
+              AND i.mode='LIVE' AND i.filled_amount=0
+              AND ((i.last_error=? AND q.resolved_at IS NOT NULL)
+                OR (i.bot_name='CROSS' AND i.last_error=? AND i.filled_notional=0 AND i.fee_usdt=0
+                    AND i.exchange_order_id IS NULL AND i.fallback_client_order_id IS NULL
+                    AND i.fallback_exchange_order_id IS NULL
+                    AND i.fallback_filled_amount=0 AND i.fallback_filled_notional=0 AND i.fallback_fee_usdt=0
+                    AND i.fallback_notional_complete=0
+                    AND NOT EXISTS (SELECT 1 FROM order_intent_recovery_state a WHERE a.intent_id=i.intent_id)
+                    AND EXISTS (SELECT 1 FROM trades t WHERE t.entry_id=i.intent_id)
+                    AND NOT EXISTS (SELECT 1 FROM futures_state f
+                                     WHERE f.bot_name=i.bot_name AND f.entry_id=i.intent_id)))
+              AND r.status='RELEASED' AND r.mode='LIVE'
               AND (r.symbol=? OR r.symbol LIKE ? ESCAPE '!' OR r.symbol LIKE ? ESCAPE '!')
               AND NOT EXISTS (SELECT 1 FROM bot_open_positions p
                                 WHERE p.bot_name=i.bot_name AND
@@ -12801,7 +12990,7 @@ def get_committed_zero_fill_intent(bot_name: str, symbol: str, intent_id: str) -
                                  AND CASE WHEN json_valid(p.extra_json)
                                      THEN COALESCE(json_extract(p.extra_json, '$.entry_id')=i.intent_id, 1)
                                      ELSE 1 END)""",
-        (intent_id, bot_name, _ZERO_FILL_RESOLUTION_REASON,
+        (intent_id, bot_name, _ZERO_FILL_RESOLUTION_REASON, cross_marker,
          *_literal_symbol_match_params(base), *_literal_symbol_match_params(base)),
     ).fetchone()
     return dict(row) if row is not None and _base_symbol(row["symbol"]) == base else None
@@ -12846,8 +13035,9 @@ def finalize_qualified_zero_fill_order_intent(
     previous_sync = _enable_full_sync_for_venue_boundary(conn)
     previous_timeout = None
     primary_error = None
+    state_owner_locked = expected_open_claim is not None or allow_released_claim
     try:
-        if expected_open_claim is not None:
+        if state_owner_locked:
             # The state owner holds its local lock. Let the next recovery pass
             # retry a competing writer instead of blocking position handling.
             previous_timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
@@ -12936,6 +13126,14 @@ def finalize_qualified_zero_fill_order_intent(
             claim_extra = _strict_claim_extra_object(claim["extra_json"])
             if claim_extra is None:
                 raise ValueError("zero-fill claim metadata is invalid")
+            from core.futures_bot_reconcile import _zero_fill_close_conflict
+
+            observed = claim_extra.get("futures_entry_observed_amount", 0.0)
+            if (type(observed) not in (int, float) or observed != 0.0
+                    or claim_extra.get("futures_entry_order_id")
+                    or _zero_fill_close_conflict(claim_extra)):
+                conn.rollback()
+                return False
             claim_amount = _required_finite_float_db(
                 claim["amount"], "zero-fill claim amount", minimum=0.0
             )
@@ -12952,14 +13150,8 @@ def finalize_qualified_zero_fill_order_intent(
                 and claim["state"] == "OPEN"
                 and claim_extra.get("futures_entry_client_order_id") == row["client_order_id"]
                 and claim_extra.get("entry_price_unverified") is True
-                and type(claim_extra.get("futures_entry_observed_amount")) in (float, int)
-                and claim_extra["futures_entry_observed_amount"] == 0
-                and not claim_extra.get("futures_entry_order_id")
+                and "futures_entry_observed_amount" in claim_extra
             )
-            if provisional_claim:
-                from core.futures_bot_reconcile import _zero_fill_close_conflict
-
-                provisional_claim = not _zero_fill_close_conflict(claim_extra)
             if (not (empty_claim or provisional_claim)
                     or claim_extra.get("entry_id") != validated_intent
                     or str(claim["position_type"]).strip().upper() != direction):
@@ -13035,7 +13227,7 @@ def finalize_qualified_zero_fill_order_intent(
             exc,
             "qualified zero-fill order-intent finalization",
         )
-        if (expected_open_claim is not None and isinstance(exc, sqlite3.OperationalError)
+        if (state_owner_locked and isinstance(exc, sqlite3.OperationalError)
                 and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
                 and not conn.in_transaction):
             return False
@@ -15752,6 +15944,22 @@ def _ack_feature_availability_db(conn, family, entry_id, digest, *, witness=None
         return False
     timeout, began = None, False
     table = _FEATURE_AVAILABILITY_TABLES[family]
+
+    def commit_receipt():
+        if deadline is not None:
+            _commit_live_futures_telemetry_write(conn, deadline)
+            return
+        try:
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            if (not immediate or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                    or not conn.in_transaction):
+                raise
+            # The original facts are already durable. Retry only this optional
+            # receipt COMMIT while its own transaction and short budget survive.
+            apply_remaining_busy_timeout(conn, _time.monotonic() + .005)
+            conn.commit()
+
     try:
         timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
         conn.execute("PRAGMA busy_timeout=0" if immediate or deadline is not None else "PRAGMA busy_timeout=100")
@@ -15774,10 +15982,7 @@ def _ack_feature_availability_db(conn, family, entry_id, digest, *, witness=None
                      else _read_feature_entry_fact_db(conn, entry_id, proof))
         except (KeyError, TypeError, ValueError, OverflowError, StopIteration):
             conn.execute(f"UPDATE {table} SET state='CONFLICT' WHERE entry_id=?", (entry_id,))
-            if deadline is None:
-                conn.commit()
-            else:
-                _commit_live_futures_telemetry_write(conn, deadline)
+            commit_receipt()
             began = False
             return False
         if proof["state"] == "ACKED":
@@ -15793,22 +15998,22 @@ def _ack_feature_availability_db(conn, family, entry_id, digest, *, witness=None
         changed = conn.execute(f"""UPDATE {table} SET state='ACKED',available_by_ms=?,witness_kind=?,clock_bound_kind=?{extra}
             WHERE entry_id=? AND facts_sha256=? AND state='PENDING' AND available_by_ms IS NULL""",
             (available, "recovery_read" if recovery else "commit_ack", CLOCK_BOUND_KIND, *values, entry_id, digest))
-        if deadline is None:
-            conn.commit()
-        else:
-            _commit_live_futures_telemetry_write(conn, deadline)
+        commit_receipt()
         began = False
         return changed.rowcount == 1
     except Exception:
         return False
     finally:
-        _finish_feature_transaction_db(conn, began, timeout)
+        _finish_feature_transaction_db(conn, began, timeout, rollback_without_wait=immediate and deadline is None)
 
 
-def _finish_feature_transaction_db(conn, began, timeout):
+def _finish_feature_transaction_db(conn, began, timeout, *, rollback_without_wait=False):
     try:
         if began:
-            conn.rollback()
+            if rollback_without_wait:
+                rollback_sqlite_without_wait(conn)
+            else:
+                conn.rollback()
         if timeout is not None:
             conn.execute(f"PRAGMA busy_timeout={timeout}")
     except Exception as exc:
@@ -15858,6 +16063,106 @@ def recover_sim_feature_entry_bindings(*, limit=5, producer_bots=None):
     return _recover_feature_availability_db(family="entry", limit=limit, producer_bots=producer_bots)
 
 
+def _ensure_live_trade_fragment_availability_schema(conn) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS live_trade_fragment_availability (
+        trade_id INTEGER PRIMARY KEY REFERENCES trades(id) ON DELETE CASCADE,
+        facts_sha256 TEXT NOT NULL CHECK(length(facts_sha256)=64),
+        available_by_ms INTEGER,
+        witness_kind TEXT CHECK(witness_kind IN ('commit_ack','recovery_read')),
+        CHECK((available_by_ms IS NULL AND witness_kind IS NULL)
+           OR (typeof(available_by_ms)='integer' AND available_by_ms>0 AND witness_kind IS NOT NULL))
+    )""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_live_trade_fragment_pending
+        ON live_trade_fragment_availability(trade_id) WHERE available_by_ms IS NULL""")
+
+
+def _stage_live_trade_fragment_availability(conn, trade_id):
+    from trading.live_trade_fragment_availability import live_trade_fragment_sha256, read_live_trade_fragment
+
+    digest = live_trade_fragment_sha256(read_live_trade_fragment(conn, trade_id))
+    conn.execute("INSERT INTO main.live_trade_fragment_availability(trade_id,facts_sha256) VALUES (?,?)",
+                 (trade_id, digest))
+    return digest
+
+
+def _finish_live_trade_fragment_availability(conn, trade_id, original_digest=None):
+    """Record when the original committed financials can be read."""
+    previous_timeout, began = None, False
+    try:
+        from core.clock import availability_time_interval_ms
+        from trading.live_trade_fragment_availability import (
+            live_trade_fragment_minimum_time, live_trade_fragment_sha256, read_live_trade_fragment,
+        )
+
+        if conn.in_transaction:
+            return
+        deadline = _time.monotonic() + 0.025
+        previous_timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        apply_remaining_busy_timeout(conn, deadline)
+        pending = conn.execute("""SELECT facts_sha256 FROM main.live_trade_fragment_availability
+            WHERE trade_id=? AND available_by_ms IS NULL""", (trade_id,)).fetchone()
+        if pending is None or (original_digest is not None and original_digest != pending[0]):
+            return
+        digest = pending[0]
+        apply_remaining_busy_timeout(conn, deadline)
+        conn.execute("BEGIN IMMEDIATE")
+        began = True
+        apply_remaining_busy_timeout(conn, deadline)
+        row = read_live_trade_fragment(conn, trade_id)
+        interval = availability_time_interval_ms(deadline_monotonic=deadline)
+        if (interval is None or interval[1] < live_trade_fragment_minimum_time(row).timestamp() * 1000
+                or live_trade_fragment_sha256(row) != digest):
+            return
+        apply_remaining_busy_timeout(conn, deadline)
+        conn.execute("""UPDATE main.live_trade_fragment_availability
+            SET available_by_ms=?,witness_kind=?
+            WHERE trade_id=? AND facts_sha256=? AND available_by_ms IS NULL""",
+                     (interval[1], "commit_ack" if original_digest is not None else "recovery_read",
+                      trade_id, digest))
+        apply_remaining_busy_timeout(conn, deadline)
+        conn.commit()
+        began = False
+    except Exception:
+        # A missing research witness cannot undo or retry a committed close.
+        pass
+    finally:
+        if began:
+            try:
+                if conn.in_transaction:
+                    rollback_sqlite_without_wait(conn)
+            except Exception as exc:
+                _discard_feature_connection_db(conn, exc)
+        if previous_timeout is not None:
+            try:
+                conn.execute(f"PRAGMA busy_timeout={previous_timeout}")
+            except sqlite3.Error:
+                pass
+
+
+def _recover_pending_live_trade_fragments(conn, after_trade_id):
+    """Advance a bounded pass over staged LIVE rows, including after restart."""
+    from core.clock import availability_time_interval_ms
+
+    deadline = _time.monotonic() + 0.025
+    if conn.in_transaction or availability_time_interval_ms(deadline_monotonic=deadline) is None:
+        return after_trade_id
+    previous_timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    try:
+        apply_remaining_busy_timeout(conn, deadline)
+        rows = conn.execute("""SELECT trade_id FROM main.live_trade_fragment_availability
+            WHERE available_by_ms IS NULL AND trade_id>? ORDER BY trade_id LIMIT ?""",
+                            (after_trade_id, _MAINT_LIVE_FRAGMENT_BATCH)).fetchall()
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={previous_timeout}")
+    for (trade_id,) in rows:
+        if _MAINT_STOP_EVENT.is_set():
+            return after_trade_id
+        _finish_live_trade_fragment_availability(conn, trade_id)
+        after_trade_id = trade_id
+    # A corrupt or still-unverifiable prefix cannot starve subsequent rows.
+    return after_trade_id if len(rows) == _MAINT_LIVE_FRAGMENT_BATCH else 0
+
+
 def _ensure_sim_trade_fragment_availability_schema(conn) -> None:
     """A separate forward-only family; no legacy journal backfill."""
     conn.execute("""CREATE TABLE IF NOT EXISTS sim_trade_fragment_availability (
@@ -15903,7 +16208,8 @@ def _discard_sim_trade_fragment_connection(conn, primary) -> None:
             del _conn_local.conn
 
 
-def _stage_sim_trade_fragment_availability(conn, trade_id, *, bot_name, booking=None):
+def _stage_sim_trade_fragment_availability(conn, trade_id, *, bot_name, booking=None, cross_sim_exit_origin=None,
+                                           cross_sim_funding_schedule=None):
     """Optional staging shares the original trade/daily-PnL transaction."""
     from trading.sim_trade_fragment_availability import (
         read_trade_fragment_facts, trade_fragment_facts_digest,
@@ -15927,6 +16233,13 @@ def _stage_sim_trade_fragment_availability(conn, trade_id, *, bot_name, booking=
 
                 stage_cross_sim_booking(conn, trade_id, digest, booking, is_partial=bool(row["is_partial"]))
             _stage_feature_savepoint_db(conn, stage_booking)
+        if bot_name == "CROSS (SIM)" and cross_sim_funding_schedule is not None:
+            def stage_funding():
+                from trading.cross_sim_funding_schedule import stage_booked_schedule
+
+                stage_booked_schedule(conn, row, cross_sim_funding_schedule)
+
+            _stage_feature_savepoint_db(conn, stage_funding)
         if bot_name in ("FUTURES (SIM)", "CROSS (SIM)"):
             try:
                 conn.execute("SAVEPOINT sim_trade_fragment_build_stage")
@@ -15938,7 +16251,7 @@ def _stage_sim_trade_fragment_availability(conn, trade_id, *, bot_name, booking=
                     if bot_name == "CROSS (SIM)":
                         from trading.cross_sim_exit_depth import stage_exit_depth
 
-                        stage_exit_depth(conn, row, digest)
+                        stage_exit_depth(conn, row, digest, deferred=cross_sim_exit_origin)
                     else:
                         from trading.futures_sim_close_build import stage_futures_sim_close_build
 

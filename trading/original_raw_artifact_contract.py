@@ -20,8 +20,14 @@ SOURCE_FOR = dict(score='native_entry_quality',spread_bps='native_spread',fundin
 POLICY_ROLES = {'native_closed_bars': {'parse_closed_bars'},
     'native_trend_signal': {'trend_signal','realized_vol'},'native_spread':set(),
     'native_funding':set(),'native_entry_quality':{'entry_quality'}}
-_ORIGINAL_FITTER_MANIFEST_SHA256 = '25bc19fed8fb32a2b71cf05021a407ab9638c2679401418c29cd12d50a49feef'
-_ORIGINAL_FITTER_SOURCE_SHA256 = 'e79cffabbce1a547889222ab6b4e0aa070578a7636115b2723a5b2029ac4653b'
+# Each reviewed fitter source is bound to its complete loaded manifest.
+# These pairs validate observations without granting model or source authority.
+_FITTER_MANIFEST_BY_SOURCE = {
+    'e79cffabbce1a547889222ab6b4e0aa070578a7636115b2723a5b2029ac4653b':
+        '25bc19fed8fb32a2b71cf05021a407ab9638c2679401418c29cd12d50a49feef',
+    '961d36f0933a7c4fcefcc24bceedb9bffed96f007b4f1a45d48bc81719aaa205':
+        '808fef3aa56293fea87f66f4290facfdf95a2606f6ae45e487124331870b978b',
+}
 
 
 def _hash(value):
@@ -246,9 +252,10 @@ def validate_native_fit_observation(event, report):
     loaded=event['fitter_loaded']
     from trading.original_native_profiles import _manifest_bytes
     encoded=_manifest_bytes(loaded,'trading.expectancy_training','expanding_walk_forward_fit')
-    if (hashlib.sha256(encoded).hexdigest()!=_ORIGINAL_FITTER_MANIFEST_SHA256
-            or _hash(loaded)!=event['fitter_loaded_sha256']
-            or report['sources'].get('trading/expectancy_training.py',{}).get('sha256')!=_ORIGINAL_FITTER_SOURCE_SHA256):
+    source_sha=report['sources'].get('trading/expectancy_training.py',{}).get('sha256')
+    _sha(source_sha)
+    if (hashlib.sha256(encoded).hexdigest()!=_FITTER_MANIFEST_BY_SOURCE.get(source_sha)
+            or _hash(loaded)!=event['fitter_loaded_sha256']):
         raise ValueError('native fit observation lost the original actual fitter identity')
     intervals=[]
     for key in ('fit_call_interval','report_observation_interval'):

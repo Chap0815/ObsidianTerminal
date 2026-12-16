@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -304,7 +305,7 @@ def optimizer_promotion_reasons(cfg: dict) -> list[str]:
             if actual_candidate_fingerprint != candidate_fingerprint:
                 reasons.append("optimizer candidate fingerprint does not match")
         for key in OPTIMIZER_CONFIG_MAPPING:
-            if key not in cfg:
+            if key not in cfg and key not in candidate_params:
                 continue
             emitted = _finite_optimizer_number(cfg.get(key))
             bound = _finite_optimizer_number(candidate_params.get(key))
@@ -1300,6 +1301,60 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
 
     #  Apply-best-config button (appears when optimizer finishes) 
     apply_btn_ref: dict = {"btn": None}
+    promotion_timer = None
+
+    def _read_promotion_async(source, strategy, complete):
+        nonlocal promotion_timer
+        result = queue.SimpleQueue()
+
+        def read():
+            try:
+                cfg = optimizer_config_from_promotion_artifact(source, expected_strategy=strategy)
+            except Exception as exc:
+                result.put((None, exc))
+            else:
+                result.put((cfg, None))
+
+        def poll():
+            nonlocal promotion_timer
+            try:
+                cfg, error = result.get_nowait()
+            except queue.Empty:
+                if worker.is_alive():
+                    promotion_timer = dlg.after(25, poll)
+                    return
+                try:
+                    cfg, error = result.get_nowait()
+                except queue.Empty:
+                    cfg, error = None, RuntimeError("Promotion verification did not finish")
+            promotion_timer = None
+            complete(cfg, error)
+
+        worker = threading.Thread(target=read, name="optimizer-promotion-read", daemon=True)
+        try:
+            worker.start()
+        except Exception as exc:
+            if thread_definitely_never_started(worker):
+                complete(None, exc)
+                return
+        promotion_timer = dlg.after(25, poll)
+
+    def _cancel_promotion_poll(event):
+        if event.widget is dlg and promotion_timer is not None:
+            dlg.after_cancel(promotion_timer)
+
+    def _invalidate_promotion_on_strategy_change(*_):
+        expected = parse_state.get("expected_strategy")
+        if (promotion_timer is not None or parse_state.get("best_config") is not None) and expected != bot_var.get():
+            if not reset_optimizer_apply_run_state(parse_state, apply_btn_ref):
+                # The callback also checks the generation if Tk could not remove the widget.
+                parse_state["run_generation"] += 1
+            status_var.set(" Load a promotion artifact for the selected strategy.")
+            status_lbl.configure(text_color=COLORS["warning"])
+
+    if tool_name == "optimizer":
+        dlg.bind("<Destroy>", _cancel_promotion_poll, add="+")
+        bot_var.trace_add("write", _invalidate_promotion_on_strategy_change)
 
     def _show_apply_button(run_generation: int) -> bool:
         if run_generation != parse_state.get("run_generation"):
@@ -1307,7 +1362,7 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
         if apply_btn_ref["btn"] is not None:
             return False
         cfg = parse_state.get("best_config")
-        if not cfg:
+        if not cfg or not parse_state.get("promotion_source") or cfg.get("strategy") != bot_var.get():
             return False
         if optimizer_promotion_reasons(cfg):
             return False
@@ -1326,13 +1381,44 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
                 font=ctk.CTkFont(FONT_BODY, 12, "bold"),
                 fg_color=COLORS["success"], hover_color="#0d9b6c",
                 text_color="#ffffff",
-                command=lambda: _apply_best_config(cfg)
+                command=lambda: _request_optimizer_apply(run_generation, apply_btn)
             )
             apply_btn_ref["btn"] = apply_btn
             apply_btn.pack(side="left", padx=(0, 8))
         except Exception:
             return False
         return True
+
+    def _request_optimizer_apply(run_generation: int, button):
+        if (promotion_timer is not None or run_generation != parse_state.get("run_generation")
+                or button is not apply_btn_ref.get("btn")):
+            return
+        cfg = parse_state.get("best_config")
+        source = parse_state.get("promotion_source")
+        strategy = bot_var.get()
+        if not isinstance(cfg, dict) or not source or cfg.get("strategy") != strategy:
+            return
+        provenance = optimizer_apply_provenance(cfg)
+        button.configure(state="disabled")
+        status_var.set(" Verifying promotion evidence…")
+        status_lbl.configure(text_color=COLORS["warning"])
+
+        def finish(verified, error):
+            if (run_generation != parse_state.get("run_generation") or bot_var.get() != strategy
+                    or button is not apply_btn_ref.get("btn") or cfg is not parse_state.get("best_config")):
+                return
+            if error is None and (verified != cfg or optimizer_apply_provenance(verified) != provenance):
+                error = ValueError("Promotion evidence changed after import. Load the artifact again.")
+            if error is not None:
+                if not reset_optimizer_apply_run_state(parse_state, apply_btn_ref):
+                    parse_state["best_config"] = None
+                status_var.set(f" Promotion artifact rejected: {error}")
+                status_lbl.configure(text_color=COLORS["danger"])
+                return
+            button.configure(state="normal")
+            _apply_best_config(verified)
+
+        _read_promotion_async(source, strategy, finish)
 
     def _apply_best_config(cfg: dict):
         """Promote the optimizer's best config into ``app.config``."""
@@ -1391,6 +1477,7 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
             _append_line(f"    {a}")
         _append_line(f"  Restart the {strategy} bot to use the new parameters.")
 
+        parse_state["best_config"] = None
         try:
             apply_btn_ref["btn"].configure(state="disabled",
                                               text=" Applied")
@@ -1400,6 +1487,8 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
     def _import_promotion_artifact() -> None:
         """Stage a verified file; config still changes only on the Apply click."""
         if tool_name != "optimizer":
+            return
+        if promotion_timer is not None:
             return
         if _owned_process_is_active(proc_state.get("proc")):
             status_var.set(" Stop the running optimizer before importing evidence")
@@ -1412,40 +1501,46 @@ def run_tool_dialog(app, title: str, tool_name: str, description: str) -> None:
             title="Load promotion artifact",
             filetypes=(("Promotion JSON", "*.json"), ("All files", "*.*")),
         )
-        if not selected:
+        if (not selected or promotion_timer is not None
+                or _owned_process_is_active(proc_state.get("proc"))):
             return
         expected_strategy = bot_var.get()
-        try:
-            cfg = optimizer_config_from_promotion_artifact(
-                selected, expected_strategy=expected_strategy
-            )
-            updates, _applied = optimizer_best_config_updates(cfg)
-            if not updates:
-                raise ValueError("promotion artifact contains no applicable parameters")
-            expectations = capture_config_merge_expectations({
-                cfg["strategy"]: updates
-            })
-        except (OSError, TypeError, ValueError, OverflowError) as exc:
-            status_var.set(f" Promotion artifact rejected: {exc}")
-            status_lbl.configure(text_color=COLORS["danger"])
-            return
-        if not reset_optimizer_apply_run_state(parse_state, apply_btn_ref):
-            status_var.set(" Cannot invalidate the previous optimizer result")
-            status_lbl.configure(text_color=COLORS["danger"])
-            return
-        parse_state["best_config"] = cfg
-        parse_state["expected_strategy"] = cfg["strategy"]
-        parse_state["output_complete"] = True
-        parse_state["apply_expectations"] = expectations
-        if not _show_apply_button(parse_state["run_generation"]):
-            reset_optimizer_apply_run_state(parse_state, apply_btn_ref)
-            status_var.set(" Cannot safely publish the verified promotion")
-            status_lbl.configure(text_color=COLORS["danger"])
-            return
-        status_var.set(
-            f" Promotion verified for {cfg['strategy']}; review and Apply manually"
-        )
-        status_lbl.configure(text_color=COLORS["success"])
+        generation = parse_state["run_generation"]
+        status_var.set(" Verifying promotion evidence…")
+        status_lbl.configure(text_color=COLORS["warning"])
+
+        def finish(cfg, error):
+            if generation != parse_state.get("run_generation") or expected_strategy != bot_var.get():
+                return
+            try:
+                if error is not None:
+                    raise error
+                updates, _applied = optimizer_best_config_updates(cfg)
+                if not updates:
+                    raise ValueError("promotion artifact contains no applicable parameters")
+                expectations = capture_config_merge_expectations({cfg["strategy"]: updates})
+            except Exception as exc:
+                status_var.set(f" Promotion artifact rejected: {exc}")
+                status_lbl.configure(text_color=COLORS["danger"])
+                return
+            if not reset_optimizer_apply_run_state(parse_state, apply_btn_ref):
+                status_var.set(" Cannot invalidate the previous optimizer result")
+                status_lbl.configure(text_color=COLORS["danger"])
+                return
+            parse_state["best_config"] = cfg
+            parse_state["promotion_source"] = selected
+            parse_state["expected_strategy"] = cfg["strategy"]
+            parse_state["output_complete"] = True
+            parse_state["apply_expectations"] = expectations
+            if not _show_apply_button(parse_state["run_generation"]):
+                reset_optimizer_apply_run_state(parse_state, apply_btn_ref)
+                status_var.set(" Cannot safely publish the verified promotion")
+                status_lbl.configure(text_color=COLORS["danger"])
+                return
+            status_var.set(f" Promotion verified for {cfg['strategy']}; review and Apply manually")
+            status_lbl.configure(text_color=COLORS["success"])
+
+        _read_promotion_async(selected, expected_strategy, finish)
 
     if tool_name == "optimizer":
         import_promotion_btn = keyboard_button(

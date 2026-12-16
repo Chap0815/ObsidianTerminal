@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from trading.original_close_capture import (
     NATIVE_CALL_NOT_DISPATCHED, invoke_native_close_leaf, observe_native_close_call,
+    _active as _active_native_close_capture,
     observes_mexc_close_recovery_budget,
     replay_protective_create_clock, uses_recorded_mexc_close_wire,
 )
@@ -425,8 +426,18 @@ class FuturesOrderDeadlineExpired(FuturesOrderNotSubmitted):
     """A single-attempt close expired locally before the SDK was called."""
 
 
+class FuturesEntryDispatchNotAdmitted(FuturesOrderNotSubmitted):
+    """The entry admission check did not authorize the local SDK call."""
+
+
 class FuturesOpeningRestricted(FuturesOrderNotSubmitted):
     """MEXC explicitly rejected this opening request with regional code 8950."""
+
+
+class FuturesAccountOpeningRestricted(FuturesOrderNotSubmitted):
+    """MEXC explicitly rejected an opening request under account risk control."""
+
+    reason = "MEXC 6009: account risk control blocks opening positions"
 
 
 def _mexc_exchange_error_response(error: Exception) -> dict | None:
@@ -454,24 +465,32 @@ def _mexc_exchange_error_response(error: Exception) -> dict | None:
     return response if type(response) is dict else None
 
 
-def _is_mexc_opening_restriction(exchange_id: str, error: Exception) -> bool:
+def _mexc_opening_restriction(exchange_id: str, error: Exception) -> FuturesOrderNotSubmitted | None:
     """Accept only the complete, unambiguous venue rejection response."""
     if exchange_id != "mexc":
-        return False
+        return None
     response = _mexc_exchange_error_response(error)
-    return (
-        response is not None
-        and response.get("success") is False
-        and type(response.get("code")) is int
-        and response["code"] == 8950
-        and response.get("message") == (
-            "For risk management reasons, opening positions for this trading "
-            "pair is unavailable in your country or region. You may only "
-            "close existing positions."
-        )
-        and set(response) <= {"success", "code", "message", "data"}
-        and response.get("data") is None
-    )
+    if (
+        response is None
+        or response.get("success") is not False
+        or type(response.get("code")) is not int
+        or set(response) - {"success", "code", "message", "data"}
+        or response.get("data") is not None
+    ):
+        return None
+    code, message = response["code"], response.get("message")
+    if code == 8950 and message == (
+        "For risk management reasons, opening positions for this trading "
+        "pair is unavailable in your country or region. You may only "
+        "close existing positions."
+    ):
+        return FuturesOpeningRestricted("MEXC 8950: regional opening restriction; closing remains allowed")
+    if code == 6009 and message == (
+        "Position opening is currently unavailable for your account. "
+        "Please go to Help Center to submit information for risk control removal."
+    ):
+        return FuturesAccountOpeningRestricted(FuturesAccountOpeningRestricted.reason)
+    return None
 
 
 class _TradeRecoveryOrder(dict):
@@ -1992,7 +2011,8 @@ def create_order_with_retry(ex,
                               submission_deadline: float | None = None,
                               entry_deadline_monotonic: float | None = None,
                               return_terminal_zero_fill: bool = False,
-                              admit_reduce_submission=None) -> dict | None:
+                              admit_reduce_submission=None,
+                              admit_entry_submission=None) -> dict | None:
     """Place a market order without blindly re-firing ambiguous entries.
 
     Reduce-only orders may retry with bounded exponential backoff because they
@@ -2002,6 +2022,8 @@ def create_order_with_retry(ex,
 
     An optional reduce-only admission check runs before each SDK submission.
     A first veto returns None; a veto after a prior attempt leaves its CID unresolved.
+    Standalone entries may also check admission before the SDK call. A veto
+    or unavailable check raises FuturesOrderNotSubmitted.
     """
     last_err = None
     t_start = time.monotonic()
@@ -2049,6 +2071,11 @@ def create_order_with_retry(ex,
         or not supplied_client_id or submission_deadline is not None
     ):
         raise ValueError("submission admission requires reduce-only with clientOrderId and no deadline mode")
+    if admit_entry_submission is not None and (
+        not callable(admit_entry_submission) or reduce_only or not supplied_client_id
+    ):
+        raise ValueError("entry submission admission requires a non-reduce order with clientOrderId")
+    admit_submission = admit_reduce_submission if reduce_only else admit_entry_submission
     budget_options = {}
     if submission_deadline is not None:
         if (type(submission_deadline) is not float or not math.isfinite(submission_deadline)
@@ -2155,16 +2182,20 @@ def create_order_with_retry(ex,
         admission_rejected = False
         admission_error = None
 
-        def approve_reduce_submission():
+        def approve_native_submission():
             nonlocal submission_attempted, admission_rejected, admission_error
+            if entry_veto is not None and time.monotonic() >= entry_deadline_monotonic:
+                raise entry_veto
             try:
                 admitted = (
                     order_params.get("clientOrderId") == supplied_client_id
-                    and admit_reduce_submission() is True
+                    and admit_submission() is True
                 )
             except Exception as error:
                 admission_error = error
                 admitted = False
+            if entry_veto is not None and time.monotonic() >= entry_deadline_monotonic:
+                raise entry_veto
             admission_rejected = not admitted
             if admitted:
                 submission_attempted = True
@@ -2173,6 +2204,8 @@ def create_order_with_retry(ex,
         try:
             try:
                 order_args = (order_symbol, "market", order_side, order_amount)
+                if admit_entry_submission is not None and _active_native_close_capture() is not None:
+                    raise FuturesEntryDispatchNotAdmitted("entry dispatch requires a standalone SDK call")
                 if mexc_receiver is not None:
                     from config.exchange_config import _mexc_admin_acknowledged
                     from config.native_tls_policy import bound_entry_order_transport, bound_public_read_transport
@@ -2195,7 +2228,7 @@ def create_order_with_retry(ex,
                         raise FuturesOrderDeadlineExpired("MEXC close expired before order dispatch")
                     if submission_deadline is not None:
                         approve_native()
-                    if admit_reduce_submission is not None and not approve_reduce_submission():
+                    if admit_reduce_submission is not None and not approve_native_submission():
                         order = NATIVE_CALL_NOT_DISPATCHED
                     else:
                         prewrite = FuturesOrderNotSubmitted("MEXC close expired before TLS dispatch")
@@ -2224,12 +2257,14 @@ def create_order_with_retry(ex,
 
                     unknown = FuturesOrderOutcomeUnknown(order_params.get("clientOrderId"))
                     with bound_entry_order_transport(create, entry_deadline_monotonic, entry_veto, unknown):
+                        hook = ({"admit_native": approve_native_submission} if admit_entry_submission is not None
+                                else {"before_native": approve_entry})
                         order = invoke_native_close_leaf('exchange.create_order', create, order_args,
-                                                         {'params': order_params}, before_native=approve_entry)
-                elif admit_reduce_submission is not None:
+                                                         {'params': order_params}, **hook)
+                elif admit_submission is not None:
                     order = invoke_native_close_leaf(
                         'exchange.create_order', ex.create_order, order_args, {'params': order_params},
-                        admit_native=approve_reduce_submission,
+                        admit_native=approve_native_submission,
                     )
                 elif submission_deadline is None:
                     submission_attempted = True
@@ -2251,22 +2286,22 @@ def create_order_with_retry(ex,
                 else:
                     if create_error is entry_veto:
                         raise
-                    if (admit_reduce_submission is not None and not submission_attempted
+                    if (admit_submission is not None and not submission_attempted
                             and isinstance(create_error, FuturesOrderNotSubmitted)):
                         raise
                     _record_create_error()
-                    if (
-                        not reduce_only
-                        and _is_mexc_opening_restriction(exchange_id, create_error)
-                    ):
-                        raise FuturesOpeningRestricted(
-                            "MEXC 8950: regional opening restriction; "
-                            "closing remains allowed"
-                        ) from create_error
+                    if not reduce_only:
+                        restriction = _mexc_opening_restriction(exchange_id, create_error)
+                        if restriction is not None:
+                            raise restriction from create_error
                     raise
-            if admit_reduce_submission is not None and order is NATIVE_CALL_NOT_DISPATCHED:
+            if admit_submission is not None and order is NATIVE_CALL_NOT_DISPATCHED:
                 if submission_attempted:
                     raise FuturesOrderOutcomeUnknown(supplied_client_id) from last_err
+                if admit_entry_submission is not None:
+                    if admission_error is not None:
+                        raise FuturesEntryDispatchNotAdmitted("entry dispatch admission unavailable") from admission_error
+                    raise FuturesEntryDispatchNotAdmitted("entry dispatch vetoed")
                 if admission_error is not None:
                     raise FuturesOrderNotSubmitted("reduce-only dispatch admission unavailable") from admission_error
                 return None

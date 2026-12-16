@@ -3194,6 +3194,8 @@ def invoke_original_cross_market_derive(host,role,function,args,kwargs=None):
             if universe is None or prices is not universe['prices_object']:raise ValueError('actual complete universe object required')
             if role=='target':
                 from trading.xsec_signal import XSecParams
+                if kwargs.get('retention_previous_weights') is not None:
+                    raise ValueError('retention selection uses the original SIM slot ranking receipt')
                 if type(args[2])is not XSecParams:raise ValueError('original clamped XSecParams required')
                 params={key:getattr(args[2],key)for key in ('lookback_hours','k_per_side','crash_filter','crash_window')}
                 data=dict(universe=universe['ref'],prices_sha256=digest(prices),params=params,recent_returns=_market_copy(args[1]),

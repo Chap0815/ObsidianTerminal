@@ -19,7 +19,7 @@ import time
 
 from shared_limits import normalize_gate_mode
 from trading import expectancy_contract_codec as codec
-from trading.profit_experiments import ExpectancyDecision, decide_net_expectancy
+from trading.profit_experiments import ExpectancyDecision, _finite_number, decide_net_expectancy
 
 _SEAL = object()
 _CURRENT = ContextVar('original_entry_model_context', default=None)
@@ -35,6 +35,15 @@ def _raw(value):
 
 def _hash(value):
     return hashlib.sha256(_raw(value)).hexdigest()
+
+
+def _model_feature_snapshot(model, features):
+    if type(features) is not dict:
+        return None
+    values = [_finite_number(features.get(name)) for name in model.feature_order]
+    if any(value is None for value in values):
+        return None
+    return dict(zip(model.feature_order, values, strict=True)), _hash(dict(order=model.feature_order, values=values))
 
 
 def _finalize(value):
@@ -469,6 +478,12 @@ def evaluate_entry_model_decision(context, *, bot_name, features, mode, model_pa
         # No model was selected and no new decision was committed. A later
         # retry still starts with recovery of any existing/pending original pin.
         return _outcome(context, _missing(normalized), 'native_feature_handoff_unavailable')
+    if (session.source == 'legacy' and model is not None and normalized == 'shadow'
+            and bot_name == 'FUTURES' and context.caller_scope['execution_mode'] == 'SIM'):
+        snapshot = _model_feature_snapshot(model, decision_features)
+        if snapshot is not None:
+            decision_features, digest = snapshot
+            selection_payload.update(kind='legacy_numeric_model_snapshot_v2', consumed_features_sha256=digest)
     start = _sample()
     decision = _missing(normalized) if model is None else decide_net_expectancy(model, decision_features, mode=normalized)
     interval = _clock_span(start, _sample())

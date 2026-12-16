@@ -12,7 +12,7 @@ _owner = None
 
 def prepare_research_child(*, runtime_root, registration_request_id, deadline,
         config_overrides=None, exchange_factory=None, pass_seconds=180., cleanup_seconds=60.,
-        bot='TREND'):
+        bot='TREND', cross_policy=None, futures_policy=None):
     global _attempted, _actor, _owner
     if _attempted or threading.current_thread() is not threading.main_thread():
         raise RuntimeError('one fresh original Main child preparation required')
@@ -28,7 +28,8 @@ def prepare_research_child(*, runtime_root, registration_request_id, deadline,
         _actor = research_actor.provision_original_sim_actor(
             bot=bot, runtime_root=record.runtime_root, registration_request_id=registration_request_id,
             deadline=deadline, config_overrides=config_overrides, exchange_factory=exchange_factory,
-            pass_seconds=pass_seconds, cleanup_seconds=cleanup_seconds)
+            pass_seconds=pass_seconds, cleanup_seconds=cleanup_seconds, cross_policy=cross_policy,
+            futures_policy=futures_policy)
     except BaseException as error:
         try:
             _actor = BaseException.__getattribute__(error, 'actor')

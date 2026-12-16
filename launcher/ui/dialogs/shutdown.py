@@ -417,7 +417,8 @@ def _prepare_busy_dialog(app, dlg, title, intro, *, quitting):
 
 def show_busy_dialog(
     app, title: str, intro: str, worker, *,
-    on_definite_prelaunch_failure=None, quit_after_stop=False, **worker_kwargs,
+    on_definite_prelaunch_failure=None, quit_after_stop=False, on_quit_failure=None,
+    **worker_kwargs,
 ) -> None:
     """Individual stops leave other cards operable. Quit retains the grab
     and all stop barriers until the exact worker has left its registry.
@@ -466,10 +467,21 @@ def show_busy_dialog(
         finally:
             dlg.destroy()
 
-    def leave_open():
+    def leave_open(*, worker_thread=None):
+        if (worker_thread is not None and worker_thread is not threading.current_thread()
+                and worker_thread.is_alive()):
+            try:
+                app.after(25, lambda: leave_open(worker_thread=worker_thread))
+                return
+            except (AttributeError, tk.TclError):
+                detail = status_var.get()
+                dismiss()
+                warn_quit(detail)
+                return
         detail = status_var.get()
         dismiss()
-        warn_quit(detail)
+        if on_quit_failure is None or not on_quit_failure(detail):
+            warn_quit(detail)
 
     def handoff(finalize):
         # The registry retires its entry after _run returns. A fixed delay
@@ -521,7 +533,11 @@ def show_busy_dialog(
             raise
         finally:
             if quitting and failed:
-                _post_ui_lifecycle(app, leave_open)
+                if on_quit_failure is None:
+                    _post_ui_lifecycle(app, leave_open)
+                else:
+                    worker_thread = threading.current_thread()
+                    _post_ui_lifecycle(app, lambda: leave_open(worker_thread=worker_thread))
             elif not quit_after_stop:
                 _post_ui_lifecycle(
                     app,
@@ -1126,23 +1142,57 @@ def emergency_close_futures(app) -> None:
 #  Quit dialogs 
 
 def _show_quit_progress(app, intro, *, close_positions, previews):
+    close_blocked = threading.Event()
+
     def stop(update, *, handoff=None):
         return async_stop_all_and_quit(
             app, update, close_positions=close_positions, previews=previews, handoff=handoff,
+            on_close_preflight_blocked=close_blocked.set if close_positions else None,
         )
 
-    show_busy_dialog(app, "Quitting", intro, stop, quit_after_stop=True)
+    def offer_preserve(detail):
+        if not close_blocked.is_set():
+            return False
+        from tkinter import messagebox
+
+        if messagebox.askyesno(
+            "Position close blocked",
+            f"{detail}\n\nStop the confirmed bots and quit with positions left open? "
+            "These bots will stop monitoring their positions.",
+            default=messagebox.NO, parent=app,
+        ):
+            _show_quit_progress(
+                app, "Stopping managed bots and keeping positions open",
+                close_positions=False, previews=previews,
+            )
+        return True
+
+    show_busy_dialog(
+        app, "Quitting", intro, stop, quit_after_stop=True,
+        on_quit_failure=offer_preserve if close_positions else None,
+    )
 
 
 def show_quit_no_positions_dialog(app, *, previews=None) -> None:
     """Quit dialog when bots are running but no open positions exist."""
+    close_live = []
+    unverified_live = False
+    for name, preview in (previews or {}).items():
+        if name not in {"FUTURES", "CROSS"} or not preview.live_runtime or preview.process is None:
+            continue
+        try:
+            if preview.process.poll() is None:
+                close_live.append(name)
+        except Exception:
+            unverified_live = True
     dlg = _ShutdownToplevel(app)
     dlg.title("Quit")
     dlg.configure(fg_color=COLORS["panel"])
     dlg.grab_set()
     dlg.transient(app)
     force_dark_titlebar(dlg)
-    safe_geometry(dlg, 440, 220, parent=app)
+    size = (590, 310) if close_live or unverified_live else (440, 220)
+    safe_geometry(dlg, *size, parent=app)
 
     row = AdaptiveActionRow(dlg, fg_color="transparent")
     row.pack(side="bottom", fill="x", padx=12, pady=8)
@@ -1161,14 +1211,13 @@ def show_quit_no_positions_dialog(app, *, previews=None) -> None:
     ctk.CTkLabel(body, text="No open positions recorded locally.",
                   font=ctk.CTkFont(FONT_BODY, 12, "bold"),
                   text_color=COLORS["text_dim"]
-                  ).pack(pady=(4, 16))
+                  ).pack(pady=(4, 12 if close_live or unverified_live else 16))
 
-
-    def stop_quit():
+    def stop_quit(*, close_positions=False):
         dlg.destroy()
         _show_quit_progress(
             app, "Stopping all bots and closing application",
-            close_positions=False, previews=previews,
+            close_positions=close_positions, previews=previews,
         )
 
     def just_close():
@@ -1186,7 +1235,39 @@ def show_quit_no_positions_dialog(app, *, previews=None) -> None:
         dlg.destroy()
         app._shutdown_clean()
 
-    keyboard_button(row, text="Stop & Quit",
+    if close_live:
+        def confirm_close_quit():
+            from tkinter import messagebox
+
+            bots = ", ".join(close_live)
+            if messagebox.askyesno(
+                "Confirm LIVE close",
+                f"Close positions for all managed bots and quit? Check {bots} for pending LIVE recovery. "
+                "Recovery may send real orders even if no positions are recorded locally.",
+                parent=dlg,
+            ):
+                stop_quit(close_positions=True)
+
+        ctk.CTkLabel(
+            body,
+            text="LIVE recovery may still be pending. Closing positions can send real orders.",
+            wraplength=470,
+            font=ctk.CTkFont(FONT_BODY, 12, "bold"),
+            text_color=COLORS["warning"],
+        ).pack(padx=12, pady=(0, 12))
+        keyboard_button(row, text="Close Positions & Quit",
+                        fg_color=COLORS["danger"], hover_color="#dc2626",
+                        text_color="#ffffff", width=175, height=36, corner_radius=8,
+                        font=ctk.CTkFont(FONT_BODY, 13, "bold"),
+                        command=confirm_close_quit
+                        ).pack(side="left", padx=6)
+    if unverified_live:
+        ctk.CTkLabel(
+            body, text="A LIVE bot process could not be verified.",
+            font=ctk.CTkFont(FONT_BODY, 12, "bold"), text_color=COLORS["warning"],
+        ).pack(padx=12, pady=(0, 12))
+
+    keyboard_button(row, text="Stop Without Closing" if close_live else "Stop & Quit",
                    fg_color=COLORS["danger"], hover_color="#dc2626",
                    text_color="#ffffff", width=180, height=36, corner_radius=8,
                    font=ctk.CTkFont(FONT_BODY, 13, "bold"),
@@ -1330,7 +1411,10 @@ def show_quit_with_positions_dialog(app, open_summary: dict, *, previews: dict) 
     ).pack(side="right", padx=(0, 8))
 
 
-def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None, handoff=None) -> bool:
+def async_stop_all_and_quit(
+    app, update, close_positions: bool, *, previews=None, handoff=None,
+    on_close_preflight_blocked=None,
+) -> bool:
     """Keep every running bot restart-blocked through quit cleanup."""
     barriers = ExitStack()
     transferred_to_shutdown = False
@@ -1360,6 +1444,7 @@ def async_stop_all_and_quit(app, update, close_positions: bool, *, previews=None
                 close_positions,
                 running_bots,
                 previews=previews,
+                on_close_preflight_blocked=on_close_preflight_blocked,
             )
             if not shutdown_ready:
                 return False
@@ -1391,6 +1476,7 @@ def _async_stop_all_and_quit_owned(
     running_bots: list[str],
     *,
     previews=None,
+    on_close_preflight_blocked=None,
 ) -> bool:
     """Worker: stop all running bots, optionally close their positions,
     then exit the application.
@@ -1419,8 +1505,17 @@ def _async_stop_all_and_quit_owned(
             previews = {name: previews[name] for name in BOT_ORDER}
             unresolved = _validate_close_stop_previews(app, previews, running_bots)
             native_scopes = {name: previews[name].native_scope() for name in running_bots}
-        except Exception:
-            update("Close scope or process ownership changed - application left open")
+        except Exception as exc:
+            from launcher.ui.app import _IncompleteBotProcessScan
+
+            reason = (
+                "Windows could not verify every relevant process."
+                if isinstance(exc, _IncompleteBotProcessScan)
+                else _dialog_exception_text(exc)
+            )
+            update(f"Position close blocked. {reason}")
+            if on_close_preflight_blocked is not None:
+                on_close_preflight_blocked()
             return False
 
     # Pick signal type based on user intent.

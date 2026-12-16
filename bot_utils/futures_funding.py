@@ -223,7 +223,8 @@ def fetch_or_estimate_funding(ex,
         _expected_position_type=normalized_position_type,
         _open_worker_binding=_open_worker_binding,
     )
-    if history_evidence.get("position_scope_conflict") is True:
+    if (history_evidence.get("position_scope_conflict") is True
+            or history_evidence.get("close_cutoff_not_observed") is True):
         if isinstance(_resolution_evidence, dict):
             _resolution_evidence.update(history_evidence)
         return None
@@ -399,6 +400,10 @@ def fetch_realized_funding(ex,
                     bitget_symbol = market["id"]
                     observed = int(now_ms())
                     cutoff = observed if until_ms is None else until_ms
+                    if cutoff > observed:
+                        if isinstance(_history_evidence, dict):
+                            _history_evidence["close_cutoff_not_observed"] = True
+                        return None
                     if cutoff < since_ms or observed - since_ms >= 3 * bitget_window_ms:
                         return None
                     bitget_request = dict(productType="USDT-FUTURES", businessType="contract_settle_fee", startTime=since_ms,

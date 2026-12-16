@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
+import re
+import sqlite3
 
 from trading import expectancy_artifact_store as backend
 from trading import expectancy_contract_codec as codec
@@ -30,6 +32,14 @@ for _table in _TABLES:
     for _action in ('UPDATE', 'DELETE'):
         _name = _table + '_no_' + _action.lower()
         _TRIGGERS[_name] = f"CREATE TRIGGER {_name} BEFORE {_action} ON {_table} BEGIN SELECT RAISE(ABORT,'immutable entry decision'); END"
+
+_ACK_TABLE = 'entry_model_first_commit_ack_v1'
+_ACK_SCHEMA = {
+    _ACK_TABLE: f'CREATE TABLE {_ACK_TABLE} (record_sha256 TEXT PRIMARY KEY, canonical_ack BLOB NOT NULL)',
+    **{f'{_ACK_TABLE}_no_{action.lower()}':
+       f"CREATE TRIGGER {_ACK_TABLE}_no_{action.lower()} BEFORE {action} ON {_ACK_TABLE} BEGIN SELECT RAISE(ABORT,'immutable entry commit ack'); END"
+       for action in ('UPDATE', 'DELETE')},
+}
 
 
 @dataclass(frozen=True)
@@ -125,11 +135,20 @@ def _selection(value, context, core, scope):
         return None
     value = _clone(value, maximum=_MAX_SELECTION)
     if type(value) is not dict or value.get('kind') not in (
-            'legacy_numeric_model_snapshot_v1', 'native_model_snapshot_selection_v1'):
+            'legacy_numeric_model_snapshot_v1', 'legacy_numeric_model_snapshot_v2',
+            'native_model_snapshot_selection_v1'):
         raise ValueError('closed original selection snapshot required')
     native_selection = value['kind'] == 'native_model_snapshot_selection_v1'
     expected = ({'kind', 'native_result', 'actual_model_read_interval'} if native_selection else
                 {'kind', 'numeric_payload', 'payload_sha256', 'actual_model_read_interval'})
+    if value['kind'] == 'legacy_numeric_model_snapshot_v2':
+        expected.add('consumed_features_sha256')
+        caller = context['caller_scope']
+        digest = value.get('consumed_features_sha256')
+        if (caller['bot'] != 'FUTURES' or caller['execution_mode'] != 'SIM' or context['gate_mode'] != 'shadow'
+                or value.get('numeric_payload') is None or type(digest) is not str
+                or re.fullmatch(r'[0-9a-f]{64}', digest) is None):
+            raise ValueError('consumed feature digest requires original FUTURES SIM shadow model')
     if set(value) != expected or not native_selection and core['availability_status'] != 'legacy_unbound':
         raise ValueError('selection snapshot shape or legacy domain mismatch')
     clock = value['actual_model_read_interval']
@@ -342,12 +361,13 @@ def _interval(start, end):
     return _unknown_clock()
 
 
-def _finish(result, clock_start):
+def _finish(result, clock_start, *, first_commit_ack=None):
     native = result.to_native()
     data = native['data']
     if data is not None:
         data = dict(data)
         data.pop('artifact_preexisting', None)
+        first_commit_ack = data.pop('first_commit_ack', first_commit_ack)
     observation = None
     if data is not None and data.get('capsule') is not None and native['state'] in ('recorded', 'already_recorded'):
         pin = data['capsule']
@@ -366,10 +386,93 @@ def _finish(result, clock_start):
         codec._document(observation, 'native_model_observation_v1')
     output = dict(kind='dev_entry_model_decision_result_v1', state=native['state'], data=data,
         native_observation=observation, record_observation=native['native_observation'],
+        first_commit_ack=first_commit_ack,
         commit_status=native['commit_status'], owner_retained=native['owner_retained'],
         serving_authorized=False, account_truth_verified=False, source_authority_verified=False,
         runtime_model_changed=False)
     return EntryPinStoreResult(output['state'], backend._raw(output))
+
+
+def _ack_schema(connection, deadline, *, initialize=False):
+    rows = backend._sql(connection, deadline, 'SELECT name,sql FROM sqlite_master WHERE name IN (?,?,?)',
+                        tuple(_ACK_SCHEMA)).fetchall()
+    actual = {row[0]: row[1] for row in rows}
+    if not actual and initialize:
+        for sql in _ACK_SCHEMA.values():
+            backend._sql(connection, deadline, sql)
+        return True
+    if actual and actual != _ACK_SCHEMA:
+        raise backend._Corrupt('entry commit acknowledgement schema differs')
+    return bool(actual)
+
+
+def _read_first_commit_ack(connection, deadline, digest):
+    if not _ack_schema(connection, deadline):
+        return None
+    row = backend._sql(connection, deadline, f'SELECT canonical_ack FROM {_ACK_TABLE} WHERE record_sha256=?',
+                       (digest,)).fetchone()
+    if row is None:
+        return None
+    try:
+        if type(row[0]) is not bytes or len(row[0]) > 4096:
+            raise ValueError('invalid entry commit acknowledgement bytes')
+        ack = json.loads(row[0])
+        if (set(ack) != {'kind', 'record_sha256', 'observed_interval', 'native_ack', 'ack_sha256'}
+                or ack['kind'] != 'futures_sim_entry_first_commit_ack_v1' or ack['record_sha256'] != digest
+                or ack['ack_sha256'] != backend._hash({key: val for key, val in ack.items() if key != 'ack_sha256'})
+                or backend._raw(ack) != row[0]):
+            raise ValueError('entry commit acknowledgement differs from its indexed record')
+        interval = ack['observed_interval']
+        codec._tree(interval)
+        codec._shape(interval, codec._DEFS['ClockInterval'])
+        codec._facts_and_clocks(interval)
+        if not _bounded_first_ack(ack['native_ack'], digest, interval):
+            raise ValueError('entry commit acknowledgement has no bounded original native commit')
+        return ack
+    except (ValueError, TypeError, KeyError) as error:
+        raise backend._Corrupt('entry commit acknowledgement is inconsistent') from error
+
+
+def _bounded_first_ack(witness, digest, interval):
+    return (interval['status'] == 'known'
+            and witness['kind'] == 'dev_artifact_store_native_observation_v1'
+            and witness['observation_kind'] == 'stage_commit_ack'
+            and witness['origin_first_ack_status'] == 'observed'
+            and witness['subject_sha256'] == digest
+            and witness['account_or_source_authority'] is False
+            and witness['availability_status'] == 'known'
+            and interval['lower_ms'] <= witness['lower_ms'] <= witness['upper_ms'] <= interval['upper_ms']
+            and interval['monotonic_before_ns'] <= witness['monotonic_before_ns']
+            <= witness['monotonic_after_ns'] <= interval['monotonic_after_ns']
+            and witness['observation_sha256'] == backend._hash({key: value for key, value in witness.items()
+                                                              if key != 'observation_sha256'}))
+
+
+def _store_first_commit_ack(connection, native, deadline, result, before, digest):
+    original = result.to_native()
+    if original['commit_status'] != 'acknowledged':
+        return None, None
+    witness = original['native_observation']
+    interval = _interval(before, _sample())
+    if not _bounded_first_ack(witness, digest, interval):
+        return None, None
+    ack = dict(kind='futures_sim_entry_first_commit_ack_v1', record_sha256=digest,
+               observed_interval=interval, native_ack=witness)
+    ack['ack_sha256'] = backend._hash(ack)
+
+    def insert_ack():
+        if not _ack_schema(connection, deadline):
+            return 'legacy_schema', None, False, digest
+        backend._sql(connection, deadline, f'INSERT INTO {_ACK_TABLE} VALUES(?,?)', (digest, backend._raw(ack)))
+        return 'ack_saved', {}, True, digest
+
+    try:
+        write = backend._run(connection, native, 'stage', deadline, insert_ack)
+    except (sqlite3.Error, OSError, TimeoutError):
+        return None, None
+    if write.to_native()['owner_retained']:
+        return None, write
+    return (ack if write.state == 'ack_saved' else None), None
 
 
 def initialize_dev_entry_pins(connection, *, dev_authority, deadline):
@@ -377,6 +480,7 @@ def initialize_dev_entry_pins(connection, *, dev_authority, deadline):
     # M2's result formatter expects a mapping for new-commit metadata.
     def initialize():
         _schema(connection, deadline, initialize=True)
+        _ack_schema(connection, deadline, initialize=True)
         return 'initialized', {}, True, None
     before = _sample()
     return _finish(backend._run(connection, native, 'initialize', deadline, initialize, initialize=True), before)
@@ -416,7 +520,13 @@ def persist_original_entry_model_decision(connection, *, request_id, context, de
             data['artifact_preexisting'] = True
         return ('recorded' if existing is None else 'already_recorded'), data, True, digest
     before = _sample()
-    return _finish(backend._run(connection, native, 'stage', deadline, body), before)
+    result = backend._run(connection, native, 'stage', deadline, body)
+    first_ack = None
+    if result.state == 'recorded' and selection_payload is not None and selection_payload['kind'] == 'legacy_numeric_model_snapshot_v2':
+        first_ack, retained = _store_first_commit_ack(connection, native, deadline, result, before, digest)
+        if retained is not None:
+            return _finish(retained, before)
+    return _finish(result, before, first_commit_ack=first_ack)
 
 
 def read_original_entry_model_pin(connection, *, entry_id, scope_sha256, dev_authority, deadline):
@@ -427,6 +537,8 @@ def read_original_entry_model_pin(connection, *, entry_id, scope_sha256, dev_aut
     def body():
         _schema(connection, deadline)
         data = _read_record(connection, deadline, scope, entry)
+        if data is not None and (data['selection_payload'] or {}).get('kind') == 'legacy_numeric_model_snapshot_v2':
+            data['first_commit_ack'] = _read_first_commit_ack(connection, deadline, data['record_sha256'])
         return ('empty' if data is None else 'recorded'), data, False, None if data is None else data['record_sha256']
     before = _sample()
     return _finish(backend._run(connection, native, 'read', deadline, body, readonly=True), before)

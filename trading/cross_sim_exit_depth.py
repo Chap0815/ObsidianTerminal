@@ -1,12 +1,16 @@
 """Bounded proof for original CROSS SIM depth fills."""
 
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import sqlite3
 import sys
+from threading import local
 import time
+from weakref import ref
 
 from trading.execution_quality import build_arrival_tca, compute_fill_tca
 from trading.futures_sim_close_build import _fragment_identity, _read_receipt, _valid_process_build
@@ -19,6 +23,50 @@ _FIELDS = frozenset((
     "venue", "symbol", "entry_id", "buy_time", "sell_time", "side", "amount",
     "timestamp", "received_ms", "filled_ms", "bids", "asks", "price", "entry_fee", "fee_rate",
 ))
+_INSERT_ORIGIN = (
+    "INSERT INTO sim_trade_close_origin(fragment_sha256,proof,proof_sha256) VALUES (?,?,?) "
+    "ON CONFLICT(fragment_sha256) DO NOTHING"
+)
+_DEFERRED = local()
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class _DeferredExitOrigin:
+    key: str
+    raw: str
+    caller_id: int
+
+
+def take_deferred_exit_origin(origin, *, is_partial):
+    """Accept a one-use handoff from this thread's original close frame."""
+    reference = getattr(_DEFERRED, "origin", None)
+    if type(origin) is not _DeferredExitOrigin or reference is None or reference() is not origin:
+        return None
+    from core.database import save_trade_db
+
+    commit = sys._getframe(1)
+    if commit.f_code is not save_trade_db.__code__ or commit.f_globals is not save_trade_db.__globals__:
+        return None
+    caller = commit.f_back
+    if is_partial is True:
+        from trading.futures_partial_exit_policy import execute_futures_partial_tp as close
+        from trading.original_service_port_capture import invoke_original_port
+
+        if (caller.f_code is not invoke_original_port.__code__
+                or caller.f_globals is not invoke_original_port.__globals__
+                or caller.f_locals.get("service") != "service.save_partial_trade"
+                or caller.f_locals.get("function") is not save_trade_db):
+            return None
+        caller = caller.f_back
+    else:
+        from core.cross_bot import CrossBot
+
+        close = CrossBot._close_leg_inner
+    if (id(caller) != origin.caller_id or caller.f_code is not close.__code__
+            or caller.f_globals is not close.__globals__):
+        return None
+    del _DEFERRED.origin
+    return origin
 
 
 def _encode(value):
@@ -115,7 +163,7 @@ def _origin_key(trade):
 
 
 def publish_exit_depth(owner, trade, *, symbol, side, amount, depth, opposite, receipt, filled_ms, entry_fee, fee_rate):
-    """Only the fresh close may publish, after its financial WAL was read back."""
+    """Preserve the fresh close origin for recovery, or hand contention to booking."""
     from core.cross_bot import CrossBot
     from core.database import DB_PATH
     from sqlite_safety import commit_sqlite_before_deadline, execute_sqlite_before_deadline, open_sqlite_rw
@@ -172,13 +220,16 @@ def publish_exit_depth(owner, trade, *, symbol, side, amount, depth, opposite, r
     _costs(q)
     raw = _encode(dict(observation=q, origin_key=key, process_build=build))
     deadline = time.monotonic() + .05
-    with closing(open_sqlite_rw(DB_PATH, timeout=.05, deadline=deadline)) as conn:
-        execute_sqlite_before_deadline(
-            conn, deadline,
-            "INSERT INTO sim_trade_close_origin(fragment_sha256,proof,proof_sha256) VALUES (?,?,?) "
-            "ON CONFLICT(fragment_sha256) DO NOTHING", (key, raw, _digest(raw)),
-        ).close()
-        commit_sqlite_before_deadline(conn, deadline)
+    try:
+        with closing(open_sqlite_rw(DB_PATH, timeout=.05, deadline=deadline)) as conn:
+            execute_sqlite_before_deadline(conn, deadline, _INSERT_ORIGIN, (key, raw, _digest(raw))).close()
+            commit_sqlite_before_deadline(conn, deadline)
+    except (TimeoutError, sqlite3.OperationalError) as error:
+        if not isinstance(error, TimeoutError) and getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+            raise
+        origin = _DeferredExitOrigin(key, raw, id(frame))
+        _DEFERRED.origin = ref(origin)
+        return origin
 
 
 def _validate(proof, trade):
@@ -205,11 +256,18 @@ def _validate(proof, trade):
     return costs
 
 
-def stage_exit_depth(connection, trade, facts_digest):
+def stage_exit_depth(connection, trade, facts_digest, *, deferred=None):
     """Called only in the original financial INSERT savepoint, never during dedup."""
+    key = _origin_key(trade)
     proof = _read_receipt(connection,
         "SELECT CASE WHEN length(CAST(proof AS BLOB))<=? THEN proof END, proof_sha256 "
-        "FROM sim_trade_close_origin WHERE fragment_sha256=?", _origin_key(trade))
+        "FROM sim_trade_close_origin WHERE fragment_sha256=?", key)
+    if (proof is None and type(deferred) is _DeferredExitOrigin and deferred.key == key
+            and type(deferred.raw) is str and 0 < len(deferred.raw) <= _MAX_BYTES
+            and deferred.raw.isascii()):
+        # A readable standalone origin wins after a late commit ACK. Otherwise
+        # stage the authenticated quote on this booking's existing connection.
+        proof = json.loads(deferred.raw)
     if proof is None:
         return
     _validate(proof, trade)

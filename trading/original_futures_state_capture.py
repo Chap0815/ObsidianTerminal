@@ -131,6 +131,27 @@ def _position_basis(row):
         provisional=row.get('provisional'),entry_price_unverified=row.get('entry_price_unverified'))
 
 
+def _opening_matches_guard(row, guard):
+    return (type(row) is dict and row.get('buy_time') == guard.get('buy_time')
+            and ('position_type' not in guard or row.get('position_type') == guard['position_type']))
+
+
+def _removal_records(records, symbol, entry_id, guard):
+    removal = dict(marker_record_ids=[], absence_record_ids=[], restoration_record_ids=[])
+    for record in records:
+        snapshot = record['facts']['snapshot']
+        row = snapshot.get(symbol)
+        if symbol not in snapshot:
+            removal['absence_record_ids'].append(record['record_id'])
+        elif (type(row) is dict and row.get('entry_id') == entry_id
+                and (guard is None or _opening_matches_guard(row, guard))):
+            if removal['absence_record_ids']:
+                removal['restoration_record_ids'].append(record['record_id'])
+            elif row.get('claim_release_pending') is True:
+                removal['marker_record_ids'].append(record['record_id'])
+    return removal
+
+
 def validate_original_futures_state_observation(value):
     from trading.native_finance_receipt_contract import _shape,_scope,_hex,_text,_clock
     _shape(value,('kind','schema_version','observation_id','target_service','stage','state','symbol','entry_id',
@@ -161,11 +182,18 @@ def validate_original_futures_state_observation(value):
         kwargs=value['call_kwargs'];_shape(kwargs,('create_fields','finalize_entry','create_if_absent'))
         if (kwargs['create_fields'] is not None and type(kwargs['create_fields']) is not dict
                 or type(kwargs['finalize_entry']) is not bool or type(kwargs['create_if_absent']) is not bool):raise ValueError('closed futures promotion operands required')
-    elif value['call_kwargs']:
+    elif value['call_kwargs'] or value['stage'] in ('recovery_wal', 'recovery_clear'):
         expected = value['expected_row']
         if type(expected) is not dict:raise ValueError('original futures guard needs an expected row')
         buy_time = expected.get('buy_time')
         guards = {'buy_time': buy_time} if type(buy_time) is str and buy_time else {}
+        observed_fields = value['call_kwargs'].get('expected_fields')
+        if type(observed_fields) is dict and 'position_type' in observed_fields:
+            side = expected.get('position_type')
+            if ('buy_time' not in guards or value['stage'] not in ('terminal_wal', 'recovery_terminal_wal', 'terminal_remove')
+                    or side not in ('LONG', 'SHORT') or side != value['direction']):
+                raise ValueError('invalid original futures opening side')
+            guards['position_type'] = side
         if value['stage'] in ('recovery_wal', 'recovery_clear'):
             pending = expected.get('accounting_pending_partials')
             if type(pending) not in (dict, list) or not pending:
@@ -198,7 +226,10 @@ def validate_original_futures_state_observation(value):
     ids=set();last=value['revision_before']
     for record in records:
         if type(record) is not dict or record.get('kind')!='state_file_write_ack':raise ValueError('original state ACK required')
-        facts=record.get('facts');_text(record.get('record_id'));ids.add(record['record_id'])
+        facts=record.get('facts');_text(record.get('record_id'))
+        if record['record_id'] in ids:
+            raise ValueError('duplicate original futures state ACK')
+        ids.add(record['record_id'])
         if (type(facts) is not dict or type(facts.get('snapshot')) is not dict or type(facts.get('revision')) is not int
                 or not last<facts['revision']<=value['revision_after'] or facts.get('snapshot_sha256')!=digest(facts['snapshot'])
                 or record.get('writer_id')!=value['writer_id'] or canonical(record.get('scope'))!=canonical(value['scope'])
@@ -221,13 +252,13 @@ def validate_original_futures_state_observation(value):
             raise ValueError('incomplete original futures state observation')
         if target=='remove_with_restore_fields' and (value['after'] is not None or not removal['absence_record_ids'] or removal['restoration_record_ids']):
             raise ValueError('original futures removal requires non-restored native absence')
+        if value['stage'] != 'entry_promotion' and (
+                type(value['before']) is not dict or value['before'].get('position_type') != value['direction']):
+            raise ValueError('original futures opening direction differs')
         guard = value['call_kwargs'].get('expected_fields')
         if guard is not None:
-            buy_time = guard.get('buy_time')
-
             def matches_opening(row):
-                return (type(row) is dict and row.get('entry_id') == value['entry_id']
-                        and row.get('buy_time') == buy_time)
+                return _opening_matches_guard(row, guard) and row.get('entry_id') == value['entry_id']
 
             if not matches_opening(value['expected_row']) or not matches_opening(value['before']):
                 raise ValueError('original futures receipt has a different source opening')
@@ -260,7 +291,19 @@ def validate_original_futures_state_observation(value):
                         raise ValueError('original futures partial ACK has a different WAL')
                     if target == 'remove_with_restore_fields' and row.get('claim_release_pending') is not True:
                         raise ValueError('original futures removal marker was not persisted')
+        if target == 'update_many_if_current' and (
+                not _matches(value['after'], value['updates'], value['entry_id'])
+                or any(canonical(record['facts']['snapshot'].get(value['symbol'])) != canonical(value['after'])
+                       for record in records)):
+            raise ValueError('original futures ACK does not cover the written operands')
     elif value['observation_id'] is not None:raise ValueError('unconfirmed futures state cannot carry an observation ID')
+    if target == 'remove_with_restore_fields':
+        expected_removal = _removal_records(records, value['symbol'], value['entry_id'],
+                                            value['call_kwargs'].get('expected_fields'))
+        if removal != expected_removal:
+            raise ValueError('original futures removal ACK sequence differs')
+    elif any(removal.values()):
+        raise ValueError('original futures update cannot carry removal ACKs')
     return _plain(value)
 
 
@@ -321,13 +364,7 @@ def _invoke(host,stage,function,state,symbol,updates,expected_row,*,target_servi
                 removal=dict(marker_record_ids=[],absence_record_ids=[],restoration_record_ids=[])
                 guard = prepared['kwargs'].get('expected_fields')
                 if target_service=='remove_with_restore_fields':
-                    for r in linked:
-                        snapshot=r['facts']['snapshot'];row=snapshot.get(symbol)
-                        if symbol not in snapshot:removal['absence_record_ids'].append(r['record_id'])
-                        elif (type(row) is dict and row.get('entry_id')==entry
-                                and (guard is None or row.get('buy_time')==guard['buy_time'])):
-                            if removal['absence_record_ids']:removal['restoration_record_ids'].append(r['record_id'])
-                            elif row.get('claim_release_pending') is True:removal['marker_record_ids'].append(r['record_id'])
+                    removal = _removal_records(linked, symbol, entry, guard)
                     match=after is None and bool(removal['absence_record_ids']) and not removal['restoration_record_ids']
                     effect=('removed' if match else 'restored' if removal['restoration_record_ids'] else
                         'pending_release' if removal['marker_record_ids'] else 'no_proven_removal')
@@ -340,11 +377,11 @@ def _invoke(host,stage,function,state,symbol,updates,expected_row,*,target_servi
                 same=(type(prepared['before']) is dict and prepared['before'].get('entry_id')==entry
                     or stage=='entry_promotion' and prepared['before'] is None)
                 if guard is not None:
-                    same = same and prepared['before'].get('buy_time') == guard.get('buy_time')
+                    same = same and _opening_matches_guard(prepared['before'], guard)
                     if 'accounting_pending_partials' in guard:
                         same = same and canonical(prepared['before'].get('accounting_pending_partials')) == canonical(guard['accounting_pending_partials'])
                     if target_service != 'remove_with_restore_fields':
-                        match = match and after.get('buy_time') == guard.get('buy_time')
+                        match = match and _opening_matches_guard(after, guard)
                 recorded=(primary is None and result is True and type(entry) is str and bool(entry)
                     and prepared['direction'] in ('LONG','SHORT') and same and match and bool(linked) and health['dropped']==0)
                 clock=_sample();end=time.monotonic_ns()

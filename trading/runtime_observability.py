@@ -455,6 +455,8 @@ def claim_recovery_metadata(
     claim_rows: list[Mapping[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     """Return only observational/recovery fields safe to restore to state."""
+    from trading.cross_close_evidence import FLAT_CLOSE_INTENT, validate_flat_close_intent
+
     grouped: dict[str, list[Mapping[str, Any]]] = {}
     for index, row in enumerate(claim_rows):
         if not isinstance(row, Mapping):
@@ -527,9 +529,12 @@ def claim_recovery_metadata(
             key: extra[key] for key in ownership_flags if key in extra
         }
         from bot_utils.state_persist import _normalized_exit_recovery_fields
+        from trading.cross_close_evidence import DISASTER_CLOSE_CHAIN, DISASTER_CLOSE_FILL
 
         try:
-            metadata.update(_normalized_exit_recovery_fields(extra))
+            exit_payload = (dict(extra, buy_time=row.get("buy_time"), position_type=row.get("position_type"))
+                            if DISASTER_CLOSE_CHAIN in extra else extra)
+            metadata.update(_normalized_exit_recovery_fields(exit_payload))
         except ValueError:
             recovered[symbol] = {"claim_recovery_invalid": True}
             continue
@@ -655,7 +660,8 @@ def claim_recovery_metadata(
             "futures_entry_order_id", "futures_entry_observed_amount", "futures_entry_requested_amount",
         )
         flat_order_field = "verified_flat_full_exit_v1"
-        has_basis = flat_order_field in extra or any(key in extra for key in basis_keys)
+        has_basis = (flat_order_field in extra or extra.get(FLAT_CLOSE_INTENT) is not None
+                     or any(key in extra for key in basis_keys))
         if has_basis:
             from bot_utils.order_utils import order_id_text_or_none
             from bot_utils.state_persist import _valid_entry_basis_close_fragments
@@ -727,7 +733,9 @@ def claim_recovery_metadata(
                     valid = True
                 if key in {"verified_flat_time", "verified_flat_at", "accounting_pending_sell_time"}:
                     valid = _canonical_trade_timestamp(value) is not None
-                    if not valid and key == "verified_flat_at" and row.get("bot_name") == "FUTURES":
+                if not valid and key == "verified_flat_at" and (
+                        row.get("bot_name") == "FUTURES"
+                        or (row.get("bot_name") == "CROSS" and extra.get(FLAT_CLOSE_INTENT) is not None)):
                         # Preserve the original flatness observation before
                         # deriving the whole-second accounting cutoff.
                         parsed = _utc_datetime_or_none(value)
@@ -757,11 +765,11 @@ def claim_recovery_metadata(
             fragment_keys = ("pending_close_filled_amount", "pending_close_notional_sum",
                              "pending_close_price", "pending_close_fee", "pending_close_order_id",
                              "pending_close_reason")
-            close_oid, close_amount = None, 0.0
+            close_oid, close_amount, close_price, close_fee = None, 0.0, 0.0, 0.0
             if any(key in extra for key in fragment_keys):
                 from bot_utils.close_fragments import pending_close_values
                 try:
-                    close_amount, close_price, _fee, close_oid = pending_close_values(extra)
+                    close_amount, close_price, close_fee, close_oid = pending_close_values(extra)
                     fragment_valid = (close_amount > 0 and close_price > 0 and close_oid is not None
                                       and isinstance(extra.get("pending_close_reason"), str)
                                       and bool(extra["pending_close_reason"].strip()))
@@ -815,6 +823,31 @@ def claim_recovery_metadata(
                     recovered[symbol] = {"claim_recovery_invalid": True}
                     continue
                 metadata[cross_close_field] = copy.deepcopy(extra[cross_close_field])
+            if DISASTER_CLOSE_CHAIN in extra:
+                from trading.cross_close_evidence import disaster_close_hours, validate_disaster_close_chain
+
+                chain = extra[DISASTER_CLOSE_CHAIN]
+                basis = dict(entry_id=entry_id, buy_time=row.get("buy_time"), position_type=row.get("position_type"))
+                try:
+                    if row.get("bot_name") != "CROSS" or row.get("state") != "OPEN" or entry_id is None:
+                        raise ValueError("CROSS disaster close requires its own open claim")
+                    filled, notional, fee = validate_disaster_close_chain(
+                        chain, basis, market=f"{symbol}/USDT:USDT",
+                    )
+                    if chain["complete"]:
+                        amount = _strict_positive_float(row.get("amount"))
+                        if (metadata.get("verified_flat_pending_accounting") is not True
+                                or amount is None or close_oid != chain["close_oid"]
+                                or disaster_close_hours(extra, DISASTER_CLOSE_FILL, chain["close_cid"]) != chain["blacklist_hours"]
+                                or not all(math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-12)
+                                           for left, right in ((filled, amount), (filled, close_amount),
+                                                               (notional, close_amount * close_price), (fee, close_fee)))):
+                            raise ValueError("CROSS disaster-close chain differs from the claim checkpoint")
+                        metadata[DISASTER_CLOSE_CHAIN] = copy.deepcopy(chain)
+                        metadata[DISASTER_CLOSE_FILL] = copy.deepcopy(extra[DISASTER_CLOSE_FILL])
+                except (TypeError, ValueError, OverflowError):
+                    recovered[symbol] = {"claim_recovery_invalid": True}
+                    continue
             exit_valid = True
             for leg in ("partial", "full", "emergency", "launcher"):
                 for suffix in ("client_order_id", "requested_amount", "position_side", "mode",
@@ -845,6 +878,12 @@ def claim_recovery_metadata(
             if not exit_valid:
                 recovered[symbol] = {"claim_recovery_invalid": True}
                 continue
+            if row.get("bot_name") == "FUTURES" and "full_exit_reason_v1" in extra:
+                from trading.futures_partial_exit_policy import FULL_EXIT_REASON, full_exit_reason
+
+                marker = extra[FULL_EXIT_REASON]
+                if full_exit_reason({**metadata, FULL_EXIT_REASON: marker}) is not None:
+                    metadata[FULL_EXIT_REASON] = copy.deepcopy(marker)
             if flat_order_field in extra:
                 flat_order = extra[flat_order_field]
                 cid = metadata.get("full_exit_client_order_id")
@@ -872,6 +911,19 @@ def claim_recovery_metadata(
                 metadata[flat_order_field] = copy.deepcopy(flat_order)
                 if liq is not None:
                     metadata["liquidation_price"] = liq
+            flat_intent = extra.get(FLAT_CLOSE_INTENT)
+            if flat_intent is not None:
+                try:
+                    if row.get("bot_name") != "CROSS" or row.get("state") != "OPEN":
+                        raise ValueError("CROSS flat close intent requires its own open claim")
+                    basis = {**extra, "entry_id": entry_id, "buy_time": row.get("buy_time"),
+                             "position_type": row.get("position_type"), "amount": row.get("amount")}
+                    metadata[FLAT_CLOSE_INTENT] = copy.deepcopy(
+                        validate_flat_close_intent(flat_intent, basis, symbol=symbol)
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    recovered[symbol] = {"claim_recovery_invalid": True}
+                    continue
         if _has_raw_partial_evidence(extra):
             metadata["partial_claim_recovery_invalid"] = True
 
