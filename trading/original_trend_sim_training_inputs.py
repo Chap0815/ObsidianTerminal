@@ -127,10 +127,14 @@ def _select_original_subjects(receiver, *, bot, owner_journal_capability, deadli
                 or upstream.get('feature_observation_sha256') != digest(feature)):
             raise ValueError('original upstream feature link differs')
         graph = upstream.get('upstream')
-        if type(graph) is not dict or graph.get('complete') is not True or graph.get('reason_codes'):
+        if type(graph) is not dict:
+            raise ValueError('original producer graph unavailable')
+        incomplete_spot = (bot == 'SPOT' and graph.get('complete') is False
+                           and type(graph.get('reason_codes')) is list and bool(graph['reason_codes']))
+        if not incomplete_spot and (graph.get('complete') is not True or graph.get('reason_codes')):
             raise ValueError('original producer graph unavailable')
         producer_rows = graph.get('producer_refs')
-        if type(producer_rows) is not list or not producer_rows:
+        if type(producer_rows) is not list or (not producer_rows and not incomplete_spot):
             raise ValueError('original producer references unavailable')
         ids = [item.get('record_id') if type(item) is dict else None for item in producer_rows]
         if any(type(item) is not str for item in ids) or len(set(ids)) != len(ids):

@@ -15,7 +15,7 @@ import time
 import requests
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from trading.futures_market_observation import active_futures_market_capture
 from typing import Optional
 from dotenv import load_dotenv
@@ -57,6 +57,21 @@ def _http_get(url, timeout=15, **kwargs):
 
 
 _FG_MAX_RESPONSE_BYTES = 512 * 1024
+
+
+@contextmanager
+def _market_filter_lock(lock, deadline_monotonic, timeout_message):
+    from trading.original_persistence_receipts import receipt_admission_lock
+
+    with receipt_admission_lock(lock, deadline_monotonic) as acquired:
+        if not acquired:
+            raise MarketRegimeDeadlineExpired(timeout_message)
+        yield
+
+
+def _fear_greed_circuit(deadline_monotonic):
+    return _market_filter_lock(_FG_CIRCUIT_LOCK, deadline_monotonic,
+                               "Fear & Greed circuit wait exceeded scan deadline")
 
 
 def _fear_greed_remaining(deadline_monotonic):
@@ -146,17 +161,15 @@ class _LRUCache:
         self._max = maxsize
         self._lock = threading.Lock()
 
-    def get(self, key):
-        with self._lock:
+    def get(self, key, *, deadline_monotonic=None):
+        with _market_filter_lock(self._lock, deadline_monotonic, "market cache read exceeded scan deadline"):
             if key not in self._d:
                 return None
             self._d.move_to_end(key)
             return self._d[key]
 
     def set(self, key, value, *, deadline_monotonic=None) -> None:
-        with self._lock:
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                raise MarketRegimeDeadlineExpired("market cache write exceeded scan deadline")
+        with _market_filter_lock(self._lock, deadline_monotonic, "market cache write exceeded scan deadline"):
             if key in self._d:
                 self._d.move_to_end(key)
             self._d[key] = value
@@ -215,11 +228,6 @@ def _cache_key_lock(key: str):
     return _CACHE_KEY_LOCKS[hash(key) % len(_CACHE_KEY_LOCKS)]
 
 
-def _reset_stale_grace(key: str) -> None:
-    with _STALE_BACKOFF_LOCK:
-        _STALE_BACKOFF.pop(key, None)
-
-
 class MarketRegimeDeadlineExpired(TimeoutError):
     """A market read ran out of its caller's absolute scan budget."""
 
@@ -244,11 +252,11 @@ def _cached(key: str, fetch_fn, *, deadline_monotonic=None, require_fresh=False)
 
 
 def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None, require_fresh=False):
-    entry = _lru.get(key)
+    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    entry = _lru.get(key, **options)
     now = time.monotonic()
     if deadline_monotonic is not None and now >= deadline_monotonic:
         raise MarketRegimeDeadlineExpired("market cache read exceeded scan deadline")
-    options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
         expires = float(entry.get("expires", 0)) if entry else 0.0
     except Exception:
@@ -259,23 +267,23 @@ def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None, require_fresh
     try:
         value = fetch_fn()
         fetched_at = time.monotonic()
-        _lru.set(
-            key,
-            {
-                "value": value,
-                "stale": value,
-                "expires": fetched_at + CACHE_TTL,
-                "stale_until": (
-                    fetched_at + CACHE_TTL + _STALE_GRACE_MAX
-                ),
-            },
-            **options,
-        )
-        _reset_stale_grace(key)
+        with _market_filter_lock(_STALE_BACKOFF_LOCK, deadline_monotonic,
+                                 "market cache publication exceeded scan deadline"):
+            _lru.set(
+                key,
+                {
+                    "value": value,
+                    "stale": value,
+                    "expires": fetched_at + CACHE_TTL,
+                    "stale_until": fetched_at + CACHE_TTL + _STALE_GRACE_MAX,
+                },
+                **options,
+            )
+            _STALE_BACKOFF.pop(key, None)
         return value
     except MarketRegimeDeadlineExpired:
         raise
-    except Exception:
+    except Exception as fetch_error:
         now = time.monotonic()
         if deadline_monotonic is not None and now >= deadline_monotonic:
             raise MarketRegimeDeadlineExpired("market cache fallback exceeded scan deadline")
@@ -291,24 +299,34 @@ def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None, require_fresh
             and math.isfinite(stale_until)
             and stale_until > now
         ):
-            with _STALE_BACKOFF_LOCK:
+            with _market_filter_lock(_STALE_BACKOFF_LOCK, deadline_monotonic,
+                                     "market cache fallback exceeded scan deadline"):
+                now = time.monotonic()
+                if now >= stale_until:
+                    raise
                 previous_grace = _STALE_BACKOFF.get(key, 0)
                 grace = (
                     min(_STALE_GRACE_MAX, previous_grace * 2)
                     if previous_grace else _STALE_GRACE_BASE
                 )
                 actual_grace = min(float(grace), stale_until - now)
-                _lru.set(
-                    key,
-                    {
-                        "value": entry["stale"],
-                        "stale": entry["stale"],
-                        "expires": now + actual_grace,
-                        "stale_until": stale_until,
-                        "served_stale": True,
-                    },
-                    **options,
-                )
+                publish_before = stale_until if deadline_monotonic is None else min(stale_until, deadline_monotonic)
+                try:
+                    _lru.set(
+                        key,
+                        {
+                            "value": entry["stale"],
+                            "stale": entry["stale"],
+                            "expires": now + actual_grace,
+                            "stale_until": stale_until,
+                            "served_stale": True,
+                        },
+                        deadline_monotonic=publish_before,
+                    )
+                except MarketRegimeDeadlineExpired as exc:
+                    if deadline_monotonic is None or time.monotonic() < deadline_monotonic:
+                        raise fetch_error from exc
+                    raise
                 # Count only stale values actually published to the LRU.
                 _STALE_BACKOFF.pop(key, None)
                 while len(_STALE_BACKOFF) >= _CACHE_MAXSIZE:
@@ -321,6 +339,11 @@ def _cached_locked(key: str, fetch_fn, *, deadline_monotonic=None, require_fresh
                 f"up to {actual_grace:.0f}s (bounded progressive)",
                 "WARN",
             )
+            now = time.monotonic()
+            if deadline_monotonic is not None and now >= deadline_monotonic:
+                raise MarketRegimeDeadlineExpired("market cache fallback exceeded scan deadline")
+            if now >= stale_until:
+                raise
             return entry["stale"]
         raise
 
@@ -741,7 +764,7 @@ def get_fear_greed(*, deadline_monotonic=None) -> Optional[int]:
 
     def fetch():
         now = time.monotonic()
-        with _FG_CIRCUIT_LOCK:
+        with _fear_greed_circuit(deadline_monotonic):
             failures = _FG_CIRCUIT["failures"]
             open_until = _FG_CIRCUIT["open_until"]
 
@@ -754,14 +777,14 @@ def get_fear_greed(*, deadline_monotonic=None) -> Optional[int]:
                 except Exception:
                     return None
             else:
-                with _FG_CIRCUIT_LOCK:
+                with _fear_greed_circuit(deadline_monotonic):
                     _FG_CIRCUIT["failures"] = _FG_FAILURE_THRESHOLD - 1
 
         # Try the DB cache first (refreshed every 5 min by this function)
         try:
             cached = read_cache(290)
             if cached is not None:
-                with _FG_CIRCUIT_LOCK:
+                with _fear_greed_circuit(deadline_monotonic):
                     _FG_CIRCUIT["failures"] = 0
                     _FG_CIRCUIT["last_value"] = cached
                 return cached
@@ -794,7 +817,7 @@ def get_fear_greed(*, deadline_monotonic=None) -> Optional[int]:
             except Exception:
                 pass
             _fear_greed_remaining(deadline_monotonic)
-            with _FG_CIRCUIT_LOCK:
+            with _fear_greed_circuit(deadline_monotonic):
                 _FG_CIRCUIT["failures"] = 0
                 _FG_CIRCUIT["last_value"] = value
             _filter_log(f"[Filter] F&G from {source_name}: {value}", "INFO")
@@ -806,7 +829,7 @@ def get_fear_greed(*, deadline_monotonic=None) -> Optional[int]:
             stale = read_cache(24 * 3600)
             if stale is not None:
                 _filter_log(f"[Filter] using stale cached F&G value: {stale}", "INFO")
-                with _FG_CIRCUIT_LOCK:
+                with _fear_greed_circuit(deadline_monotonic):
                     _FG_CIRCUIT["last_value"] = stale
                 return stale
         except MarketRegimeDeadlineExpired:
@@ -815,16 +838,15 @@ def get_fear_greed(*, deadline_monotonic=None) -> Optional[int]:
             pass
 
         _fear_greed_remaining(deadline_monotonic)
-        with _FG_CIRCUIT_LOCK:
+        with _fear_greed_circuit(deadline_monotonic):
             _FG_CIRCUIT["failures"] += 1
-            if _FG_CIRCUIT["failures"] >= _FG_FAILURE_THRESHOLD:
+            circuit_opened = _FG_CIRCUIT["failures"] >= _FG_FAILURE_THRESHOLD
+            if circuit_opened:
                 _FG_CIRCUIT["open_until"] = (
                     time.monotonic() + _FG_OPEN_DURATION_SEC
                 )
-                _filter_log(
-                    f"[Filter] F&G circuit breaker OPEN for {_FG_OPEN_DURATION_SEC}s",
-                    "WARN",
-                )
+        if circuit_opened:
+            _filter_log(f"[Filter] F&G circuit breaker OPEN for {_FG_OPEN_DURATION_SEC}s", "WARN")
         return None
 
     result=_cached("fear_greed", fetch, **options)

@@ -333,7 +333,7 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
     """Shared pipeline; only the input scope differs between original callers."""
     from sqlite_safety import remaining_sqlite_timeout
     from trading.file_paths import io_path
-    from trading.original_spot_sim_training import train_original_spot_sim, _sources
+    from trading.original_spot_sim_training import encode_original_sim_report, train_original_spot_sim, _sources
     from trading.capture_training_jobs import (JOIN_SECONDS, CaptureTrainingJobBusy, start_capture_training_job,
         validate_original_training_status_root)
     from tools.original_futrend_train import _export_digest
@@ -428,9 +428,7 @@ def _run_original_spot_sim_training_job(input_context, *, as_of_ms,
         if _sources() != sources:
             raise ValueError('original SIM source changed after private read cleanup')
         remaining_sqlite_timeout(deadline)
-        encoded = json.dumps(report, sort_keys=True, ensure_ascii=False, allow_nan=False).encode('utf8')
-        if len(encoded) > 16 * 1024 * 1024:
-            raise ValueError('original SIM report byte budget exceeded')
+        encoded = encode_original_sim_report(report)
         report_sha = hashlib.sha256(encoded).hexdigest()
         campaign_bytes = None
         if campaigns is not None:

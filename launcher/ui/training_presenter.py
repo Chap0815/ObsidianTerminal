@@ -22,22 +22,30 @@ def _observed_sim_worker_cards(status: dict) -> tuple[dict[str, str], ...]:
     item = status.get("observed_sim_worker")
     if type(item) is not dict or type(item.get("state")) is not str:
         return ()
+    bot = "CROSS" if item.get("bot") == "CROSS" else "FUTURES"
+    research_scope = f"{bot} SIM"
     headline = {
-        "unavailable": "FUTURES SIM worker status unavailable",
+        "unavailable": f"{research_scope} worker status unavailable",
         "checking": "Checking SIM snapshot",
         "snapshot_busy": "Waiting for SIM snapshot",
+        "snapshot_unavailable": f"{research_scope} snapshot unavailable",
         "snapshot_limit": "SIM snapshot exceeds the inventory limit",
         "snapshot_read_budget": "SIM snapshot read budget exhausted",
         "snapshot_changed": "SIM snapshot changed before fit",
         "snapshot_invalid": "SIM snapshot evidence conflict",
-        "not_ready": "FUTURES SIM data not ready",
+        "registry_busy": "Waiting for fit registry",
+        "not_ready": f"{research_scope} data not ready",
         "busy": "Fit already owned",
-        "fitted": "FUTURES SIM fit exported",
+        "fitting": f"{research_scope} fit in progress",
+        "fitted": f"{research_scope} fit exported",
         "exported": "Verified fit already exists",
+        "export_invalid": "Fit report failed verification",
         "started_without_local_export": "Previous fit has no local export",
         "stopping": "Stopping worker",
-        "stopped": "FUTURES SIM worker stopped",
-        "failed": "FUTURES SIM worker exited with an error",
+        "stop_unconfirmed": f"{research_scope} worker stop unconfirmed",
+        "cleanup_unconfirmed": f"{research_scope} snapshot cleanup pending",
+        "stopped": f"{research_scope} worker stopped",
+        "failed": f"{research_scope} worker exited with an error",
     }.get(item["state"])
     if headline is None:
         return ()
@@ -52,11 +60,19 @@ def _observed_sim_worker_cards(status: dict) -> tuple[dict[str, str], ...]:
             detail.append("The snapshot reached the read time limit. The worker will check again.")
     if item["state"] == "snapshot_changed":
         detail.append("The worker will check the new data before starting a fit.")
+    if item["state"] == "snapshot_unavailable":
+        detail.append("The worker will check again when the snapshot database is readable.")
     if item["state"] == "snapshot_invalid":
         detail.append("The execution or booking evidence failed validation. The worker will check again.")
+    if item["state"] == "export_invalid":
+        detail.append("This report blocks a fit for the current input. The worker will check again.")
+    if item["state"] == "stop_unconfirmed":
+        detail.append("Retry Stop worker before starting another fit or updating.")
+    if item["state"] == "cleanup_unconfirmed":
+        detail.append("The worker exited. Retry Stop worker to remove its local journal copy.")
     accepted = item.get("accepted")
     if type(accepted) is int and accepted >= 0:
-        detail.append(f"Eligible campaigns {accepted}")
+        detail.append(f"Eligible {'rebalance slots' if bot == 'CROSS' else 'campaigns'} {accepted}")
     missing = item.get("missing_tables")
     reasons = item.get("reason_codes")
     journal_gaps = item.get("journal_gaps")
@@ -65,7 +81,8 @@ def _observed_sim_worker_cards(status: dict) -> tuple[dict[str, str], ...]:
         detail.append("The snapshot has no complete execution journal")
     if type(reasons) is tuple:
         reason_names = {
-            "insufficient_labeled_candidates": "Too few complete labeled campaigns",
+            "insufficient_labeled_candidates": ("Too few complete labeled rebalance slots" if bot == "CROSS"
+                                                else "Too few complete labeled campaigns"),
             "no_ready_grouped_walk_forward_fold": "No fold meets 1,000 train, 200 test and 8-day separation",
             "probability calibration requires both outcome classes": "Calibration needs both outcome classes",
             "insufficient rows for grouped disjoint calibration": "Too few separate calibration rows",
@@ -94,10 +111,12 @@ def _observed_sim_worker_cards(status: dict) -> tuple[dict[str, str], ...]:
             "booking_build_id_conflict": "Booking build ID conflicts with the entry manifest",
             "exit_spread_and_slippage": "Missing exit quotes",
             "terminal_fill_order_unproven": "Unverified order of exits in the same second",
+            "exit_fill_order_unproven": "Exit fills do not establish the booked sequence",
             "exit_execution_timing_unproven": "Exit fill timing unverified against entry and booking",
             "close_process_builds": "Missing exit or booking build",
             "entry_process_build": "Missing entry build",
             "entry_and_close_process_builds": "Missing entry, exit and booking builds",
+            "entry_arrival_source_time_unproven": "Entry quote source time is unverified",
             "missing_entry_quote_timing": "Missing pre-fill order book timing",
             "inconsistent_entry_quote_timing": "Conflicting order book and fill times",
             "missing_entry_arrival_spread": "Missing verified entry order book spread",
@@ -105,6 +124,10 @@ def _observed_sim_worker_cards(status: dict) -> tuple[dict[str, str], ...]:
             "label_not_ready_at_observed_cutoff": "Booking label is later than the snapshot cutoff",
             "booking_process_builds": "Missing booking build",
             "close_origin_process_builds": "Missing exit build",
+            "prior_slot_rank_unproven": "Missing prior slot ranking",
+            "target_slot_strategy_unproven": "Missing target slot decision",
+            "marked_basket_outcome_unproven": "Missing booked basket result",
+            "marked_basket_execution_manifest_differs": "Basket build differs from the selected manifest",
         }
         detail.extend(f"{gap_names[key]} ({count})" for key, count in gaps if key in gap_names)
     report = item.get("report_sha256")
@@ -112,10 +135,10 @@ def _observed_sim_worker_cards(status: dict) -> tuple[dict[str, str], ...]:
         detail.append(f"Report {report[:12]}")
     stand = item.get("input_sha256")
     if type(stand) is str and len(stand) == 64:
-        detail.append(f"Snapshot {stand[:12]}")
-        if item.get("trial_id") == "observed-futures-sim-" + stand:
-            detail.append(f"Trial observed-futures-sim-{stand[:12]}")
-    return ({"section": "FUTURES SIM fit", "title": "Observed FUTURES SIM",
+        detail.append(f"{'Data stand' if bot == 'CROSS' else 'Snapshot'} {stand[:12]}")
+        if item.get("trial_id") == f"observed-{bot.lower()}-sim-{stand}":
+            detail.append(f"Trial observed-{bot.lower()}-sim-{stand[:12]}")
+    return ({"section": f"{research_scope} fit", "title": f"Observed {research_scope}",
              "value": headline, "detail": ". ".join(detail)},)
 
 

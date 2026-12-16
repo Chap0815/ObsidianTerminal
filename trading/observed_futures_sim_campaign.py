@@ -3,6 +3,7 @@
 from collections import Counter
 from datetime import datetime
 from hashlib import sha256
+from itertools import pairwise
 import json
 import math
 from pathlib import Path
@@ -19,6 +20,7 @@ from trading.capture_replay_validation import (
 )
 from trading.execution_cost_model import validate_execution_cost_pair
 from trading.funding_evidence import decode_funding_evidence, serialize_funding_evidence
+from trading.futures_entry_cost_research import entry_arrival_time_proven
 from trading.sim_evidence_availability import (
     read_sim_availability_facts, sim_availability_facts_digest, validate_sim_availability_proof,
 )
@@ -31,6 +33,10 @@ MAX_TERMINAL_ROWS = 10_000
 
 class ObservedFuturesSimInventoryLimit(ValueError):
     """The requested terminal inventory cannot be examined within the row limit."""
+
+
+class ObservedFuturesSimSnapshotUnavailable(FileNotFoundError):
+    """The observed snapshot could not be opened for reading."""
 
 
 class FuturesSimJournalUnavailable(ValueError):
@@ -107,16 +113,21 @@ def _booked_costs(row, scope, entry_price, entry_quantity, entry_fee):
         funding_paid=row["funding_paid"])
     allocation = funding["allocation"]
     quantity = _cash(allocation["fragment_base_quantity"], positive=True)
+    position_quantity = _cash(allocation["pos_base_quantity"], positive=True)
     fees = _cash(row["fees_usdt"])
     close_price = _cash(row["sell_price"], positive=True)
-    if (fees < 0.0 or not math.isclose(allocation["pos_base_quantity"], entry_quantity, rel_tol=1e-9)
-            or not math.isclose(row["buy_price"], entry_price, rel_tol=1e-9)
-            or not math.isclose(row["invested_usdt"] * row["leverage"], quantity * entry_price, rel_tol=1e-9)):
+    booked_entry = _cash(row["buy_price"], positive=True)
+    margin = _cash(row["invested_usdt"], positive=True)
+    leverage = _cash(row["leverage"], positive=True)
+    if (fees < 0.0 or not math.isclose(position_quantity, entry_quantity, rel_tol=1e-9)
+            or not math.isclose(booked_entry, entry_price, rel_tol=1e-9)
+            or not math.isclose(margin * leverage, quantity * entry_price, rel_tol=1e-9)):
         raise ValueError("booked_sim_fragment_basis_conflict")
     direction = 1 if scope["direction"] == "LONG" else -1
     gross = direction * (close_price - entry_price) * quantity
     funding_paid = _cash(row["funding_paid"])
-    if not math.isclose(row["profit_usdt"], gross - fees - funding_paid, rel_tol=0.0, abs_tol=0.005001):
+    net = _cash(row["profit_usdt"])
+    if not math.isclose(net, gross - fees - funding_paid, rel_tol=0.0, abs_tol=0.005001):
         raise ValueError("booked_sim_fragment_net_conflict")
     entry_fee_share = safe_proportional_fee(entry_fee, quantity, entry_quantity)
     exit_fee = fees - entry_fee_share
@@ -124,10 +135,31 @@ def _booked_costs(row, scope, entry_price, entry_quantity, entry_fee):
         raise ValueError("booked_sim_fragment_entry_fee_exceeds_total")
     return dict(base_quantity=quantity, gross_usdt=gross, entry_fee_share_usdt=entry_fee_share,
                 implied_exit_fee_usdt=max(0.0, exit_fee), booked_fees_usdt=fees,
-                booked_modeled_funding_usdt=funding_paid, booked_net_usdt=row["profit_usdt"])
+                booked_modeled_funding_usdt=funding_paid, booked_net_usdt=net)
 
 
-def read_observed_futures_sim_campaign(connection, entry_id, *, as_of_ms):
+def _entry_capacity(arrival, fill):
+    shown = arrival.get("visible_executable_top_contracts")
+    if shown is None:
+        return {"gap": "missing_executable_top_quantity"}
+    if type(shown) not in (int, float) or not math.isfinite(shown) or shown <= 0:
+        raise ValueError("observed SIM executable top quantity is invalid")
+    requested = _cash(arrival["amount"], positive=True)
+    received = arrival.get("arrival_receipt_ms")
+    venue_time = arrival.get("exchange_time_ms")
+    filled = fill["fill_time_ms"]
+    if (received is None or venue_time is None or not 0 <= received - venue_time
+            <= filled - venue_time <= 1000):
+        return {"gap": "executable_top_quote_not_fresh"}
+    participation = requested / shown
+    if not math.isfinite(participation) or participation <= 0:
+        raise ValueError("observed SIM top-of-book participation is invalid")
+    return {"side": arrival["side"], "measured_at_ms": received, "venue_time_ms": venue_time,
+            "requested_contracts": requested, "displayed_contracts": shown, "participation_rate": participation}
+
+
+def read_observed_futures_sim_campaign(connection, entry_id, *, as_of_ms, include_entry_arrival_bbo=False,
+                                       include_entry_capacity=False):
     """Project observed SIM fills and cash bookings. The projection carries no fit authority."""
     from trading.futures_sim_close_build import read_futures_sim_close_build
     from trading.futures_sim_exit_quote import project_futures_sim_exit_quote
@@ -169,6 +201,8 @@ def read_observed_futures_sim_campaign(connection, entry_id, *, as_of_ms):
         for proof, row, ack in zip(journal["fragments"], journal["campaign"], journal["fragment_proofs"], strict=True)
     ]
     gaps = []
+    if not entry_arrival_time_proven(arrival.get("exchange_time_ms"), arrival.get("arrival_receipt_ms"), fill_ms):
+        gaps.append("entry_arrival_source_time_unproven")
     has_fragment_builds = _table_exists(connection, "sim_trade_fragment_build")
     if has_fragment_builds:
         for fragment, row in zip(fragments, journal["campaign"], strict=True):
@@ -203,6 +237,12 @@ def read_observed_futures_sim_campaign(connection, entry_id, *, as_of_ms):
             gaps.append("terminal_fill_order_unproven")
         else:
             fragments = [fragments[index] for index in order]
+    # Booking timestamps can outlive the economic fills. Independently
+    # valid quotes still need to establish the order of this position's exits.
+    quotes = [fragment["exit_quote"] for fragment in fragments if "exit_quote" in fragment]
+    if ("terminal_fill_order_unproven" not in gaps
+            and any(earlier["fill_upper_ms"] >= later["fill_lower_ms"] for earlier, later in pairwise(quotes))):
+        gaps.append("exit_fill_order_unproven")
     has_entry = "entry_process_build" in scope
     has_close = all("close_origin_process_build" in fragment for fragment in fragments)
     has_booking = all("booking_process_build" in fragment for fragment in fragments)
@@ -218,7 +258,7 @@ def read_observed_futures_sim_campaign(connection, entry_id, *, as_of_ms):
     if any("exit_quote" not in fragment for fragment in fragments):
         gaps.append("exit_spread_and_slippage")
     prefill = journal["binding"]["capsule"]["prefill"]
-    return dict(entry_id=entry_id, scope=scope, features=fact["features"],
+    observation = dict(entry_id=entry_id, scope=scope, features=fact["features"],
                 candidate_time=fact["candidate_time"], label_closed_time=complete["closed_at"].isoformat(),
                 decision_lower_ms=prefill["decision_lower_ms"], decision_upper_ms=prefill["decision_upper_ms"],
                 feature_receipt_sha256=prefill["receipt"]["receipt_sha256"],
@@ -239,6 +279,15 @@ def read_observed_futures_sim_campaign(connection, entry_id, *, as_of_ms):
                 booked_net_usdt=complete["profit"],
                 exit_reason=complete["terminal_reason"],
                 missing_evidence=tuple(gaps))
+    if include_entry_arrival_bbo or include_entry_capacity:
+        if arrival.get("side") != {"LONG": "buy", "SHORT": "sell"}.get(scope["direction"]):
+            raise ValueError("observed_sim_entry_arrival_side_conflict")
+    if include_entry_arrival_bbo:
+        observation.update(entry_arrival_bid=arrival.get("bid"), entry_arrival_ask=arrival.get("ask"),
+                           entry_base_quantity=entry_quantity)
+    if include_entry_capacity:
+        observation["entry_capacity"] = _entry_capacity(arrival, fill)
+    return observation
 
 
 def _manifest_inventory(connection, manifest_sha256, budget):
@@ -288,12 +337,21 @@ def _manifest_inventory(connection, manifest_sha256, budget):
 
 
 def _scan_observed_futures_sim(snapshot_root: str | Path, *, as_of: datetime, consume=None,
-                               manifest_sha256=None):
+                               manifest_sha256=None, immutable_snapshot=False, include_entry_arrival_bbo=False,
+                               include_entry_capacity=False):
     """Count coverage and optionally collect verified campaigns in the same read snapshot."""
     if not isinstance(as_of, datetime) or as_of.utcoffset() is None:
         raise ValueError("timezone-aware observed SIM cutoff required")
     as_of_ms = as_of.timestamp() * 1000
-    connection = _read_connection(Path(snapshot_root) / "data" / "trading_bot.db")
+    try:
+        connection = _read_connection(Path(snapshot_root) / "data" / "trading_bot.db", immutable=immutable_snapshot)
+    except FileNotFoundError as exc:
+        raise ObservedFuturesSimSnapshotUnavailable("observed FUTURES SIM snapshot unavailable") from exc
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc, "sqlite_errorcode", None)
+        if type(code) is int and (code & 0xFF) == sqlite3.SQLITE_CANTOPEN:
+            raise ObservedFuturesSimSnapshotUnavailable("observed FUTURES SIM snapshot unavailable") from exc
+        raise
     primary_error = None
     budget = None
     try:
@@ -343,7 +401,9 @@ def _scan_observed_futures_sim(snapshot_root: str | Path, *, as_of: datetime, co
                 budget.check()
                 inspected += 1
                 try:
-                    observation = read_observed_futures_sim_campaign(connection, entry_id, as_of_ms=as_of_ms)
+                    observation = read_observed_futures_sim_campaign(connection, entry_id, as_of_ms=as_of_ms,
+                        include_entry_arrival_bbo=include_entry_arrival_bbo,
+                        **({"include_entry_capacity": True} if include_entry_capacity else {}))
                 except FuturesSimJournalUnavailable as exc:
                     gaps[str(exc)] += 1
                     evidence_row = {"entry_id": entry_id, "gap": str(exc)}

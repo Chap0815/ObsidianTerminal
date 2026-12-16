@@ -540,6 +540,27 @@ def _validate_fragment_history_source(value, history):
         _hex(pin)
 
 
+def _opening_matches_guard(row, guard):
+    return (type(row) is dict and row.get('buy_time') == guard['buy_time']
+            and ('position_type' not in guard or row.get('position_type') == guard['position_type']))
+
+
+def _removal_records(records, symbol, entry_id, guard):
+    removal = dict(marker_record_ids=[], absence_record_ids=[], restoration_record_ids=[])
+    for record in records:
+        snapshot = record['facts']['snapshot']
+        row = snapshot.get(symbol)
+        if symbol not in snapshot:
+            removal['absence_record_ids'].append(record['record_id'])
+        elif (type(row) is dict and row.get('entry_id') == entry_id
+                and (guard is None or _opening_matches_guard(row, guard))):
+            if removal['absence_record_ids']:
+                removal['restoration_record_ids'].append(record['record_id'])
+            elif row.get('claim_release_pending') is True:
+                removal['marker_record_ids'].append(record['record_id'])
+    return removal
+
+
 def validate_original_cross_state_observation(value):
     """Validate bounded data only; never reconstruct an opaque observation."""
     from trading.native_finance_receipt_contract import _shape, _scope, _hex, _text, _clock
@@ -590,15 +611,43 @@ def validate_original_cross_state_observation(value):
         raise ValueError('original CROSS state operands required')
     if type(value['loaded_origin_sha256s']) is not dict:
         raise ValueError('closed original state writer origins required')
+    retained_cid = (value['updates'].get('full_exit_client_order_id')
+        if stage == 'full_exit_fragment' else None)
     if stage in _PROMOTIONS:
         kw = value['call_kwargs']
         _shape(kw, ('create_fields', 'finalize_entry', 'create_if_absent'))
         if (kw['create_fields'] is not None and type(kw['create_fields']) is not dict
                 or type(kw['finalize_entry']) is not bool or type(kw['create_if_absent']) is not bool):
             raise ValueError('original CROSS promotion operands differ')
-    elif value['call_kwargs']:
+    elif value['call_kwargs'] or retained_cid is not None:
         expected = value['expected_row']
         guards = {'expected_fields': {'buy_time': expected.get('buy_time')}} if type(expected) is dict else {}
+        observed_fields = value['call_kwargs'].get('expected_fields')
+        if type(observed_fields) is dict and 'position_type' in observed_fields:
+            side = expected.get('position_type') if type(expected) is dict else None
+            if (stage not in ('terminal_wal', 'terminal_recovery_wal', 'cleanup_pending', 'terminal_remove',
+                              'offline_terminal_wal', 'offline_cleanup_pending', 'offline_terminal_remove')
+                    or side not in ('LONG', 'SHORT') or side != value['direction']):
+                raise ValueError('invalid original CROSS opening side')
+            guards['expected_fields']['position_type'] = side
+        if retained_cid is not None:
+            from bot_utils.order_utils import order_id_text_or_none
+
+            cid = order_id_text_or_none(retained_cid)
+            if (value['scope']['mode'] != 'LIVE' or cid is None or not cid.isascii() or len(cid) > 32
+                    or value['updates'].get('verified_flat_pending_accounting') is not True
+                    or type(expected) is not dict
+                    or canonical(expected.get('full_exit_client_order_id')) != canonical(retained_cid)):
+                raise ValueError('original CROSS flat CID retention operands differ')
+            guards['expected_fields']['full_exit_client_order_id'] = retained_cid
+        if stage == 'full_exit_fragment' and 'cross_disaster_close_chain_v1' in value['updates']:
+            if value['scope']['mode'] != 'LIVE':
+                raise ValueError('original CROSS disaster-close chain requires LIVE')
+            guards['require_unchanged_row'] = True
+        if stage == 'offline_terminal_wal' and type(expected) is dict:
+            from trading.cross_close_evidence import disaster_close_replay_fields
+
+            guards['expected_fields'].update(disaster_close_replay_fields(expected))
         if 'expected_book_sha256' in value['call_kwargs']:
             if (stage != 'terminal_wal' or value['scope']['mode'] != 'SIM'
                     or value['updates'].get('accounting_pending_reason') not in (
@@ -607,10 +656,12 @@ def validate_original_cross_state_observation(value):
                 raise ValueError('original CROSS book guard requires a SIM neutrality close')
             guards['expected_book_sha256'] = value['call_kwargs']['expected_book_sha256']
             _hex(guards['expected_book_sha256'], 64)
+        guard_matches = (value['call_kwargs'] == guards if retained_cid is None
+            else canonical(value['call_kwargs']) == canonical(guards))
         if (stage not in ('terminal_wal', 'terminal_recovery_wal', 'cleanup_pending', 'terminal_remove',
                 'full_exit_fragment', 'offline_terminal_wal', 'offline_cleanup_pending', 'offline_terminal_remove')
                 or type(expected) is not dict
-                or value['call_kwargs'] != guards):
+                or not guard_matches):
             raise ValueError('unexpected original CROSS state keywords')
         if stage in ('full_exit_fragment', 'offline_terminal_wal', 'offline_cleanup_pending', 'offline_terminal_remove') and (
                 expected.get('entry_id') != value['entry_id']
@@ -714,6 +765,8 @@ def validate_original_cross_state_observation(value):
         if not (type(before) is dict and before.get('entry_id') == value['entry_id']
                 or stage in _PROMOTIONS and before is None):
             raise ValueError('original CROSS write replaced its entry generation')
+        if stage not in _PROMOTIONS and before.get('position_type') != value['direction']:
+            raise ValueError('original CROSS opening direction differs')
         guard = value['call_kwargs'].get('expected_fields')
         book_hash = value['call_kwargs'].get('expected_book_sha256')
         if book_hash is not None:
@@ -721,14 +774,15 @@ def validate_original_cross_state_observation(value):
                 **record['facts']['snapshot'], value['symbol']: before,
             }) == book_hash]
         if guard is not None:
-            buy_time = guard['buy_time']
-            if before.get('buy_time') != buy_time or (target != 'remove_with_restore_fields' and (
-                    type(value['after']) is not dict or value['after'].get('buy_time') != buy_time)):
-                raise ValueError('original CROSS cleanup ACK has a different opening time')
+            if value['expected_row'].get('entry_id') != value['entry_id']:
+                raise ValueError('original CROSS expected opening identity differs')
+            if not _opening_matches_guard(before, guard) or (target != 'remove_with_restore_fields'
+                    and not _opening_matches_guard(value['after'], guard)):
+                raise ValueError('original CROSS cleanup ACK has a different opening time or side')
             if target != 'remove_with_restore_fields':
                 records = [record for record in records
-                    if (record['facts']['snapshot'].get(value['symbol']) or {}).get('buy_time') == buy_time]
-            elif stage == 'offline_terminal_remove':
+                    if _opening_matches_guard(record['facts']['snapshot'].get(value['symbol']), guard)]
+            elif stage == 'offline_terminal_remove' or 'position_type' in guard:
                 for record in records:
                     snapshot = record['facts']['snapshot']
                     record_id = record['record_id']
@@ -736,8 +790,8 @@ def validate_original_cross_state_observation(value):
                         raise ValueError('original CROSS offline absence ACK still contains the position')
                     if record_id in removal['marker_record_ids']:
                         row = snapshot.get(value['symbol'])
-                        if (type(row) is not dict or row.get('entry_id') != value['entry_id']
-                                or row.get('buy_time') != buy_time or row.get('claim_release_pending') is not True):
+                        if (not _opening_matches_guard(row, guard) or row.get('entry_id') != value['entry_id']
+                                or row.get('claim_release_pending') is not True):
                             raise ValueError('original CROSS offline marker ACK differs')
         if target == 'remove_with_restore_fields' and (value['after'] is not None
                 or not removal['absence_record_ids'] or removal['restoration_record_ids']):
@@ -750,6 +804,14 @@ def validate_original_cross_state_observation(value):
             raise ValueError('original CROSS ACK does not cover the written operands')
     elif value['observation_id'] is not None:
         raise ValueError('unconfirmed CROSS state cannot carry observation identity')
+    if target == 'remove_with_restore_fields':
+        expected_removal = _removal_records(
+            value['state_records'], value['symbol'], value['entry_id'], value['call_kwargs'].get('expected_fields'),
+        )
+        if removal != expected_removal:
+            raise ValueError('original CROSS removal ACK sequence differs')
+    elif any(removal.values()):
+        raise ValueError('original CROSS update cannot carry removal ACKs')
     return _plain(value)
 
 
@@ -858,16 +920,7 @@ def _invoke(host, stage, function, state, symbol, updates, expected_row, *, targ
                 removal = dict(marker_record_ids=[], absence_record_ids=[], restoration_record_ids=[])
                 guard = prepared['kwargs'].get('expected_fields')
                 if target_service == 'remove_with_restore_fields':
-                    for record in linked:
-                        snapshot = record['facts']['snapshot']; row = snapshot.get(symbol)
-                        if symbol not in snapshot:
-                            removal['absence_record_ids'].append(record['record_id'])
-                        elif (type(row) is dict and row.get('entry_id') == entry
-                                and (guard is None or row.get('buy_time') == guard['buy_time'])):
-                            if removal['absence_record_ids']:
-                                removal['restoration_record_ids'].append(record['record_id'])
-                            elif row.get('claim_release_pending') is True:
-                                removal['marker_record_ids'].append(record['record_id'])
+                    removal = _removal_records(linked, symbol, entry, guard)
                     match = after is None and bool(removal['absence_record_ids']) and not removal['restoration_record_ids']
                     effect = ('removed' if match else 'restored' if removal['restoration_record_ids'] else
                         'pending_release' if removal['marker_record_ids'] else 'no_proven_removal')
@@ -881,11 +934,10 @@ def _invoke(host, stage, function, state, symbol, updates, expected_row, *, targ
                 same = (type(prepared['before']) is dict and prepared['before'].get('entry_id') == entry
                     or stage in _PROMOTIONS and prepared['before'] is None)
                 if guard is not None:
-                    buy_time = guard['buy_time']
-                    same = same and prepared['before'].get('buy_time') == buy_time
+                    same = same and _opening_matches_guard(prepared['before'], guard)
                     if target_service != 'remove_with_restore_fields':
-                        match = match and after.get('buy_time') == buy_time
-                        linked = [r for r in linked if r['facts']['snapshot'][symbol].get('buy_time') == buy_time]
+                        match = match and _opening_matches_guard(after, guard)
+                        linked = [r for r in linked if _opening_matches_guard(r['facts']['snapshot'][symbol], guard)]
                 book_hash = prepared['kwargs'].get('expected_book_sha256')
                 if book_hash is not None:
                     linked = [r for r in linked if digest({
@@ -973,10 +1025,12 @@ def _invoke(host, stage, function, state, symbol, updates, expected_row, *, targ
 
 
 def invoke_original_cross_state_update(host, stage, function, state, symbol, updates, expected_row, *,
-        recovery_role=None, expected_fields=None, expected_book_sha256=None):
+        recovery_role=None, expected_fields=None, expected_book_sha256=None, require_unchanged_row=False):
     guards = {} if expected_fields is None else {'expected_fields': expected_fields}
     if expected_book_sha256 is not None:
         guards['expected_book_sha256'] = expected_book_sha256
+    if require_unchanged_row:
+        guards['require_unchanged_row'] = True
     result, _ = _invoke(host, stage, function, state, symbol, updates, expected_row,
         target_service='update_many_if_current', call_kwargs=guards, recovery_role=recovery_role)
     return result
@@ -1030,10 +1084,11 @@ def inspect_original_cross_state_capture(session):
         verification_flags=dict(_FLAGS))))
 
 
-def invoke_original_cross_full_exit_fragment_update(host, function, state, symbol, updates, expected_row, *, expected_fields=None):
+def invoke_original_cross_full_exit_fragment_update(host, function, state, symbol, updates, expected_row, *,
+                                                    expected_fields=None, require_unchanged_row=False):
     """Original _persist_close_fragment guarded branch; no call duplication."""
     return invoke_original_cross_state_update(host, 'full_exit_fragment', function,
-        state, symbol, updates, expected_row, expected_fields=expected_fields)
+        state, symbol, updates, expected_row, expected_fields=expected_fields, require_unchanged_row=require_unchanged_row)
 
 
 def invoke_original_cross_state_replay_update(function, state, symbol, updates, expected_row, *, expected_fields=None):

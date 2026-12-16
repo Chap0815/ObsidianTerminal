@@ -881,10 +881,11 @@ def transport_debug_source_data(token):
     state=None if token is None else _state(token)
     if state is not None and state.get('participant_policy')!='phase_endpoint_executed_participants_v2':
         raise ValueError('explicit transport logging source phase required')
-    rows={};sources={};cache={}
+    rows={};sources={};cache={};parents={}
     specs=(('HTTPConnectionPool','_get_conn'),('HTTPSConnectionPool','_new_conn'),('HTTPConnectionPool','_make_request'))
+    module_name='urllib3.connectionpool'
     for owner_name,name in specs:
-        module_name='urllib3.connectionpool';qualname=owner_name+'.'+name
+        qualname=owner_name+'.'+name
         if _header_phase_role is not _PIN_HEADER_ROLE or _header_phase_role.__code__ is not _PIN_HEADER_ROLE_CODE:
             raise ValueError('transport logging source role dispatch changed')
         module,function=_PIN_HEADER_ROLE(module_name,qualname);namespace=vars(module)
@@ -896,8 +897,9 @@ def transport_debug_source_data(token):
                 or function.__globals__ is not namespace or function.__closure__ is not None
                 or function.__kwdefaults__ is not None or type(module.__file__)is not str
                 or type(function.__code__.co_filename)is not str):raise ValueError('native exact transport logging parent required')
+        code=function.__code__
         path=Path(module.__file__).resolve(strict=True)
-        if Path(function.__code__.co_filename).resolve(strict=True)!=path:raise ValueError('transport parent outside original source')
+        if Path(code.co_filename).resolve(strict=True)!=path:raise ValueError('transport parent outside original source')
         if state is not None:
             if state['modules'].get(module_name)!=(module,path)or(module_name,qualname)not in state['role_paths']:
                 raise ValueError('transport logging parent lacks original source endpoint')
@@ -906,11 +908,11 @@ def transport_debug_source_data(token):
             raw,_identity=_PIN_READ_SOURCE_FN(path);source_key,root=_PIN_SOURCE_COMPILE(path,raw,cache)
         codes=_PIN_SOURCE_OCCURRENCES(source_key,root,qualname)
         if(len(codes)!=1 or type(codes[0])is not types.CodeType
-                or type(function.__code__.co_firstlineno)is not int
-                or function.__code__.co_firstlineno!=codes[0].co_firstlineno):raise ValueError('one source-bound transport parent Code required')
+                or type(code.co_firstlineno)is not int
+                or code.co_firstlineno!=codes[0].co_firstlineno):raise ValueError('one source-bound transport parent Code required')
         # The existing immutable Code encoder does not describe a Callable or
         # its defaults. Fresh original source Code and actual Code must agree.
-        code_sha=_PIN_CODEC_CLASS().digest(function.__code__,code=True).hex()
+        code_sha=_PIN_CODEC_CLASS().digest(code,code=True).hex()
         if code_sha!=_PIN_CODEC_CLASS().digest(codes[0],code=True).hex():raise ValueError('transport parent differs from original Code')
         defaults=function.__defaults__;sentinel=namespace.get('_DEFAULT_TIMEOUT')
         expected=(None,)if name=='_get_conn'else None if name=='_new_conn'else(None,None,None,sentinel,False,None,True,True,True)
@@ -922,16 +924,23 @@ def transport_debug_source_data(token):
         if len(positions)!=1:raise ValueError('one original HTTPS parent debug call required')
         ranges=tuple((a,b)for a,b,line in codes[0].co_lines()if line in positions and a<b)
         if not ranges:raise ValueError('original HTTPS debug Source-PC required')
-        rows[qualname]=dict(function=function,code=function.__code__,namespace=namespace,owner=namespace[owner_name],name=name,
+        rows[qualname]=dict(function=function,code=code,namespace=namespace,owner=namespace[owner_name],name=name,
             defaults=defaults,default_refs=()if defaults is None else tuple(defaults),sentinel=sentinel,ranges=ranges,
-            filename=function.__code__.co_filename)
+            filename=code.co_filename)
+        parents[qualname]=dict(code_sha256=code_sha,pc_ranges=[list(pair)for pair in ranges])
         sources[module_name]=dict(module=module_name,source_path_sha256=hashlib.sha256(str(path).encode()).hexdigest(),
             source_bytes_sha256=hashlib.sha256(raw).hexdigest(),byte_count=len(raw))
-        if state is not None:state['data_seen'].add((module_name,qualname))
     manifest=dict(kind='closed_original_HTTPS_disabled_debug_parent_Code_DATA_v1',schema_version=1,
-        parents={name:dict(code_sha256=_PIN_CODEC_CLASS().digest(row['code'],code=True).hex(),pc_ranges=[list(pair)for pair in row['ranges']])for name,row in rows.items()},
+        parents=parents,
         sources=sources,descendant_global_dependencies_verified=False,descendant_defaults_verified=False,
         individual_descendant_qualification=False,source_authority_verified=False)
+    for row in rows.values():
+        function=row['function']
+        if (function.__code__ is not row['code'] or function.__defaults__ is not row['defaults']
+                or function.__kwdefaults__ is not None or vars(row['owner']).get(row['name']) is not function):
+            raise ValueError('transport parent changed before publication')
+    if state is not None:
+        state['data_seen'].update((module_name,qualname)for qualname in rows)
     return dict(module=module,namespace=namespace,rows=rows,manifest=manifest)
 
 
@@ -2550,6 +2559,12 @@ def seal_pair(pre, post, facts):
         facts['kind']='original_futures_native_market_call_v2';facts['source_freshness']=policy
     raw=canonical(facts)
     if len(raw)>2*1024*1024:raise ValueError('bounded native phase pair bytes')
+    sha256 = hashlib.sha256
+    if sha256 is not _PIN_SHA256:
+        raise ValueError('original phase digest dispatch changed')
+    # Hash the retained snapshot before taking the registry lock. The facts
+    # object must never be serialized again to label those bytes.
+    facts_sha256 = sha256(raw).hexdigest()
     pair=_Pair(_SEAL)
     lock=_LIVE_LOCK
     if lock is not _PIN_LOCK:raise ValueError('original phase pair registry lock changed')
@@ -2557,7 +2572,6 @@ def seal_pair(pre, post, facts):
     def publish():
         if len(_PAIRS)>=128 or sum(len(row[2]) for row in _PAIRS.values())+len(raw)>16*1024*1024:
             raise ValueError('bounded native phase pair registry')
-        facts_sha256=digest(facts)
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise TimeoutError('native phase pair admission deadline expired')
         _PAIRS[pair]=(pre,post,raw,facts_sha256)
@@ -2581,23 +2595,43 @@ def seal_pair(pre, post, facts):
 
 
 def inspect_pair(pair, facts):
+    qualification = _PIN_QUALIFICATION_MODULE
+    deadline = qualification._ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+
+    def check_deadline():
+        if deadline is not None:
+            if time.monotonic is not _PIN_MONOTONIC:
+                raise ValueError('original pair inspection deadline clock changed')
+            if _PIN_MONOTONIC() >= deadline:
+                raise qualification.OriginalQuoteSourceDeadlineExpired('original pair inspection deadline expired')
+
+    check_deadline()
     if _guard is not _PIN_GUARD or _guard.__code__ is not _PIN_GUARD_CODE:raise ValueError('source guard changed')
     current_guards=_guard()
+    check_deadline()
     if type(pair) is not _Pair:raise ValueError('genuine native source phase pair required')
     row=_PAIRS.get(pair)
     if row is None or row[0] not in _PHASES or row[1] not in _PHASES:
         raise ValueError('retained native source phase pair required')
     from trading.original_persistence_receipts import canonical, digest
     if canonical is not _PIN_CANONICAL or digest is not _PIN_DIGEST:raise ValueError('original phase canonical dispatch changed')
-    if canonical(facts)!=row[2] or digest(facts)!=row[3]:
+    if canonical(facts)!=row[2]:
         raise ValueError('native source phase facts changed')
+    check_deadline()
     if facts.get('kind')=='original_futures_native_market_call_v3':
         _participant_policy(facts,_PHASES[row[0]],_PHASES[row[1]])
-    phases=facts.get('source_freshness',{}).get('phases')
+        check_deadline()
+    freshness = facts.get('source_freshness', {})
+    phases=freshness.get('phases')
     if type(phases) is not list or len(phases)!=2 or any(type(item) is not dict or item.get('guard_profiles')!=current_guards for item in phases):
         raise ValueError('native phase guard source profiles changed')
+    # The live participant check can outlast the first canonical comparison.
+    # Recheck the whole document before returning the selected freshness data.
+    if digest(facts)!=row[3] or facts.get('source_freshness') is not freshness:
+        raise ValueError('native source phase facts changed')
+    check_deadline()
     return dict(kind='original_futures_source_phase_pair_inspection_v1',native_sha256=row[3],
-        source_freshness=facts['source_freshness'],phase_pair_observed=True,source_authority_verified=False)
+        source_freshness=freshness,phase_pair_observed=True,source_authority_verified=False)
 
 
 _PIN_LIVE=_LIVE

@@ -307,6 +307,9 @@ def read_original_recovered_partial_effect(connection, wal_request_event_id, wal
             parent = parents.get(parent)
         return False
     sqls, clears, validations = [], [], []
+    clear_guard = {'accounting_pending_partials': updates['accounting_pending_partials']}
+    if after.get('buy_time'):
+        clear_guard['buy_time'] = after['buy_time']
     for pair in graph['pairs']:
         event, service = pair['request'], pair['request']['request']['service']
         if not descendant(pair):
@@ -322,9 +325,10 @@ def read_original_recovered_partial_effect(connection, wal_request_event_id, wal
                 validations.append(pair)
         elif service == 'service.update_many_if_current':
             args, kwargs = arguments(event, state=True)
-            if (args[0] == symbol and not kwargs and type(args[1]) is dict
+            if (args[0] == symbol and type(args[1]) is dict
                     and set(args[1]) == {'accounting_pending_partials'}
-                    and canonical(args[1]['accounting_pending_partials']) == canonical(updates['accounting_pending_partials'][:-1])):
+                    and canonical(args[1]['accounting_pending_partials']) == canonical(updates['accounting_pending_partials'][:-1])
+                    and (not kwargs or canonical(kwargs) == canonical({'expected_fields': clear_guard}))):
                 clears.append((pair, args))
     if len(sqls) != 1 or len(clears) != 1 or len(validations) != 1:
         return _result('UNCONFIRMED', [wal_pair])

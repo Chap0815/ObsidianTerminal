@@ -168,6 +168,7 @@ class ClosedTradeEvidence:
     through_id: int
     moves: tuple[tuple[float, float], ...]
     full_closes: tuple[ClosedSlotLeg, ...] = ()
+    early_close_ids: tuple[tuple[int, str | None], ...] = ()
 
 
 def _nonnegative_int(value, name: str) -> int:
@@ -232,6 +233,7 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
             raise ValueError("incomplete trade evidence snapshot")
         moves = []
         full_closes = []
+        early_close_ids = []
         previous_id = cursor
         for item in rows:
             trade_id = _nonnegative_int(item["id"], "trade id")
@@ -272,7 +274,8 @@ def read_closed_trade_evidence(cursor: int, *, simulation: bool) -> ClosedTradeE
             if not math.isfinite(move) or not math.isfinite(weight) or weight <= 0:
                 raise ValueError("invalid CROSS weighted close")
             moves.append((move, weight))
-        return ClosedTradeEvidence(through_id, tuple(moves), tuple(full_closes))
+            early_close_ids.append((trade_id, full_closes[-1].entry_id))
+        return ClosedTradeEvidence(through_id, tuple(moves), tuple(full_closes), tuple(early_close_ids))
     finally:
         # Read-only transaction: never commit a caller's writes or leave a lock.
         conn.rollback()

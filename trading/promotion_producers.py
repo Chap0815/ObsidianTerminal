@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from trading.promotion_assembly import seal_promotion_fragment
+from trading.promotion_assembly import FRAGMENT_SCHEMA, seal_promotion_fragment
 
 
 _PERIOD_KEYS = {
@@ -157,6 +157,12 @@ def _period_identity(row: dict) -> tuple:
     )
 
 
+def _identity_key(value: Any, label: str) -> str:
+    if type(value) not in (str, int) or not (key := str(value).strip()):
+        raise ValueError(f"{label} identity is invalid")
+    return key
+
+
 def _one_sided_t95(degrees_of_freedom: int) -> float:
     if degrees_of_freedom < 1:
         raise ValueError("clustered confidence requires positive degrees of freedom")
@@ -222,12 +228,9 @@ def _normalize_validation_periods(periods: Any) -> dict[str, list[dict]]:
         for position in positions:
             if not isinstance(position, dict) or set(position) != _POSITION_KEYS:
                 raise ValueError("validation position structure is invalid")
-            position_id = position["position_id"]
+            position_id = _identity_key(position["position_id"], "validation position")
             if (
-                isinstance(position_id, bool)
-                or not isinstance(position_id, (int, str))
-                or not str(position_id).strip()
-                or position_id in seen
+                position_id in seen
                 or not isinstance(position["symbol"], str)
                 or not position["symbol"].strip()
                 or not isinstance(position["regime"], str)
@@ -362,6 +365,11 @@ def _positive_profit_share(positions: list[dict], key: str) -> float:
     return max(totals.values()) / total
 
 
+def _net_after_best_position_removed(nets: list[float]) -> float:
+    best_index = max(range(len(nets)), key=nets.__getitem__)
+    return math.fsum(net for index, net in enumerate(nets) if index != best_index)
+
+
 def build_validation_promotion_fragment(
     *,
     strategy: str,
@@ -372,6 +380,7 @@ def build_validation_promotion_fragment(
     covered_observation_count: int,
     noncausal_observation_count: int,
     periods: list[dict],
+    fragment_schema: int = FRAGMENT_SCHEMA,
 ) -> dict:
     """Reconstruct a validation fragment from disjoint raw OOS positions."""
     eligible = _count(
@@ -461,10 +470,20 @@ def build_validation_promotion_fragment(
         "oos_liquidation_count": sum(row["liquidation_count"] for row in normal_rows),
         "stressed_oos_liquidation_count": sum(row["liquidation_count"] for row in stressed_rows),
     }
+    if fragment_schema == 2:
+        stressed_nets = [position["net"] for row in stressed_rows for position in row["positions"]]
+        adjusted_net = _net_after_best_position_removed(nets)
+        stressed_adjusted_net = _net_after_best_position_removed(stressed_nets)
+        fields.update(
+            oos_outlier_position_count=len(nets),
+            oos_net_after_best_position_removed=adjusted_net,
+            stressed_oos_net_after_best_position_removed=stressed_adjusted_net,
+            tail_risk_passed=adjusted_net > 0.0 and stressed_adjusted_net > 0.0,
+        )
     return seal_promotion_fragment(
         source_type="validation", strategy=strategy,
         candidate_fingerprint=candidate_fingerprint, source_run_id=run_id,
-        dataset_fingerprint=dataset_fingerprint, fields=fields,
+        dataset_fingerprint=dataset_fingerprint, fields=fields, fragment_schema=fragment_schema,
     )
 
 
@@ -478,6 +497,7 @@ def build_forward_shadow_promotion_fragment(
     period_end: float,
     positions: list[dict],
     capacity_samples: list[dict],
+    fragment_schema: int = FRAGMENT_SCHEMA,
 ) -> dict:
     """Reconstruct forward outcomes, calibration and capacity from one period."""
     start = _number(period_start, "forward period start")
@@ -488,11 +508,11 @@ def build_forward_shadow_promotion_fragment(
         raise ValueError("forward positions must be a non-empty list")
     normalized_positions = []
     position_ids = set()
-    observed_utc_days = set()
+    counted_days = set()
     for row in positions:
         if not isinstance(row, dict) or set(row) != _SHADOW_POSITION_KEYS:
             raise ValueError("forward position structure is invalid")
-        identity = row["position_id"]
+        identity = _identity_key(row["position_id"], "forward position")
         closed_at = _number(row["closed_at"], "forward close time")
         probability = _number(row["predicted_probability"], "predicted probability")
         outcome = row["outcome"]
@@ -501,9 +521,7 @@ def build_forward_shadow_promotion_fragment(
             row["stressed_net_after_cost"], "stressed forward net"
         )
         if (
-            identity in position_ids or not isinstance(identity, (str, int))
-            or isinstance(identity, bool) or not str(identity).strip()
-            or not start <= closed_at <= end or not 0.0 <= probability <= 1.0
+            identity in position_ids or not start <= closed_at <= end or not 0.0 <= probability <= 1.0
             or type(outcome) is not int or outcome not in {0, 1}
         ):
             raise ValueError("forward position identity, time or outcome is invalid")
@@ -518,7 +536,7 @@ def build_forward_shadow_promotion_fragment(
                 "stressed forward net exceeds normal net"
             )
         position_ids.add(identity)
-        observed_utc_days.add(math.floor(closed_at / 86_400.0))
+        counted_days.add(math.floor(closed_at / 86_400.0))
         normalized_positions.append({
             **row,
             "net_after_cost": normal_net,
@@ -548,25 +566,25 @@ def build_forward_shadow_promotion_fragment(
     for row in capacity_samples:
         if not isinstance(row, dict) or set(row) != _CAPACITY_KEYS:
             raise ValueError("capacity sample structure is invalid")
-        identity = row["sample_id"]
+        identity = _identity_key(row["sample_id"], "capacity sample")
         measured_at = _number(row["measured_at"], "capacity sample time")
         participation = _number(row["participation_rate"], "participation rate")
         if (
-            identity in sample_ids or not isinstance(identity, (str, int))
-            or isinstance(identity, bool) or not str(identity).strip()
-            or not start <= measured_at <= end or not 0.0 < participation <= 1.0
+            identity in sample_ids or not start <= measured_at <= end or not 0.0 < participation <= 1.0
             or not isinstance(row["capacity_allowed"], bool)
         ):
             raise ValueError("capacity sample identity, time or value is invalid")
         sample_ids.add(identity)
-        observed_utc_days.add(math.floor(measured_at / 86_400.0))
+        if fragment_schema == 1:
+            # Rebuild the historical count only when verifying an archived fragment.
+            counted_days.add(math.floor(measured_at / 86_400.0))
         participations.append(participation)
         capacity_passed = capacity_passed and row["capacity_allowed"]
     if end > time.time() + _FORWARD_CLOCK_FUTURE_TOLERANCE_SECONDS:
         raise ValueError("forward period end is in the future")
     fields = {
         "forward_shadow_days": min(
-            len(observed_utc_days),
+            len(counted_days),
             math.floor((end - start) / 86_400.0),
         ),
         "calibration_brier": brier,
@@ -582,14 +600,14 @@ def build_forward_shadow_promotion_fragment(
     return seal_promotion_fragment(
         source_type="forward_shadow", strategy=strategy,
         candidate_fingerprint=candidate_fingerprint, source_run_id=run_id,
-        dataset_fingerprint=dataset_fingerprint, fields=fields,
+        dataset_fingerprint=dataset_fingerprint, fields=fields, fragment_schema=fragment_schema,
     )
 
 
-def _forward_fragment_from_report(report: Any) -> dict:
+def _forward_fragment_from_report(report: Any, *, fragment_schema: int = FRAGMENT_SCHEMA) -> dict:
     if not isinstance(report, dict) or set(report) != _FORWARD_REPORT_KEYS:
         raise ValueError("forward shadow raw report structure is invalid")
-    return build_forward_shadow_promotion_fragment(**report)
+    return build_forward_shadow_promotion_fragment(**report, fragment_schema=fragment_schema)
 
 
 def _is_linklike(path: Path) -> bool:
@@ -745,7 +763,10 @@ def load_forward_shadow_promotion_artifact(source: str | Path) -> dict:
         or artifact.get("artifact_schema") != 1
     ):
         raise ValueError("forward shadow promotion artifact structure is invalid")
-    rebuilt = _forward_fragment_from_report(artifact.get("raw_report"))
+    fragment = artifact.get("fragment")
+    if type(fragment) is not dict:
+        raise ValueError("forward shadow promotion artifact fragment is invalid")
+    rebuilt = _forward_fragment_from_report(artifact.get("raw_report"), fragment_schema=fragment.get("fragment_schema"))
     artifact_fragment = json.dumps(
         artifact.get("fragment"), sort_keys=True, separators=(",", ":"),
         ensure_ascii=True, allow_nan=False,

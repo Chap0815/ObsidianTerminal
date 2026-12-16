@@ -43,7 +43,7 @@ def _observed_sim_readiness(argv):
     return 0
 
 
-def _publish_report(report, output, job, trial):
+def _publish_report(report, output, job, trial, *, worker=False):
     raw = (json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     if len(raw) > MAX_REPORT_BYTES:
         raise ValueError("serialized capture research output byte limit")
@@ -53,10 +53,22 @@ def _publish_report(report, output, job, trial):
         except Exception:
             pass
     if trial is not None:
-        trial.check_started()
-    _atomic_write(output, raw, existing="veto")
+        if report["kind"] == "observed_futures_sim_training_v1":
+            from trading.observed_futures_sim_training import bind_observed_futures_sim_export
+
+            bind_observed_futures_sim_export(trial, raw)
+        else:
+            trial.check_started()
+    if worker:
+        trial.publish_worker_report(raw)
+    else:
+        _atomic_write(output, raw, existing="veto")
     if trial is not None:
         trial.confirm_export()
+        if report["kind"] == "observed_futures_sim_training_v1":
+            from trading.observed_futures_sim_training import observe_observed_futures_sim_publication
+
+            observe_observed_futures_sim_publication(trial, raw)
     if job is not None:
         try:
             job.commit_export(training_state=report["training"]["state"], report_sha256=report["report_sha256"],
@@ -69,20 +81,27 @@ def _publish_report(report, output, job, trial):
 def _observed_fit_namespaces(args, output):
     from trading.capture_training_jobs import validate_original_training_status_root
 
-    snapshot = checked_path(args.snapshot_root, label="observed SIM snapshot")
+    snapshot = (None if args.snapshot_root is None else
+                checked_path(args.snapshot_root, label="observed SIM snapshot"))
     registry = checked_path(args.registry_root, label="observed SIM registry")
     workspace = checked_path(args.workspace, label="observed SIM workspace")
     output = checked_path(output, label="observed SIM report")
     source = checked_path(Path(_PROJECT_ROOT), label="capture training project")
-    if (any(registry.is_relative_to(root) or root.is_relative_to(registry) for root in (snapshot, workspace, source))
-            or any(output.is_relative_to(root) for root in (snapshot, registry, workspace, source))):
+    inputs = [workspace, source]
+    if snapshot is not None:
+        inputs.append(snapshot)
+    if getattr(args, "local_journal", False):
+        inputs.append(checked_path(args.ui_status_root, label="observed SIM installation"))
+    if (any(registry.is_relative_to(root) or root.is_relative_to(registry) for root in inputs)
+            or any(output.is_relative_to(root) for root in (*inputs, registry))):
         raise ValueError("observed SIM research output and registry must be separate from inputs and source")
-    validate_original_training_status_root(args.ui_status_root, segments=[snapshot, workspace],
+    segments = [workspace] if snapshot is None else [snapshot, workspace]
+    validate_original_training_status_root(args.ui_status_root, segments=segments,
                                            output=output, registry_root=registry)
     return snapshot, registry, workspace, output
 
 
-def _run_observed_fit(args, paths, *, preflight, mode, as_of):
+def _run_observed_fit(args, paths, *, preflight, mode, as_of, on_fit_started=None):
     from trading.capture_training_jobs import start_capture_training_job
     from trading.observed_futures_sim_training import (
         fit_registered_observed_futures_sim, observed_futures_sim_trial_id,
@@ -98,8 +117,9 @@ def _run_observed_fit(args, paths, *, preflight, mode, as_of):
         try:
             report = fit_registered_observed_futures_sim(snapshot, as_of=as_of,
                 manifest_sha256=args.manifest_sha256, input_sha256=input_sha256,
-                expected_sources=preflight["inputs"]["sources"], trial=trial)
-            _publish_report(report, output, job, trial)
+                expected_sources=preflight["inputs"]["sources"], trial=trial,
+                on_fit_started=on_fit_started)
+            _publish_report(report, output, job, trial, worker=mode == "auto")
         except BaseException as exc:
             try:
                 job.fail(interrupted=not isinstance(exc, Exception))
@@ -144,16 +164,19 @@ def _observed_sim_fit(argv):
     return 0
 
 
-def _observed_worker_step(args, *, as_of, expected_sources):
+def _observed_worker_step(args, *, as_of, expected_sources, emit=None):
     from tools.futures_capture_phase2 import Phase2PublicationBusy
     from trading.capture_replay_validation import EvidenceReadBudgetExceeded
+    from trading.capture_research_training import ObservedSimReportSharingBusy
     from trading.capture_training_jobs import CaptureTrainingJobBusy
     from trading.observed_futures_sim_campaign import (
         MAX_TERMINAL_ROWS, ObservedFuturesSimEvidenceConflict, ObservedFuturesSimInventoryLimit,
+        ObservedFuturesSimSnapshotUnavailable,
     )
     from trading.observed_futures_sim_training import (
-        ObservedFuturesSimSnapshotBusy, ObservedFuturesSimStandChanged,
-        observed_futures_sim_attempt, prepare_observed_futures_sim_inputs,
+        ObservedFuturesSimExportConflict, ObservedFuturesSimFitBudgetExceeded, ObservedFuturesSimSnapshotBusy,
+        ObservedFuturesSimStandChanged, observed_futures_sim_attempt,
+        prepare_observed_futures_sim_inputs,
     )
 
     try:
@@ -161,6 +184,8 @@ def _observed_worker_step(args, *, as_of, expected_sources):
                                                             manifest_sha256=args.manifest_sha256)
     except ObservedFuturesSimSnapshotBusy:
         return {"state": "snapshot_busy"}
+    except ObservedFuturesSimSnapshotUnavailable:
+        return {"state": "snapshot_unavailable"}
     except ObservedFuturesSimInventoryLimit:
         return {"state": "snapshot_limit", "terminal_row_limit": MAX_TERMINAL_ROWS}
     except ObservedFuturesSimEvidenceConflict:
@@ -176,19 +201,32 @@ def _observed_worker_step(args, *, as_of, expected_sources):
     paths = _observed_fit_namespaces(args, args.output_root / f"observed-{stand}.json")
     _, registry, _, output = paths
     observed = dict(input_sha256=stand, accepted_campaigns=readiness["readiness"]["accepted_rows"])
-    attempt = observed_futures_sim_attempt(registry, output, input_sha256=stand)
+
+    def read_attempt():
+        try:
+            return observed_futures_sim_attempt(registry, output, input_sha256=stand)
+        except ObservedFuturesSimExportConflict:
+            return {"state": "export_invalid", "trial_id": readiness["trial_id"]}
+
+    attempt = read_attempt()
     if attempt["state"] != "pending":
         return {**observed, **attempt}
+    on_fit_started = None if emit is None else lambda: emit(
+        dict(state="fitting", trial_id=attempt["trial_id"], **observed))
     try:
-        fit = _run_observed_fit(args, paths, preflight=readiness, mode="auto", as_of=as_of)
+        fit = _run_observed_fit(args, paths, preflight=readiness, mode="auto", as_of=as_of,
+                                on_fit_started=on_fit_started)
     except (CaptureTrainingJobBusy, Phase2PublicationBusy):
         return dict(state="busy", trial_id=attempt["trial_id"], **observed)
-    except (FileExistsError, ObservedFuturesSimSnapshotBusy, ObservedFuturesSimInventoryLimit,
+    except (FileExistsError, ObservedFuturesSimFitBudgetExceeded, ObservedSimReportSharingBusy,
+            ObservedFuturesSimSnapshotBusy, ObservedFuturesSimSnapshotUnavailable, ObservedFuturesSimInventoryLimit,
             ObservedFuturesSimEvidenceConflict, EvidenceReadBudgetExceeded, ObservedFuturesSimStandChanged) as exc:
-        current = observed_futures_sim_attempt(registry, output, input_sha256=stand)
+        current = read_attempt()
         if current["state"] == "pending":
             if isinstance(exc, ObservedFuturesSimSnapshotBusy):
                 return {"state": "snapshot_busy"}
+            if isinstance(exc, ObservedFuturesSimSnapshotUnavailable):
+                return {"state": "snapshot_unavailable"}
             if isinstance(exc, ObservedFuturesSimInventoryLimit):
                 return {"state": "snapshot_limit", "terminal_row_limit": MAX_TERMINAL_ROWS}
             if isinstance(exc, ObservedFuturesSimEvidenceConflict):
@@ -202,12 +240,29 @@ def _observed_worker_step(args, *, as_of, expected_sources):
     return dict(state="fitted", **fit)
 
 
+def _observed_local_worker_step(args, snapshot_workspace, *, as_of, expected_sources,
+                                workspace_identity=None, emit=None):
+    from trading.observed_sim_snapshot import read_local_sim_snapshot
+
+    def consume(root):
+        snapshot_args = argparse.Namespace(**{**vars(args), "snapshot_root": root})
+        return _observed_worker_step(snapshot_args, as_of=as_of, expected_sources=expected_sources, emit=emit)
+
+    return read_local_sim_snapshot(args.ui_status_root, snapshot_workspace, consume, workspace_identity=workspace_identity)
+
+
 def _observed_sim_worker(argv):
+    from trading.capture_training_jobs import _local_root
+    from trading.capture_research_training import CaptureFitRegistryBusy
     from trading.observed_futures_sim_training import _observed_sources
+    from trading.observed_sim_snapshot import local_snapshot_workspace
 
     parser = argparse.ArgumentParser(description="Explicit background worker for observed FUTURES SIM snapshots.")
     parser.add_argument("--enable", action="store_true", required=True)
-    for name in ("snapshot-root", "workspace", "output-root", "registry-root", "ui-status-root"):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--snapshot-root", type=Path)
+    source.add_argument("--local-journal", action="store_true", help="Read the SQLite journal in the status installation")
+    for name in ("workspace", "output-root", "registry-root", "ui-status-root"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--once", action="store_true")
@@ -219,15 +274,32 @@ def _observed_sim_worker(argv):
     if not io_path(output).is_dir():
         raise FileNotFoundError("the observed SIM worker requires an existing report directory")
     args.output_root = output
-    _observed_fit_namespaces(args, output / "observed-input.json")
+    _, _, workspace, _ = _observed_fit_namespaces(args, output / "observed-input.json")
+    if args.local_journal:
+        _local_root(workspace)
+        snapshot_workspace, workspace_identity = local_snapshot_workspace(workspace)
     expected_sources = _observed_sources()
     previous = None
-    while True:
-        result = _observed_worker_step(args, as_of=datetime.now(timezone.utc), expected_sources=expected_sources)
+
+    def publish(result):
+        nonlocal previous
         serialized = json.dumps(result, sort_keys=True)
         if serialized != previous:
             print(serialized, flush=True)
             previous = serialized
+
+    emit = None if args.once else publish
+    while True:
+        try:
+            as_of = datetime.now(timezone.utc)
+            if args.local_journal:
+                result = _observed_local_worker_step(args, snapshot_workspace, as_of=as_of,
+                    expected_sources=expected_sources, workspace_identity=workspace_identity, emit=emit)
+            else:
+                result = _observed_worker_step(args, as_of=as_of, expected_sources=expected_sources, emit=emit)
+        except CaptureFitRegistryBusy:
+            result = {"state": "registry_busy"}
+        publish(result)
         if args.once:
             return 0
         time.sleep(args.poll_seconds)

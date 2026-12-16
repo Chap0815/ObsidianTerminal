@@ -27,7 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bot_utils.subprocess_capture import process_inventory_wrapper_python, run_bounded_capture  # noqa: E402
+from bot_utils.subprocess_capture import (  # noqa: E402
+    cim_inventory_count, process_inventory_wrapper_python, run_bounded_capture,
+)
 from bot_utils.runtime_threads import (  # noqa: E402
     thread_definitely_never_started,
 )
@@ -1023,15 +1025,8 @@ def _launcher_processes_via_cim() -> list[str]:
         for line in (result.stdout or "").splitlines()
         if line.strip()
     ]
-    sentinel = (
-        re.fullmatch(
-            r"runtime process scan ok \(count ([1-9][0-9]*)\)",
-            lines[-1],
-        )
-        if lines
-        else None
-    )
-    if sentinel is None or int(sentinel.group(1)) < 3:
+    count = cim_inventory_count(lines, footer="runtime process scan ok")
+    if count is None:
         raise RuntimeError("launcher scan returned malformed CIM output")
     out: list[str] = []
     seen: set[int] = set()
@@ -1062,7 +1057,7 @@ def _launcher_processes_via_cim() -> list[str]:
             seen.add(pid)
             out.append(text)
     if incomplete or unreadable:
-        if unreadable and len(seen) + len(unreadable) + 3 > int(sentinel.group(1)):
+        if unreadable and len(seen) + len(unreadable) + 3 > count:
             raise RuntimeError("launcher scan returned malformed CIM output")
         raise _IncompleteLauncherScan("launcher scan returned incomplete CIM output",
                                       confirmed=out, unreadable_python_only=not incomplete)
@@ -1070,7 +1065,7 @@ def _launcher_processes_via_cim() -> list[str]:
 
 
 def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
-    """Run one read-only CIM scan with bounded output and one safe retry."""
+    """Retry a failed capture or a scan that did not finish its inventory."""
     last_result: subprocess.CompletedProcess[str] | None = None
     last_error: BaseException | None = None
     for _attempt in range(_CIM_SCAN_ATTEMPTS):
@@ -1088,7 +1083,9 @@ def _run_cim_process_scan(script: str) -> subprocess.CompletedProcess[str]:
             continue
         last_result = result
         if result.returncode == 0 and not (result.stderr or "").strip():
-            return result
+            lines = (result.stdout or "").rstrip().splitlines()
+            if cim_inventory_count(lines, footer="runtime process scan ok") is not None:
+                return result
     if last_result is not None:
         return last_result
     assert last_error is not None

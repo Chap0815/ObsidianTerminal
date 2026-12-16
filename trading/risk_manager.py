@@ -644,7 +644,7 @@ def check_blacklist(symbol: str, bot_name: str) -> bool:
     return is_blacklisted(symbol, bot_name)
 
 
-def _get_local_hour(utc_dt=None) -> int:
+def _get_local_hour(utc_dt=None, *, deadline_monotonic=None) -> int:
     """Return the current hour in the user's configured timezone.
 
     Reads BOT_TIMEZONE from .env (e.g. 'Asia/Shanghai', 'Europe/Berlin').
@@ -657,8 +657,11 @@ def _get_local_hour(utc_dt=None) -> int:
         # bad-hours (database._local_hour_dow) share one time base.
         try:
             from core.clock import now_utc as _now_utc
-            utc_dt = _now_utc()
-        except Exception:
+            deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+            utc_dt = _now_utc(**deadline_options)
+        except Exception as exc:
+            if deadline_monotonic is not None and isinstance(exc, TimeoutError):
+                raise
             from datetime import datetime, timezone
             utc_dt = datetime.now(timezone.utc)
     if tz_name == "UTC":
@@ -677,8 +680,9 @@ def _get_local_hour(utc_dt=None) -> int:
             return utc_dt.hour
 
 
-def is_bad_hour(bot_name: str) -> bool:
-    raw = get_param_text(bot_name, "bad_hours", "")
+def is_bad_hour(bot_name: str, *, deadline_monotonic=None) -> bool:
+    deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
+    raw = get_param_text(bot_name, "bad_hours", "", **deadline_options)
     if not raw:
         return False
     try:
@@ -688,8 +692,10 @@ def is_bad_hour(bot_name: str) -> bool:
         bad_hours = [int(token) for token in tokens]
         if any(hour < 0 or hour > 23 for hour in bad_hours):
             return True
-        return _get_local_hour() in bad_hours
-    except Exception:
+        return _get_local_hour(**deadline_options) in bad_hours
+    except Exception as exc:
+        if deadline_monotonic is not None and isinstance(exc, TimeoutError):
+            raise
         # Corrupt adaptive-risk evidence must not silently re-enable entries.
         return True
 
@@ -798,6 +804,12 @@ def is_bot_paused(bot_name: str, exchange=None, simulation: bool = True, *, sett
         except Exception:
             return True, 'Qualified daily settlement unavailable'
         if pnl['qualified'] is not True:
+            reasons = pnl.get('pending_reasons', ())
+            if 'explicit_coverage_lag_policy_missing' in reasons:
+                return True, ('Set the maximum lag for confirmed daily data in FUTREND parameters; '
+                              'applies at next start')
+            if 'economic_coverage_lag_exceeds_explicit_policy' in reasons:
+                return True, 'Confirmed daily settlement exceeds the configured lag; new entries blocked'
             return True, 'Daily settlement incomplete; new entries blocked'
     else:
         pnl = get_today_pnl(bot_name, mode_is_sim=simulation, **deadline_options)

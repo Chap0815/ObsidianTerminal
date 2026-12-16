@@ -2,6 +2,7 @@
 
 import ast
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from hashlib import sha256
 import json
 import math
@@ -78,10 +79,41 @@ def _baseline_roles(source_root, files, *, require_manifest_codec):
     return roles
 
 
-def keep_entry(spread):
-    """Apply only to the witnessed pre-fill arrival spread in basis points."""
-    return (type(spread) in (int, float) and math.isfinite(spread)
-            and 0 <= spread <= 2 * MAX_HALF_SPREAD_BPS)
+def keep_entry(bid, ask):
+    """Compare the round-trip decimal BBO against the inclusive half-spread limit."""
+    if type(bid) not in (int, float) or type(ask) not in (int, float):
+        return False
+    try:
+        bid, ask = Fraction(str(bid)), Fraction(str(ask))
+    except ValueError:
+        return False
+    limit = Fraction(str(MAX_HALF_SPREAD_BPS))
+    return 0 < bid < ask and 10_000 * (ask - bid) <= limit * (ask + bid)
+
+
+def entry_arrival_time_proven(source_ms, receipt_ms, fill_ms):
+    """Use the same arrival time bounds for the prospective filter and journal reader."""
+    if any(type(value) not in (int, float) or not math.isfinite(value)
+           for value in (source_ms, receipt_ms, fill_ms)):
+        return False
+    return (0 < source_ms <= receipt_ms <= fill_ms
+            and receipt_ms - source_ms <= 30_000 and fill_ms - receipt_ms <= 1000)
+
+
+def research_entry_cost_decision(book, *, receipt_ms, would_fill_ms, side, amount):
+    """Evaluate the arrival already read by the SIM caller, before any fill is committed."""
+    from trading.execution_quality import build_arrival_tca
+
+    if book is None or not entry_arrival_time_proven(book.get("timestamp"), receipt_ms, would_fill_ms):
+        return "entry_cost_research_arrival_unqualified", None
+    try:
+        arrival = build_arrival_tca(book, side=side, amount=amount, local_time_ms=int(receipt_ms))
+    except (ValueError, TypeError, OverflowError):
+        return "entry_cost_research_arrival_unqualified", None
+    if arrival.book_age_ms is None:
+        return "entry_cost_research_arrival_unqualified", None
+    accepted = keep_entry(arrival.bid, arrival.ask)
+    return (None if accepted else "entry_cost_research_spread_veto"), arrival.spread_bps
 
 
 def _utc(value):
@@ -126,7 +158,11 @@ def register_plan(registry_root, trial_id, *, baseline_manifest, development_cut
     root = Path(__file__).resolve().parents[1]
     sources = {**_observed_sources(), **_sources({
         "trading/futures_entry_cost_research.py": root / "trading/futures_entry_cost_research.py",
+        "core/clock.py": root / "core/clock.py",
+        "trading/candidate_microstructure.py": root / "trading/candidate_microstructure.py",
+        "trading/original_persistence_receipts.py": root / "trading/original_persistence_receipts.py",
         "tools/futures_entry_cost_evaluate.py": root / "tools/futures_entry_cost_evaluate.py",
+        "trading/observed_futures_sim_prediction.py": root / "trading/observed_futures_sim_prediction.py",
         "tools/simulation_workspace.py": root / "tools/simulation_workspace.py",
         "trading/experiment_registry.py": root / "trading/experiment_registry.py",
         "trading/experiment_registry_contract.py": root / "trading/experiment_registry_contract.py",
@@ -152,6 +188,7 @@ def register_plan(registry_root, trial_id, *, baseline_manifest, development_cut
             (trial_id + ".baseline", dict(policy="as_executed")),
             (trial_id + ".spread5", dict(policy="max_pre_fill_half_spread",
                  max_half_spread_bps=MAX_HALF_SPREAD_BPS, spread_observation="verified_pre_fill_arrival_bbo_spread",
+                 comparison_arithmetic="round_trip_decimal_bbo",
                  missing_observation="unqualified", estimand="paired_executed_entry_screening")),
         ))
     return dict(kind="futures_sim_entry_cost_plan_v1", scope=scope, baseline=baseline, cohort=cohort,

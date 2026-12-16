@@ -7,6 +7,8 @@ import math
 import os
 import stat
 import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -20,6 +22,7 @@ from trading.profit_experiments import (
 
 _EXPECTANCY_MODEL_JSON_MAX_BYTES = 1024 * 1024
 _EXPECTANCY_REPORT_JSON_MAX_BYTES = 16 * 1024 * 1024
+_WINDOWS_REPLACE_RETRY_SECONDS = 0.25
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -112,6 +115,79 @@ def _note_cleanup_error(primary: BaseException, error: BaseException) -> None:
         pass
 
 
+@contextmanager
+def stage_expectancy_export(output: Path):
+    """Publish a new directory only after its owned artifacts have been saved."""
+    from bot_utils.atomic_publish import _directory_identity
+
+    output = _absolute_without_links(output, label="expectancy training output")
+    output_identity = _directory_identity(output)
+    pending = Path(tempfile.mkdtemp(prefix=".pending-expectancy-", dir=output))
+    pending_identity = _directory_identity(pending)
+    completed = pending.with_name(pending.name.removeprefix(".pending-"))
+    saved = {}
+    published = False
+
+    def check_stage(directory):
+        _absolute_without_links(directory, label="expectancy training stage")
+        if _directory_identity(output) != output_identity or _directory_identity(directory) != pending_identity:
+            raise ValueError("expectancy training stage changed")
+
+    def record_saved(path: Path):
+        check_stage(pending)
+        if path.parent != pending:
+            raise ValueError("expectancy artifact must belong to the current training stage")
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expectancy artifact must be a regular file")
+        saved[path] = (info.st_dev, info.st_ino)
+
+    try:
+        yield pending, completed, record_saved
+        check_stage(pending)
+        if len(saved) != 2:
+            raise ValueError("expectancy export requires a model and its report")
+        _absolute_without_links(completed, label="expectancy completed generation")
+        if completed.exists() or any(not _same_file_generation(path, identity) for path, identity in saved.items()):
+            raise ValueError("expectancy output generation changed before publication")
+        pending.rename(completed)
+        published = True
+        _sync_directory(output)
+    except BaseException as primary:
+        try:
+            if published:
+                published_files = {completed / path.name: identity for path, identity in saved.items()}
+                rollback_deadline = time.monotonic() + _WINDOWS_REPLACE_RETRY_SECONDS
+                while True:
+                    check_stage(completed)
+                    _absolute_without_links(pending, label="expectancy training stage")
+                    if (pending.exists() or set(completed.iterdir()) != set(published_files)
+                            or any(not _same_file_generation(path, identity)
+                                   for path, identity in published_files.items())):
+                        raise ValueError("expectancy output generation changed before rollback")
+                    try:
+                        # Take the pair out of the published namespace together.
+                        completed.rename(pending)
+                        break
+                    except OSError as exc:
+                        remaining = rollback_deadline - time.monotonic()
+                        if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32, 33} or remaining <= 0:
+                            raise
+                        time.sleep(min(0.01, remaining))
+            if pending.exists():
+                check_stage(pending)
+                for path, identity in saved.items():
+                    if _same_file_generation(path, identity):
+                        path.unlink()
+                if not any(pending.iterdir()):
+                    pending.rmdir()
+            if published:
+                _sync_directory(output)
+        except BaseException as cleanup:
+            _note_cleanup_error(primary, cleanup)
+        raise
+
+
 def _publish_expectancy_json(path: str | Path, encoded: bytes, *, label: str) -> Path:
     target = _absolute_without_links(path, label=label)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -152,9 +228,26 @@ def _publish_expectancy_json(path: str | Path, encoded: bytes, *, label: str) ->
                     if handle_error is None:
                         raise
                     _note_cleanup_error(handle_error, close_error)
-        target = _absolute_without_links(target, label=label)
-        _absolute_without_links(temp, label=f"{label} temporary path")
-        os.replace(temp, target)
+        replace_deadline = time.monotonic() + _WINDOWS_REPLACE_RETRY_SECONDS
+        contention = None
+        while True:
+            target = _absolute_without_links(target, label=label)
+            _absolute_without_links(temp, label=f"{label} temporary path")
+            if contention is not None and (
+                not _same_file_generation(temp, temp_identity) or time.monotonic() >= replace_deadline
+            ):
+                raise contention
+            try:
+                os.replace(temp, target)
+                break
+            except PermissionError as exc:
+                remaining = replace_deadline - time.monotonic()
+                # A reader without delete sharing can report access denied
+                # even though both files are accessible to this writer.
+                if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32, 33} or remaining <= 0:
+                    raise
+                contention = exc
+                time.sleep(min(0.010, remaining))
         temp_owned = False
         published = True
     except BaseException as exc:
@@ -256,7 +349,7 @@ def save_expectancy_model(
     }
 
 
-def save_expectancy_training_report(path: str | Path, payload: dict) -> None:
+def save_expectancy_training_report(path: str | Path, payload: dict) -> dict[str, str | int]:
     if not isinstance(payload, dict):
         raise TypeError("expectancy report must be a JSON-native object")
     _require_json_native(payload)
@@ -266,6 +359,7 @@ def save_expectancy_training_report(path: str | Path, payload: dict) -> None:
     if len(encoded) > _EXPECTANCY_REPORT_JSON_MAX_BYTES:
         raise ValueError("expectancy report exceeds size limit")
     _publish_expectancy_json(path, encoded, label="expectancy report path")
+    return {"sha256": hashlib.sha256(encoded).hexdigest(), "bytes": len(encoded)}
 
 
 def load_expectancy_model(path: str | Path) -> LinearExpectancyModel | None:

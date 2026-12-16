@@ -67,7 +67,7 @@ from trading.futures_market_observation import (
 )
 
 _FUTURES_SCAN_BUDGET_SECONDS = 120.0
-_TICKER_TIMEOUT_ORIGINS = ('wait_budget', 'worker_timeout', 'unknown')
+_TICKER_TIMEOUT_ORIGINS = ('wait_budget', 'worker_timeout', 'post_fetch_deadline', 'unknown')
 _TICKER_TIMEOUT_WORKER_STAGES = (
     'unobserved', 'pending_cancelled', 'worker_pre', 'public_pre', 'fetch_selected',
     'capture_pre', 'capture_pre_veto', 'public_dispatch', 'fetch_call', 'capture_post', 'public_post',
@@ -710,7 +710,7 @@ class FuturesScanMixin:
 
         from core.logger import log_event
         from trading.market_filters import (MarketRegimeDeadlineExpired, can_buy_now, get_market_regime)
-        from trading.risk_manager import is_bot_paused, is_bad_hour
+        from trading.risk_manager import _get_local_hour, is_bot_paused, is_bad_hour
         from trading.screener import get_top_momentum_coins
 
         # Operator admission gate: stop only the entry scan. Monitor,
@@ -771,10 +771,17 @@ class FuturesScanMixin:
             outcome("position_limit")
             log_event(f"Max. Trades erreicht ({max_trades})", "WAIT")
             return
-        if is_bad_hour(self.BOT_NAME):
+        try:
+            bad_hour = is_bad_hour(self.BOT_NAME, deadline_monotonic=deadline_monotonic)
+            if bad_hour:
+                hour = _get_local_hour(deadline_monotonic=deadline_monotonic)
+        except TimeoutError:
+            outcome("scan_deadline", "trading_hours")
+            return
+        if deadline_reached("trading_hours"):
+            return
+        if bad_hour:
             outcome("trading_hours")
-            from trading.risk_manager import _get_local_hour
-            hour = _get_local_hour()
             import os as _os
             tz = _os.getenv("BOT_TIMEZONE", "UTC")
             log_event(f"[{self.BOT_NAME}] Bad hour ({hour}:xx {tz})", "WAIT")
@@ -2002,6 +2009,21 @@ class FuturesScanMixin:
                 silent_log("FUTURES SIM entry arrival preparation", capture_exc)
             if abort_if_entry_expired():
                 return
+            if getattr(self, "_research_entry_cost_filter", False):
+                from trading.futures_entry_cost_research import research_entry_cost_decision
+
+                reason, spread = research_entry_cost_decision(
+                    sim_arrival_book, receipt_ms=sim_arrival_received_at_ms,
+                    would_fill_ms=fill_time_ms if sim_tca_pending is not None else None,
+                    side="buy" if direction == "LONG" else "sell", amount=amount,
+                )
+                if abort_if_entry_expired():
+                    return
+                if reason is not None:
+                    _record_futures_candidate_block(reason)
+                    emit_entry_lifecycle(entry_id, bot=self.BOT_NAME, symbol=sym, stage="aborted",
+                                         mode=entry_mode, reason=reason, arrival_spread_bps=spread)
+                    return
         else:
             # mm_rate + liq_price already computed above with the real tier.
             margin_mode = str(self.C("MARGIN_MODE", "isolated") or "isolated").lower()

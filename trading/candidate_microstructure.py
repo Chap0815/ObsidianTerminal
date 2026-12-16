@@ -23,16 +23,21 @@ _SIM_TCA_RATE_LIMIT_LOCK = threading.Lock()
 _SIM_TCA_RATE_LIMIT_UNTIL = 0.0
 
 
-def _sim_tca_rate_limit_active() -> bool:
-    with _SIM_TCA_RATE_LIMIT_LOCK:
-        return time.monotonic() < _SIM_TCA_RATE_LIMIT_UNTIL
+def _sim_tca_rate_limit_active(*, deadline_monotonic=None) -> bool:
+    from trading.original_persistence_receipts import receipt_admission_lock
+
+    with receipt_admission_lock(_SIM_TCA_RATE_LIMIT_LOCK, deadline_monotonic) as acquired:
+        return not acquired or time.monotonic() < _SIM_TCA_RATE_LIMIT_UNTIL
 
 
-def _open_sim_tca_rate_limit_cooldown() -> None:
+def _open_sim_tca_rate_limit_cooldown(*, deadline_monotonic=None) -> None:
+    from trading.original_persistence_receipts import receipt_admission_lock
+
     global _SIM_TCA_RATE_LIMIT_UNTIL
     until = time.monotonic() + _SIM_TCA_RATE_LIMIT_COOLDOWN_SECONDS
-    with _SIM_TCA_RATE_LIMIT_LOCK:
-        _SIM_TCA_RATE_LIMIT_UNTIL = max(_SIM_TCA_RATE_LIMIT_UNTIL, until)
+    with receipt_admission_lock(_SIM_TCA_RATE_LIMIT_LOCK, deadline_monotonic) as acquired:
+        if acquired:
+            _SIM_TCA_RATE_LIMIT_UNTIL = max(_SIM_TCA_RATE_LIMIT_UNTIL, until)
 
 
 def _consume_with_optional_reservation(consume, endpoint: str):
@@ -58,6 +63,22 @@ def _positive(value, name: str) -> float:
     if not math.isfinite(parsed) or parsed <= 0.0:
         raise ValueError(f"{name} must be positive and finite")
     return parsed
+
+
+def cross_entry_depth_levels(levels, side):
+    """Normalize the bounded executable SIDE of the native CROSS SIM snapshot."""
+    if not isinstance(levels, (list, tuple)) or not 1 <= len(levels) <= 5 or side not in ("buy", "sell"):
+        raise ValueError("invalid CROSS entry depth levels")
+    checked = []
+    for level in levels:
+        if (not isinstance(level, (list, tuple)) or len(level) < 2
+                or any(type(value) not in (int, float) for value in level[:2])):
+            raise ValueError("invalid CROSS entry depth level")
+        price, quantity = (_positive(value, "CROSS entry depth") for value in level[:2])
+        if checked and not (price > checked[-1][0] if side == "buy" else price < checked[-1][0]):
+            raise ValueError("ambiguous CROSS entry depth price order")
+        checked.append([price, quantity])
+    return checked
 
 
 def _simulated_execution_scope(exchange, symbol: str) -> dict:
@@ -142,8 +163,9 @@ def prepare_simulated_entry_book(*, exchange, symbol: str, side: str,
     def expired():
         return deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
 
+    deadline_options = {} if deadline_monotonic is None else {"deadline_monotonic": deadline_monotonic}
     try:
-        if expired() or _sim_tca_rate_limit_active():
+        if expired() or _sim_tca_rate_limit_active(**deadline_options):
             return None
         markets = getattr(exchange, "markets", None)
         market = markets.get(symbol) if isinstance(markets, dict) else None
@@ -179,11 +201,16 @@ def prepare_simulated_entry_book(*, exchange, symbol: str, side: str,
                 raw = fetch(symbol, limit=levels)
         if expired():
             return None
-        received = float(exchange_clock.now_ms())
-        if not math.isfinite(received) or received <= 0:
-            raise ValueError("SIM arrival receipt time is invalid")
         if not isinstance(raw, dict) or raw.get("symbol") != symbol:
             raise ValueError("SIM arrival book identity is unverified")
+        try:
+            received = float(exchange_clock.now_ms(**deadline_options))
+        except TimeoutError:
+            if deadline_monotonic is not None:
+                return None  # The public response arrived; only the local clock missed its deadline.
+            raise
+        if not math.isfinite(received) or received <= 0:
+            raise ValueError("SIM arrival receipt time is invalid")
         book = {"symbol": symbol, "timestamp": raw.get("timestamp"),
                 "bids": [list(level) for level in (raw.get("bids") or [])[:levels]],
                 "asks": [list(level) for level in (raw.get("asks") or [])[:levels]]}
@@ -208,7 +235,7 @@ def prepare_simulated_entry_book(*, exchange, symbol: str, side: str,
                 }
                 record_api_error(endpoint, reservation, **options)
             if is_rate_limited(exc):
-                _open_sim_tca_rate_limit_cooldown()
+                _open_sim_tca_rate_limit_cooldown(**deadline_options)
         except Exception:
             pass
         return None
@@ -436,6 +463,25 @@ def capture_simulated_entry_tca(
             "queue_position_claimed": False,
             "notional_usdt": notional,
         }
+        if (timing and normalized_bot == "FUTURES" and execution_scope["venue"] == "mexc"
+                and execution_scope["market_type"] == "swap"):
+            depth = book["asks"] if normalized_side == "buy" else book["bids"]
+            if isinstance(depth[0], (list, tuple)) and len(depth[0]) >= 2:
+                top_size = depth[0][1]
+                if type(top_size) in (int, float):
+                    try:
+                        arrival_payload["visible_executable_top_contracts"] = _positive(top_size, "executable top quantity")
+                    except (ValueError, OverflowError):
+                        pass  # Quantity quality cannot invalidate the price capture.
+        if (timing and normalized_bot == "CROSS" and execution_scope["market_type"] == "swap"
+                and book.get("symbol") == normalized_symbol
+                and 0 <= source_time <= arrival_received_at_ms <= fill_time_ms <= source_time + 3000):
+            depth = book["asks"] if normalized_side == "buy" else book["bids"]
+            try:
+                arrival_payload["visible_cross_entry_depth_levels_contracts"] = cross_entry_depth_levels(
+                    depth[:5], normalized_side)
+            except (TypeError, ValueError, OverflowError):
+                pass  # An incomplete quantity observation does not invalidate the fill evidence.
         fill_payload = {
             **asdict(fill),
             **execution_scope,

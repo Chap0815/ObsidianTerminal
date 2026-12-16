@@ -12,14 +12,20 @@ from typing import Any
 
 from trading.promotion_gate import PromotionEvidence
 
-FRAGMENT_SCHEMA = 1
+FRAGMENT_SCHEMA = 2
 PROMOTION_EVIDENCE_SCHEMA = 2
+
+_OOS_OUTLIER_FIELDS = (
+    "tail_risk_passed",
+    "oos_outlier_position_count",
+    "oos_net_after_best_position_removed",
+    "stressed_oos_net_after_best_position_removed",
+)
 
 PROMOTION_FRAGMENT_FIELDS: dict[str, tuple[str, ...]] = {
     "optimizer": (
         "dsr",
         "pbo",
-        "tail_risk_passed",
         "parameter_stability_passed",
         "multiple_testing_adjusted",
         "experiment_trials",
@@ -29,9 +35,6 @@ PROMOTION_FRAGMENT_FIELDS: dict[str, tuple[str, ...]] = {
         "parameter_perturbation_count",
         "parameter_sensitivity_avg_change_pct",
         "parameter_sensitivity_max_change_pct",
-        "oos_outlier_position_count",
-        "oos_net_after_best_position_removed",
-        "stressed_oos_net_after_best_position_removed",
     ),
     "validation": (
         "causality_passed",
@@ -56,6 +59,7 @@ PROMOTION_FRAGMENT_FIELDS: dict[str, tuple[str, ...]] = {
         "max_regime_profit_share",
         "oos_liquidation_count",
         "stressed_oos_liquidation_count",
+        *_OOS_OUTLIER_FIELDS,
     ),
     "forward_shadow": (
         "forward_shadow_days",
@@ -173,17 +177,24 @@ def seal_promotion_fragment(
     source_run_id: str,
     dataset_fingerprint: str,
     fields: dict,
+    fragment_schema: int = FRAGMENT_SCHEMA,
 ) -> dict:
     """Seal one complete source-owned fragment without evaluating its metrics."""
     if type(source_type) is not str or source_type not in PROMOTION_FRAGMENT_FIELDS:
         raise ValueError("promotion source type is invalid")
     if type(fields) is not dict:
         raise ValueError("promotion fragment fields must be an object")
+    if type(fragment_schema) is not int or fragment_schema not in (1, FRAGMENT_SCHEMA):
+        raise ValueError("promotion fragment schema is invalid")
     expected = set(PROMOTION_FRAGMENT_FIELDS[source_type])
+    if fragment_schema == 1 and source_type == "optimizer":
+        expected.update(_OOS_OUTLIER_FIELDS)
+    if fragment_schema == 1 and source_type == "validation":
+        expected.difference_update(_OOS_OUTLIER_FIELDS)
     if set(fields) != expected:
         raise ValueError(f"{source_type} fragment violates fixed field ownership")
     body = {
-        "fragment_schema": FRAGMENT_SCHEMA,
+        "fragment_schema": fragment_schema,
         "source_type": source_type,
         "strategy": _require_strategy(strategy),
         "candidate_fingerprint": _require_hash(
@@ -204,11 +215,6 @@ def seal_promotion_fragment(
 def verify_promotion_fragment(fragment: Any) -> dict:
     if type(fragment) is not dict or set(fragment) != _FRAGMENT_KEYS:
         raise ValueError("promotion fragment structure is invalid")
-    if (
-        type(fragment.get("fragment_schema")) is not int
-        or fragment.get("fragment_schema") != FRAGMENT_SCHEMA
-    ):
-        raise ValueError("promotion fragment schema is invalid")
     sealed = seal_promotion_fragment(
         source_type=fragment.get("source_type"),
         strategy=fragment.get("strategy"),
@@ -216,6 +222,7 @@ def verify_promotion_fragment(fragment: Any) -> dict:
         source_run_id=fragment.get("source_run_id"),
         dataset_fingerprint=fragment.get("dataset_fingerprint"),
         fields=fragment.get("fields"),
+        fragment_schema=fragment.get("fragment_schema"),
     )
     if fragment.get("fragment_sha256") != sealed["fragment_sha256"]:
         raise ValueError("promotion fragment fingerprint does not match")
@@ -241,6 +248,19 @@ def assemble_promotion_envelope(
     manual_live_approval: bool,
 ) -> dict:
     """Build one complete deterministic envelope from the three source reports."""
+    return _assemble_promotion_envelope(
+        fragments, minimum_samples=minimum_samples, manual_live_approval=manual_live_approval,
+        require_current=True,
+    )
+
+
+def _assemble_promotion_envelope(
+    fragments: Sequence[Mapping[str, Any]],
+    *,
+    minimum_samples: int,
+    manual_live_approval: bool,
+    require_current: bool,
+) -> dict:
     minimum_samples, manual_live_approval = _validate_controls(
         minimum_samples, manual_live_approval
     )
@@ -270,6 +290,11 @@ def assemble_promotion_envelope(
         PROMOTION_FRAGMENT_FIELDS
     ):
         raise ValueError("promotion source quorum must contain each source exactly once")
+    evidence_schemas = {by_source[source]["fragment_schema"] for source in ("optimizer", "validation")}
+    if len(evidence_schemas) != 1 or (require_current and evidence_schemas != {FRAGMENT_SCHEMA}):
+        raise ValueError("optimizer and validation must use validation-owned OOS outlier evidence")
+    if require_current and by_source["forward_shadow"]["fragment_schema"] != FRAGMENT_SCHEMA:
+        raise ValueError("forward shadow must use current close-day evidence")
 
     ordered = [by_source[source] for source in PROMOTION_FRAGMENT_FIELDS]
     strategies = {fragment["strategy"] for fragment in ordered}
@@ -315,14 +340,15 @@ def assemble_promotion_envelope(
     }
 
 
-def verify_promotion_envelope(envelope: Any) -> dict:
+def verify_promotion_envelope(envelope: Any, *, require_current: bool = True) -> dict:
     """Rebuild an envelope from its sealed sources and reject every mismatch."""
     if type(envelope) is not dict or set(envelope) != _ENVELOPE_KEYS:
         raise ValueError("promotion envelope structure is invalid")
-    rebuilt = assemble_promotion_envelope(
+    rebuilt = _assemble_promotion_envelope(
         envelope.get("source_fragments"),
         minimum_samples=envelope.get("minimum_samples"),
         manual_live_approval=envelope.get("manual_live_approval"),
+        require_current=require_current,
     )
     if _canonical_sha256(envelope) != _canonical_sha256(rebuilt):
         raise ValueError("promotion envelope does not match its sealed sources")

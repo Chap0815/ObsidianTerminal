@@ -135,6 +135,8 @@ def _preflight_write_file(path: Path, deadline: float) -> None:
     if info is not None and (not stat.S_ISREG(info.st_mode) or path.is_symlink()
             or getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
         raise SQLiteWritePolicyError('SQLite write target is not a regular file')
+    if info is not None and info.st_nlink != 1:
+        raise SQLiteWritePolicyError('SQLite write target has an unexpected hard link count')
     header = b''
     if info is not None:
         with path.open('rb') as stream:
@@ -145,7 +147,7 @@ def _preflight_write_file(path: Path, deadline: float) -> None:
             raise SQLiteWritePolicyError('SQLite write target has no supported header')
         if header[18] == 2 or header[19] == 2:
             raise SQLiteMigrationRequired('existing SQLite WAL requires separate migration')
-    for suffix in ('-wal', '-shm'):
+    for suffix in ('-journal', '-wal', '-shm'):
         candidate = path.with_name(path.name + suffix)
         try:
             sidecar = candidate.lstat()
@@ -153,8 +155,10 @@ def _preflight_write_file(path: Path, deadline: float) -> None:
             continue
         if (not stat.S_ISREG(sidecar.st_mode) or candidate.is_symlink()
                 or getattr(sidecar, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
-            raise SQLiteWritePolicyError('SQLite WAL sidecar is not a regular file')
-        if sidecar.st_size:
+            raise SQLiteWritePolicyError('SQLite journal sidecar is not a regular file')
+        if sidecar.st_nlink != 1:
+            raise SQLiteWritePolicyError('SQLite journal sidecar has an unexpected hard link count')
+        if suffix != '-journal' and sidecar.st_size:
             raise SQLiteMigrationRequired('existing SQLite WAL sidecars require separate migration')
     remaining_sqlite_timeout(deadline)
 

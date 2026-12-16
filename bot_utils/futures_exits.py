@@ -110,13 +110,17 @@ def _emergency_opening_matches(current, expected_row) -> bool:
     return (
         isinstance(current, dict)
         and current.get("buy_time") == expected_row.get("buy_time")
+        and current.get("position_type") == expected_row.get("position_type")
         and (same_position_generation(current, expected_row) or current == expected_row)
     )
 
 
 def _emergency_opening_fields(row) -> dict | None:
     buy_time = row.get("buy_time")
-    return {"buy_time": buy_time} if buy_time else None
+    fields = {"buy_time": buy_time} if buy_time else {}
+    if row.get("position_type") in ("LONG", "SHORT"):
+        fields["position_type"] = row["position_type"]
+    return fields or None
 
 
 def _emergency_exit_intent_pending(row: dict, *, allow_mexc_terminal_partial: bool = False) -> bool:
@@ -1760,6 +1764,8 @@ def _close_single_position_impl(*,
             "accounting_booked_reason": f"Emergency Close ({reason})",
         }
         opening_fields = _emergency_opening_fields(d)
+        from bot_utils.shutdown_control import close_position_direction_guard
+        direction_guard = close_position_direction_guard(d)
         try:
             # Scope by bot: FUTURES + CROSS share futures_state; unscoped would
             # delete the other bot's dashboard row for the same base coin.
@@ -1769,6 +1775,7 @@ def _close_single_position_impl(*,
                 mode_is_sim=simulation,
                 expected_opened_at=d.get("buy_time"),
                 expected_entry_id=d.get("entry_id"),
+                **direction_guard,
             )
         except Exception as cleanup_error:
             cleanup_error_type = type(cleanup_error).__name__
@@ -1864,6 +1871,7 @@ def _close_single_position_impl(*,
                     mode_is_sim=simulation,
                     expected_opened_at=d.get("buy_time"),
                     expected_entry_id=entry_id,
+                    **direction_guard,
                 )
             except Exception as cleanup_error:
                 if error_logger:

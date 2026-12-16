@@ -3197,6 +3197,8 @@ def _native_market_heads(exchange,compiled,helpers,phase=None,participants=False
         class_bases=tuple((cls,cls.__bases__)for cls in(type(receiver),sys.modules['ccxt.binance'].binance,base)),
         transport=helpers['native.transport'][0](receiver,_NATIVE_PATHS),frame_bindings=frame_bindings,participants=participants,
         frame_match=helpers['_native_frame_matches'],identity_current=helpers['_native_identity_encoder_current'],identity=identity)
+    if source_work_expired():
+        return None
     if participants:
         result['nonce_delegate_data']=phase_participant_data(phase,'ccxt.base.exchange','Exchange.fetch2')
         result['entry_getter_data']=phase_participant_data(phase,'ccxt.base.types','Entry.__get__')
@@ -3884,10 +3886,19 @@ class _NativeTrace:
                     except BaseException:pass
         if self.method not in _NATIVE_ENTRY_METHODS:raise ValueError('closed original market native method')
         heads,tags=functions['_decoder_heads'][0](native,functions,profiles)
+        if deadline is not None and time.monotonic() >= deadline:
+            self.pre_dispatch_aborted = True
+            return self
         decoder=dict(decoder_heads=heads,decoder_pre=heads['functions']['snapshot'][0](native['receiver'],heads),
             decoder_post=None,decoder_invalid=False,decoder_frames={},loads_frames={},dispatch_frames={},
             decoder_records=[],raw_frames={},raw_responses=[],receiver_id=id(native['receiver']))
+        if deadline is not None and time.monotonic() >= deadline:
+            self.pre_dispatch_aborted = True
+            return self
         start=time.monotonic_ns();before=functions['runtime.sample'][0]()
+        if deadline is not None and time.monotonic() >= deadline:
+            self.pre_dispatch_aborted = True
+            return self
         codes={row[1]:name for name,row in native['functions'].items()}
         proof=functions['_immutable_code_membership_graph']
         if(proof[0].__code__ is not proof[1]or proof[0].__globals__ is not proof[2]
@@ -3899,6 +3910,9 @@ class _NativeTrace:
         # Source qualification excludes line tables; prove all final keys with
         # the existing bounded proof. Failure preserves original lookups.
         immutable=proof[0]((tuple(codes),tuple(tags)),2097152,20000,64)is not None
+        if deadline is not None and time.monotonic() >= deadline:
+            self.pre_dispatch_aborted = True
+            return self
         native_ids={id(code):(code,role)for code,role in codes.items()}if immutable else{}
         decoder_ids={id(code):(code,tag)for code,tag in tags.items()}if immutable else{}
         state=dict(owner=owner,native=native,functions=functions,helper_profiles=profiles,method=self.method,
@@ -3915,7 +3929,13 @@ class _NativeTrace:
                 and plan_head[0].__defaults__ is None and plan_head[0].__kwdefaults__ is None
                 and plan_head[0].__closure__ is None):
             own_plan=plan_head[0](functions)
+        if deadline is not None and time.monotonic() >= deadline:
+            self.pre_dispatch_aborted = True
+            return self
         state['participants']=functions['_participant_begin'][0](native,heads,functions)
+        if deadline is not None and time.monotonic() >= deadline:
+            self.pre_dispatch_aborted = True
+            return self
         state['participants']['bootstrap_profiles']['source']=profiles
         participant_type=type;participant_function_type=FunctionType
         callback_error_types=((AssertionError,'AssertionError'),(AttributeError,'AttributeError'),
@@ -4189,7 +4209,10 @@ class _NativeTrace:
                         raise expired from error
                     if deadline is not None and time.monotonic() >= deadline:
                         raise _MarketPostDeadlineExpired
-                    clock_after=state['functions']['runtime.sample'][0]()
+                    with original_quote_source_deadline(deadline):
+                        clock_after=state['functions']['runtime.sample'][0]()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise _MarketPostDeadlineExpired
                     state['interval']=dict(monotonic_before_ns=state['start'],monotonic_after_ns=time.monotonic_ns(),
                         clock_before=state['before'],clock_after=clock_after)
                     self.result=state['result']
@@ -5022,11 +5045,23 @@ class _CatalogScope:
         return False
 
 
-def _catalog_snapshot(markets):
+def _catalog_snapshot(markets, *, deadline_monotonic=None):
+    from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+
+    inherited = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    if inherited is not None:
+        deadline_monotonic = inherited if deadline_monotonic is None else min(inherited, deadline_monotonic)
     if type(markets)is not dict or not 1<=len(markets)<=_MAX_ROWS:
         raise ValueError('bounded actual native market catalogue required')
-    return {symbol:_public_data(market,_UNIFIED_KEYS)for symbol,market in markets.items()
-        if type(symbol)is str and type(market)is dict}
+    snapshot = {}
+    for symbol, market in markets.items():
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise _MarketPostDeadlineExpired
+        if type(symbol) is str and type(market) is dict:
+            snapshot[symbol] = _public_data(market, _UNIFIED_KEYS)
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise _MarketPostDeadlineExpired
+    return snapshot
 
 
 def _catalog_bootstrap(root):
@@ -5037,7 +5072,7 @@ def _catalog_bootstrap(root):
     deadline = root['deadline']
     original=_inspect_original_futures_catalog_bootstrap(token,host,service._exchange)
     actual=original['receiver'];snapshot=original['snapshot']
-    if(_catalog_snapshot(actual.markets)!=snapshot or actual.markets is not original['markets']
+    if(_catalog_snapshot(actual.markets, deadline_monotonic=deadline)!=snapshot or actual.markets is not original['markets']
             or original['facts']['reason_codes']):
         raise ValueError('actual original native catalogue changed since cold producer')
     retained=getattr(service,'_market_source_data',None)
@@ -5051,7 +5086,7 @@ def _catalog_bootstrap(root):
     root['catalog']=saved
     for original_row in original.get('startup_clones',()):
         if(original_row['source']is actual and original_row['markets']is original_row['clone'].markets
-                and _catalog_snapshot(original_row['markets'])==snapshot):
+                and _catalog_snapshot(original_row['markets'], deadline_monotonic=deadline)==snapshot):
             row=dict(original_row,catalogue=saved['node'],startup_bootstrap=token)
             if row['role'] == 'screener_clone':
                 root.setdefault('startup_screener_clones', {})[id(row['clone'])] = row
@@ -5059,7 +5094,8 @@ def _catalog_bootstrap(root):
                 root['clone_uses'].append(row)
     for row in retained.get('clone_points',()):
         if(row['source']is actual and row['original_copy_input']is saved['markets']
-                and row['markets']is row['clone'].markets and _catalog_snapshot(row['markets'])==snapshot):
+                and row['markets']is row['clone'].markets
+                and _catalog_snapshot(row['markets'], deadline_monotonic=deadline)==snapshot):
             _node_reference(row['node'], deadline_monotonic=deadline)
             root['clone_uses'].append(row)
     return saved
@@ -5104,7 +5140,7 @@ def _clone_policy_event(owner,frame,event,arg):
         copied=copies[0][1]
         valid=any(receiver is arg and markets is copied and returned is arg.markets
             for receiver,markets,returned in context['sets'])
-        if valid and _catalog_snapshot(arg.markets)==catalogue['snapshot']:
+        if valid and _catalog_snapshot(arg.markets, deadline_monotonic=owner.get('deadline', root.get('deadline')))==catalogue['snapshot']:
             owner.setdefault('clone_uses',[]).append(dict(source=source,clone=arg,markets=arg.markets,
                 original_copy_input=catalogue['markets'],original_copy_result=copied,
                 role=role,catalogue=catalogue['node']))
@@ -5142,7 +5178,8 @@ def _ticker_clone_selection(task,frame,receiver,catalogue):
             and birth.thread()is threading.current_thread() and birth.local is local and birth.slot is slot
             and birth.generation==generation and birth.receiver is receiver
             and birth.source is catalogue['source'] and birth.original_copy_input is catalogue['markets']
-            and birth.markets is receiver.markets and _catalog_snapshot(birth.markets)==catalogue['snapshot']):
+            and birth.markets is receiver.markets
+            and _catalog_snapshot(birth.markets, deadline_monotonic=task['deadline'])==catalogue['snapshot']):
         row=dict(source=birth.source,clone=receiver,markets=birth.markets,
             original_copy_input=birth.original_copy_input,role=birth.role,catalogue=catalogue['node'])
         task['clone_uses'].append(row)
@@ -5271,10 +5308,11 @@ def finish_original_futures_startup_market(host,*,primary=None):
 
 
 def _seal_original_market_clones(root, *, deadline_monotonic=None):
-    if deadline_monotonic is None:
-        from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
+    from trading.native_training_qualification import _ORIGINAL_QUOTE_SOURCE_DEADLINE
 
-        deadline_monotonic = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    inherited = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+    if inherited is not None:
+        deadline_monotonic = inherited if deadline_monotonic is None else min(deadline_monotonic, inherited)
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         raise _MarketPostDeadlineExpired
     service,_=_scope_actor(root);catalogue=root.get('catalog')
@@ -5286,7 +5324,8 @@ def _seal_original_market_clones(root, *, deadline_monotonic=None):
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise _MarketPostDeadlineExpired
         if(row['source']is not catalogue['source']or row['original_copy_input']is not catalogue['markets']
-                or row['clone'].markets is not row['markets']or _catalog_snapshot(row['markets'])!=catalogue['snapshot']):
+                or row['clone'].markets is not row['markets']
+                or _catalog_snapshot(row['markets'], deadline_monotonic=deadline_monotonic)!=catalogue['snapshot']):
             raise ValueError('actual original native clone catalogue transition changed')
         node=_emit_market_node(root,'clone',dict(producer=_node_reference(catalogue['node'],**options),
             original_clone_policy=row['role'],actual_constructor_type_match=True,
@@ -6362,13 +6401,27 @@ def record_original_futures_regime(exchange,result):
 def link_original_futures_market_features(value,frame,feature_token):
     root=_SCAN.get()
     if root is None:return None
+    from trading.native_training_qualification import (
+        _ORIGINAL_QUOTE_SOURCE_DEADLINE, OriginalQuoteSourceDeadlineExpired,
+    )
+
+    deadline = _ORIGINAL_QUOTE_SOURCE_DEADLINE.get()
+
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _MarketPostDeadlineExpired
+
     try:
+        check_deadline()
         _scope_actor(root)
+        check_deadline()
         if(not _actual_head(frame,root['roles']['entry'])or frame.f_locals.get('self')is not root['host_ref']()
                 or value['capture'].host is not root['host_ref']()):
             raise ValueError('actual original Raw6 feature consumer required')
         from trading.original_futures_runtime_capture import inspect_original_futures_observation
+        check_deadline()
         feature=inspect_original_futures_observation(feature_token).to_native()
+        check_deadline()
         row=frame.f_locals.get('r');regime=frame.f_locals.get('regime')
         symbol=feature['symbol'];entry=feature['entry_id'];direction=feature['direction'];links=[];dimensions={}
         native_tickers=root.get('screener_tickers');indicators=root.get('indicator_nodes',{}).get(symbol,{})
@@ -6383,6 +6436,7 @@ def link_original_futures_market_features(value,frame,feature_token):
                 dimensions['btc_change_pct']=dict(known=True,value=_policy_numeric(frame.f_locals.get('btc_change_input_raw')))
         indicator_good=len(indicators)==3
         for timeframe,key in(('15m','rsi_15m'),('1h','rsi_1h'),('4h','rsi_4h')):
+            check_deadline()
             node=indicators.get(timeframe)
             if node is None:indicator_good=False;continue
             data=node[1]['payload'];native=data.get('native')
@@ -6391,6 +6445,7 @@ def link_original_futures_market_features(value,frame,feature_token):
                 if(metadata['sha256']!=data['fragments']['full_sha256']
                         or digest(metadata['full_native'])!=metadata['sha256']):
                     raise ValueError('original fragmented indicator DATA binding differs')
+                check_deadline()
                 native=metadata['full_native']
             actual=native['math']['outputs'].get('rsi')
             if actual is None or _policy_numeric(row.get(key))!=actual:indicator_good=False
@@ -6411,19 +6466,25 @@ def link_original_futures_market_features(value,frame,feature_token):
                 actual_original_return=True,mechanical_signal=_public_data(signal[0]['result']),indicator_sources=links[:]),
                 entry=entry,symbol=symbol,direction=direction)
             links.append(_node_reference(qnode));dimensions['score']=dict(known=True,value=q['actual_score'])
+        check_deadline()
         spread=_link_original_futures_spread(root,frame,feature)
         if spread is not None:
             links.append(_node_reference(spread));dimensions['spread_bps']=dict(known=True,
                 value=_policy_numeric(frame.f_locals['entry_spread_pct'])*100.0)
+        check_deadline()
         catalog=_link_original_futures_catalog(root,frame,feature)
         if catalog is not None:links.append(_node_reference(catalog))
+        check_deadline()
         payload=dict(feature_observation_id=feature['observation_id'],feature_sha256=digest(feature),
             entry_invocation_id=feature['entry_invocation_id'],sources=links,dimensions=dimensions,
             native_catalog_verified=catalog is not None,cohort='original_FUTURES_mechanical_Binance_UM_v1',
             missing_dimensions=sorted(set(('score','spread_bps','change_pct','btc_change_pct'))-set(dimensions)))
         return _emit_market_node(root,'entry_link',payload,entry=entry,symbol=symbol,direction=direction)
-    except Exception:
-        _ordinary_loss(root,'original_market_feature_consumer_link_unavailable')
+    except Exception as error:
+        reason = ('original_market_feature_consumer_deadline'
+                  if isinstance(error, (_MarketPostDeadlineExpired, OriginalQuoteSourceDeadlineExpired))
+                  else 'original_market_feature_consumer_link_unavailable')
+        _ordinary_loss(root,reason)
         value['capture'].counts['failures']+=1
         return None
 
@@ -6627,8 +6688,9 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
             raise ValueError('original actual ticker-cache return required')
         service,_=_scope_actor(root);data=getattr(service,'_market_source_data',None)
         if data is None:data={};service._market_source_data=data
-        points=data.setdefault('ticker_points',[])
+        points=data.get('ticker_points', [])
         if len(points)>64:raise ValueError('bounded original ticker provenance DATA index')
+        next_points = None
         generation=task['stored_generation']
         reused=task.get('reused_clone')
         if task['calls']:
@@ -6653,7 +6715,8 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
                         or birth.slot.get('clone')is not birth.receiver
                         or birth.slot.get('clone_generation')!=birth.generation
                         or birth.source.markets is not birth.original_copy_input
-                        or _catalog_snapshot(birth.original_copy_input)!=root['catalog']['snapshot']):
+                        or _catalog_snapshot(birth.original_copy_input,
+                                             deadline_monotonic=deadline_monotonic)!=root['catalog']['snapshot']):
                     raise ValueError('original ticker clone changed before receipt')
                 root['clone_uses'].append(reused)
                 _seal_original_market_clones(root, **publication_options)
@@ -6661,8 +6724,8 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
                     del _TICKER_CLONE_BIRTHS[service]
                 root['prior_ticker_clone']=None
             node=_emit_native_node(root,'entry_ticker',facts,symbol=symbol,pairs=(pair,),**publication_options)
-            points[:]=[point for point in points if point['cache']is not task['cache']or point['symbol']!=symbol]
-            points.append(dict(cache=task['cache'],symbol=symbol,generation=generation,node=node,
+            next_points = [point for point in points if point['cache']is not task['cache']or point['symbol']!=symbol]
+            next_points.append(dict(cache=task['cache'],symbol=symbol,generation=generation,node=node,
                 snapshot=_public_data(generation[1],_UNIFIED_KEYS)))
         else:
             used_stale=task['get_used_stale']
@@ -6723,6 +6786,9 @@ def invoke_original_futures_ticker_cache(host,symbol,*,timeout,deadline_monotoni
         snapshot=_public_data(result,_UNIFIED_KEYS)
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise _MarketPostDeadlineExpired
+        # A retained native fact alone does not qualify a later cache hit.
+        if next_points is not None:
+            data['ticker_points'] = next_points
         root['entry_tickers'].append(dict(result=result,node=node,symbol=symbol,original_snapshot=snapshot))
         return result
     except _MarketPostDeadlineExpired:

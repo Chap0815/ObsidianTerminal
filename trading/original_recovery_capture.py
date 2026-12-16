@@ -37,10 +37,21 @@ def _recovery_active():
     return session if session is not None and getattr(session, 'family', None) == 'recovery' else None
 
 
+def _monitor_row_session():
+    from trading.original_close_capture import _CLOSE
+    from trading.original_persistence_receipts import _RUNTIME
+
+    if _RUNTIME.get() is None and _CLOSE.get() is None:
+        # A normal protective exit has no observer to resolve. Importing the
+        # qualification module here would make it wait on source inspection.
+        return None
+    from trading.original_runtime_capture import monitor_row_session
+    return monitor_row_session()
+
+
 def observe_native_recovery_call(role, function, args, kwargs=None):
     options = {} if kwargs is None else kwargs
-    from trading.original_runtime_capture import monitor_row_session
-    row = monitor_row_session()
+    row = _monitor_row_session()
     if row is not None:return row.invoke(role, function, args, options)
     session = _recovery_active()
     return function(*args, **options) if session is None else session.invoke(role, function, args, options)
@@ -48,8 +59,7 @@ def observe_native_recovery_call(role, function, args, kwargs=None):
 
 def invoke_native_recovery_leaf(role, function, args, kwargs=None):
     options = {} if kwargs is None else kwargs
-    from trading.original_runtime_capture import monitor_row_session
-    row = monitor_row_session()
+    row = _monitor_row_session()
     if row is not None:return row.invoke(role, function, args, options, external=True)
     session = _recovery_active()
     return (function(*args, **options) if session is None else
@@ -58,8 +68,7 @@ def invoke_native_recovery_leaf(role, function, args, kwargs=None):
 
 def resolve_native_recovery_attribute(role, owner, name, *default):
     from trading.original_close_capture import _native_getattr
-    from trading.original_runtime_capture import monitor_row_session
-    session = monitor_row_session()
+    session = _monitor_row_session()
     if session is None:session = _recovery_active()
     if session is None:
         return getattr(owner, name, *default)
@@ -75,8 +84,7 @@ def resolve_native_recovery_attribute(role, owner, name, *default):
 
 def observe_native_recovery_context(factory, args, kwargs=None, *, role, owner=None):
     options = {} if kwargs is None else kwargs
-    from trading.original_runtime_capture import monitor_row_session
-    session = monitor_row_session()
+    session = _monitor_row_session()
     if session is not None and not session.replay_mode:
         from trading.original_runtime_capture import qualify_monitor_row_context
         try:

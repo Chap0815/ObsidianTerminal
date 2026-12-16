@@ -912,6 +912,17 @@ def _trade_snapshot_frame(
     return result
 
 
+def _closed_booking_times(values: pd.Series) -> pd.Series:
+    if not pd.api.types.is_datetime64_any_dtype(values):
+        text = values.astype("string").str.strip()
+        has_time = text.str.fullmatch(
+            r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:\s?(?:Z|[+-]\d{2}:?\d{2}))?",
+            na=False,
+        )
+        values = text.where(has_time)
+    return pd.to_datetime(values, errors="coerce", utc=True, format="mixed")
+
+
 @st.cache_data(ttl=5, show_spinner=False)
 def load_all_trades() -> pd.DataFrame:
     if not os.path.exists(DB_PATH):
@@ -963,8 +974,8 @@ def load_all_trades() -> pd.DataFrame:
         if not np.isfinite(values.to_numpy(dtype=float)).all():
             raise ValueError("invalid realized cash evidence")
         df["profit_usdt"] = values
-        df["buy_time"] = pd.to_datetime(df["buy_time"], errors="coerce", utc=True)
-        df["sell_time"] = pd.to_datetime(df["sell_time"], errors="coerce", utc=True)
+        df["buy_time"] = pd.to_datetime(df["buy_time"], errors="coerce", utc=True, format="mixed")
+        df["sell_time"] = _closed_booking_times(df["sell_time"])
         # Older schemas omit these presentation-only fields. Derive them from
         # actual recorded evidence; invalid timestamps remain unknown.
         if "is_win" not in df.columns:
@@ -1705,6 +1716,21 @@ def build_pnl_snapshot(
     return {"modes": modes, "bots": bots, "bot_modes": bot_modes}
 
 
+def _booked_pnl_curve(trades_df: pd.DataFrame) -> pd.DataFrame | None:
+    """Build one realized cashflow point per UTC booking time."""
+    sell_time = _closed_booking_times(trades_df["sell_time"])
+    if sell_time.isna().any():
+        return None
+    by_time = trades_df["profit_usdt"].astype(float).groupby(sell_time, sort=True)
+    curve = by_time.sum(min_count=1).rename_axis("sell_time").reset_index()
+    curve["cum_pnl"] = curve["profit_usdt"].cumsum()
+    curve["peak"] = curve["cum_pnl"].cummax().clip(lower=0.0)
+    curve["drawdown"] = curve["peak"] - curve["cum_pnl"]
+    if not np.isfinite(curve["drawdown"]).all():
+        return None
+    return curve
+
+
 def compute_metrics(trades_df: pd.DataFrame, history_df: pd.DataFrame | None = None) -> dict:
     """
     Liefert das volle Set Performance-Metriken.
@@ -1772,15 +1798,8 @@ def compute_metrics(trades_df: pd.DataFrame, history_df: pd.DataFrame | None = N
     else:
         sharpe = sortino = None
 
-    # Max Drawdown  auf der kumulativen Equity-Curve
-    sorted_fills = trades_df.sort_values("sell_time")
-    equity = sorted_fills["profit_usdt"].cumsum().values
-    if len(equity) > 0:
-        peak = np.maximum(0.0, np.maximum.accumulate(equity))
-        drawdown = peak - equity  # in USDT
-        max_dd = drawdown.max() if len(drawdown) > 0 else 0.0
-    else:
-        max_dd = 0.0
+    curve = _booked_pnl_curve(trades_df)
+    max_dd = curve["drawdown"].max() if curve is not None else None
 
     # Best & Worst
     best = pos_pnl.max() if n_positions else 0.0
@@ -1871,9 +1890,9 @@ with st.sidebar:
 
 #  Filter anwenden
 
+trade_history_cutoff = datetime.now(timezone.utc)
 trades_raw = load_all_trades()
 trade_snapshot_status = str(trades_raw.attrs.get("snapshot_status") or "error")
-trade_snapshot_as_of = str(trades_raw.attrs.get("snapshot_as_of") or "unknown")
 if trade_snapshot_status != "ok":
     error_type = str(trades_raw.attrs.get("snapshot_error_type") or "unavailable")
     st.error(
@@ -1881,22 +1900,32 @@ if trade_snapshot_status != "ok":
         f"({trade_snapshot_status}: {error_type}). "
         "Realized PnL and performance KPIs are withheld until a valid read succeeds."
     )
-with st.sidebar:
-    st.caption(f"Latest recorded close (UTC): {trade_snapshot_as_of}")
-trades = trades_raw.copy()
+future_booking_count = 0
+latest_included_close = "unknown"
+undated_live_bots = set()
+if not trades_raw.empty:
+    future_bookings = trades_raw["sell_time"] > trade_history_cutoff
+    if future_bookings.any():
+        future_booking_count = int((future_bookings & trades_raw["base_bot"].isin(selected_bots)).sum())
+        trades_raw = trades_raw.loc[~future_bookings]
+    latest_close = trades_raw["sell_time"].max()
+    if pd.notna(latest_close):
+        latest_included_close = str(latest_close)
+    # Without a close time, an untagged LEGACY row has no proved pre-cutover mode.
+    undated = trades_raw["sell_time"].isna() & trades_raw["mode"].ne("SIM")
+    undated_live_bots = selected_bots.intersection(trades_raw.loc[undated, "base_bot"])
 
+with st.sidebar:
+    st.caption(f"Latest included close (UTC): {latest_included_close}")
+    if future_booking_count:
+        timestamps = "booking timestamp is" if future_booking_count == 1 else "booking timestamps are"
+        st.warning(f"{future_booking_count} {timestamps} later than the dashboard as-of time. Excluded from history.")
+
+trades = trades_raw.copy()
 if not trades.empty:
-    if period_choice == "Last 24h":
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-        trades = trades[trades["sell_time"] >= cutoff]
-    elif period_choice == "Last 7 days":
-        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
-        trades = trades[trades["sell_time"] >= cutoff]
-    elif period_choice == "Last 30 days":
-        cutoff = datetime.now(timezone.utc) - timedelta(days=30)
-        trades = trades[trades["sell_time"] >= cutoff]
-    elif period_choice == "Last 90 days":
-        cutoff = datetime.now(timezone.utc) - timedelta(days=90)
+    period_days = {"Last 24h": 1, "Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90}.get(period_choice)
+    if period_days is not None:
+        cutoff = trade_history_cutoff - timedelta(days=period_days)
         trades = trades[trades["sell_time"] >= cutoff]
     bot_col = "base_bot" if "base_bot" in trades.columns else "bot_name"
     trades = trades[trades[bot_col].map(_base_bot_name).isin(selected_bots)]
@@ -2040,17 +2069,21 @@ open_fut = open_fut_live
 live_history_complete = trade_snapshot_status == "ok" and live_money["realized"] is not None
 if trade_snapshot_status == "ok" and not live_history_complete:
     st.warning("LIVE performance is unavailable because some trade modes are unverified.")
+period_has_undated_live = period_choice != "All time" and bool(undated_live_bots)
+if period_has_undated_live and selected_view in {"Overview", "Performance", "Bots"}:
+    st.warning("Some LIVE booking times are unavailable. Period statistics cover dated fills only.")
 
 if selected_view == "Overview" and visible_bots:
 
-    st.caption("LIVE | Money completeness: " + ("complete" if live_money["net_complete"] else "incomplete | values marked Unknown are not zero"))
-    if live_money["booked_plus_price_mtm"] is not None and not live_money["net_complete"]:
+    complete_net = live_money["net_complete"] and not period_has_undated_live
+    st.caption("LIVE | Money completeness: " + ("complete" if complete_net else "incomplete | values marked Unknown are not zero"))
+    if live_money["booked_plus_price_mtm"] is not None and not live_money["net_complete"] and not period_has_undated_live:
         st.caption("Booked result + open price PnL: " + _money_text(live_money["booked_plus_price_mtm"])
                    + " USDT. Open funding and fees are not fully reconciled; net result is unavailable.")
     c1, c2, c3 = st.columns(3)
-    for column, label, value in ((c1, "REALIZED (LIVE)", live_total),
+    for column, label, value in ((c1, "REALIZED (LIVE)", None if period_has_undated_live else live_total),
                                  (c2, "OPEN PRICE PNL (LIVE)", total_unreal),
-                                 (c3, "NET MTM (LIVE)", net_pnl)):
+                                 (c3, "NET MTM (LIVE)", None if period_has_undated_live else net_pnl)):
         with column:
             detail = "USDT · LIVE · booked history only" if label == "REALIZED (LIVE)" else "USDT · LIVE"
             st.markdown(_kpi_card(label, value, detail, "#6a5cc0"), unsafe_allow_html=True)
@@ -2167,16 +2200,12 @@ if selected_view == "Overview" and visible_bots:
     _section("LIVE Realized PnL & Drawdown")
     if not live_history_complete:
         st.caption("The equity curve requires complete LIVE history.")
+    elif undated_live_bots:
+        st.caption("The LIVE curve is unavailable because booking times are unavailable for "
+                   + ", ".join(sorted(undated_live_bots)) + ".")
     elif live_trades.empty:
         st.info("No LIVE fills in the selected period.")
-    else:
-        eq_df = live_trades.sort_values("sell_time").copy()
-        eq_df["cum_pnl"] = eq_df["profit_usdt"].cumsum()
-        eq_df["peak"] = eq_df["cum_pnl"].cummax().clip(lower=0.0)
-        eq_df["drawdown"] = (
-            eq_df["peak"] - eq_df["cum_pnl"]
-        )  # positive = drawdown amount
-
+    elif (eq_df := _booked_pnl_curve(live_trades)) is not None:
         fig = go.Figure()
 
         # Cumulative realized PnL
@@ -2205,7 +2234,8 @@ if selected_view == "Overview" and visible_bots:
 
         # Per-Bot Punkte
         for bot in visible_bots:
-            bot_eq = eq_df[eq_df[bot_trade_col] == bot]
+            bot_times = live_trades.loc[live_trades[bot_trade_col] == bot, "sell_time"]
+            bot_eq = eq_df[eq_df["sell_time"].isin(bot_times)]
             if not bot_eq.empty:
                 fig.add_trace(
                     go.Scatter(
@@ -2221,7 +2251,7 @@ if selected_view == "Overview" and visible_bots:
                         hovertemplate=(
                             "<b>" + bot + "</b><br>"
                             "%{x|%Y-%m-%d %H:%M}<br>"
-                            "Realized PnL: %{y:.2f} USDT<extra></extra>"
+                            "Portfolio realized PnL: %{y:.2f} USDT<extra></extra>"
                         ),
                     )
                 )
@@ -2274,8 +2304,8 @@ if selected_view == "Overview" and visible_bots:
             )
             st.plotly_chart(fig_dd, use_container_width=True)
         with col_right:
-            max_dd = compute_metrics(live_trades, trades_raw).get("max_dd", 0)
-            current_dd = eq_df["drawdown"].iloc[-1] if not eq_df.empty else 0
+            max_dd = eq_df["drawdown"].max()
+            current_dd = eq_df["drawdown"].iloc[-1]
             st.markdown(
                 _kpi_card("MAX DRAWDOWN", -max_dd, "worst peak-to-trough", "#ef4444"),
                 unsafe_allow_html=True,
@@ -2284,6 +2314,8 @@ if selected_view == "Overview" and visible_bots:
                 _kpi_card("CURRENT DD", -current_dd, "from latest peak", "#f59e0b"),
                 unsafe_allow_html=True,
             )
+    else:
+        st.caption("The LIVE curve is unavailable because its cashflows could not be aggregated.")
 
 
 #
@@ -3162,6 +3194,7 @@ if selected_view == "Bots" and visible_bots and live_history_complete:
             else pd.DataFrame()
         )
         bm = compute_metrics(bdf, trades_raw)
+        max_dd = None if bot in undated_live_bots else bm.get("max_dd", 0)
         comp_rows.append(
             {
                 "Bot": bot,
@@ -3173,7 +3206,7 @@ if selected_view == "Bots" and visible_bots and live_history_complete:
                 if bm.get("profit_factor") != float("inf")
                 else 999,
                 "Sharpe": bm.get("sharpe", 0),
-                "Max DD": -bm.get("max_dd", 0),
+                "Max DD": -max_dd if max_dd is not None else None,
                 "Best": bm.get("best", 0),
                 "Worst": bm.get("worst", 0),
             }
@@ -3192,7 +3225,8 @@ if selected_view == "Bots" and visible_bots and live_history_complete:
     comp_df_fmt["Sharpe"] = comp_df_fmt["Sharpe"].apply(
         lambda v: f"{v:.2f}" if v is not None and pd.notna(v) and math.isfinite(float(v)) else "unknown"
     )
-    comp_df_fmt["Max DD"] = comp_df_fmt["Max DD"].apply(lambda v: f"{v:.2f} USDT")
+    comp_df_fmt["Max DD"] = comp_df_fmt["Max DD"].apply(
+        lambda v: f"{v:.2f} USDT" if pd.notna(v) else "unknown")
     comp_df_fmt["Best"] = comp_df_fmt["Best"].apply(lambda v: f"{v:+.2f}")
     comp_df_fmt["Worst"] = comp_df_fmt["Worst"].apply(lambda v: f"{v:+.2f}")
 
@@ -3219,18 +3253,21 @@ if selected_view == "Bots" and visible_bots and live_history_complete:
 
     #  Per-Bot Realized PnL
     _section("LIVE Realized PnL by Bot")
+    if undated_live_bots:
+        st.caption("Booking times are unavailable for " + ", ".join(sorted(undated_live_bots)) + ".")
     if not bot_scope.empty:
         fig_be = go.Figure()
         for bot in visible_bots:
-            bdf = bot_scope[bot_scope[comp_bot_col] == bot].sort_values("sell_time")
-            if bdf.empty:
+            bdf = bot_scope[bot_scope[comp_bot_col] == bot]
+            if bdf.empty or bot in undated_live_bots:
                 continue
-            bdf = bdf.copy()
-            bdf["cum"] = bdf["profit_usdt"].cumsum()
+            bot_curve = _booked_pnl_curve(bdf)
+            if bot_curve is None:
+                continue
             fig_be.add_trace(
                 go.Scatter(
-                    x=bdf["sell_time"],
-                    y=bdf["cum"],
+                    x=bot_curve["sell_time"],
+                    y=bot_curve["cum_pnl"],
                     mode="lines",
                     line=dict(color=BOT_ACCENTS[bot], width=2.2),
                     name=bot,
@@ -3248,7 +3285,8 @@ if selected_view == "Bots" and visible_bots and live_history_complete:
             yaxis=dict(gridcolor="rgba(255,255,255,0.04)", title="Cumulative USDT"),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
         )
-        st.plotly_chart(fig_be, use_container_width=True)
+        if fig_be.data:
+            st.plotly_chart(fig_be, use_container_width=True)
     else:
         st.info("No LIVE trades in the selected period.")
 

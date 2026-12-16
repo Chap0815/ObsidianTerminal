@@ -314,6 +314,7 @@ def run_cross_apply(host, book, params, sym_map, prices, attempt, *, services) -
         projected_net = math.fsum((projected_net,
             planned_cost[base] if side == "LONG" else -planned_cost[base]))
     to_open = ordered_openings
+    authority = attempt.authority if type(attempt) is _CrossApplyAttempt else None
     for base, side in to_open:
         if self._shutdown_event.is_set():
             return False
@@ -322,8 +323,14 @@ def run_cross_apply(host, book, params, sym_map, prices, attempt, *, services) -
         CrossBot._open_leg_with_quality(
             self, base, sym_map[base], side, notional, prices[base][-1],
             lev, book, prices, final, params.lookback_hours,
-            authority=attempt.authority if type(attempt) is _CrossApplyAttempt else None,
+            authority=authority,
             **({"prepared_entry": prepared_entries[base]} if base in prepared_entries else {}))
+        if getattr(authority, "entry_identity_conflict", False):
+            self._enforce_neutrality(book)
+            return False
+        if CrossBot._cross_account_opening_restricted(self):
+            self._enforce_neutrality(book)
+            return False
         if not CrossBot._entry_recovery_allows_live_open(self):
             log_event(
                 f"[{self.BOT_NAME}] rebalance interrupted - entry "
@@ -417,6 +424,10 @@ def run_cross_topup(host, *, services) -> bool:
         if not CrossBot._load_rebalance_state(self):
             resume_row=CrossBot._cross_pending_operation(self)
             if resume_row is None or resume_row['plan']['kind']!='topup':return False
+        if CrossBot._cross_restore_opening_restriction(self, resume_row):
+            if resume_row is not None:
+                CrossBot._cross_retire_restricted_apply(self, resume_row)
+            return False
         if self.safe_mode is not None and self.safe_mode.is_active():
             log_event(f"[{self.BOT_NAME}] SAFE_MODE - top-up skipped "
                       f"({self.safe_mode.reason()})", "WAIT")
@@ -480,11 +491,22 @@ def run_cross_topup(host, *, services) -> bool:
             return False
         self._topup_attempts=journal.topup_attempts(get_connection(),owner.scope,current_slot)
         if resume_row is None and self._topup_attempts>=self._topup_max:return True
+        before_prepare = None
+        cur = None
+        records_slot_evidence = getattr(CrossBot, "_uses_research_slot_evidence", None)
+        research_slot = records_slot_evidence is not None and records_slot_evidence(self)
         if resume_row is None:
+            selection = {"retain_sim_ranking": True} if self.simulation else {}
+            if research_slot:
+                before_prepare = CrossBot._cross_rebalance_state_proof(self)
+                if before_prepare is None:
+                    return False
+                cur = CrossBot._active_legs(self)
+                selection = CrossBot._sim_selection_options(self, cur)
             book = services.compute_target_book(
                 prices, self._recent_rebalance_returns, params,
                 completed_crash_flat_slot=CrossBot._completed_cross_flat_slot(self, current_slot),
-                **({"retain_sim_ranking": True} if self.simulation else {}),
+                **selection,
             )
         self._cross_regime_snapshot = CrossBot._cross_market_structure(
             book,
@@ -494,10 +516,11 @@ def run_cross_topup(host, *, services) -> bool:
         )
         if getattr(book, "is_flat", False):
             return True
-        before_prepare = CrossBot._cross_rebalance_state_proof(self)
-        if before_prepare is None:
-            return False
-        cur = CrossBot._active_legs(self)
+        if cur is None:
+            before_prepare = CrossBot._cross_rebalance_state_proof(self)
+            if before_prepare is None:
+                return False
+            cur = CrossBot._active_legs(self)
         active_sides = {
             base: CrossBot._safe_exchange_text(
                 row.get("position_type"),
@@ -631,9 +654,12 @@ def run_cross_topup(host, *, services) -> bool:
             risk_evidence=self._cross_risk_evidence,risk_schema=3,
         )
         if resume_row is None:
+            selection_proof = ({"selection_state_proof": before_prepare}
+                               if research_slot else {})
             authority = CrossBot._begin_cross_risk_apply(
                 self, "topup", current_slot, target_payload, self._cross_risk_evidence["cursor"],
                 book=book,params=params,sym_map=sym_map,prices=prices,planned=planned,
+                **selection_proof,
             )
         else:
             authority=CrossBot._cross_claim_operation(self,resume_row)
@@ -673,7 +699,9 @@ def run_cross_topup(host, *, services) -> bool:
                     lev, book, prices, k, params.lookback_hours,
                     authority=authority,
                     **({"prepared_entry": prepared_entries[b]} if b in prepared_entries else {}))
-                if not CrossBot._entry_recovery_allows_live_open(self):
+                if (getattr(authority, "entry_identity_conflict", False)
+                        or CrossBot._cross_account_opening_restricted(self)
+                        or not CrossBot._entry_recovery_allows_live_open(self)):
                     return False
             for b in cand_s[:add_s]:
                 if self._shutdown_event.is_set():
@@ -686,7 +714,9 @@ def run_cross_topup(host, *, services) -> bool:
                     lev, book, prices, k, params.lookback_hours,
                     authority=authority,
                     **({"prepared_entry": prepared_entries[b]} if b in prepared_entries else {}))
-                if not CrossBot._entry_recovery_allows_live_open(self):
+                if (getattr(authority, "entry_identity_conflict", False)
+                        or CrossBot._cross_account_opening_restricted(self)
+                        or not CrossBot._entry_recovery_allows_live_open(self)):
                     return False
             operation_completed = True
         except BaseException:
@@ -695,7 +725,8 @@ def run_cross_topup(host, *, services) -> bool:
         finally:
             self._rebalance_in_progress = False
             authority.active = False
-            if operation_raised:
+            entry_identity_conflict = getattr(authority, "entry_identity_conflict", False)
+            if operation_raised or entry_identity_conflict:
                 # A failed apply cannot earn a settle window, even when state
                 # inspection itself fails or happens to report equal counts.
                 self._neutrality_settle_until = 0.0
@@ -718,7 +749,7 @@ def run_cross_topup(host, *, services) -> bool:
                     base for base, side in settled_sides.items()
                     if side not in {"LONG", "SHORT"}
                 )
-                if long_n == short_n and not invalid_sides and not operation_raised:
+                if long_n == short_n and not (invalid_sides or operation_raised or entry_identity_conflict):
                     self._neutrality_settle_until = time.monotonic() + 120.0
                 elif long_n != short_n or invalid_sides:
                     self._neutrality_settle_until = 0.0

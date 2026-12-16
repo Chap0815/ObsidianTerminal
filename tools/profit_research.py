@@ -14,6 +14,10 @@ sys.dont_write_bytecode = True
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from launcher.tool_processes import guard_tool_entrypoint  # noqa: E402
+
+guard_tool_entrypoint(__file__, __name__)
+
 from trading.profit_research_runner import (  # noqa: E402
     _absolute_without_links,
     _real_project_root,
@@ -154,7 +158,7 @@ def _write_report(root: Path, payload: dict) -> Path:
 def _original_futrend_options(args):
     """Admit an explicit offline original corpus before opening any segment."""
     values = (args.original_segment, args.original_as_of, args.original_venue,
-              args.original_cost_policy, args.original_account_scope)
+              args.original_cost_policy, args.original_account_scope, args.original_finance_snapshot)
     if all(value is None for value in values):
         return None
     if (any(value is None for value in values[:4])
@@ -172,8 +176,15 @@ def _original_futrend_options(args):
     if (scope["mode"] == "LIVE") != (args.original_cost_policy in (
             "private_account_payments_v1", "private_position_payments_v2", "native_closed_receipt_pit_v1")):
         raise ValueError("original corpus cost policy is incompatible with its native mode")
+    finance = None
+    if args.original_cost_policy == "native_closed_receipt_pit_v1":
+        from tools.original_futrend_train import _checked_live_finance_snapshot
+
+        finance = _checked_live_finance_snapshot(args.original_finance_snapshot)
+    elif args.original_finance_snapshot is not None:
+        raise ValueError("original finance snapshot requires native closed LIVE finance policy")
     return {"segments": tuple(args.original_segment), "scope": scope,
-            "as_of": as_of, "cost_policy": args.original_cost_policy}
+            "as_of": as_of, "cost_policy": args.original_cost_policy, "finance": finance}
 
 
 @contextmanager
@@ -184,17 +195,22 @@ def _original_futrend_snapshots(options, registry_root):
     atomic filesystem/whole-account snapshot. The Suite reads the handles once.
     """
     import stat
-    from tools.original_futrend_train import _open_receipt_snapshot, _require_live_registry_separation
+    from tools.original_futrend_train import (
+        _open_receipt_snapshot, _require_live_receipt_separation, _require_live_registry_separation,
+    )
     from trading.file_paths import checked_path, io_path
     segments = tuple(checked_path(path, label="original receipt segment")
                      for path in options["segments"])
+    finance = options.get("finance")
+    inputs = segments if finance is None else (*segments, finance)
     registry = checked_path(registry_root, label="original research registry")
     database = checked_path(registry / "data" / "trading_bot.db", label="original research registry database")
     live = options.get("scope", {}).get("mode") == "LIVE"
     if live:
         _require_live_registry_separation(database)
+        _require_live_receipt_separation(segments)
     identities = []
-    for path in segments:
+    for path in inputs:
         info = io_path(path).stat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
             raise ValueError("original receipt segment must be a regular unaliased identifiable file")
@@ -209,8 +225,8 @@ def _original_futrend_snapshots(options, registry_root):
             raise ValueError("original receipts and the writable trial registry must be separate")
 
     def recheck():
-        for path, identity in zip(segments, identities):
-            info = io_path(checked_path(path, label="original receipt segment")).stat()
+        for path, identity in zip(inputs, identities, strict=True):
+            info = io_path(checked_path(path, label="original research input")).stat()
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or (info.st_dev, info.st_ino) != identity):
                 raise ValueError("original receipt segment was replaced during research")
@@ -246,6 +262,35 @@ def _parser() -> argparse.ArgumentParser:
                        help="cutoff for booking and entry witnesses, ISO timestamp with timezone")
     cross.add_argument("--slot-start", type=_booked_timestamp, help="inclusive UTC slot window start")
     cross.add_argument("--slot-end", type=_booked_timestamp, help="exclusive UTC slot window end")
+    cross.add_argument("--closed-slot-cash", action="store_true", help="verify booked net for whole closed SIM slots")
+    cross.add_argument("--marked-slot-net", action="store_true", help="reconcile marked CROSS SIM slots on an explicit window")
+
+    cross_ready = sub.add_parser("observed-cross-sim-readiness", help="check grouped CROSS SIM inputs for research")
+    cross_ready.add_argument("--venue", required=True)
+    cross_ready.add_argument("--strategy", choices=("baseline", "retention_buffer3"), required=True)
+    cross_ready.add_argument("--manifest-sha256", required=True)
+    cross_ready.add_argument("--as-of", type=_booked_timestamp, required=True)
+    cross_ready.add_argument("--slot-start", type=_booked_timestamp, required=True)
+    cross_ready.add_argument("--slot-end", type=_booked_timestamp, required=True)
+    cross_ready.add_argument("--slot-interval-seconds", type=_positive_int, required=True)
+    cross_fit = sub.add_parser("observed-cross-sim-fit", parents=[cross_ready], add_help=False,
+                               help="run one registered fit for a ready CROSS SIM research stand")
+    cross_fit.add_argument("--registry-root", type=Path, required=True)
+    cross_fit.add_argument("--output-root", type=Path, required=True)
+    cross_fit.add_argument("--training-stand-sha256", required=True)
+    cross_worker = sub.add_parser("observed-cross-sim-worker", help="poll snapshots and fit only qualified CROSS SIM stands")
+    cross_worker.add_argument("--enable", action="store_true", required=True)
+    cross_worker.add_argument("--local-journal", action="store_true", help="read the installation journal under --root")
+    cross_worker.add_argument("--workspace", type=Path, help="private local workspace for a temporary SQLite copy")
+    cross_worker.add_argument("--venue", required=True)
+    cross_worker.add_argument("--strategy", choices=("baseline", "retention_buffer3"), required=True)
+    cross_worker.add_argument("--manifest-sha256", required=True)
+    cross_worker.add_argument("--registry-root", type=Path, required=True)
+    cross_worker.add_argument("--output-root", type=Path, required=True)
+    cross_worker.add_argument("--slot-interval-seconds", type=_positive_int, required=True)
+    cross_worker.add_argument("--lookback-slots", type=_positive_int, default=2000)
+    cross_worker.add_argument("--poll-seconds", type=_positive_int, default=60)
+    cross_worker.add_argument("--once", action="store_true")
 
     status = sub.add_parser("status", help="read-only readiness and data report")
     status.add_argument("--minimum-cost-samples", type=_positive_int, default=50)
@@ -267,6 +312,8 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--test-size", type=_positive_int, default=200)
     train.add_argument("--purge-days", type=_nonnegative_int, default=8)
     train.add_argument("--schema-version", type=_positive_int)
+    train.add_argument("--shadow-output-root", type=Path,
+                       help="separate output directory required for LIVE snapshot research")
 
     carry = sub.add_parser("carry-preview", help="SIM-only carry candidate preview")
     carry.add_argument("--notional", type=_positive_float, default=100.0)
@@ -321,6 +368,8 @@ def _parser() -> argparse.ArgumentParser:
     experiments.add_argument("--original-as-of", help="aware original-corpus cutoff; independent of OHLCV --as-of-ms")
     experiments.add_argument("--original-venue", help="canonical venue of the original FUTREND scope")
     experiments.add_argument("--original-account-scope", help="declared native scope; absent means explicit null")
+    experiments.add_argument("--original-finance-snapshot", type=Path,
+                             help="separate closed finance snapshot for native LIVE PIT")
     experiments.add_argument("--original-cost-policy", choices=(
         "private_account_payments_v1", "private_position_payments_v2", "native_closed_receipt_pit_v1",
         "public_settlements_v1", "public_current_rate_schedule_v1"))
@@ -378,12 +427,35 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("run-experiments --trial-id must be at most 87 characters (unit suffix reserved)")
             original_options = _original_futrend_options(args)
         root = _real_project_root(args.root)
+        if args.command == "observed-cross-sim-worker":
+            from tools.cross_observed_sim_training import observed_cross_sim_worker
+
+            if args.local_journal != (args.workspace is not None):
+                raise ValueError("CROSS SIM local journal requires --local-journal and --workspace together")
+            return observed_cross_sim_worker(root, registry_root=args.registry_root, output_root=args.output_root,
+                venue=args.venue, strategy=args.strategy, manifest_sha256=args.manifest_sha256,
+                interval=args.slot_interval_seconds, lookback_slots=args.lookback_slots,
+                poll_seconds=args.poll_seconds, once=args.once, local_workspace=args.workspace)
+        if args.command in ("observed-cross-sim-readiness", "observed-cross-sim-fit"):
+            from tools.cross_observed_sim_training import prepare_observed_cross_sim_inputs, run_observed_cross_sim_fit
+
+            options = dict(venue=args.venue, strategy=args.strategy,
+                manifest_sha256=args.manifest_sha256, as_of=args.as_of, slot_start=args.slot_start,
+                slot_end=args.slot_end, slot_interval_seconds=args.slot_interval_seconds)
+            if args.command == "observed-cross-sim-fit":
+                report = run_observed_cross_sim_fit(root, registry_root=args.registry_root, output_root=args.output_root,
+                    training_stand_sha256=args.training_stand_sha256, **options)
+            else:
+                report, _ = prepare_observed_cross_sim_inputs(root, **options)
+            _print(report)
+            return 0
         if args.command == "observed-cross-sim":
             from trading.observed_cross_sim_campaign import summarize_observed_cross_sim
             if (args.slot_start is None) != (args.slot_end is None):
                 raise ValueError("observed-cross-sim requires --slot-start and --slot-end together")
             slot_window = None if args.slot_start is None else (args.slot_start, args.slot_end)
-            _print(summarize_observed_cross_sim(root, venue=args.venue, as_of=args.as_of, slot_window=slot_window))
+            _print(summarize_observed_cross_sim(root, venue=args.venue, as_of=args.as_of, slot_window=slot_window,
+                                                closed_slot_cash=args.closed_slot_cash, marked_slot_net=args.marked_slot_net))
             return 0
         if args.command == "status":
             funding_options = {}
@@ -415,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
                     test_size=args.test_size,
                     purge_days=args.purge_days,
                     schema_version=args.schema_version,
+                    shadow_output_root=args.shadow_output_root,
                 )
             )
             return 0
@@ -463,10 +536,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "run-experiments":
             if original_options is not None:
+                if original_options["scope"]["mode"] == "LIVE":
+                    from tools.original_futrend_train import _is_active_finance_file
+                    from trading.file_paths import checked_path
+
+                    research_database = checked_path(root / "data" / "trading_bot.db", label="LIVE research database")
+                    if _is_active_finance_file(research_database):
+                        raise ValueError("LIVE research root must be separate from the active finance database")
                 with _original_futrend_snapshots(original_options, args.registry_root) as (connections, recheck), ExitStack() as finance_stack:
                     if original_options["cost_policy"] == "native_closed_receipt_pit_v1":
                         from tools.original_futrend_train import _actual_finance_connection
-                        finance_connection=finance_stack.enter_context(_actual_finance_connection())
+                        finance_connection=finance_stack.enter_context(
+                            _actual_finance_connection(original_options["finance"]))
                     else:
                         finance_connection=None
                     payload = run_research_experiments(root,

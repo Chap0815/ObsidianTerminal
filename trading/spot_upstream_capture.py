@@ -813,12 +813,14 @@ def _node(root, kind, symbol, inputs, outputs, interval, loaded, *, dependencies
             if type(branch) is not bool:
                 raise ValueError('exact original daily source branch required')
             issuer='remember_daily_hit' if branch else 'remember_daily_return'
+        if kind == 'spot_regime' and inputs.get('cache_hit') is True:
+            issuer = '_record_original_spot_regime_cache_hit'
         if issuer is None:
             raise ValueError('closed original public node kind required')
         function, binding = _native(__name__, issuer)
         if frame.f_code is not function.__code__ or frame.f_globals is not function.__globals__:
             raise ValueError('actual source-owned producer factory required')
-        if kind == 'trend_daily_source':
+        if kind == 'trend_daily_source' or issuer == '_record_original_spot_regime_cache_hit':
             loaded=dict(loaded,producer_issuer=_loaded(function,binding))
     finally:
         del frame
@@ -1520,6 +1522,9 @@ def _static_policy(bot, nodes):
     policies = []
     for node in nodes:
         inputs = node['inputs']
+        if node['kind'] == 'spot_regime' and inputs.get('cache_hit') is True:
+            # The dependency retains the original regime policy in the cohort.
+            continue
         static = {}
         for name in ('timeframe','interval_ms','requested_limit','selection_policy',
                 'trend_params','currently_held','lookback','return_policy','std_policy',
@@ -2290,6 +2295,7 @@ def public_node_link(node):
     keys = ('timeframe','interval_ms','requested_limit','last_closed','actual_closed_selection',
         'ticker_window_start_ms','ticker_window_end_ms','parser_now_ms','cache_hit',
         'cache_generation','cache_bucket','cache_created_monotonic','cache_use_age_seconds',
+        'cache_expires_monotonic','cache_observed_monotonic_ns',
         'cache_ttl_seconds','source_node_ref','source_producer_ref','original_source_interval',
         'need','trend_params','currently_held','bars_required','lookback','return_policy',
         'std_policy','universe','members','selection_policy','vol_target_enabled','lo','hi',
@@ -2553,7 +2559,8 @@ def begin_original_spot_regime(exchange):
         roles=tuple(('trading.market_filters',name)for name in('get_market_regime','get_fear_greed',
             '_closed_daily_bars','_cached_for_exchange','_cached','_cached_locked','_btc_symbol_for','_normalized_fear_greed'))
         heads=_original_spot_source_heads(roles)
-        return dict(root=root,slot=slot,exchange=exchange,before=_sample(),heads=heads)
+        worker_service = service if slot is root.get('worker_source_slot') else None
+        return dict(root=root,slot=slot,exchange=exchange,before=_sample(),heads=heads,worker_service=worker_service)
     except Exception:
         root['losses'].add('spot_regime_source_setup_unavailable');return None
     finally:del frame
@@ -2614,6 +2621,56 @@ def record_original_spot_regime_fetch(pending,result):
     finally:del frame
 
 
+def _original_spot_regime_cache(exchange, result):
+    from trading import market_filters
+
+    cache = market_filters._lru
+    entry = _original_spot_cache_entry(cache, f'regime@exchange:{id(exchange)}')
+    if type(entry) is not dict or set(entry) != {'value', 'stale', 'expires', 'stale_until'}:
+        raise ValueError('fresh original regime cache generation required')
+    value = entry['value']
+    expires = entry['expires']
+    stale_until = entry['stale_until']
+    ttl = market_filters.CACHE_TTL
+    if (type(value) is not market_filters._ExchangeCachedValue or entry['stale'] is not value
+            or value.exchange is not exchange or value.value is not result
+            or any(type(item) not in (int, float) or not math.isfinite(item)
+                   for item in (expires, stale_until, ttl))
+            or not 0 < ttl or not time.monotonic() < expires <= stale_until):
+        raise ValueError('original regime cache payload or expiry changed')
+    return cache, entry, value, expires, stale_until, ttl
+
+
+def _record_original_spot_regime_cache_hit(pending, result, prior, uses):
+    root = pending['root']
+    cache, entry, value, expires, stale_until, ttl = _original_spot_regime_cache(pending['exchange'], result)
+    origin = prior['production']
+    old_cache, old_entry, old_value, old_expires, old_stale_until, old_ttl = prior['cache']
+    if (cache is not old_cache or entry is not old_entry or value is not old_value
+            or (expires, stale_until, ttl) != (old_expires, old_stale_until, old_ttl)
+            or origin['result'] is not result or origin['raw'] != canonical(result)
+            or prior['owner_thread'] != threading.get_ident() or prior['pid'] != os.getpid()):
+        raise ValueError('original regime cache lineage changed')
+    if any(row['result'] is result and row['raw'] == origin['raw'] for row in uses):
+        return
+    source = origin['node']
+    reference = prior['reference']
+    observed = time.monotonic_ns()
+    created = expires - ttl
+    if not source['interval']['after']['monotonic_ns'] <= round(created * 1e9) <= observed < round(expires * 1e9):
+        raise ValueError('original regime cache use outside its witnessed lifetime')
+    source_link = dict(node_id=source['node_id'], node_sha256=source['node_sha256'])
+    root.setdefault('external_nodes', {})[source['node_id']] = source
+    root.setdefault('refs', {})[source['node_id']] = deepcopy(reference)
+    node = _node(root, 'spot_regime', 'BTC/USDT',
+                 dict(cache_hit=True, cache_created_monotonic=created, cache_ttl_seconds=ttl,
+                      cache_expires_monotonic=expires, cache_observed_monotonic_ns=observed,
+                      source_node_ref=source_link, source_producer_ref=deepcopy(reference)),
+                 source['outputs'], _interval(pending['before']),
+                 dict(policy=_original_spot_source_post(pending['heads'])), dependencies=(source_link,))
+    uses.append(dict(result=result, raw=origin['raw'], node=node))
+
+
 def consume_original_spot_regime(pending,result):
     if pending is None:return
     root=pending['root'];frame=inspect.currentframe().f_back
@@ -2623,9 +2680,25 @@ def consume_original_spot_regime(pending,result):
             raise ValueError('actual original SPOT regime consumption required')
         _original_spot_source_post(pending['heads'])
         matches=[row for row in root.get('original_regime_productions',())if row['result']is result and row['raw']==canonical(result)]
-        if len(matches)!=1:raise ValueError('same scan original SPOT regime production required; no warm adoption')
         uses=root.setdefault('original_regime_consumptions',[])
-        if not any(row is matches[0]for row in uses):uses.append(matches[0])
+        service = pending['worker_service']
+        if len(matches) == 1:
+            production = matches[0]
+            reference = root.get('refs', {}).get(production['node']['node_id'])
+            if service is not None and reference is not None:
+                try:
+                    cache = _original_spot_regime_cache(pending['exchange'], result)
+                except ValueError:
+                    service._spot_regime_cache_lineage = None
+                else:
+                    service._spot_regime_cache_lineage = dict(cache=cache, production=production,
+                        reference=deepcopy(reference), owner_thread=threading.get_ident(), pid=os.getpid())
+            if not any(row is production for row in uses):
+                uses.append(production)
+        elif not matches and service is not None and getattr(service, '_spot_regime_cache_lineage', None) is not None:
+            _record_original_spot_regime_cache_hit(pending, result, service._spot_regime_cache_lineage, uses)
+        else:
+            raise ValueError('same scan original SPOT regime production or witnessed worker cache required')
     except Exception:root['losses'].add('spot_regime_original_consumption_unavailable')
     finally:del frame
 
@@ -2703,13 +2776,17 @@ def record_original_spot_history_use(host,symbol,result):
     finally:del frame
 
 
-def _original_spot_fg_cache(cache):
+def _original_spot_cache_entry(cache, key):
     data,lock=_original_spot_fg_storage(cache)
-    with lock:value=data.get('fear_greed')
+    with lock:value=data.get(key)
     after=_original_spot_fg_storage(cache)
     if after[0]is not data or after[1]is not lock:
         raise ValueError('original F&G storage changed during read')
     return value
+
+
+def _original_spot_fg_cache(cache):
+    return _original_spot_cache_entry(cache, 'fear_greed')
 
 
 def _fg_entry_data(entry):
@@ -2790,13 +2867,19 @@ def consume_original_spot_fear_greed(pending,value):
         if entry['value']is not value or entry['expires']<=time.monotonic():
             raise ValueError('actual current original F&G cache value required')
         slot=pending['slot'];matches=[r for r in slot.get('fg_reads',())if r['frame_id']==id(frame)and r['value']==value]
+        service = _current_service(_current_host(root)) if slot is root.get('worker_source_slot') else None
         if len(matches)==1:
             slot['fg_use']=dict(value=value,cache=pending['cache'],entry=entry,entry_bytes=entry_bytes,facts=matches[0]['facts'])
+            if service is not None:
+                service._spot_fg_cache_lineage = slot['fg_use']
         else:
             old=slot.get('fg_use')
+            if old is None and service is not None:
+                old = getattr(service, '_spot_fg_cache_lineage', None)
             if(old is None or old['cache']is not pending['cache']or old['entry']is not entry
                     or old['entry_bytes']!=entry_bytes or old['value']!=value):
-                raise ValueError('same scan original F&G generation required; no warm adoption')
+                raise ValueError('original F&G cache generation has no matching read')
+            slot['fg_use'] = old
     except Exception:root['losses'].add('spot_fg_original_consumption_unavailable')
     finally:del frame
 

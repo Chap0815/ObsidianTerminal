@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import time
 from uuid import uuid4
@@ -38,6 +39,10 @@ _FLAGS = {
     "continuous_runtime_pnl_verified": False,
     "statistical_independence_verified": False,
 }
+
+
+class ObservedSimReportSharingBusy(OSError):
+    """The worker could not publish its report before the sharing retry ended."""
 
 
 def _number(value):
@@ -292,6 +297,34 @@ class _CaptureFitTrial:
             raise ValueError("registered fit output durability boundary changed")
         phase2._sync_phase2_publication_chain(self.output.parent, stop_at=boundary)
 
+    def publish_worker_report(self, raw):
+        from sqlite_snapshot import _windows_file_lease
+        from tools.simulation_workspace import _atomic_write
+
+        def link_report(source, target):
+            lease = (_windows_file_lease(source, access=0x80000000, share=1, creation=3)
+                     if os.name == "nt" else source.open("rb"))
+            with lease:
+                identity = os.fstat(lease.fileno())
+                if lease.read(len(raw) + 1) != raw:
+                    raise ValueError("staged SIM report bytes changed before publication")
+                for delay in (.05, .10, None):
+                    self.check_started()
+                    if _trial_identity(source) != [identity.st_dev, identity.st_ino]:
+                        raise ValueError("staged SIM report identity changed before publication")
+                    try:
+                        os.link(source, target)
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) not in (32, 33) or target.exists():
+                            raise
+                        if delay is None:
+                            raise ObservedSimReportSharingBusy("observed SIM report sharing retry exhausted") from exc
+                        time.sleep(delay)
+                    else:
+                        return
+
+        _atomic_write(self.output, raw, existing="veto", publish_link=link_report)
+
 
 def capture_fit_registry_paths(registry_root, trial_id):
     from tools.simulation_workspace import validate_trial_registry_options
@@ -305,10 +338,29 @@ def capture_fit_registry_paths(registry_root, trial_id):
     return registry, database, directory
 
 
+class CaptureFitRegistryBusy(TimeoutError):
+    """SQLite contention prevented access to the dedicated fit registry."""
+
+
+@contextmanager
+def capture_fit_registry_access():
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc, "sqlite_errorcode", None)
+        if type(code) is int and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise CaptureFitRegistryBusy("capture fit registry is locked") from exc
+        raise
+
+
 def read_capture_fit_registry_plan(database, trial_id):
+    from sqlite_safety import _preflight_write_file
     from trading.capture_replay_validation import _read_connection
 
-    with closing(_read_connection(database)) as connection:
+    # Read the same DELETE-mode registry the fit writer owns. A WAL read can
+    # require SQLite to create or update shared-memory sidecars.
+    _preflight_write_file(io_path(database), time.monotonic() + 1.0)
+    with capture_fit_registry_access(), closing(_read_connection(database)) as connection:
         return connection.execute("""SELECT experiment_name,status,
             CASE WHEN length(CAST(params_json AS BLOB))<=131072 THEN params_json END
             FROM experiment_registry WHERE trial_id=?""", (trial_id,)).fetchone()

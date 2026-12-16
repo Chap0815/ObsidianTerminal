@@ -101,7 +101,7 @@ def select_retained_ranked_symbols(
 
     Preserve the caller's tie order and the experiment suite's long-first
     allocation. Inputs contain no forward outcomes; weights supply only the
-    previous side. This is not enabled in the runtime signal contract.
+    previous side.
     """
     if (type(k) is not int or k <= 0 or type(hold_rank_buffer) is not int
             or hold_rank_buffer < 0):
@@ -252,20 +252,30 @@ def compute_target_book(prices_by_symbol: Dict[str, List[float]],
                         recent_rebalance_returns: List[float],
                         params: XSecParams, *,
                         completed_crash_flat_slot: bool = False,
-                        retain_sim_ranking: bool = False) -> TargetBook:
+                        retain_sim_ranking: bool = False,
+                        retention_previous_weights: Optional[Dict[str, float]] = None) -> TargetBook:
     """PURE: from price histories + own recent realized PnL  the target book."""
-    mult = crash_exposure(recent_rebalance_returns, params,
-                          completed_crash_flat_slot=completed_crash_flat_slot)
+    crash_policy = crash_exposure
+    return_calculator = lookback_return
+    rank_selector = rank_and_select
+    retention_selector = retention_buffer3_book
+    mult = crash_policy(recent_rebalance_returns, params,
+                        completed_crash_flat_slot=completed_crash_flat_slot)
     if mult <= 0.0:
         return TargetBook(longs=[], shorts=[], exposure_mult=0.0)
     returns = {
-        s: lookback_return(p, params.lookback_hours)
+        s: return_calculator(p, params.lookback_hours)
         for s, p in prices_by_symbol.items()
     }
     returns = {s: r for s, r in returns.items() if r is not None}
-    ranked = [] if retain_sim_ranking else None
-    longs, shorts = rank_and_select(returns, params.k_per_side, rank_observation=ranked)
+    ranked = [] if retain_sim_ranking or retention_previous_weights is not None else None
+    longs, shorts = rank_selector(returns, params.k_per_side, rank_observation=ranked)
     book = TargetBook(longs=longs, shorts=shorts, exposure_mult=mult)
+    if retention_previous_weights is not None and longs:
+        if not ranked:
+            raise ValueError("CROSS retention requires a bounded ranking")
+        book = retention_selector([symbol for symbol, _ in ranked], retention_previous_weights,
+                                  params.k_per_side, mult)
     if ranked:
         try:
             from trading.cross_sim_slot_ranking import remember_original_slot_rank

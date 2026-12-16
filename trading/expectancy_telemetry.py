@@ -502,6 +502,8 @@ def emit_expectancy_candidate(
         )
         if default_persistence:
             persistence_fields["feature_snapshot"] = snapshot_payload
+            if normalized_mode == "LIVE" and normalized_bot in {"FUTURES", "CROSS"}:
+                persistence_fields["observe_live_timing"] = True
             if feature_fact_context is not None:
                 try:
                     import core.database as feature_store

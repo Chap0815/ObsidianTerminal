@@ -1760,7 +1760,9 @@ class TickerCache:
                     # The Future may already be done when result(0) is called.
                     # Cache its answer once without reporting a failed venue call.
                     _publish_completion_decision(late=True)
-                    raise TimeoutError(f"ticker deadline expired after fetch for {symbol_full}")
+                    error = TimeoutError(f"ticker deadline expired after fetch for {symbol_full}")
+                    error.ticker_timeout_origin = 'post_fetch_deadline'
+                    raise error
                 _publish_completion_decision(late=False)
 
             # Stale fallback uses the current time. Cache age for a bounded
@@ -1799,7 +1801,9 @@ class TickerCache:
             )
             if deadline_monotonic is not None and stored is None:
                 _publish_completion_decision(late=True, prepared=(ticker, stored_at))
-                raise TimeoutError(f"ticker deadline expired before cache store for {symbol_full}")
+                error = TimeoutError(f"ticker deadline expired before cache store for {symbol_full}")
+                error.ticker_timeout_origin = 'post_fetch_deadline'
+                raise error
             if quote_timing is not None:
                 quote_timing.update(result=ticker, received_at=received_at)
             return ticker

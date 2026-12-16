@@ -804,8 +804,8 @@ def expanding_walk_forward_fit(
         raise ValueError("skip_unready_folds must be boolean")
     if grouping_policy is not None and (type(grouping_policy) is not str or grouping_policy != GROUPED_UTC_DAY_POLICY):
         raise ValueError("unsupported training grouping_policy")
-    if type(require_full_test_folds) is not bool or (require_full_test_folds and grouping_policy is None):
-        raise ValueError("full test fold requirement needs grouped training")
+    if type(require_full_test_folds) is not bool:
+        raise ValueError("require_full_test_folds must be boolean")
     min_train, test_size = normalize_walk_forward_sizes(min_train, test_size)
     calibration_fraction, min_calibration = normalize_calibration_controls(
         calibration_fraction, min_calibration
@@ -838,17 +838,23 @@ def expanding_walk_forward_fit(
     folds = []
     predictions = []
     skipped = []
+    readiness_times = sorted(_label_ready_time(row) for row in validated) if require_full_test_folds else []
     test_start_index = min_train
     while test_start_index < len(validated):
         if checkpoint is not None:
             checkpoint()
         test_rows = validated[test_start_index : test_start_index + test_size]
-        if not test_rows:
+        if not test_rows or (require_full_test_folds and len(test_rows) < test_size):
             break
         try:
             cutoff = min(_decision_cutoff_time(row) for row in test_rows) - purge
         except OverflowError as exc:
             raise ValueError("purge exceeds candidate timestamp range") from exc
+        if require_full_test_folds and bisect_left(readiness_times, cutoff) < min_train:
+            # A future candidate cannot have a label ready before this cutoff.
+            # Slide past the purge until there is a complete test block.
+            test_start_index += 1
+            continue
         training = [
             row
             for row in validated[:test_start_index]
@@ -895,12 +901,12 @@ def expanding_walk_forward_fit(
                 test_end=test_rows[-1].candidate_time,
                 training_rows=len(training),
                 test_rows=len(test_rows),
-                max_training_label_time=max(row.label_closed_time for row in training),
+                max_training_label_time=max(_label_ready_time(row) for row in training),
                 fitting_rows=len(fitting),
                 calibration_rows=len(calibration),
                 calibration_start=calibration[0].candidate_time,
                 max_fitting_label_time=max(
-                    row.label_closed_time for row in fitting
+                    _label_ready_time(row) for row in fitting
                 ),
             )
         )

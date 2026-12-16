@@ -23,6 +23,29 @@ _PROCESS_TERMINATION_TIMEOUT_SEC = 10.0
 _READER_THREAD_TYPE = threading.Thread
 _UNCERTAIN_READERS_LOCK = threading.Lock()
 _UNCERTAIN_READERS: set[threading.Thread] = set()
+
+
+def cim_inventory_count(lines: Sequence[str], *, footer: str) -> int | None:
+    """Read the process-table count from a complete textual CIM scan footer."""
+    if not lines:
+        return None
+    first = lines[0].strip()
+    if first.startswith("[... ") and first.endswith(" earlier output bytes omitted ...]"):
+        return None
+    line = lines[-1].strip()
+    prefix = f"{footer} (count "
+    if not line.startswith(prefix) or not line.endswith(")"):
+        return None
+    digits = line[len(prefix):-1]
+    if not 1 <= len(digits) <= 10 or digits.startswith("0") or not digits.isascii() or not digits.isdecimal():
+        return None
+    count = int(digits)
+    # The updater, capture wrapper and PowerShell are compulsory anchors
+    # in the raw process table. None of their rows is emitted in the body.
+    rows = {row.strip() for row in lines[:-1]} - {""}
+    return count if len(rows) + 3 <= count <= 0xFFFFFFFF else None
+
+
 _WINDOWS_GATE_WORKER = (
     "import sys\n"
     "if 'site' in sys.modules:\n"

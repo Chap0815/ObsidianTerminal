@@ -278,7 +278,7 @@ def _absolute_without_links(path: Path) -> Path:
     return requested
 
 
-def _read_connection(path: Path) -> sqlite3.Connection:
+def _read_connection(path: Path, *, immutable=False) -> sqlite3.Connection:
     try:
         requested = _absolute_without_links(path)
     except ValueError as exc:
@@ -286,7 +286,8 @@ def _read_connection(path: Path) -> sqlite3.Connection:
     if not requested.is_file():
         raise FileNotFoundError(requested)
     resolved = requested.resolve(strict=True)
-    connection = harden_sqlite_connection(sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True))
+    query = "mode=ro&immutable=1" if immutable else "mode=ro"
+    connection = harden_sqlite_connection(sqlite3.connect(f"{resolved.as_uri()}?{query}", uri=True))
     try:
         connection.row_factory = sqlite3.Row
     except BaseException as setup_error:

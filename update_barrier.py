@@ -36,7 +36,7 @@ def _path_is_reparse(path: Path) -> bool:
     return bool(reparse_flag and attributes & reparse_flag)
 
 
-def _assert_real_directory(path: Path, *, label: str) -> None:
+def _assert_real_directory(path: Path, *, label: str) -> os.stat_result:
     try:
         info = path.lstat()
     except FileNotFoundError as exc:
@@ -45,6 +45,7 @@ def _assert_real_directory(path: Path, *, label: str) -> None:
         raise UpdateInProgressError(
             f"{label} ist ein Link, Reparsepunkt oder kein Verzeichnis: {path}"
         )
+    return info
 
 
 def prepare_root_bound_lock_path(
@@ -115,7 +116,7 @@ def assert_root_bound_lock_handle(
         )
 
 
-def _open_windows_install_presence(path: Path, *, exclusive: bool = False) -> int:
+def _open_windows_install_presence(path: Path, *, exclusive: bool = False, create_missing: bool = False) -> int:
     from ctypes import POINTER, Structure, WinDLL, WinError, byref, c_void_p, get_last_error
     from ctypes import wintypes as win
 
@@ -139,13 +140,16 @@ def _open_windows_install_presence(path: Path, *, exclusive: bool = False) -> in
     close.argtypes = (win.HANDLE,)
     close.restype = win.BOOL
 
+    directories = ((path.parent.parent, 'Runtime-Root'), (path.parent, 'Lock-Verzeichnis'))
+    before = [_assert_real_directory(directory, label=label) for directory, label in directories]
     # GENERIC_READ + FILE_SHARE_READ allows other runtimes, but no exclusive
     # Setup/Uninstall opener. OPEN_ALWAYS inherits the installation's file ACL.
     # OPEN_REPARSE_POINT prevents the last path component from redirecting us.
-    # A maintenance caller must find the existing runtime file (OPEN_EXISTING)
-    # and deny all sharing, as the Windows installer does.
+    # With incomplete inventory, maintenance must find the existing runtime
+    # file. An updater with complete inventory can create the shared lock
+    # location for old installations, as the installer does.
     handle = open_file(str(path), 0x80000000, 0 if exclusive else 0x1,
-                       None, 3 if exclusive else 4, 0x00200080, None)
+                       None, 3 if exclusive and not create_missing else 4, 0x00200080, None)
     if handle in {None, c_void_p(-1).value}:
         raise WinError(get_last_error())
     try:
@@ -154,13 +158,17 @@ def _open_windows_install_presence(path: Path, *, exclusive: bool = False) -> in
             raise WinError(get_last_error())
         if info.attributes & 0x410 or info.links != 1:
             raise UpdateInProgressError('Installationssperre ist keine eindeutige regulaere Datei.')
-        if exclusive:
-            current = path.stat(follow_symlinks=False)
-            index = (info.index_high << 32) | info.index_low
-            # BY_HANDLE_FILE_INFORMATION carries only the low DWORD of the
-            # 64-bit NTFS volume serial reported by Python 3.12.
-            if not index or (current.st_dev & 0xffffffff, current.st_ino) != (info.volume, index):
-                raise UpdateInProgressError('Installationssperre wurde beim Öffnen ausgetauscht.')
+        for (directory, label), expected in zip(directories, before):
+            current_directory = _assert_real_directory(directory, label=label)
+            if (not expected.st_ino
+                    or (expected.st_dev, expected.st_ino) != (current_directory.st_dev, current_directory.st_ino)):
+                raise UpdateInProgressError(f'{label} wurde beim Öffnen der Installationssperre ausgetauscht.')
+        current = path.stat(follow_symlinks=False)
+        index = (info.index_high << 32) | info.index_low
+        # BY_HANDLE_FILE_INFORMATION carries only the low DWORD of the
+        # 64-bit NTFS volume serial reported by Python 3.12.
+        if not index or (current.st_dev & 0xffffffff, current.st_ino) != (info.volume, index):
+            raise UpdateInProgressError('Installationssperre wurde beim Öffnen ausgetauscht.')
     except BaseException:
         close(handle)
         raise
@@ -168,7 +176,7 @@ def _open_windows_install_presence(path: Path, *, exclusive: bool = False) -> in
 
 
 @contextmanager
-def exclusive_install_presence(project_root: str | Path) -> Iterator[None]:
+def exclusive_install_presence(project_root: str | Path, *, create_missing: bool = False) -> Iterator[None]:
     """Exclude every Windows runtime holding the shared installation file."""
     if sys.platform != "win32":
         raise UpdateInProgressError("Windows-Installationssperre nicht verfügbar.")
@@ -176,7 +184,7 @@ def exclusive_install_presence(project_root: str | Path) -> Iterator[None]:
 
     try:
         path = prepare_root_bound_lock_path(project_root, INSTALL_LOCK_RELATIVE)
-        handle = _open_windows_install_presence(path, exclusive=True)
+        handle = _open_windows_install_presence(path, exclusive=True, create_missing=create_missing)
     except OSError as exc:
         raise UpdateInProgressError("Installationssperre belegt oder nicht verfügbar.") from exc
     try:

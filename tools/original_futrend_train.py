@@ -6,8 +6,10 @@ from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 import time
 
 
@@ -72,14 +74,35 @@ def _artifact_contract(path):
     return result
 
 
-def _require_live_registry_separation(database):
+def _is_active_finance_file(path):
     from core import database as db
     from trading.file_paths import checked_path, io_path
 
     active = checked_path(db.DB_PATH, label="active finance database")
-    if database == active or (io_path(database).exists() and io_path(active).exists()
-                              and io_path(database).samefile(io_path(active))):
+    return path == active or (io_path(path).exists() and io_path(active).exists()
+                              and io_path(path).samefile(io_path(active)))
+
+
+def _require_live_registry_separation(database):
+    if _is_active_finance_file(database):
         raise ValueError("LIVE research registry must be separate from the active finance database")
+
+
+def _checked_live_finance_snapshot(snapshot):
+    from trading.file_paths import checked_path
+
+    message = "LIVE native PIT requires a separate explicit finance snapshot"
+    if snapshot is None:
+        raise ValueError(message)
+    snapshot = checked_path(snapshot, label="original finance snapshot")
+    if _is_active_finance_file(snapshot):
+        raise ValueError(message)
+    return snapshot
+
+
+def _require_live_receipt_separation(segments):
+    if any(_is_active_finance_file(path) for path in segments):
+        raise ValueError("LIVE research receipts must be separate from the active finance database")
 
 
 def _prepare_paths(args):
@@ -87,11 +110,11 @@ def _prepare_paths(args):
     if not 1 <= len(args.segment) <= 128:
         raise ValueError("original training requires 1..128 explicit receipt segments")
     segments = [checked_path(path, label="original receipt segment") for path in args.segment]
+    if args.mode == "LIVE":
+        _require_live_receipt_separation(segments)
     finance = None
     if args.cost_policy == "native_closed_receipt_pit_v1":
-        from core import database as db
-
-        finance = checked_path(args.finance_snapshot or db.DB_PATH, label="original finance snapshot")
+        finance = _checked_live_finance_snapshot(args.finance_snapshot)
     elif args.finance_snapshot is not None:
         raise ValueError("finance snapshot requires native closed LIVE finance policy")
     inputs = segments if finance is None else [*segments, finance]
@@ -127,7 +150,7 @@ def _prepare_paths(args):
 
 
 def _export_digest(output, exports):
-    """Bind only the original exclusive files, after their actual publication."""
+    """Verify the exclusive export files against the bytes prepared by the trainer."""
     from trading.file_paths import checked_path, io_path
     import stat
     identities = {}
@@ -145,6 +168,33 @@ def _export_digest(output, exports):
         identities[name] = hashlib.sha256(observed).hexdigest()
     return hashlib.sha256(json.dumps(identities, sort_keys=True,
         separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _publish_export(output, exports, *, inputs, identities, cost_policy, sources):
+    from tools.simulation_workspace import _atomic_write, _fsync_directory, _mkdir_with_parent_fsync
+    from trading.file_paths import checked_path, io_path
+    from trading.original_futrend_training import _sources_for_policy
+
+    output = checked_path(output, label="original FUTREND staging destination")
+    _mkdir_with_parent_fsync(output.parent)
+    with TemporaryDirectory(prefix=".futrend-export-", dir=io_path(output.parent)) as directory:
+        stage = checked_path(directory, label="original FUTREND staging")
+        for name, raw in exports.items():
+            _atomic_write(stage / name, raw, existing="veto")
+        staged_sha = _export_digest(stage, exports)
+        for path, identity in zip(inputs, identities, strict=True):
+            current = io_path(checked_path(path, label="original training input")).stat()
+            if (current.st_dev, current.st_ino) != identity:
+                raise ValueError("original training input was replaced during training")
+        if _sources_for_policy(cost_policy) != sources:
+            raise ValueError("original training source changed before export")
+        output = checked_path(output, label="original FUTREND publication")
+        if io_path(output).exists():
+            raise FileExistsError("original research output must be fresh")
+        os.rename(io_path(stage), io_path(output))
+        _fsync_directory(output.parent)
+    if _export_digest(output, exports) != staged_sha:
+        raise ValueError("original FUTREND export differs from its staged bytes")
 
 
 @contextmanager
@@ -212,11 +262,10 @@ def _ui_observer(args, segments, output):
 
 
 
-def _actual_finance_connection(snapshot=None):
+def _actual_finance_connection(snapshot):
     from core import database as finance_db
 
-    return finance_db.read_only_training_finance_connection(
-        finance_db.DB_PATH if snapshot is None else snapshot)
+    return finance_db.read_only_training_finance_connection(snapshot)
 
 @contextmanager
 def _open_receipt_snapshot(path, *, live):
@@ -234,9 +283,7 @@ def _open_receipt_snapshot(path, *, live):
 
 
 def main(argv=None):
-    from trading.file_paths import checked_path, io_path
-    from trading.original_futrend_training import train_original_futrend, _sources_for_policy
-    from tools.simulation_workspace import _atomic_write
+    from trading.original_futrend_training import train_original_futrend
     args = _parser().parse_args(argv)
     if (args.cost_policy == 'native_closed_receipt_pit_v1'
             and (args.mode != 'LIVE' or args.venue != 'mexc' or not args.account_scope)):
@@ -270,13 +317,7 @@ def main(argv=None):
                 ridge=args.ridge, calibration_fraction=args.calibration_fraction,
                 min_calibration=args.min_calibration, registry_root=args.registry_root, trial_id=args.trial_id,
                 finance_connection=finance_connection, **strict_options)
-        for path, identity in zip(inputs, identities, strict=True):
-            current = io_path(checked_path(path, label="original training input")).stat()
-            if (current.st_dev, current.st_ino) != identity:
-                raise ValueError("original training input was replaced during training")
         encoded = json.dumps(report, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if _sources_for_policy(args.cost_policy) != report["sources"]:
-            raise ValueError("original training source changed before export")
         fit_encoded = None
         if args.fit and args.raw_feature_mode != "legacy":
             if len(fit_observations) != 1:
@@ -293,33 +334,28 @@ def main(argv=None):
                 raise ValueError("original report and declared artifact contract are incompatible")
             bound_encoded = json.dumps(bound_result.to_native(), sort_keys=True,
                 ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if observed["job"] is not None:
-            try:
-                observed["job"].stage_exporting()
-            except Exception:
-                pass
-        io_path(output).mkdir(parents=True, exist_ok=False)
         report_path = output / "original_futrend.report.json"
-        # Report and any model are separately exclusive. The report's candidate
-        # remains an offline research object and is never an activation pointer.
-        _atomic_write(report_path, encoded, existing="veto")
-        exports = {"original_futrend.report.json": encoded}
+        exports = {report_path.name: encoded}
         if report["model"] is not None:
-            candidate_encoded = json.dumps({"kind": "original_futrend_research_candidate", "model": report["model"],
+            exports["original_futrend.candidate.json"] = json.dumps({
+                    "kind": "original_futrend_research_candidate", "model": report["model"],
                     "feature_schema": report["corpus"]["feature_schema"],
                     "label_basis": report["corpus"]["label_basis"],
                     "label_cost_policy": args.cost_policy, "scope": report["corpus"]["scope"],
                     "experiment_sha256": report["experiment_sha256"],
                     "runtime_compatible_verified": False, "promotion_eligible": False},
                     sort_keys=True, allow_nan=False).encode("utf-8")
-            _atomic_write(output / "original_futrend.candidate.json", candidate_encoded, existing="veto")
-            exports["original_futrend.candidate.json"] = candidate_encoded
         if bound_encoded is not None:
-            _atomic_write(output / "original_futrend.bound_candidate.json", bound_encoded, existing="veto")
             exports["original_futrend.bound_candidate.json"] = bound_encoded
         if fit_encoded is not None:
-            _atomic_write(output / "original_futrend.fit_observation.json", fit_encoded, existing="veto")
             exports["original_futrend.fit_observation.json"] = fit_encoded
+        if observed["job"] is not None:
+            try:
+                observed["job"].stage_exporting()
+            except Exception:
+                pass
+        _publish_export(output, exports, inputs=inputs, identities=identities,
+            cost_policy=args.cost_policy, sources=report["sources"])
         observed["export"] = (report, encoded, bound_result, exports)
     summary = {"state": report["state"], "qualified_labels": report["corpus"]["qualified_labels"],
         "report": str(report_path), "report_sha256": hashlib.sha256(encoded).hexdigest(),

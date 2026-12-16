@@ -63,11 +63,25 @@ def close_position_generation_key(row: dict) -> tuple | None:
     if generation is None or generation[0] != "entry_id":
         return generation
     buy_time = row.get("buy_time")
-    if buy_time is None or buy_time == "":
-        return generation
-    if not _valid_buy_time(buy_time):
-        return None
-    return (*generation, buy_time)
+    if buy_time is not None and buy_time != "":
+        if not _valid_buy_time(buy_time):
+            return None
+        generation = (*generation, buy_time)
+    side = row.get("position_type")
+    if side in ("LONG", "SHORT"):
+        generation = (*generation, side)
+    return generation
+
+
+def close_position_direction_guard(row: dict) -> dict:
+    """Carry the recorded side into an atomic cleanup of a causal opening."""
+    from bot_utils.state_persist import _valid_buy_time
+
+    side = row.get("position_type")
+    entry_id = row.get("entry_id")
+    if side in ("LONG", "SHORT") and isinstance(entry_id, str) and entry_id.strip() and _valid_buy_time(row.get("buy_time")):
+        return {"expected_position_type": side}
+    return {}
 
 
 def _validated_close_scope(value) -> dict[str, frozenset[str]]:

@@ -8,6 +8,7 @@ from hashlib import sha256
 from core.clock import availability_time_interval_ms
 
 _SLOT_SCAN = threading.local()
+_RETENTION_SCAN = threading.local()
 _SCAN_WINDOW = 128
 
 
@@ -56,7 +57,7 @@ def _schedule_digest(receipt_digest, interval_seconds):
 
 
 def publish_slot_commit(connection, row, *, before):
-    """Publish only after the original commit returned. Recovery never calls this."""
+    """Publish only after the current owner completes the original commit."""
     from trading import cross_rebalance_journal as journal
 
     caller = sys._getframe(1)
@@ -69,6 +70,9 @@ def publish_slot_commit(connection, row, *, before):
         return
     lower, upper = before[0], after[1]
     if not 0 < lower <= upper or not row["scope"].startswith("SIM:"):
+        return
+    if row["plan"]["version"] == 3:
+        _publish_retention_receipts(connection, row, upper)
         return
     timeout, began = None, False
     try:
@@ -89,21 +93,22 @@ def publish_slot_commit(connection, row, *, before):
 
             owner = caller.f_locals["owner"]
             captured = owner.sim_rank_observation
-            if captured is not None and captured[0] == row["operation_id"] and captured[1]:
+            schedule = owner.sim_slot_schedule
+            ranking = captured[1] if captured is not None and captured[0] == row["operation_id"] else None
+            interval_seconds = schedule[1] if schedule is not None and schedule[0] == row["operation_id"] else None
+            if ranking:
                 def stage_ranking():
                     from trading.cross_sim_slot_ranking import stage_slot_rank
 
-                    stage_slot_rank(connection, row, captured[1], digest)
+                    stage_slot_rank(connection, row, ranking, digest)
 
                 _stage_feature_savepoint_db(connection, stage_ranking)
         connection.commit()
         began = False
         if result.rowcount == 1:
-            schedule = owner.sim_slot_schedule
-            if schedule is not None and schedule[0] == row["operation_id"]:
+            if interval_seconds is not None:
                 # A trigger can roll back its whole transaction. Keep a cadence
                 # failure from removing the original time and ranking receipts.
-                interval_seconds = schedule[1]
                 _slot_schedule(row, interval_seconds, upper)
                 connection.execute("BEGIN IMMEDIATE")
                 began = True
@@ -128,6 +133,68 @@ def publish_slot_commit(connection, row, *, before):
             _discard_feature_connection_db(connection, exc)
 
 
+def _retention_commit_floor(row):
+    from trading.cross_rebalance_journal import _progress
+
+    if row["plan"]["version"] == 3:
+        return _progress(row["progress_json"])["legs"].get("retention_slot_commit_floor_ms")
+    return None
+
+
+def _publish_retention_receipts(connection, row, observed_upper):
+    """Publish against the exact committed row and preserve earlier measured receipts."""
+    from sqlite3 import Error
+    from core.database import _discard_feature_connection_db
+    from trading.cross_sim_slot_ranking import frozen_research_rank, read_slot_rank, stage_slot_rank
+
+    lower = _retention_commit_floor(row)
+    if type(lower) is not int or not 0 < lower <= observed_upper <= 253402300799000:
+        return
+    ranking = frozen_research_rank(row["plan"])
+    interval = row["plan"]["sim_retention"]["schedule_seconds"]
+    timeout = None
+    try:
+        timeout = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+        connection.execute("PRAGMA busy_timeout=0")
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("""INSERT INTO main.sim_cross_slot_commit
+                (operation_id,journal_sha256,lower_ms,upper_ms)
+                SELECT operation_id,?,?,? FROM main.cross_rebalance_operations
+                WHERE operation_id=? AND revision=? AND phase='COMMITTED' AND scope=? AND owner_nonce=?
+                  AND plan_sha256=? AND target_risk=? AND progress_json=?
+                ON CONFLICT(operation_id) DO NOTHING""",
+                (_digest(row, lower, observed_upper), lower, observed_upper, *(row[key] for key in (
+                    "operation_id", "revision", "scope", "owner_nonce", "plan_sha256", "target_risk", "progress_json"))))
+        receipt = read_slot_commit(connection, row)
+        if receipt is None:
+            return
+        if ranking:
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if read_slot_rank(connection, row, receipt) is None:
+                        stage_slot_rank(connection, row, ranking, receipt[2])
+            except (Error, ValueError):
+                pass
+        if interval is not None:
+            _slot_schedule(row, interval, receipt[1])
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("""INSERT INTO main.sim_cross_slot_schedule
+                    (operation_id,interval_seconds,proof_sha256) VALUES (?,?,?)
+                    ON CONFLICT(operation_id) DO NOTHING""",
+                    (row["operation_id"], interval, _schedule_digest(receipt[2], interval)))
+    except (Error, ValueError):
+        pass  # This transaction is separate from the trade journal commit and may be retried.
+    finally:
+        try:
+            if timeout is not None:
+                connection.execute(f"PRAGMA busy_timeout={timeout}")
+        except Exception as exc:
+            _discard_feature_connection_db(connection, exc)
+
+
 def read_slot_commit(connection, row):
     records = connection.execute("""SELECT
         CASE WHEN length(CAST(journal_sha256 AS BLOB))=64 THEN journal_sha256 END,
@@ -139,8 +206,12 @@ def read_slot_commit(connection, row):
     if len(records) != 1:
         raise ValueError("duplicate CROSS SIM slot commit witness")
     digest, lower, upper = records[0]
+    floor = _retention_commit_floor(row)
+    requires_floor = row["plan"].get("sim_retention", {}).get("receipt_floor_required") is True
     if (type(lower) is not int or type(upper) is not int
-            or not 0 < lower <= upper <= 253402300799000 or digest != _digest(row, lower, upper)):
+            or not 0 < lower <= upper <= 253402300799000
+            or ((requires_floor or floor is not None) and (type(floor) is not int or floor != lower))
+            or digest != _digest(row, lower, upper)):
         raise ValueError("invalid CROSS SIM slot commit witness")
     return lower, upper, digest
 
@@ -160,6 +231,8 @@ def _read_slot_schedule(connection, row, receipt):
     if len(records) != 1:
         raise ValueError("duplicate CROSS SIM slot schedule witness")
     interval_seconds, digest = records[0]
+    if row["plan"]["version"] == 3 and interval_seconds != row["plan"]["sim_retention"]["schedule_seconds"]:
+        raise ValueError("CROSS SIM slot schedule differs from frozen plan")
     bounds = _slot_schedule(row, interval_seconds, receipt[1])
     if digest != _schedule_digest(receipt[2], interval_seconds):
         raise ValueError("CROSS SIM slot schedule has no matching commit")
@@ -170,9 +243,49 @@ def _availability_digest(digest, observed_by):
     return sha256(f"{digest}:{observed_by}".encode("ascii")).hexdigest()
 
 
+def _recover_retention_receipts(connection, scope, owner, limit):
+    from trading.cross_rebalance_journal import read_operation
+
+    cursor = _RETENTION_SCAN.cursor if getattr(_RETENTION_SCAN, "owner", None) == owner else 0
+    rank_supported = slot_witness_schema_gap(connection, "sim_cross_slot_rank", {"operation_id"}, "retention") is None
+    cadence_supported = slot_witness_schema_gap(connection, "sim_cross_slot_schedule", {"operation_id"}, "retention") is None
+    rank_join = "LEFT JOIN main.sim_cross_slot_rank r ON r.operation_id=scan.operation_id" if rank_supported else ""
+    cadence_join = "LEFT JOIN main.sim_cross_slot_schedule s ON s.operation_id=scan.operation_id" if cadence_supported else ""
+    rank_due = "r.operation_id IS NULL AND instr(o.plan_json, '\"rank_json\":null')=0" if rank_supported else "0"
+    cadence_due = "s.operation_id IS NULL AND instr(o.plan_json, '\"schedule_seconds\":null')=0" if cadence_supported else "0"
+    rows = connection.execute(f"""WITH scan AS MATERIALIZED (
+            SELECT rowid, operation_id FROM main.cross_rebalance_operations
+            WHERE rowid>? ORDER BY rowid LIMIT ?)
+        SELECT scan.rowid, CASE WHEN o.scope=? AND o.phase='COMMITTED'
+            AND instr(o.progress_json, '"retention_slot_commit_floor_ms":')>0
+            AND (t.operation_id IS NULL OR ({rank_due}) OR ({cadence_due}))
+            THEN o.operation_id END
+        FROM scan JOIN main.cross_rebalance_operations o ON o.rowid=scan.rowid
+        LEFT JOIN main.sim_cross_slot_commit t ON t.operation_id=scan.operation_id
+        {rank_join}
+        {cadence_join}
+        ORDER BY scan.rowid""", (cursor, _SCAN_WINDOW, scope)).fetchall()
+    selected = [(index, identity) for index, identity in rows if identity is not None][:limit]
+    if len(selected) == limit:
+        next_cursor = selected[-1][0]
+    else:
+        next_cursor = rows[-1][0] if len(rows) == _SCAN_WINDOW else 0
+    _RETENTION_SCAN.owner, _RETENTION_SCAN.cursor = owner, next_cursor
+    for _, identity in selected:
+        try:
+            row = read_operation(connection, identity)
+            if row is None or row["phase"] != "COMMITTED" or row["scope"] != scope or row["plan"]["version"] != 3:
+                continue
+            observed = sample_slot_clock()
+            if observed is not None:
+                _publish_retention_receipts(connection, row, observed[1])
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            pass
+
+
 def acknowledge_slot_commits(*, limit):
     """Witness a bounded batch of already durable receipts on the existing worker."""
-    from core import database
+    from core import database, paths
     from trading import cross_rebalance_journal as journal, execution_quality
     from trading.cross_rebalance_evidence import risk_scope
     from trading.cross_sim_slot_ranking import read_slot_rank
@@ -198,6 +311,9 @@ def acknowledge_slot_commits(*, limit):
     try:
         timeout = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
         connection.execute("PRAGMA busy_timeout=0")
+        if (paths._RESEARCH is not None and slot_witness_schema_gap(
+                connection, "sim_cross_slot_commit", {"operation_id"}, "retention") is None):
+            _recover_retention_receipts(connection, scope, owner, batch_size)
         connection.execute("BEGIN")
         began = True
         rank_supported = (

@@ -106,6 +106,7 @@ class _CrossApplyAuthority:
     owner_nonce: str = ""
     revision: int = -1
     active: bool = True
+    entry_identity_conflict: bool = False
 
 
 def _cross_apply_claim_check():
@@ -448,11 +449,44 @@ class CrossBot(FuturesBot):
     BUY_PREFIX = "xmom"
     NEWS_MODULE_PATH = ""          # no LLM - overridden _news below
 
-    def __init__(self, simulation: bool = True):
+    def __init__(self, simulation: bool = True, *, retention_buffer3: bool = False,
+                 record_slot_boundaries: bool = False):
+        if type(retention_buffer3) is not bool or type(record_slot_boundaries) is not bool:
+            raise ValueError("CROSS research options must be explicit booleans")
+        if retention_buffer3 or record_slot_boundaries:
+            from core.paths import PROJECT_ROOT
+            from research_runtime import research_runtime_paths
+
+            if simulation is not True or research_runtime_paths(PROJECT_ROOT) is None:
+                raise ValueError("CROSS research options require an isolated SIM runtime")
         super().__init__(simulation=simulation)
+        self._cross_retention_buffer3 = retention_buffer3
+        self._cross_record_slot_boundaries = record_slot_boundaries
         # New legs remain blocked until the monitor has produced one complete
         # current-price account-risk decision for this process generation.
         self._cross_risk_snapshot_ok = False
+        self._cross_monitor_tick_in_progress = False
+
+    @staticmethod
+    def _uses_research_slot_evidence(host):
+        return host.simulation is True and (
+            getattr(host, "_cross_retention_buffer3", False) is True
+            or getattr(host, "_cross_record_slot_boundaries", False) is True
+        )
+
+    @staticmethod
+    def _sim_selection_options(host, active_legs=None):
+        if host.simulation is not True:
+            return {}
+        options = {"retain_sim_ranking": True}
+        if getattr(host, "_cross_retention_buffer3", False):
+            if active_legs is None:
+                active_legs = CrossBot._active_legs(host)
+            sides = {"LONG": 1.0, "SHORT": -1.0}
+            options["retention_previous_weights"] = {
+                base: sides[row["position_type"]] for base, row in active_legs.items()
+            }
+        return options
 
     #  No news/LLM: satisfy FuturesBot.run()'s `_ = self._news` check 
     @property
@@ -918,6 +952,18 @@ class CrossBot(FuturesBot):
             return CrossBot._is_active_leg(row)
         return (not (row.get("claim_registry_pending") or row.get("accounting_pending_partials"))
                 and CrossBot._is_active_leg({**row, "verified_flat_pending_accounting": False}))
+
+    @staticmethod
+    def _has_disaster_close_fragment(row: dict) -> bool:
+        if row.get("pending_close_reason") != "disaster-stop":
+            return False
+        from bot_utils.close_fragments import pending_close_values
+
+        try:
+            filled, _, _, order_id = pending_close_values(row)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return filled > 0 and bool(order_id)
 
     def _active_legs(self, rows: dict | None = None) -> dict:
         rows = self.state.get_all() if rows is None else rows
@@ -1938,6 +1984,66 @@ class CrossBot(FuturesBot):
         self._rebalance_state_load_error = ""
 
 
+    def _cross_reconcile_entries(self, owner, operation_id, *, phase, startup_cutoff=None,
+                                 last_reconciliation=None):
+        from core.logger import log_event
+
+        close_generation = owner.close_mutation_generation
+        terminal_entries = {}
+        recovery_ok, generation = self._refresh_entry_recovery_barrier(
+            log_event, context="periodic" if phase == "reconcile" else phase,
+            terminal_entries=terminal_entries,
+        )
+        reconciled = None
+        if (recovery_ok or terminal_entries or last_reconciliation is None
+                or time.monotonic() - last_reconciliation >= float(self.RECONCILE_INTERVAL_SEC)):
+            if phase == "shutdown":
+                reconciled = self._startup_reconciliation(
+                    telemetry_phase="reconcile", during_shutdown=True,
+                )
+            else:
+                reconciled = self._startup_reconciliation(telemetry_phase=phase)
+        if reconciled:
+            if terminal_entries:
+                from trading.cross_rebalance_recovery import finalize_closed_entries
+
+                finalize_closed_entries(self, operation_id, generation, close_generation, terminal_entries)
+            recovery_ok = self._finalize_qualified_zero_fill_recoveries(log_event, reconciliation_ok=True)
+            if startup_cutoff is not None:
+                self._finalize_interrupted_candidates(log_event, reconciliation_ok=True,
+                                                     startup_cutoff=startup_cutoff)
+        complete = self._complete_entry_recovery_barrier(
+            generation, recovery_ok=recovery_ok, reconciliation_ok=bool(reconciled),
+        )
+        return reconciled, complete, generation
+
+    def _cross_reconcile_runtime_entries(self, *, phase, startup_cutoff=None, last_reconciliation=None):
+        from contextlib import ExitStack
+        from portalocker.exceptions import AlreadyLocked
+        from trading.cross_rebalance_journal import RecoveryConflict, owner_scope
+
+        with ExitStack() as stack:
+            try:
+                owner = stack.enter_context(owner_scope(self))
+            except (RecoveryConflict, AlreadyLocked):
+                if phase == "startup":
+                    self._store_entry_recovery_health({
+                        "ok": False, "component": "entry_recovery", "state": "blocked",
+                        "reason": "cross_owner_busy", "next_retry_seconds": 0.0,
+                    }, True)
+                    self._reconcile_wakeup_event.set()
+                return None
+            pending = self._cross_pending_operation()
+            operation_id = pending["operation_id"] if pending is not None else None
+            reconciled, complete, _ = self._cross_reconcile_entries(
+                owner, operation_id, phase=phase, startup_cutoff=startup_cutoff,
+                last_reconciliation=last_reconciliation,
+            )
+            return complete if phase == "shutdown" else reconciled is not None
+
+    def _reconcile_shutdown_entries(self) -> bool | None:
+        return self._cross_reconcile_runtime_entries(phase="shutdown")
+
     def _cross_refresh_owner_snapshot(self,operation_id=None,*,close_only=False)->bool:
         from trading import cross_rebalance_journal as journal
         from core.logger import log_event
@@ -1947,18 +2053,16 @@ class CrossBot(FuturesBot):
         close_generation=owner.close_mutation_generation
         self._cross_risk_snapshot_ok=False
         cutoff=now_utc().strftime('%Y-%m-%d %H:%M:%S')
-        terminal_partials = {}
-        recovery_ok,generation=self._refresh_entry_recovery_barrier(
-            log_event, context='cross_operation', terminal_partials=terminal_partials)
-        reconciled=True if self.simulation else self._startup_reconciliation(telemetry_phase='cross_operation')
-        if reconciled and not self.simulation:
-            if operation_id is not None and terminal_partials:
-                from trading.cross_rebalance_recovery import finalize_closed_partial_entries
-
-                finalize_closed_partial_entries(self, operation_id, generation, close_generation, terminal_partials)
-            recovery_ok=self._finalize_qualified_zero_fill_recoveries(log_event,reconciliation_ok=reconciled)
-            self._finalize_interrupted_candidates(log_event,reconciliation_ok=reconciled,startup_cutoff=cutoff)
-        complete=self._complete_entry_recovery_barrier(generation,recovery_ok=recovery_ok,reconciliation_ok=reconciled)
+        if self.simulation:
+            recovery_ok, generation = self._refresh_entry_recovery_barrier(log_event, context='cross_operation')
+            reconciled = True
+            complete = self._complete_entry_recovery_barrier(
+                generation, recovery_ok=recovery_ok, reconciliation_ok=reconciled,
+            )
+        else:
+            reconciled, complete, generation = CrossBot._cross_reconcile_entries(
+                self, owner, operation_id, phase='cross_operation', startup_cutoff=cutoff,
+            )
         if not reconciled:return False
         owner.check(self)
         owner.snapshot_operation_id=operation_id;owner.snapshot_generation=generation
@@ -2165,6 +2269,8 @@ class CrossBot(FuturesBot):
             return False
 
     def _cross_risk_entry_allowed(self,authority=None)->bool:
+        if CrossBot._cross_account_opening_restricted(self):
+            return False
         if not CrossBot._cross_risk_apply_allowed(self,authority):return False
         from core.database import get_connection
         from trading import cross_rebalance_journal as journal
@@ -2177,8 +2283,98 @@ class CrossBot(FuturesBot):
             and self._cross_risk_snapshot_ok is True and CrossBot._entry_recovery_allows_live_open(self)
             and journal.current_entry_close_basis_complete(self))
 
+    def _cross_account_opening_restricted(self) -> bool:
+        blocked_exchange = getattr(self, "_cross_opening_restricted_exchange", None)
+        return blocked_exchange is not None and blocked_exchange is self.ex and not self.simulation
+
+    def _cross_restore_opening_restriction(self, pending) -> bool:
+        """Stop a resumed basket if its frozen generation already met 6009."""
+        if CrossBot._cross_account_opening_restricted(self):
+            return True
+        if self.simulation or pending is None or pending['phase'] != 'APPLYING':
+            return False
+        from bot_utils.futures_order import _exchange_id
+        from core.database import get_order_intent
+        from trading.cross_rebalance_recovery import matches_mexc_opening_rejection
+
+        if _exchange_id(self.ex) != "mexc":
+            return False
+        for leg in pending['plan']['entries']:
+            if matches_mexc_opening_rejection(get_order_intent(leg['entry_id']), leg):
+                self._cross_opening_restricted_exchange = self.ex
+                return True
+        return False
+
+    def _cross_retire_restricted_apply(self, pending, *, resolved_zero_fill=False) -> bool:
+        from core.database import get_connection
+        from trading import cross_rebalance_journal as journal
+
+        if pending['phase'] != 'APPLYING' or self._shutdown_event.is_set():
+            return False
+        operation_id = pending['operation_id']
+        state = None
+        if not resolved_zero_fill:
+            if not CrossBot._cross_refresh_owner_snapshot(self, operation_id):
+                return False
+            state = CrossBot._cross_rebalance_state_proof(self)
+            if state is None:
+                return False
+        owner = journal.current_owner(self)
+        retired = journal.supersede_for_opening_restriction(
+            get_connection(), owner, operation_id=operation_id,
+            expected_revision=pending['revision'], state_proof=state, resolved_zero_fill=resolved_zero_fill,
+        )
+        if retired is None:
+            return False
+        CrossBot._install_cross_risk_payload(self, pending['before_risk'])
+        return True
+
+    def _cross_handle_resolved_zero_fill(self, pending) -> bool:
+        from bot_utils.futures_order import _exchange_id
+        from core.database import get_connection
+        from trading.cross_rebalance_recovery import has_resolved_zero_fill_candidate
+
+        if (pending is None or self.simulation or _exchange_id(self.ex) != "mexc"
+                or not has_resolved_zero_fill_candidate(get_connection(), pending)):
+            return False
+        retired = CrossBot._cross_retire_restricted_apply(self, pending, resolved_zero_fill=True)
+        self._rebalance_outcome = "deferred"
+        self._rebalance_deferred_reason = (
+            "resolved_zero_fill_basket_retired" if retired else "resolved_zero_fill_proof_required"
+        )
+        return True
+
+    def _discard_rejected_cross_provisional(self, base: str, row: dict) -> bool:
+        from bot_utils.futures_order import FuturesAccountOpeningRestricted, _exchange_id
+        from bot_utils.trade_state import remove_with_restore_fields
+        from core.database import get_order_intent
+        from core.futures_bot_reconcile import _matches_unsubmitted_provisional_row
+        from trading.entry_executor import is_persisted_mexc_cross_opening_rejection
+
+        entry_id = row.get("entry_id")
+        if _exchange_id(self.ex) != "mexc" or not isinstance(entry_id, str) or not entry_id:
+            return False
+        intent = get_order_intent(entry_id)
+        if not is_persisted_mexc_cross_opening_rejection(intent) or intent["status"] != "FINALIZED":
+            return False
+        symbol = f"{base}/USDT:USDT"
+        side = intent["direction"]
+        reason = FuturesAccountOpeningRestricted.reason
+        if (intent["symbol"] != symbol
+                or not _matches_unsubmitted_provisional_row(
+                    row, entry_id, intent["client_order_id"], side, retry_abort_reason=reason,
+                )):
+            return False
+        position, unavailable = self._fetch_exchange_position(symbol, "")
+        if position is not None or unavailable:
+            return False
+        return remove_with_restore_fields(self.state, base, {
+            "entry_aborted": True, "entry_abort_reason": reason,
+        }, expected_row=row, require_unchanged_row=True)
+
     def _begin_cross_risk_apply(self,kind,slot,target_payload,through,*,book=None,params=None,
-                                sym_map=None,prices=None,planned=None):
+                                sym_map=None,prices=None,planned=None,selection_state_proof=None,
+                                selection_interval_seconds=None):
         from core.database import get_connection
         from trading import cross_rebalance_journal as journal
         from trading.cross_rebalance_recovery import make_plan
@@ -2194,8 +2390,43 @@ class CrossBot(FuturesBot):
             book=book,params=params,sym_map=sym_map,prices=prices,planned=planned)
         if self.simulation:
             observed = owner.sim_rank_observation
-            owner.sim_rank_observation = (operation_id, observed[1]) if observed and observed[0] is book else None
-        plan_sha=journal._digest(journal._plain(plan,limit=journal._MAX_PLAN))
+            owner.sim_rank_observation = (operation_id, *observed[1:]) if observed and observed[0] is book else None
+            if CrossBot._uses_research_slot_evidence(self):
+                from trading.cross_sim_boundary_marks import freeze_boundary_marks, validate_boundary_marks
+                from trading.cross_sim_slot_ranking import RETENTION_BUFFER3, encode_slot_ranking
+
+                if (selection_state_proof is None
+                        or plan["before_state_sha256"] != journal._digest(selection_state_proof)):
+                    return None
+                rank_json = None
+                if not book.is_flat:
+                    if owner.sim_rank_observation is None:
+                        return None
+                    try:
+                        rank_json = encode_slot_ranking(owner.sim_rank_observation[1], plan)
+                    except ValueError:
+                        return None
+                plan["version"] = 3
+                strategy = RETENTION_BUFFER3 if self._cross_retention_buffer3 else "baseline"
+                plan["sim_retention"] = {"strategy": strategy, "rank_json": rank_json,
+                                         "schedule_seconds": selection_interval_seconds,
+                                         "receipt_floor_required": True}
+                if kind == "rebalance" and rank_json is not None and owner.sim_rank_observation[2] is not None:
+                    plan["sim_retention"]["rank_process_build"] = owner.sim_rank_observation[2]
+                boundary_marks = freeze_boundary_marks(owner.sim_boundary_observation, prices, sym_map, plan, slot)
+                if boundary_marks is not None:
+                    plan["sim_retention"]["boundary_marks"] = boundary_marks
+                    try:
+                        validate_boundary_marks(plan, slot)
+                    except ValueError:
+                        del plan["sim_retention"]["boundary_marks"]
+        try:
+            plan_raw = journal._plain(plan, limit=journal._MAX_PLAN)
+        except ValueError:
+            if plan.get("sim_retention", {}).pop("boundary_marks", None) is None:
+                raise
+            plan_raw = journal._plain(plan, limit=journal._MAX_PLAN)
+        plan_sha = journal._digest(plan_raw)
         pending_risk={**old['risk'],'pending':dict(id=operation_id,kind=kind,slot=slot,
             through=through,target_sha256=journal._digest(target_payload),plan_sha256=plan_sha,journal_revision=0)}
         raw=_encode_rebalance_state(old['slot'],_decode_rebalance_state(before)[1],old['crash_flat'],
@@ -2446,6 +2677,8 @@ class CrossBot(FuturesBot):
         if not CrossBot._load_rebalance_state(self):
             pending=CrossBot._cross_pending_operation(self)
             return pending is not None and pending['plan']['kind']=='topup'
+        if CrossBot._cross_account_opening_restricted(self):
+            return False
         if not CrossBot._load_rebalance_state(self):
             return False
         if self.safe_mode is not None and self.safe_mode.is_active():
@@ -2504,6 +2737,7 @@ class CrossBot(FuturesBot):
         risk_state_ready = CrossBot._cross_risk_state_ready(self)
         rebalance_outcome = str(getattr(self, "_rebalance_outcome", "") or "")
         reason = next((code for blocked, code in (
+            (CrossBot._cross_account_opening_restricted(self), "mexc_account_opening_restricted"),
             (errors > 0, "cross_scan_error"),
             (slot_persist_pending, "rebalance_slot_persist_pending"),
             (state_persist_pending, "rebalance_state_persist_pending"),
@@ -2662,6 +2896,8 @@ class CrossBot(FuturesBot):
             self._force_token_pending = None
         POLL_SEC = 30
         waiting_epoch_schedule = None
+        deferred_retry = None
+        retried_deferrals = set()
         while not self._shutdown_event.is_set():
             operation = "poll"
             try:
@@ -2684,13 +2920,23 @@ class CrossBot(FuturesBot):
                     wait_slot, wait_interval = waiting_epoch_schedule
                     epoch_bypass = (self._rebalance_interval_sec() == wait_interval
                         and int(_rebalance_now_sec()) // wait_interval > wait_slot)
-                if (forced or self._due_for_rebalance()) and (rebal_ready or epoch_bypass):
+                early_retry = (
+                    deferred_retry is not None
+                    and not self._cross_monitor_tick_in_progress
+                    and self._cross_risk_snapshot_ok is True
+                )
+                if (forced or self._due_for_rebalance()) and (rebal_ready or epoch_bypass or early_retry):
+                    if rebal_ready or epoch_bypass:
+                        retried_deferrals.clear()
+                    else:
+                        retried_deferrals.add(deferred_retry)
                     # Manual force runs immediately; automatic (slot/empty)
                     # attempts are throttled so a crash-flat empty book doesn't
                     # re-fetch the whole universe on every 30s poll.
                     self._last_rebalance_attempt = now
                     self._force_token_new = False
                     waiting_epoch_schedule = None
+                    deferred_retry = None
                     if forced:
                         log_event(f"[{self.BOT_NAME}] manual rebalance requested "
                                   f"- rebalancing now", "SCAN")
@@ -2703,6 +2949,12 @@ class CrossBot(FuturesBot):
                         self._cross_scan_last_operation = "waiting_epoch_slot"
                     elif completed is not True and outcome == "deferred":
                         self._cross_scan_last_operation = "rebalance_deferred"
+                        # Each transient condition earns one regular poll per
+                        # throttle window, even if the other occurred first.
+                        reason = self._rebalance_deferred_reason
+                        if (reason in ("monitor_snapshot_in_progress", "resolved_zero_fill_basket_retired")
+                                and reason not in retried_deferrals):
+                            deferred_retry = reason
                     elif completed is not True:
                         self._record_cross_scan_failure(
                             operation,
@@ -2870,20 +3122,41 @@ class CrossBot(FuturesBot):
                         self, "_cross_risk_migration_state", "migration_required")
                 return False
 
+            if CrossBot._cross_restore_opening_restriction(self, resume_row):
+                self._rebalance_outcome = "deferred"
+                self._rebalance_deferred_reason = "mexc_account_opening_restricted"
+                if resume_row is not None:
+                    if resume_row['phase'] == 'APPLYING':
+                        CrossBot._cross_retire_restricted_apply(self, resume_row)
+                    else:
+                        CrossBot._cross_resume_pending_closes(self, resume_row)
+                return False
+
             if self.safe_mode is not None and self.safe_mode.is_active():
                 log_event(f"[{self.BOT_NAME}] SAFE_MODE - rebalance skipped "
                           f"({self.safe_mode.reason()})", "WAIT")
                 self._rebalance_outcome = "deferred"
                 self._rebalance_deferred_reason = "safe_mode"
                 return False
-            if not CrossBot._cross_refresh_owner_snapshot(self,None if resume_row is None else resume_row['operation_id'],close_only=resume_row is not None and resume_row['phase']=='CLOSES'):return False
+            if CrossBot._cross_handle_resolved_zero_fill(self, resume_row):
+                return False
+            if not CrossBot._cross_refresh_owner_snapshot(
+                self, None if resume_row is None else resume_row["operation_id"],
+                close_only=resume_row is not None and resume_row["phase"] == "CLOSES",
+            ):
+                CrossBot._note_rebalance_monitor_overlap(self)
+                return False
             if (getattr(self, "_cross_risk_snapshot_ok", True) is not True
                     and not (resume_row is not None and resume_row['phase']=='CLOSES')):
+                CrossBot._note_rebalance_monitor_overlap(self)
                 log_event(
                     f"[{self.BOT_NAME}] rebalance skipped - account risk snapshot "
                     "is unavailable",
                     "WAIT",
                 )
+                return False
+            # The ordinary refresh can itself finalize a qualified zero fill.
+            if CrossBot._cross_handle_resolved_zero_fill(self, resume_row):
                 return False
             paused, why = is_bot_paused(
                 self.BOT_NAME, exchange=self.ex, simulation=self.simulation)
@@ -2938,6 +3211,7 @@ class CrossBot(FuturesBot):
                 #    BEFORE we change it (so the filter learns from what just happened).
                 before_read = CrossBot._cross_rebalance_state_proof(self)
                 if before_read is None:
+                    CrossBot._note_rebalance_monitor_overlap(self)
                     self._neutrality_settle_until = 0.0
                     self._last_neutrality_check = 0.0
                     self._neutrality_guard(force=True)
@@ -2954,7 +3228,9 @@ class CrossBot(FuturesBot):
                 active_legs = CrossBot._active_legs(self)
                 try:
                     from core.database import get_connection
-                    from trading.cross_rebalance_journal import is_waiting_live_epoch, read_committed_slot_basis
+                    from trading.cross_rebalance_journal import (
+                        all_moves_from_superseded_openings, is_waiting_live_epoch, read_committed_slot_basis,
+                    )
                     from trading.cross_slot_returns import matches_slot_generations
 
                     connection = get_connection()
@@ -2971,11 +3247,17 @@ class CrossBot(FuturesBot):
                         realized = self._book_return_since_last(
                             basis=basis, active=active_legs, closed_legs=closed.full_closes, prices=prices,
                         )
+                    unexplained_moves = closed.moves if closed is not None else ()
+                    if (unexplained_moves and basis == {} and not active_legs and not self.simulation
+                            and len(closed.early_close_ids) == len(unexplained_moves)
+                            and all_moves_from_superseded_openings(connection, scope, closed.early_close_ids)):
+                        unexplained_moves = ()
                 except Exception as exc:
                     self._rebalance_outcome = "deferred"
                     self._rebalance_deferred_reason = "closed_trade_evidence_" + type(exc).__name__
                     return False
                 if before_read != CrossBot._cross_rebalance_state_proof(self):
+                    CrossBot._note_rebalance_monitor_overlap(self)
                     return False
                 if waiting_live_epoch:
                     self._rebalance_epoch_wait = (current_slot, interval)
@@ -2983,7 +3265,7 @@ class CrossBot(FuturesBot):
                     return False
                 if ((basis is None and not slot_advanced)
                         or (active_legs and not matches_slot_generations(basis, active_legs))
-                        or (slot_advanced and realized is None and (basis or active_legs or closed.moves))):
+                        or (slot_advanced and realized is None and (basis or active_legs or unexplained_moves))):
                     self._rebalance_outcome = "deferred"
                     self._rebalance_deferred_reason = "slot_return_basis_unknown"
                     return False
@@ -3000,7 +3282,7 @@ class CrossBot(FuturesBot):
                 book = invoke_original_cross_market_derive(
                     self, 'target', compute_target_book, (prices, staged_returns, params),
                     dict(completed_crash_flat_slot=crash_reentry,
-                         **({"retain_sim_ranking": True} if self.simulation else {})))
+                         **CrossBot._sim_selection_options(self, active_legs)))
                 if CrossBot._unrankable_rebalance(book):
                     self._rebalance_outcome = "deferred"
                     self._rebalance_deferred_reason = "unrankable_universe"
@@ -3041,7 +3323,9 @@ class CrossBot(FuturesBot):
                 )
                 authority = CrossBot._begin_cross_risk_apply(
                     self, "rebalance", current_slot, target_payload, through_id,
-                        book=book,params=params,sym_map=sym_map,prices=prices,
+                    book=book,params=params,sym_map=sym_map,prices=prices,
+                    selection_state_proof=before_read,
+                        selection_interval_seconds=interval,
                 )
             else:
                 authority=CrossBot._cross_claim_operation(self,resume_row)
@@ -3116,6 +3400,9 @@ class CrossBot(FuturesBot):
                             except Exception:
                                 pass
             if not completed:
+                if CrossBot._cross_account_opening_restricted(self):
+                    self._rebalance_outcome = "deferred"
+                    self._rebalance_deferred_reason = "mexc_account_opening_restricted"
                 log_event(
                     f"[{self.BOT_NAME}] rebalance apply incomplete - "
                     f"slot remains due",
@@ -3124,6 +3411,12 @@ class CrossBot(FuturesBot):
                 return False
             return CrossBot._commit_rebalance(self, authority, book, realized, log_event)
 
+    def _note_rebalance_monitor_overlap(self) -> None:
+        if (getattr(self, "_cross_monitor_tick_in_progress", False)
+                and getattr(self, "_cross_risk_snapshot_ok", False) is not True):
+            self._rebalance_outcome = "deferred"
+            self._rebalance_deferred_reason = "monitor_snapshot_in_progress"
+
     def _commit_rebalance(self, authority, book, realized, log_event) -> bool:
         if authority is None:
             return False
@@ -3131,8 +3424,10 @@ class CrossBot(FuturesBot):
         # authority until its exact cursor/history/slot commit is acknowledged.
         authority.active = True
         try:
-            committed = (CrossBot._cross_ready_commit(self,authority)
-                and CrossBot._finish_cross_risk_apply(self, authority))
+            if not CrossBot._cross_ready_commit(self, authority):
+                CrossBot._note_rebalance_monitor_overlap(self)
+                return False
+            committed = CrossBot._finish_cross_risk_apply(self, authority)
         finally:
             authority.active = False
         if not committed:
@@ -3185,6 +3480,16 @@ class CrossBot(FuturesBot):
         liquid perps by volume, excluding coins claimed by ANOTHER bot."""
         from core.logger import log_event
         from core.database import is_claimed_by_other
+        boundary_owner = boundary_requested = None
+        if CrossBot._uses_research_slot_evidence(self):
+            from trading.cross_rebalance_journal import _ACTIVE_OWNER
+            from trading.cross_sim_slot_time import sample_slot_clock
+
+            boundary_owner = _ACTIVE_OWNER.get()
+            if boundary_owner is not None:
+                boundary_owner.check(self)
+                boundary_owner.sim_boundary_observation = None
+                boundary_requested = sample_slot_clock()
         try:
             n = int(float(self.C("XSEC_UNIVERSE_SIZE", 40)))
         except (TypeError, ValueError):
@@ -3430,6 +3735,16 @@ class CrossBot(FuturesBot):
         self._cross_quote_volumes = {
             base: qv for qv, _symbol, base in cands if base in accepted
         }
+        if boundary_requested is not None and accepted_candle_hour is not None:
+            boundary_observed = sample_slot_clock()
+            boundary = accepted_candle_hour * candle_interval_ms
+            if (boundary_observed is not None
+                    and 0 < boundary <= boundary_requested[0] <= boundary_observed[1] < boundary + candle_interval_ms):
+                marks = {base: {"symbol": sym_map[base], "price": closes[-1]}
+                         for base, closes in prices.items() if sym_map[base] == f"{base}/USDT:USDT"}
+                boundary_owner.sim_boundary_observation = (
+                    prices, sym_map, boundary, boundary_requested[0], boundary_observed[1], marks,
+                )
         return record_original_cross_market_universe(self, (prices, sym_map))
 
     #  Equity + sizing 
@@ -4208,9 +4523,15 @@ class CrossBot(FuturesBot):
 
         from trading.entry_lifecycle import emit_entry_lifecycle
         entry_mode = "SIM" if self.simulation else "LIVE"
-        from trading.cross_rebalance_recovery import planned_entry
-        try:planned_identity=planned_entry(self,authority,base,full,side)
-        except Exception:return
+        from trading.cross_rebalance_recovery import EntryIdentityConflict, planned_entry
+        try:
+            planned_identity = planned_entry(self, authority, base, full, side)
+        except EntryIdentityConflict:
+            if authority is not None:
+                authority.entry_identity_conflict = True
+            return
+        except Exception:
+            return
         entry_id=planned_identity['entry_id']
         emit_entry_lifecycle(
             entry_id, bot=self.BOT_NAME, symbol=base, stage="candidate",
@@ -4424,7 +4745,6 @@ class CrossBot(FuturesBot):
         else:
             #  LIVE: cross-margin market order 
             from bot_utils import (FuturesOrderNotSubmitted,
-                                   FuturesOrderOutcomeUnknown,
                                    create_order_with_retry,
                                    extract_or_estimate_futures_fee,
                                    futures_contract_size_or_none)
@@ -4570,6 +4890,7 @@ class CrossBot(FuturesBot):
                 leverage=lev_int,
                 client_order_id=_cid,
             )
+            occupied_entry_ids: list[str] = []
             if not claim_symbol_for_entry(
                 self.BOT_NAME,
                 full,
@@ -4581,13 +4902,16 @@ class CrossBot(FuturesBot):
                     admission.portfolio.reservation_ceiling_usdt
                     if portfolio_mode == "enforce" else None
                 ),
+                occupied_entry_ids=occupied_entry_ids,
             ):
-                log_event(f"[{self.BOT_NAME}] {base}: claimed by another bot "
-                          f"- skip", "WAIT")
+                reason = "entry_identity_conflict" if occupied_entry_ids else "claim_conflict"
+                if occupied_entry_ids and authority is not None:
+                    authority.entry_identity_conflict = True
+                log_event(f"[{self.BOT_NAME}] {base}: entry blocked ({reason})", "WAIT")
                 emit_entry_lifecycle(
                     entry_id, bot=self.BOT_NAME, symbol=base,
                     stage="blocked", mode=entry_mode,
-                    reason="claim_conflict", direction=side)
+                    reason=reason, direction=side)
                 return
             # CROSS margin + leverage. HARD fail -> skip the leg; NEVER open at
             # the account-default leverage (could be 20x -> instant liquidation).
@@ -4697,6 +5021,24 @@ class CrossBot(FuturesBot):
                     MakerFirstConfig,
                     execute_entry_order,
                 )
+                from core.database import get_connection
+                from core.futures_bot_reconcile import _matches_unsubmitted_provisional_row
+                from trading.cross_rebalance_recovery import _has_booked_entry_id, unsubmitted_open_claim
+
+                prepared_state = self.state.get(base)
+                prepared_claim = unsubmitted_open_claim(get_connection(), base, entry_id, _cid, side)
+
+                def entry_identity_available():
+                    if _has_booked_entry_id(get_connection(), entry_id):
+                        authority.entry_identity_conflict = True
+                        return False
+                    return True
+
+                def entry_allowed():
+                    return (CrossBot._cross_risk_entry_allowed(self, authority)
+                            and self._entry_pre_submit_allowed()
+                            and entry_identity_available())
+
                 order = execute_entry_order(
                     exchange=self.ex,
                     symbol=full,
@@ -4712,11 +5054,9 @@ class CrossBot(FuturesBot):
                         shutdown_event=self._shutdown_event,
                         action_label=f"cross open {base}",
                         log_event=log_event, log_struct=log_struct,
+                        admit_entry_submission=entry_identity_available,
                     ),
-                    pre_submit_guard=lambda **kw: (
-                        CrossBot._cross_risk_entry_allowed(self, authority)
-                        and self._entry_pre_submit_allowed(**kw)
-                    ),
+                    pre_submit_guard=entry_allowed,
                     config=MakerFirstConfig(mode="disabled"),
                 )
             except Exception as e:
@@ -4727,10 +5067,13 @@ class CrossBot(FuturesBot):
                     return
                 _not_submitted = isinstance(
                     e, FuturesOrderNotSubmitted)
-                _outcome_unknown = isinstance(
-                    e, FuturesOrderOutcomeUnknown)
-                from bot_utils.futures_order import FuturesOpeningRestricted
+                from bot_utils.futures_order import (
+                    FuturesAccountOpeningRestricted, FuturesEntryDispatchNotAdmitted,
+                    FuturesOpeningRestricted,
+                )
 
+                if isinstance(e, FuturesAccountOpeningRestricted):
+                    self._cross_opening_restricted_exchange = self.ex
                 if isinstance(e, FuturesOpeningRestricted):
                     try:
                         from core.database import add_to_blacklist
@@ -4757,7 +5100,7 @@ class CrossBot(FuturesBot):
                     or getattr(e, "intent_finalization_failed", False)
                     or (
                         e.__cause__ is not None
-                        and not isinstance(e, FuturesOpeningRestricted)
+                        and not isinstance(e, (FuturesAccountOpeningRestricted, FuturesOpeningRestricted))
                     )
                 ):
                     try:
@@ -4765,6 +5108,33 @@ class CrossBot(FuturesBot):
                     except Exception:
                         pass
                 if _not_submitted:
+                    if authority.entry_identity_conflict:
+                        from trading.cross_rebalance_recovery import (
+                            release_booked_unsubmitted_claim, unfunded_cross_opening_time,
+                        )
+
+                        retired = False
+                        try:
+                            if (not getattr(e, "intent_finalization_failed", False)
+                                    and prepared_claim is not None
+                                    and _matches_unsubmitted_provisional_row(prepared_state, entry_id, _cid, side)
+                                    and prepared_claim["buy_time"] == unfunded_cross_opening_time(prepared_state)
+                                    and prepared_claim["amount"] == prepared_state.get("amount")
+                                    and prepared_claim["invested_usdt"] == prepared_state.get("invested_usdt")):
+                                retired = self.state._retire_no_fill_state(base, prepared_state,
+                                    lambda: release_booked_unsubmitted_claim(
+                                        get_connection(), base, full, side, entry_id, _cid, prepared_claim))
+                        except Exception as cleanup_error:
+                            self._log_error(f"retire colliding unsubmitted CROSS entry {base}", cleanup_error)
+                        if not retired:
+                            self._mark_futures_entry_recovery_pending()
+                        return
+                    if isinstance(e, FuturesEntryDispatchNotAdmitted):
+                        self._mark_futures_entry_recovery_pending()
+                        return
+                    if isinstance(e, FuturesAccountOpeningRestricted) and getattr(e, "intent_finalization_failed", False):
+                        self._mark_futures_entry_recovery_pending()
+                        return
                     cleaned = self._cleanup_untracked_entry_state(
                         base,
                         "cross entry was not submitted",
@@ -4778,6 +5148,7 @@ class CrossBot(FuturesBot):
                         )
                     return
                 _landed = False
+                terminal_zero = False
                 # Delisting / permanently-untradeable pair (MEXC 8823): exclude it
                 # from the universe so the NEXT rebalance picks a tradeable
                 # replacement instead of repeatedly selecting it and ending the
@@ -4800,10 +5171,10 @@ class CrossBot(FuturesBot):
                 # this closes the window at the source.
                 try:
                     from bot_utils.futures_order import (
+                        _explicit_order_ids,
                         _exchange_id,
                         _find_order_by_client_id,
                         _order_confirmed_terminal_zero_fill,
-                        _order_landed,
                         _requested_position_side,
                     )
                     lookup_status = {}
@@ -4826,22 +5197,13 @@ class CrossBot(FuturesBot):
                     recovery_unavailable = bool(
                         lookup_status.get("unavailable")
                     )
-                    if recovery_unavailable:
-                        _outcome_unknown = True
-                    elif landed is None:
-                        _outcome_unknown = True
-                    elif (
+                    terminal_zero = (
                         landed is not None
                         and not recovery_conflict
+                        and not recovery_unavailable
+                        and len(_explicit_order_ids(landed)) == 1
                         and _order_confirmed_terminal_zero_fill(landed)
-                    ):
-                        _outcome_unknown = False
-                    elif recovery_conflict or (
-                        landed is not None
-                        and _order_landed(landed)
-                        and _amt <= 0
-                    ):
-                        _outcome_unknown = True
+                    )
                     if (
                         landed is not None
                         and not recovery_conflict
@@ -4914,14 +5276,14 @@ class CrossBot(FuturesBot):
                         log_event(f"[{self.BOT_NAME}] {base}: order landed "
                                   f"despite error - tracked provisionally", "WARN")
                 except Exception as recovery_exc:
-                    _outcome_unknown = True
+                    terminal_zero = False
                     try:
                         self._log_error(
                             f"cross reconcile failed open {base}", recovery_exc
                         )
                     except Exception:
                         pass
-                if not _landed and _outcome_unknown:
+                if not _landed and not terminal_zero:
                     self._mark_futures_entry_recovery_pending()
                     log_event(
                         f"[{self.BOT_NAME}] {base}: entry outcome unknown; "
@@ -5045,6 +5407,9 @@ class CrossBot(FuturesBot):
             try:
                 if planned_entry(self, authority, base, full, side) != planned_identity:
                     return
+            except EntryIdentityConflict:
+                authority.entry_identity_conflict = True
+                return
             except Exception:
                 return
         from bot_utils.trade_state import promote_position_generation
@@ -5256,19 +5621,20 @@ class CrossBot(FuturesBot):
                 return
             recover_flat_full_exit = False
             if recover_full_exit:
+                from core.futures_bot_reconcile import _offline_accounting_retry_due
+
                 cid = d.get("full_exit_client_order_id")
                 recover_flat_full_exit = live.get("verified_flat_pending_accounting") is True
-                if (self.simulation is not False or not cid
+                if (self.simulation is not False
                         or live.get("full_exit_client_order_id") != cid
                         or live.get("position_type") != d.get("position_type")
                         or recover_flat_full_exit != (d.get("verified_flat_pending_accounting") is True)
-                        or not CrossBot._can_recover_full_exit(live)):
+                        or not CrossBot._can_recover_full_exit(live)
+                        or not _offline_accounting_retry_due(live)):
                     return
-                if recover_flat_full_exit:
-                    from core.futures_bot_reconcile import _offline_accounting_retry_due
-
-                    if not _offline_accounting_retry_due(live):
-                        return
+                if not cid and (recover_flat_full_exit or live != d
+                                or not CrossBot._has_disaster_close_fragment(live)):
+                    return
             if recover_accounting:
                 from bot_utils.trade_state import validated_close_accounting_mode_or_none
                 from trading.cross_close_evidence import FIELD
@@ -5325,7 +5691,13 @@ class CrossBot(FuturesBot):
         if not _offline_accounting_retry_due(d):
             return False
 
-        expected_fields = {"buy_time": d.get("buy_time")} if self.simulation is True or d.get("buy_time") else None
+        from bot_utils.shutdown_control import close_position_direction_guard
+
+        expected_fields = {"buy_time": d.get("buy_time")} if self.simulation is True or d.get("buy_time") else {}
+        if d.get("position_type") in ("LONG", "SHORT"):
+            expected_fields["position_type"] = d["position_type"]
+        expected_fields = expected_fields or None
+        direction_guard = close_position_direction_guard(d)
         restore = {
             "accounting_already_booked": True,
             "accounting_booked_sell_time": d.get("accounting_booked_sell_time")
@@ -5347,6 +5719,7 @@ class CrossBot(FuturesBot):
                 mode_is_sim=getattr(self, "simulation", None),
                 expected_opened_at=d.get("buy_time"),
                 expected_entry_id=d.get("entry_id"),
+                **direction_guard,
             )
         except Exception as exc:
             self._log_error(f"cross remove_futures_state accounted {base}", exc)
@@ -5395,6 +5768,7 @@ class CrossBot(FuturesBot):
                     mode_is_sim=getattr(self, "simulation", None),
                     expected_opened_at=d.get("buy_time"),
                     expected_entry_id=entry_id,
+                    **direction_guard,
                 )
             except Exception as exc:
                 self._log_error(
@@ -5488,6 +5862,16 @@ class CrossBot(FuturesBot):
         neutrality_wal = neutrality_rows is not None and self.simulation is True and not pending_accounting
         within_rebalance = reason == "neutrality"
         pending_oid = d.get("pending_close_order_id")
+        disaster_fragment_amount = 0.0
+        disaster_hours = None
+        if self.simulation is False and not pending_accounting:
+            from trading.cross_close_evidence import DISASTER_CLOSE_INTENT, disaster_close_hours
+
+            close_cid = d.get("full_exit_client_order_id")
+            if close_cid:
+                disaster_hours = disaster_close_hours(d, DISASTER_CLOSE_INTENT, close_cid)
+                if disaster_hours is not None:
+                    reason = "disaster-stop"
         if not self.simulation and any(
             key in d
             for key in (
@@ -5500,7 +5884,17 @@ class CrossBot(FuturesBot):
             try:
                 from bot_utils.close_fragments import pending_close_values
 
-                pending_close_values(d)
+                filled, _, _, fragment_oid = pending_close_values(d)
+                # A confirmed disaster-stop fragment keeps its protection reason
+                # when another close caller finishes the same opening.
+                if (not pending_accounting and filled > 0 and fragment_oid
+                        and d.get("pending_close_reason") == "disaster-stop"):
+                    reason = "disaster-stop"
+                    disaster_fragment_amount = filled
+                    if disaster_hours is None:
+                        from trading.cross_close_evidence import DISASTER_CLOSE_FILL, disaster_close_hours
+
+                        disaster_hours = disaster_close_hours(d, DISASTER_CLOSE_FILL)
             except (TypeError, ValueError, OverflowError):
                 log_event(
                     f"[{self.BOT_NAME}] {base}: invalid pending close fragment - "
@@ -5634,9 +6028,16 @@ class CrossBot(FuturesBot):
                     close_fee_is_total = False
                     exch_oid = _oid or exch_oid
                     live_close_already_verified = True
+                elif disaster_fragment_amount > 0.0 and (
+                    _remaining <= 0.0 or not math.isclose(_remaining, amt - disaster_fragment_amount, rel_tol=1e-9)
+                ):
+                    log_event(f"[{self.BOT_NAME}] {base}: disaster-stop residual could not be verified", "WARN")
+                    return
             except Exception:
                 if _closed:
                     _log_invalid_pending_fragment()
+                    return
+                if disaster_fragment_amount > 0.0:
                     return
 
         exit_observation = None
@@ -5788,6 +6189,10 @@ class CrossBot(FuturesBot):
                 )
 
                 submit_options = {}
+                if reason == "disaster-stop":
+                    if disaster_hours is None:
+                        disaster_hours = CrossBot._disaster_blacklist_hours(self)
+                    submit_options["cross_disaster_blacklist_hours"] = disaster_hours
                 stale_at_submit = False
                 if shutdown_close:
                     submit_options["shutdown_close"] = True
@@ -5826,7 +6231,7 @@ class CrossBot(FuturesBot):
                     if not neutrality_rows[base].get("full_exit_client_order_id"):
                         from bot_utils.trade_state import update_many_if_current
 
-                        cleared = _futures_full_exit_clear_fields()
+                        cleared = _futures_full_exit_clear_fields(d)
                         expected_intent = {key: d.get(key) for key in cleared}
                         expected_intent["buy_time"] = d.get("buy_time")
                         if not update_many_if_current(
@@ -6210,6 +6615,23 @@ class CrossBot(FuturesBot):
                 "accounting_pending_entry_quality_label": entry_quality_label,
                 "accounting_pending_entry_quality_reasons": entry_quality_reasons,
             }
+            blacklist_field = "accounting_pending_cross_disaster_blacklist_hours"
+            blacklist_hours = d.get(blacklist_field) if pending_accounting else None
+            if not pending_accounting and not accounting_mode_is_sim and reason_for_db == "Cross disaster-stop":
+                blacklist_hours = disaster_hours if disaster_hours is not None else CrossBot._disaster_blacklist_hours(self)
+            if blacklist_hours is not None:
+                pending_close[blacklist_field] = blacklist_hours
+            frozen_funding_schedule = None
+            if accounting_mode_is_sim:
+                from trading.cross_sim_funding_schedule import PENDING_FIELD, freeze_schedule
+
+                if frozen_accounting:
+                    frozen_funding_schedule = d.get(PENDING_FIELD)
+                elif funding_schedule:
+                    frozen_funding_schedule = freeze_schedule(
+                        getattr(self.ex, "id", None), funding_evidence, funding_schedule)
+                if frozen_funding_schedule is not None:
+                    pending_close[PENDING_FIELD] = frozen_funding_schedule
             # Never assign a new origin to a legacy pending journal.
             if not pending_accounting or "accounting_pending_liquidation_price" in d:
                 pending_close["accounting_pending_liquidation_price"] = trade_liquidation_price
@@ -6219,7 +6641,7 @@ class CrossBot(FuturesBot):
                 pending_close["entry_funding_window_unverified"] = False
                 pending_close["accounting_pending_funding_unverified"] = False
             if not self.simulation:
-                pending_close.update(_futures_full_exit_clear_fields())
+                pending_close.update(_futures_full_exit_clear_fields(d))
                 if mexc_whole_cash and mexc_close_cid is not None:
                     pending_close[MEXC_CLOSE_CID_FIELD] = mexc_close_cid
                     if funding_history_resolved:
@@ -6244,6 +6666,8 @@ class CrossBot(FuturesBot):
 
                 from trading.original_cross_state_capture import invoke_original_cross_state_update
                 expected_fields = {"buy_time": d.get("buy_time")}
+                if d.get("position_type") in ("LONG", "SHORT"):
+                    expected_fields["position_type"] = d["position_type"]
                 pending_persisted = invoke_original_cross_state_update(
                     self, 'terminal_recovery_wal' if pending_accounting else 'terminal_wal',
                     update_many_if_current, self.state, base, pending_close, d,
@@ -6254,7 +6678,7 @@ class CrossBot(FuturesBot):
                     current = getter(base)
                     pending_persisted = bool(
                         same_position_generation(current, d)
-                        and current.get("buy_time") == expected_fields["buy_time"]
+                        and all(current.get(key) == value for key, value in expected_fields.items())
                         and all(
                             key in current and current[key] == value
                             for key, value in pending_close.items()
@@ -6293,7 +6717,7 @@ class CrossBot(FuturesBot):
                 if close_evidence is not None:
                     validate_close_evidence(close_evidence, symbol=base, entry_id=d.get("entry_id"),
                         buy_time=d.get("buy_time"), position_side=pos_type, contracts=amt,
-                        exchange_order_id=exch_oid, scope=CrossBot._cross_risk_scope(self))
+                        exchange_order_id=exch_oid, scope=CrossBot._cross_risk_scope(self), market=full)
                 trade_row = dict(
                     bot_name=self.BOT_NAME, mode_is_sim=accounting_mode_is_sim, symbol=base,
                     buy_price=entry, sell_price=close_price,
@@ -6311,20 +6735,20 @@ class CrossBot(FuturesBot):
                     entry_quality_reasons=entry_quality_reasons,
                     entry_id=d.get("entry_id"),
                     **({"cross_close_evidence": close_evidence} if close_evidence is not None else {}))
+                if blacklist_hours is not None:
+                    trade_row["cross_disaster_blacklist_hours"] = blacklist_hours
                 if exit_observation is not None and confirmed_wal and accounting_mode_is_sim:
                     try:
                         from trading.cross_sim_exit_depth import publish_exit_depth
-                        publish_exit_depth(self, trade_row, symbol=full, side=exit_side, amount=amt,
-                                           depth=depth, opposite=opposite_touch, receipt=exit_receipt,
-                                           filled_ms=exit_observation, entry_fee=entry_fee, fee_rate=exit_rate)
+                        origin = publish_exit_depth(self, trade_row, symbol=full, side=exit_side, amount=amt,
+                                                    depth=depth, opposite=opposite_touch, receipt=exit_receipt,
+                                                    filled_ms=exit_observation, entry_fee=entry_fee, fee_rate=exit_rate)
+                        if origin is not None:
+                            trade_row["cross_sim_exit_origin"] = origin
                     except Exception:
                         pass  # Optional evidence never authorizes or blocks accounting.
-                if confirmed_wal and accounting_mode_is_sim and funding_schedule:
-                    try:
-                        from trading.cross_sim_funding_schedule import publish_schedule
-                        publish_schedule(self.ex.id, funding_evidence, funding_schedule)
-                    except Exception:
-                        pass  # Optional evidence never blocks accounting or recovery.
+                if confirmed_wal and frozen_funding_schedule is not None:
+                    trade_row["cross_sim_funding_schedule"] = frozen_funding_schedule
                 saved_ok = save_trade_db(**trade_row) is True
                 if not saved_ok:
                     raise RuntimeError("save_trade_db did not return True")
@@ -6342,7 +6766,7 @@ class CrossBot(FuturesBot):
 
         # The successfully booked trade is the durable crash-filter event.
         # Rebalance consumes it by its stable trade id, including after restart.
-        if reason == "disaster-stop" and profit_usdt < 0.0:
+        if self.simulation and reason == "disaster-stop" and profit_usdt < 0.0:
             self._blacklist_disaster_symbol(base, profit_usdt)
 
         cleanup_row = dict(d)
@@ -6431,14 +6855,16 @@ class CrossBot(FuturesBot):
         return self._close_leg_inner(sym, live, reason, shutdown_close=True)
 
     #  Crash-filter signal: return of the held book since last rebalance 
-    def _blacklist_disaster_symbol(self, base: str, loss_usdt: float) -> None:
-        """Temporarily exclude a symbol after a CROSS disaster stop."""
+    def _disaster_blacklist_hours(self) -> int:
         try:
             hours = int(float(self.C("CROSS_DISASTER_BLACKLIST_HOURS", 72)))
         except (TypeError, ValueError, OverflowError):
             hours = 72
-        if not 0 <= hours <= 87_600:
-            hours = 72
+        return hours if 0 <= hours <= 87_600 else 72
+
+    def _blacklist_disaster_symbol(self, base: str, loss_usdt: float) -> None:
+        """Temporarily exclude a symbol after a simulated CROSS disaster stop."""
+        hours = CrossBot._disaster_blacklist_hours(self)
         if hours <= 0:
             return
         try:
@@ -6486,11 +6912,14 @@ class CrossBot(FuturesBot):
         log_event(f"Cross monitor-loop started (interval: {interval}s)", "INFO")
         while not self._shutdown_event.is_set():
             interval = CrossBot._monitor_interval_sec(self)
+            self._cross_monitor_tick_in_progress = True
             try:
                 self._monitor_tick()
             except Exception as e:
                 log_event(f"Cross monitor error: {e}", "WARN")
                 self._log_error("cross monitor", e)
+            finally:
+                self._cross_monitor_tick_in_progress = False
             if self._shutdown_event.wait(timeout=interval):
                 return
 
@@ -6707,12 +7136,22 @@ class CrossBot(FuturesBot):
                     or get_local_today_str() != day):
                 self._last_ks_check = 0.0
                 return False
-            # A booking committed across the read makes the combined snapshot
-            # uncertain. Retry next tick before declaring it safe or flattening.
+            # data_version also changes for unrelated writers. An unchanged
+            # booked PnL read can be confirmed once within a short read budget.
             if revision != ledger_revision():
                 self._last_ks_booked_pnl = None
                 self._last_ks_check = 0.0
-                return False
+                if reuse_cache:
+                    return False
+                revision = ledger_revision()
+                confirmed = get_today_pnl(
+                    self.BOT_NAME, mode_is_sim=self.simulation,
+                    deadline_monotonic=time.monotonic() + 0.025,
+                )
+                if (confirmed != today
+                        or (observed_state is not None and self.state.get_all() != observed_state)
+                        or get_local_today_str() != day or revision != ledger_revision()):
+                    return False
             if reuse_cache:
                 return True
             total = realized + unreal
@@ -6825,6 +7264,9 @@ class CrossBot(FuturesBot):
                         # An unresolved paper leg remains outside risk coverage.
                         # Private position evidence cannot heal or close it.
                         continue
+                    if d.get("entry_price_unverified") is True and self._discard_rejected_cross_provisional(base, d):
+                        raw_trades.pop(base, None)
+                        continue
                     if self._heal_provisional_leg(base, d):
                         healed = self.state.get(base)
                         if healed:
@@ -6864,17 +7306,18 @@ class CrossBot(FuturesBot):
                     self._log_error(
                         f"cross accounted cleanup lock {base}", exc
                     )
-            elif (self.simulation is False and d.get("full_exit_client_order_id")
-                    and CrossBot._can_recover_full_exit(d)):
-                verified_flat = d.get("verified_flat_pending_accounting") is True
-                if verified_flat:
-                    from core.futures_bot_reconcile import (
-                        _defer_offline_accounting_retry, _offline_accounting_retry_due,
-                    )
+            elif (self.simulation is False and CrossBot._can_recover_full_exit(d)
+                    and (d.get("full_exit_client_order_id")
+                         or (d.get("verified_flat_pending_accounting") is not True
+                             and CrossBot._has_disaster_close_fragment(d)))):
+                from core.futures_bot_reconcile import (
+                    _defer_offline_accounting_retry, _offline_accounting_retry_due,
+                )
 
-                    if not _offline_accounting_retry_due(d):
-                        continue
                 resumed_full_exits[base] = d
+                if not _offline_accounting_retry_due(d):
+                    continue
+                verified_flat = d.get("verified_flat_pending_accounting") is True
                 try:
                     if not self._shutdown_event.is_set():
                         self._close_leg(
@@ -7414,6 +7857,8 @@ class CrossBot(FuturesBot):
                         self._cross_risk_snapshot_ok = False
                         continue
                     mirror_guard["expected_mirror"] = sim_mirror_generations.get(base, ())
+                elif self.simulation is False and d.get("entry_id"):
+                    mirror_guard["expected_claim_exposure"] = (d.get("amount"), margin_state, remaining_fraction)
                 # Liquidation price for dashboard and disaster-stop. LIVE:
                 # prefer the exchange's OWN liq price - the real account is
                 # cross-margined across ALL bots, so only it is authoritative.

@@ -99,6 +99,30 @@ _PENDING_ACCOUNTING_FIELDS = frozenset((
 def _normalized_exit_recovery_fields(row: dict) -> dict:
     """Validate durable exit barriers without trusting JSON truthiness/payloads."""
     normalized = {}
+    cross_blacklist_hours = "accounting_pending_cross_disaster_blacklist_hours"
+    if cross_blacklist_hours in row:
+        hours = row[cross_blacklist_hours]
+        if (type(hours) is not int or not 0 <= hours <= 87_600
+                or row.get("accounting_pending_mode_is_sim") is not False
+                or row.get("accounting_pending_reason") != "Cross disaster-stop"):
+            raise ValueError("invalid CROSS disaster-stop blacklist decision")
+        normalized[cross_blacklist_hours] = hours
+    for field in ("cross_disaster_close_intent_v1", "cross_disaster_close_fill_v1"):
+        value = row.get(field)
+        if value is not None:
+            from trading.cross_close_evidence import validate_disaster_close_policy
+
+            normalized[field] = validate_disaster_close_policy(value)
+            if (field == "cross_disaster_close_intent_v1"
+                    and (row.get("full_exit_mode") != "LIVE"
+                         or row.get("full_exit_client_order_id") != value["client_order_id"])):
+                raise ValueError("CROSS disaster-close policy has no matching LIVE intent")
+    chain_field = "cross_disaster_close_chain_v1"
+    if chain_field in row:
+        from trading.cross_close_evidence import validate_disaster_close_chain
+
+        validate_disaster_close_chain(row[chain_field], row)
+        normalized[chain_field] = row[chain_field]
     for field in ("entry_fee_finalization_pending", "accounting_pending_blacklist_checked"):
         if field in row:
             if type(row[field]) is not bool:

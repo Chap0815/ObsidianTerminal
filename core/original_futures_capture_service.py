@@ -349,7 +349,7 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
                 self._failures += 1
         return result,operations
 
-    def _sweep_market_producers(self, *, deadline_monotonic=None):
+    def _sweep_market_producers(self, *, deadline_monotonic=None, protected=(), single_slot=False):
         from trading.native_training_qualification import _require_quote_source_time
 
         retained = getattr(self, '_market_producer_emissions', {})
@@ -358,6 +358,8 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
         for identity in tuple(reclaimable):
             if deadline_monotonic is not None:
                 _require_quote_source_time(deadline_monotonic)
+            if identity in protected:
+                continue
             _, result, _ = retained[identity]
             delivery = self.backend.delivery_for(result['record_id'], **options)
             if deadline_monotonic is not None:
@@ -365,6 +367,8 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             if delivery is not None:
                 del retained[identity]
                 reclaimable.remove(identity)
+                if single_slot:
+                    return
 
     def _handoff_scan_market_producers(self, operations, child_nodes, *, deadline_monotonic=None):
         """Transfer the original tokens, then retire detached writer-confirmed pairs."""
@@ -452,9 +456,8 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             if existing is not observation:
                 raise ValueError('original market producer identity changed')
             return result
-        if len(retained) >= 512:
-            if deadline_monotonic is None:
-                self._sweep_market_producers()
+        if len(retained) >= 512 and deadline_monotonic is None:
+            self._sweep_market_producers()
             if len(retained) >= 512:
                 raise ValueError('bounded original market producer retention required')
         dependencies = tuple(ref['observation_id'] for ref in _market_reference_dependencies(
@@ -468,6 +471,16 @@ class OriginalFuturesCaptureService(OriginalSpotCaptureService):
             if self._stopping or not self.writer._start_succeeded or self.writer._close_requested:
                 return None
             options['deadline_monotonic'] = deadline_monotonic
+            if len(retained) >= 512:
+                # A previous scan marked these candidates as detached. A
+                # newer producer can still reference them before the next handoff.
+                protected = set(dependencies)
+                for _, _, parents in retained.values():
+                    protected.update(parents)
+                self._sweep_market_producers(deadline_monotonic=deadline_monotonic,
+                                             protected=protected, single_slot=True)
+                if len(retained) >= 512:
+                    raise ValueError('bounded original market producer retention required')
         result=enqueue_original_futures_observation(self._anchor,observation,**options).to_native()
         if result['accepted']is not True:
             self._failures+=1

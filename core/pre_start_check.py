@@ -1049,6 +1049,23 @@ def _claim_terms_valid(row: dict, state: str) -> bool:
     )
 
 
+def _cross_flat_claim_recovery_bases(claims: list[dict]) -> set[str]:
+    from trading.cross_close_evidence import FLAT_CLOSE_INTENT
+    from trading.cross_rebalance_evidence import configured_risk_scope
+    from trading.runtime_observability import claim_recovery_metadata
+
+    try:
+        scope = configured_risk_scope(simulation=False)
+        metadata = claim_recovery_metadata(claims)
+    except (TypeError, ValueError, OverflowError):
+        return set()
+    return {
+        symbol for symbol, fields in metadata.items()
+        if FLAT_CLOSE_INTENT in fields and fields[FLAT_CLOSE_INTENT]["scope"] == scope
+        and not fields.get("claim_recovery_invalid") and not fields.get("partial_claim_recovery_invalid")
+    }
+
+
 def _futures_state_payload_valid(row: dict) -> bool:
     def finite_number(value) -> bool:
         return (
@@ -1336,6 +1353,8 @@ def _check_state_and_claims(bot_name: str | None,
             missing = []
             recoverable = []
             pending_release = []
+            pending_cross_closes = []
+            cross_close_bases = _cross_flat_claim_recovery_bases(claims) if name == "CROSS" else set()
             for r in claims:
                 base = str(r.get("symbol") or "").split("/")[0].split(":")[0].upper()
                 if base in bases:
@@ -1362,6 +1381,11 @@ def _check_state_and_claims(bot_name: str | None,
                     and _is_exact_transient_placeholder(r, exposure)
                 ):
                     recoverable.append(base)
+                elif (
+                    base in cross_close_bases and base not in invalid_claim_bases
+                    and exposure is not None and exposure[1] > 0
+                ):
+                    pending_cross_closes.append(base)
                 else:
                     missing.append(base)
             if pending_release:
@@ -1375,6 +1399,11 @@ def _check_state_and_claims(bot_name: str | None,
                     "warn", "pending_claims_without_state",
                     f"{name}: pending claim(s) without JSON state: "
                     f"{sorted(set(recoverable))}; startup reconciliation will resync/adopt"))
+            if pending_cross_closes:
+                issues.append(_issue(
+                    "warn", "cross_close_recovery_without_state",
+                    "CROSS: close accounting pending from SQL claims without JSON state: "
+                    f"{sorted(set(pending_cross_closes))}; startup reconciliation will verify the close"))
             if missing:
                 issues.append(_issue("error", "stale_claims",
                                      f"{name}: claims without state rows: {sorted(set(missing))}"))
